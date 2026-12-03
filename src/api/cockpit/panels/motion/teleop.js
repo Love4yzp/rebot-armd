@@ -1152,7 +1152,8 @@ $('input-seg').addEventListener('click', (e) => { const b = e.target.closest('bu
   };
   const sendVentRelease = () => {
     const io = S.obs && S.obs.tool_io;
-    const useLeasedWs = S.leaseGeneration != null && !isStopped() && !(io && io.retention_active);
+    const safeHold = !!(S.obs && S.obs.safe_hold && S.obs.safe_hold.reason && S.obs.safe_hold.reason !== 'none');
+    const useLeasedWs = S.leaseGeneration != null && !isStopped() && !safeHold && !(io && io.retention_active);
     if (useLeasedWs) {
       commandRPC('/api/v1/tool/io', { action: 'release', zone: 'all', vent_ms: 800 }, true, 5000)
         .then((r) => { syncEpoch(r.epoch_id); toast('已发送破真空释放（800 ms）', 'ok'); })

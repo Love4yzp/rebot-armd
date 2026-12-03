@@ -14,6 +14,8 @@
 //! `tests/model/chain.rs` checks that a chain built from the DM URDF reproduces the built-in
 //! model.
 mod reach;
+mod compliant_floor;
+pub(crate) use compliant_floor::EndPointFloorAllowance;
 pub mod workspace_certificate;
 pub use workspace_certificate::{
     ApproachCertBinding, BridgeVerifyErr, CertCurveKind, CertIdentity, ReturnAdvice,
@@ -1403,6 +1405,7 @@ pub struct WorkspaceEvaluator<'a> {
     pub cam: &'a crate::model::CameraMount,
     shoulder: [f64; 2],
     floor: f64,
+    end_point_floor_allowance: Option<EndPointFloorAllowance>,
     box_lo: [f64; 3],
     box_hi: [f64; 3],
     max_reach: Option<f64>,
@@ -1553,6 +1556,7 @@ impl<'a> WorkspaceEvaluator<'a> {
             cam,
             shoulder: model.shoulder_rz(),
             floor: f64::from(ws.floor_z_m),
+            end_point_floor_allowance: None,
             box_lo: if keepout_only { [f64::NEG_INFINITY; 3] } else { ws.box_min_m.map(f64::from) },
             box_hi: if keepout_only { [f64::INFINITY; 3] } else { ws.box_max_m.map(f64::from) },
             max_reach,
@@ -1702,7 +1706,7 @@ impl<'a> WorkspaceEvaluator<'a> {
             else if gi < self.num_end_pts { (if self.has_cam && gi + 1 == self.num_end_pts { 254 } else { gi.min(252) as u8 }, "") }
             else { (255u8, self.ws.link_capsules.get(gi - self.num_end_pts).map_or("?", |c| c.id.as_str())) };
         let (tag, ko_name, value, bound) = match ci {
-            0 => (6u8, "", self.floor + clr, self.floor),
+            0 => (6u8, "", self.floor_for_geom(gi) + clr, self.floor_for_geom(gi)),
             1 => (0, "", self.box_lo[0] + clr, self.box_lo[0]),
             2 => (2, "", self.box_lo[1] + clr, self.box_lo[1]),
             3 => (4, "", self.box_lo[2] + clr, self.box_lo[2]),
@@ -1838,7 +1842,7 @@ impl<'a> WorkspaceEvaluator<'a> {
         for (gi, local) in self.end_locals.iter().enumerate() {
             let p = f.end.transform_point(local);
             let base = gi * self.slots_per_geom;
-            buf[base] = p[2] - self.floor;
+            buf[base] = p[2] - self.floor_for_geom(gi);
             for axis in 0..3 {
                 buf[base + 1 + axis] = p[axis] - self.box_lo[axis];
                 buf[base + 4 + axis] = self.box_hi[axis] - p[axis];
@@ -1950,7 +1954,7 @@ impl<'a> WorkspaceEvaluator<'a> {
         for (gi, local) in self.end_locals.iter().enumerate() {
             let p = f.end.transform_point(local);
             let base = gi * self.slots_per_geom;
-            buf[base] = p[2] - self.floor;
+            buf[base] = p[2] - self.floor_for_geom(gi);
             for axis in 0..3 {
                 buf[base + 1 + axis] = p[axis] - self.box_lo[axis];
                 buf[base + 4 + axis] = self.box_hi[axis] - p[axis];
@@ -2195,7 +2199,7 @@ impl<'a> WorkspaceEvaluator<'a> {
         else { let _ = write!(&mut gid, "capsule:{}", self.ws.link_capsules.get(gi - self.num_end_pts).map_or("?", |c| c.id.as_str())); }
         let (mut cid, mut limit) = (BoundedText::empty(), BoundedText::empty());
         let (ko, value, bound) = if ci == 0 {
-            cid.push_str("floor_z"); limit.push_str("floor"); (None, self.floor + clr, self.floor)
+            cid.push_str("floor_z"); limit.push_str("floor"); (None, self.floor_for_geom(gi) + clr, self.floor_for_geom(gi))
         } else if ci <= 3 {
             let ax = ci - 1; cid.push_str(k::BOX_CONSTRAINT_IDS[ax][0]); limit.push_str(k::BOX_LIMITS[ax][0]); (None, self.box_lo[ax] + clr, self.box_lo[ax])
         } else if ci <= 6 {

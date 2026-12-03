@@ -61,6 +61,29 @@ pub fn arm_fail(e: ArmError) -> Stop {
     Stop::Fail(api.code.unwrap_or_else(|| api.error.clone()), api.message)
 }
 
+fn snap_suction_floor_allowance(
+    input: &crate::motion::PlanInput,
+    desc: &crate::grasp::suction::SuctionCompliantDescent,
+    path: &crate::motion::JointPath,
+) -> Result<crate::chain::EndPointFloorAllowance, ArmError> {
+    let start = input.arm.fk(&input.q0);
+    let start_tcp = start.transform_point(&input.tcp_offset);
+    for q in &path.q {
+        let end = input.arm.fk_f32(q).ok_or_else(|| ArmError::Internal("invalid suction descent pose".into()))?;
+        let tcp = end.transform_point(&input.tcp_offset);
+        if (tcp[0] - start_tcp[0]).hypot(tcp[1] - start_tcp[1]) > 0.001
+            || tcp[2] > start_tcp[2] + 0.001
+            || crate::kinematics::angle_between(&start.r, &end.r) > 0.02
+        {
+            return Err(crate::motion::MotionError::InvalidCommand("compliant suction allowance requires a vertical fixed-orientation descent".into()).into());
+        }
+    }
+    let mut points = [input.tcp_offset; 3];
+    for (dst, src) in points.iter_mut().zip(&desc.lip_points_end_m) { *dst = *src; }
+    crate::chain::EndPointFloorAllowance::new(points, desc.max_bellows_overtravel_m)
+        .ok_or_else(|| ArmError::Internal("invalid suction floor allowance".into()))
+}
+
 /// Result of a finished sub-motion.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SubDone {
@@ -910,16 +933,9 @@ impl MacroCtx {
             let snap = self.snapshot(self.deadline).await.map_err(before)?;
             let input = snap.plan_input_in(frame).map_err(arm_fail).map_err(before)?;
             let (goal, opts) = motion::resolve_goal_opts(&input, &spec);
-            let below_floor = compliant_descent.is_some()
-                && input
-                    .ws
-                    .as_ref()
-                    .is_some_and(|w| goal.p[2] < f64::from(w.floor_z_m) + 1e-4);
-            // When compliant bellows compress below the profile's un-relaxed `floor_z_m`, skip the
-            // second-leg `same_side` quintic segment so RT `validate_approach_leg_rt` keeps its
-            // unmodified rigid floor invariant while the straight vertical descent runs under
-            // `ContactGuard` + rigid/lip split workspace verification.
-            let effective_approach = if below_floor { None } else { approach.as_ref() };
+            // Compliance is restricted to a guarded, fixed-orientation vertical child;
+            // same-side approach quintics use the ordinary rigid workspace instead.
+            let effective_approach = if compliant_descent.is_some() { None } else { approach.as_ref() };
             let plan = effective_approach
                 .map(|a| snap.env.approach_plan(a.use_, a.request));
             let effective_rules: Option<crate::backlash::DescentRules> = match (effective_approach, &table_clearance) {
@@ -1004,6 +1020,19 @@ impl MacroCtx {
                         } else {
                             direct_cert
                         };
+                        // Certify the installed path against the ORIGINAL geometry order,
+                        // relaxing only the compliant points' floor. The split planning
+                        // workspaces above cannot supply an RT-installable certificate.
+                        let leg1_cert = if let (Some(desc), Some(ws)) = (&compliant_for_plan, &input.ws) {
+                            let suction = snap_suction_floor_allowance(&input, desc, &resolved.path)?;
+                            let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(
+                                &input.arm, ws, &input.cam, input.tcp_offset,
+                            ).with_end_point_floor_allowance(Some(suction));
+                            Some(eval.certify_timed_cartesian_path_from_measured(
+                                Some(&measured_for_plan), &resolved.path,
+                                input.workspace_revision, input.epoch, "plan",
+                            ).map_err(|(s, f)| crate::chain::workspace_certificate::workspace_failure_to_detailed_arm_error_with_s(&f, Some(s), None))?)
+                        } else { leg1_cert };
                         Ok((resolved, leg1_cert))
                     });
                 (input, r)
@@ -1028,7 +1057,7 @@ impl MacroCtx {
             let mut child_stamp = snap.stamp.for_child(ActionId(self.id), self.deadline);
             child_stamp.poses_revision = None;
             child_stamp.sequences_revision = None;
-            child_stamp.grasp_setup_revision = None;
+            child_stamp.grasp_setup_revision = compliant_descent.as_ref().map(|_| snap.env.grasp_setup_revision);
             child_stamp.gripper_calib_revision = None;
             child_stamp.calibration_revision = None;
             child_stamp.power_budget_revision = Some(snap.env.power_budget_revision);

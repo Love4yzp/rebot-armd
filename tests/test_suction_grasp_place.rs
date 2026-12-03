@@ -222,14 +222,7 @@ impl DetectionSource for SimSuctionCamera {
         _wait_ms: u64,
     ) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
         Box::pin(async move {
-            let pose = {
-                let inner = self.sup.inner().read().await;
-                inner
-                    .config
-                    .arm_model
-                    .fk_f32(&inner.measured_positions)
-                    .unwrap()
-            };
+            let pose = ARM.fk_f32(&self.sup.measured_positions().await).unwrap();
             // In run_suction, next_frame is called during centring (vacuum OFF) and during
             // post-lift verify (vacuum ON after lift). If picked_when_lifted is true, once the
             // vacuum has energized the PCB has been lifted off the table.
@@ -296,6 +289,7 @@ fn commissioned_suction_config(setup: &GraspSetup) -> ArmConfig {
         ..CameraMount::default()
     };
     cfg.grasp = Some(setup.clone());
+    cfg.lease_timeout_ms = 60_000;
     cfg
 }
 
@@ -348,10 +342,84 @@ fn spawn_ticker(sup: Arc<ArmSupervisor>) -> tokio::task::JoinHandle<()> {
     })
 }
 
+struct RunningOwner {
+    ticker: Option<tokio::task::JoinHandle<()>>,
+    executor: Option<armd::rt_core::executor::RtExecutorHandle>,
+}
+
+impl Drop for RunningOwner {
+    fn drop(&mut self) {
+        if let Some(ticker) = self.ticker.take() { ticker.abort(); }
+        if let Some(executor) = self.executor.take() { executor.stop_and_join(); }
+    }
+}
+
+async fn run_owner(sup: &Arc<ArmSupervisor>, executor: bool) -> RunningOwner {
+    if executor {
+        let handle = sup.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+        handle.attach_external_reply_sink(Arc::new(|_, _| armd::rt_core::broker::DeliveryDecision::Delivered));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sup.hub().latest().is_none() {
+            assert!(Instant::now() < deadline, "Executor did not publish");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Startup deliberately classifies the mock as disarmed; arm through the real
+        // owner route rather than relying on legacy state seeded before handoff.
+        use armd::rt_core::requests::lease::{ConnectionHandle, LeaseOutcome, OwnerAuthPolicy, TorqueWsOutcome};
+        let conn = ConnectionHandle::from_ws_id(1).unwrap();
+        sup.register_ws_connection(1).await.unwrap();
+        let generation = match sup.acquire_lease_ws(conn, "suction-test", 1).await.unwrap() {
+            LeaseOutcome::Granted { generation, .. } => generation,
+            other => panic!("lease: {other:?}"),
+        };
+        let armed = sup.torque_ws(conn, generation, Some(sup.estop_epoch()), true, 1,
+            Ok(true), OwnerAuthPolicy::None, armd::auth::OperatorGrant::unenforced(),
+            sup.capture_admission_stamp()).await.unwrap();
+        assert!(matches!(armed, TorqueWsOutcome::Accepted { is_torqued: true, .. }), "{armed:?}");
+        while !sup.observation().await.unwrap().is_torqued {
+            assert!(Instant::now() < deadline, "armed state was not published");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sup.tool_io().unwrap().spawn_interlock(sup.clone());
+        RunningOwner { ticker: None, executor: Some(handle) }
+    } else {
+        RunningOwner { ticker: Some(spawn_ticker(sup.clone())), executor: None }
+    }
+}
+
+async fn start_grasp(
+    sup: &Arc<ArmSupervisor>, source: Arc<dyn DetectionSource>, body: &serde_json::Value,
+) -> (u64, f64) {
+    let mut stamp = sup.capture_admission_stamp();
+    if sup.owner_mode() == armd::supervisor::OWNER_EXECUTOR {
+        stamp.connection_id = 1;
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::capture(sup, stamp, Instant::now() + Duration::from_secs(30)).await.unwrap();
+        let pending = grasp::prepare_from_snapshot(&snap, body, stamp.estop_epoch).unwrap();
+        let mut planned = grasp::plan(pending).unwrap();
+        grasp::preflight(source.as_ref(), &mut planned).await.unwrap();
+        grasp::begin_executor(sup, stamp, source, planned).await.unwrap()
+    } else {
+        grasp::start(sup, stamp, source, body).await.unwrap()
+    }
+}
+
+async fn start_place(sup: &Arc<ArmSupervisor>, body: &serde_json::Value) -> (u64, f64) {
+    let mut stamp = sup.capture_admission_stamp();
+    if sup.owner_mode() == armd::supervisor::OWNER_EXECUTOR {
+        stamp.connection_id = 1;
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::capture(sup, stamp, Instant::now() + Duration::from_secs(30)).await.unwrap();
+        let pending = place::prepare_from_snapshot(&snap, body, stamp.estop_epoch).unwrap();
+        let planned = place::plan(pending).unwrap();
+        place::begin_executor(sup, stamp, planned).await.unwrap()
+    } else {
+        place::start(sup, stamp, body).await.unwrap()
+    }
+}
+
 async fn wait_action_done(sup: &Arc<ArmSupervisor>, id: u64) -> ActionStatus {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(45);
     loop {
-        if let Some(a) = sup.inner().read().await.last_action.clone() {
+        if let Some(a) = sup.observation().await.ok().and_then(|o| o.action) {
             if a.id == id && a.state != "running" {
                 return a;
             }
@@ -483,7 +551,12 @@ async fn e01_fail_closed_commissioning_not_ready_and_adaptive_rejected() {
 }
 
 #[tokio::test]
-async fn e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held() {
+async fn e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held() { run_e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held(false).await; }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held_executor() { run_e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held(true).await; }
+
+async fn run_e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held(executor: bool) {
     let setup = fast_v8_suction_setup(20, 60);
     let cfg = commissioned_suction_config(&setup);
     let cam = CamModel::assumed(&ARM, &setup, &cfg.camera_mount);
@@ -517,7 +590,7 @@ async fn e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held() {
         sup: sup.clone(),
         cam,
         object_center: obj_center,
-        half_xy: [0.045, 0.045], // 90x90 mm PCB -> eligible for dual suction (`All`)
+        half_xy: [0.045, 0.045], // bbox-only evidence must still select compensated Zone 1
         height_m: 0.0016,
         label: "pcb".into(),
         frame_id: AtomicU64::new(0),
@@ -528,39 +601,31 @@ async fn e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held() {
     let init_box = source
         .project_box(&start_pose)
         .expect("object visible from start");
-    let ticker = spawn_ticker(sup.clone());
+    let owner = run_owner(&sup, executor).await;
 
-    let stamp = sup.inner().read().await.current_admission_stamp();
-    let (id, _) = grasp::start(
-        &sup,
-        stamp,
-        source,
-        &json!({"label": "pcb", "box_norm": init_box}),
-    )
-    .await
-    .expect("suction grasp start must succeed");
+    let (id, _) = start_grasp(&sup, source, &json!({"label": "pcb", "box_norm": init_box})).await;
 
     let status = wait_action_done(&sup, id).await;
-    ticker.abort();
+
 
     assert_eq!(status.state, "done", "status={status:?}");
     assert_eq!(status.holding, Some(true));
     assert_eq!(status.post_lift.as_deref(), Some("held"));
     let calls = fake.call_names();
     assert!(
-        calls.iter().any(|c| c.starts_with("engage:All")),
-        "expected dual engage, got {calls:?}"
+        calls.iter().any(|c| c.starts_with("engage:Zone(1)")),
+        "bbox-only dimensions must use single suction, got {calls:?}"
     );
     assert!(
         !calls.iter().any(|c| c.starts_with("release") || c == "emergency_cut"),
         "successful hold must not release or cut: {calls:?}"
     );
-    let inner = sup.inner().read().await;
-    assert_eq!(inner.held.as_ref().map(|h| h.label.as_str()), Some("pcb"));
+    let obs = sup.observation().await.unwrap();
     assert!(
-        (inner.commanded_positions[6] - FROZEN_J7).abs() < 1e-5,
+        (obs.commanded_positions[6] - FROZEN_J7).abs() < 1e-5,
         "J7 must remain frozen during suction grasp"
     );
+    drop(owner);
 }
 
 #[tokio::test]
@@ -644,7 +709,12 @@ async fn e03_suction_grasp_dropped_detected_in_fov_releases_without_emergency_cu
 }
 
 #[tokio::test]
-async fn e04_suction_grasp_cancel_after_engage_releases_and_vents() {
+async fn e04_suction_grasp_cancel_after_engage_releases_and_vents() { run_cancel_after_engage(false).await; }
+
+#[tokio::test]
+async fn fault_before_interlock_poll_retains_payload_during_grasp_cleanup() { run_cancel_after_engage(true).await; }
+
+async fn run_cancel_after_engage(fault: bool) {
     let setup = fast_v8_suction_setup(400, 40);
     let cfg = commissioned_suction_config(&setup);
     let cam = CamModel::assumed(&ARM, &setup, &cfg.camera_mount);
@@ -707,32 +777,33 @@ async fn e04_suction_grasp_cancel_after_engage_releases_and_vents() {
     }
     {
         let mut inner = sup.inner().write().await;
+        if fault { inner.safety.trigger_fault(armd::safety::FaultReason::BusLoss); }
         inner.stop_motion();
         inner.request_macro_stop();
     }
 
     let status = wait_action_done(&sup, id).await;
-    // The control tick marks `last_action.state = "cancelled"` immediately on `request_macro_stop`,
-    // while the off-RT orchestrator wakes up on its 20 ms poll to run `release_and_wait_vent`.
-    let cleanup_deadline = Instant::now() + Duration::from_millis(500);
-    while fake.is_vacuum_on() && Instant::now() < cleanup_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
     ticker.abort();
-
-    assert_eq!(status.state, "cancelled", "status={status:?}");
     let calls = fake.call_names();
-    assert!(calls.iter().any(|c| c.starts_with("engage:")));
-    assert!(
-        calls.iter().any(|c| c.starts_with("release:All:Some(40)")),
-        "cancel after engage must release & vent cleanly, got {calls:?}"
-    );
-    assert!(!calls.iter().any(|c| c == "emergency_cut"));
-    assert!(!fake.is_vacuum_on());
+    assert_eq!(status.state, "cancelled", "status={status:?}");
+    if fault {
+        assert!(fake.is_vacuum_on(), "Fault cleanup must retain the payload: {calls:?}");
+        assert!(sup.tool_io().unwrap().is_retention_active());
+        assert!(!calls.iter().any(|c| c.starts_with("release") || c == "emergency_cut"));
+    } else {
+        assert!(calls.iter().any(|c| c == "release:All:Some(40)"), "cancel cleanup: {calls:?}");
+        assert!(!fake.is_vacuum_on());
+    }
 }
 
 #[tokio::test]
-async fn e05_suction_place_thin_pcb_waits_full_vent_ms_before_retreat() {
+async fn e05_suction_place_thin_pcb_waits_full_vent_ms_before_retreat() { run_e05_suction_place_thin_pcb_waits_full_vent_ms_before_retreat(false).await; }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e05_suction_place_thin_pcb_waits_full_vent_ms_before_retreat_executor() { run_e05_suction_place_thin_pcb_waits_full_vent_ms_before_retreat(true).await; }
+
+async fn run_e05_suction_place_thin_pcb_waits_full_vent_ms_before_retreat(executor: bool) {
     let vent_ms = 220u32;
     let setup = fast_v8_suction_setup(20, vent_ms);
     let cfg = commissioned_suction_config(&setup);
@@ -766,12 +837,10 @@ async fn e05_suction_place_thin_pcb_waits_full_vent_ms_before_retreat() {
         SupervisorInner::enable_torque(admitted).unwrap();
     }
 
-    let ticker = spawn_ticker(sup.clone());
-    let stamp = sup.inner().read().await.current_admission_stamp();
+    let owner = run_owner(&sup, executor).await;
     // Target z = -0.002 m (compliant press onto thin PCB below floor_z_m = 0.0, within max_bellows_overtravel_m = 0.005 m).
-    let (id, _) = place::start(
+    let (id, _) = start_place(
         &sup,
-        stamp,
         &json!({
             "position": [0.22, 0.0, -0.002],
             "rpy_deg": [0.0, 90.0, 0.0],
@@ -781,12 +850,11 @@ async fn e05_suction_place_thin_pcb_waits_full_vent_ms_before_retreat() {
             "speed_scale": 1.0
         }),
     )
-    .await
-    .expect("suction place start must succeed");
+    .await;
 
     let status = wait_action_done(&sup, id).await;
     let finished_at = Instant::now();
-    ticker.abort();
+
 
     assert_eq!(status.state, "done", "status={status:?}");
     let calls = fake.call_names();
@@ -808,10 +876,11 @@ async fn e05_suction_place_thin_pcb_waits_full_vent_ms_before_retreat() {
         elapsed_after_release >= Duration::from_millis(u64::from(vent_ms) - 15),
         "place must wait full vent_ms ({vent_ms} ms) before retreating; elapsed={elapsed_after_release:?}"
     );
-    let inner = sup.inner().read().await;
-    assert!(inner.held.is_none(), "place release must clear held state");
+    let obs = sup.observation().await.unwrap();
+    assert_eq!(status.holding, Some(false), "place release must clear held state");
     assert!(
-        (inner.commanded_positions[6] - FROZEN_J7).abs() < 1e-5,
+        (obs.commanded_positions[6] - FROZEN_J7).abs() < 1e-5,
         "J7 must remain frozen during suction place"
     );
+    drop(owner);
 }

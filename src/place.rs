@@ -862,11 +862,7 @@ async fn phases(ctx: &MacroCtx, planned: &PlannedPlace) -> Result<(), Stop> {
                 ));
             }
             // Wait the full physical vent_ms BEFORE retreating; NEVER follow release with emergency_cut!
-            crate::tool_io::release_and_wait_vent(
-                rt.handle().as_ref(),
-                crate::tool_io::EndEffectorZone::All,
-                sc.spec.vent_ms,
-            )
+            rt.release_all_and_wait_vent(sc.spec.vent_ms)
             .await
             .map_err(|e| {
                 crate::macro_action::fail(

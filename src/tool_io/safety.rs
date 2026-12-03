@@ -52,7 +52,6 @@ impl ArmSafetyView {
             .e_stop_latched
             .load(std::sync::atomic::Ordering::Acquire);
         let route_safe_hold = supervisor.safety_route().is_some();
-        let at_rest = supervisor.try_is_at_rest_position();
         let mirror_gen = supervisor.lease_generation();
         if let Some(snap) = supervisor.hub().latest() {
             let now = Instant::now();
@@ -73,7 +72,7 @@ impl ArmSafetyView {
                 in_safe_hold: route_safe_hold || obs_safe_hold,
                 lease_active,
                 is_torqued: snap.owner.is_torqued,
-                at_rest,
+                at_rest: supervisor.is_at_rest_position_from(&snap),
             }
         } else {
             Self {
@@ -82,7 +81,7 @@ impl ArmSafetyView {
                 in_safe_hold: route_safe_hold,
                 lease_active: mirror_gen != 0,
                 is_torqued: false,
-                at_rest,
+                at_rest: false,
             }
         }
     }
@@ -154,6 +153,8 @@ pub struct ToolIoRuntime {
     cfg: ToolIoSafetyConfig,
     safety: Mutex<SafetyInner>,
     stop_notify: Notify,
+    // Serialize decisions with commands so an already-decided idle cut cannot follow a vent.
+    commands: tokio::sync::Mutex<()>,
 }
 
 impl ToolIoRuntime {
@@ -163,6 +164,7 @@ impl ToolIoRuntime {
             cfg,
             safety: Mutex::new(SafetyInner::default()),
             stop_notify: Notify::new(),
+            commands: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -264,6 +266,7 @@ impl ToolIoRuntime {
         zone: EndEffectorZone,
         hold_ms: Option<u32>,
     ) -> Result<(), EndEffectorError> {
+        let _command = self.commands.lock().await;
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Normal;
@@ -279,6 +282,7 @@ impl ToolIoRuntime {
         zone: EndEffectorZone,
         vent_ms: Option<u32>,
     ) -> Result<(), EndEffectorError> {
+        let _command = self.commands.lock().await;
         let ms = vent_ms.unwrap_or(self.cfg.vent_ms).max(1);
         self.ee.release(zone, Some(ms)).await
     }
@@ -291,6 +295,7 @@ impl ToolIoRuntime {
         zone: EndEffectorZone,
         vent_ms: Option<u32>,
     ) -> Result<(), EndEffectorError> {
+        let _command = self.commands.lock().await;
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Released;
@@ -306,8 +311,36 @@ impl ToolIoRuntime {
         }
     }
 
+    /// Failure cleanup samples current safety state synchronously: the 20 Hz task may
+    /// not yet have entered retention when a grasp aborts on Fault or SAFE-HOLD.
+    pub async fn cleanup_after_failure(&self, supervisor: &ArmSupervisor, vent_ms: u32) {
+        let _command = self.commands.lock().await;
+        let view = ArmSafetyView::sample_from(supervisor);
+        if view.is_estop_or_fault() {
+            self.apply_interlock(view, Instant::now()).await;
+            return;
+        }
+        if self.is_retention_active() { return; }
+        if let Err(e) = self.release_all_and_wait_vent_locked(vent_ms).await {
+            warn!("Suction failure cleanup release failed: {e}");
+        }
+    }
+
+    /// Complete a whole-tool vent before retreat/shutdown, serialized with safety decisions.
+    pub async fn release_all_and_wait_vent(&self, vent_ms: u32) -> Result<(), EndEffectorError> {
+        let _command = self.commands.lock().await;
+        self.release_all_and_wait_vent_locked(vent_ms).await
+    }
+
+    async fn release_all_and_wait_vent_locked(&self, vent_ms: u32) -> Result<(), EndEffectorError> {
+        self.safety.lock().unwrap_or_else(|e| e.into_inner()).mode = SafetyMode::Released;
+        self.ee.set_keepalive_enabled(false);
+        release_and_wait_vent(self.ee.as_ref(), EndEffectorZone::All, vent_ms.max(1)).await
+    }
+
     /// Immediate pump cut (no vent pulse).
     pub async fn emergency_cut(&self) -> Result<(), EndEffectorError> {
+        let _command = self.commands.lock().await;
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Released;
@@ -329,7 +362,16 @@ impl ToolIoRuntime {
 
     /// Execute one deterministic interlock transition step.
     pub async fn step_interlock(&self, view: ArmSafetyView, now: Instant) {
-        let holding = self.ee.state().is_holding_output();
+        let _command = self.commands.lock().await;
+        self.apply_interlock(view, now).await;
+    }
+
+    async fn apply_interlock(&self, view: ArmSafetyView, now: Instant) {
+        let state = self.ee.state();
+        let holding = state.is_holding_output();
+        // An acknowledged drop may still be venting. Leave its physical pulse intact,
+        // including a normal release immediately followed by a safety stop.
+        if !holding && state.venting_mask != 0 { return; }
         let (action, keepalive_target) = self.evaluate_transition(view, holding, now);
         self.ee.set_keepalive_enabled(keepalive_target);
 
@@ -361,6 +403,11 @@ impl ToolIoRuntime {
         guard.was_torqued = view.is_torqued;
 
         if view.is_estop_or_fault() {
+            // Released already guarantees pump-off (or a pending release). Do not close
+            // its vent on the next poll; a fresh engage resets this latch.
+            if guard.mode == SafetyMode::Released {
+                return (InterlockAction::None, false);
+            }
             if !holding {
                 guard.mode = SafetyMode::Released;
                 let action = if !guard.idle_estop_cut_sent {
@@ -653,6 +700,27 @@ mod tests {
         assert!(!mock.keepalive());
         assert_eq!(mock.calls(), vec!["release:All:Some(800)"]);
         assert!(!rt.observation().retention_active);
+    }
+
+    #[tokio::test]
+    async fn explicit_vent_survives_following_safety_polls() {
+        for view in [
+            ArmSafetyView { e_stop_latched: true, ..Default::default() },
+            ArmSafetyView { is_fault: true, ..Default::default() },
+            ArmSafetyView { in_safe_hold: true, ..Default::default() },
+        ] {
+            let mock = MockEndEffector::new(true);
+            let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
+            let t0 = Instant::now();
+            rt.step_interlock(view, t0).await;
+            rt.explicit_release(EndEffectorZone::All, Some(800)).await.unwrap();
+            for ms in [50, 100, 400, 799] {
+                rt.step_interlock(view, t0 + Duration::from_millis(ms)).await;
+            }
+            mock.state_tx.send_modify(|s| s.venting_mask = 0);
+            rt.step_interlock(view, t0 + Duration::from_millis(850)).await;
+            assert_eq!(mock.calls(), vec!["release:All:Some(800)"], "vent must not be cut by safety polls");
+        }
     }
 
     #[tokio::test]

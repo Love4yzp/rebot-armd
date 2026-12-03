@@ -872,7 +872,7 @@ mod tests {
             let expected = if route.spec.fault == FaultAvailability::Allowed
                 && (route.method == RestMethod::Get
                     || route.template.starts_with("/api/v1/auth/")
-                    || matches!(route.template, "/api/v1/safety/e_stop" | "/api/v1/safety/safe_hold_release"))
+                    || matches!(route.template, "/api/v1/safety/e_stop" | "/api/v1/safety/safe_hold_release" | "/api/v1/tool/io/release"))
             {
                 SafeHoldAvailability::Allowed
             } else {
@@ -884,7 +884,7 @@ mod tests {
         for route in all_entries() {
             let expected = match (route.key.kind, route.key.path) {
                 (FrameKind::EStop | FrameKind::Auth, None)
-                | (FrameKind::Command, Some("/api/v1/motion/stop")) => SafeHoldAvailability::Allowed,
+                | (FrameKind::Command, Some("/api/v1/motion/stop" | "/api/v1/tool/io/release")) => SafeHoldAvailability::Allowed,
                 _ => SafeHoldAvailability::Fenced,
             };
             assert_eq!(route.route_spec().safe_hold, expected, "{:?}", route.key);

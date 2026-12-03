@@ -336,3 +336,28 @@ async fn suction_mode_freezes_j7_during_park_and_home() {
         park_prepared.slot.target[6]
     );
 }
+
+#[tokio::test]
+async fn executor_rest_check_uses_live_positions_not_detached_shell() {
+    for joint0 in [0.4, 0.0] {
+        let sup = Arc::new(ArmSupervisor::new(suction_config()));
+        {
+            let mut inner = sup.inner().write().await;
+            inner.measured_positions[0] = joint0;
+            inner.commanded_positions = inner.measured_positions.clone();
+            inner.target_positions = inner.measured_positions.clone();
+        }
+        let handle = sup.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sup.hub().latest().is_none() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let at_rest = ArmSafetyView::sample_from(&sup).at_rest;
+        handle.stop_and_join();
+        assert_eq!(at_rest, joint0 == 0.0, "rest must reflect live positions, J1={joint0}");
+        // Once the writer is stopped, its old sample must cease to prove rest.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!sup.try_is_at_rest_position(), "stale feedback cannot authorize automatic venting");
+    }
+}

@@ -889,11 +889,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let ee = rt.handle();
                         if ee.state().is_holding_output() {
                             info!("Releasing suction end-effector (vent pulse) after verified-rest SAFE-HOLD release");
-                            if let Err(e) = armd::tool_io::release_and_wait_vent(
-                                ee.as_ref(),
-                                armd::tool_io::EndEffectorZone::All,
-                                rt.config().vent_ms,
-                            )
+                            if let Err(e) = rt.release_all_and_wait_vent(rt.config().vent_ms)
                             .await
                             {
                                 warn!("Suction release after SAFE-HOLD release failed ({e}); issuing emergency_cut fallback");
@@ -960,11 +956,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if ee.state().is_holding_output() {
             if shutdown_res.is_ok() {
                 info!("Releasing suction end-effector (vent pulse) after safe shutdown park");
-                if let Err(e) = armd::tool_io::release_and_wait_vent(
-                    ee.as_ref(),
-                    armd::tool_io::EndEffectorZone::All,
-                    rt.config().vent_ms,
-                )
+                if let Err(e) = rt.release_all_and_wait_vent(rt.config().vent_ms)
                 .await
                 {
                     warn!("Suction release on shutdown failed ({e}); issuing emergency_cut fallback");

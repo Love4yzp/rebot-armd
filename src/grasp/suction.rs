@@ -398,12 +398,12 @@ pub fn select_suction_plan(
     let min_dual = spec.min_dual_span_m();
     let min_single = spec.min_single_width_m();
 
-    let (long_m, short_m) = match (obj_len_m, obj_wid_m) {
-        (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 => {
-            if a >= b { (Some(a), Some(b)) } else { (Some(b), Some(a)) }
-        }
-        (Some(a), None) if a.is_finite() && a > 0.0 => (Some(a), Some(a)),
-        (None, Some(b)) if b.is_finite() && b > 0.0 => (Some(b), Some(b)),
+    let length = obj_len_m.filter(|v| v.is_finite() && *v > 0.0);
+    let width = obj_wid_m.filter(|v| v.is_finite() && *v > 0.0);
+    let (long_m, short_m) = match (length, width) {
+        (Some(a), Some(b)) => (Some(a.max(b)), Some(a.min(b))),
+        // Preserve unknown dimensions; any known undersized side still rejects below.
+        (Some(a), None) | (None, Some(a)) => (None, Some(a)),
         _ => (None, None),
     };
 
@@ -834,6 +834,18 @@ mod tests {
         // 7. Too small (15 x 15 mm < 26 mm) -> reject OBJECT_TOO_SMALL_FOR_SUCTION
         let err = select_suction_plan(Some(0.015), Some(0.015), None, false, &spec).unwrap_err();
         assert!(err.contains("OBJECT_TOO_SMALL_FOR_SUCTION"));
+    }
+
+    #[test]
+    fn incomplete_dimensions_never_authorize_dual_suction() {
+        let spec = SuctionGraspSpec::default();
+        for (length, width) in [(Some(0.100), None), (None, Some(0.100)), (Some(f64::NAN), Some(0.100))] {
+            let plan = select_suction_plan(length, width, Some(0.0), true, &spec).unwrap();
+            assert_eq!(plan.zone, EndEffectorZone::Zone(1));
+        }
+        for (length, width) in [(Some(0.010), None), (None, Some(0.010)), (Some(f64::NAN), Some(0.010))] {
+            assert!(select_suction_plan(length, width, None, false, &spec).unwrap_err().contains("OBJECT_TOO_SMALL_FOR_SUCTION"));
+        }
     }
 
     // U-04: Full-rank 3D Pivot solver accurately recovers tcp_offset and rejects pure J6 rotation.

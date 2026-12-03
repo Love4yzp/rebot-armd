@@ -1063,6 +1063,18 @@ impl SupervisorInner {
         let Some(cert) = cert else {
             return Err(MeasuredStartFenceErr::PlanStale);
         };
+        if let Some(allowance) = cert.end_point_floor_allowance {
+            let spec = self.config.grasp.as_ref().and_then(|s| s.suction.as_ref()).cloned().unwrap_or_default();
+            let expected = crate::chain::EndPointFloorAllowance::new(
+                spec.compliant_lip_points_end(&self.config.tcp_offset), spec.max_bellows_overtravel_m,
+            );
+            if expected_child.is_none() || self.config.active_tool.kind != "suction"
+                || !self.last_action.as_ref().is_some_and(|a| matches!(a.kind.as_str(), "grasp" | "place"))
+                || expected != Some(allowance)
+            {
+                return Err(MeasuredStartFenceErr::PlanStale);
+            }
+        }
         let dof = certified_measured.len();
         let arm_dof = self.config.arm_dof().min(dof);
         if self.measured_positions.len() != dof
@@ -1110,6 +1122,7 @@ impl SupervisorInner {
             let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
                 &self.config.arm_model, ws, cam, self.config.tcp_offset, &mut bufs,
             );
+            let eval = eval.with_end_point_floor_allowance(cert.end_point_floor_allowance);
             let out = match eval.verify_live_bridge_with_identity_rt(
                 cert, cert_id, &self.measured_positions, cmd_start, endpoint,
                 &mut budget, phase, &mut bufs,

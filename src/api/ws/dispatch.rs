@@ -584,6 +584,9 @@ pub(crate) struct DispatchEntry {
 impl DispatchEntry {
     pub(super) fn safe_hold(&self) -> crate::api::routes::SafeHoldAvailability {
         use crate::api::routes::SafeHoldAvailability;
+        if self.key == DispatchKey::command(super::tool_io::PATH_TOOL_IO_RELEASE) {
+            return SafeHoldAvailability::Allowed;
+        }
         match self.handler {
             DispatchHandler::UrgentEStop(_) | DispatchHandler::UrgentStop(_) | DispatchHandler::Auth(_) => {
                 SafeHoldAvailability::Allowed

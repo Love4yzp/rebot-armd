@@ -7,16 +7,15 @@
 //! - Dual-cup long-axis J6 alignment vs fail-safe `Zone(1)` + 20 mm centre compensation;
 //! - `PrePick` pump energization, rigid-envelope + compliant-lip-overtravel guarded `Descend`,
 //!   `Dwell`, `Lift`, and sensor or FOV-gated Eye-in-Hand post-lift verification;
-//! - Guaranteed `release_and_wait_vent` cleanup on any failure or non-E-Stop cancellation.
+//! - Failure cleanup retains on E-Stop/Fault/SAFE-HOLD and otherwise releases with a full vent.
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::estimate::{EstimateChain, SourceResult};
 use crate::kinematics::{self, Vec3};
 use crate::macro_action::{fail, ContactGuard, Stop};
 use crate::motion::{self, GoalFrame, GoalSpec, MotionError, RelFrame, Speed};
-use crate::tool_io::{release_and_wait_vent, EndEffectorZone};
+use crate::tool_io::EndEffectorZone;
 
 use super::probes::{align_guard, border_free_aim, frames_angle, Centred, BORDER_SHIFTS};
 use super::tracking::GRASP_TRIGGER_WAIT_MS;
@@ -113,44 +112,15 @@ impl Orchestrator {
         }
     }
 
-    /// Estimate object `(length_m, width_m)` on `plane` from depth/mask/bounding-box projections.
+    /// Only measured mask/depth dimensions prove sealing coverage. An axis-aligned
+    /// detection box can vastly overestimate the width of a rotated narrow object.
     fn suction_object_span_m(
         &self,
-        c: &Centred,
-        plane: f64,
         measured_width_m: Option<f64>,
         depth_meas: Option<&DepthMeasurement>,
     ) -> (Option<f64>, Option<f64>) {
-        let [x0, y0, x1, y1] = c.last.box_norm;
-        let xc = 0.5 * (x0 + x1);
-        let yc = 0.5 * (y0 + y1);
-        let box_x_m = match (
-            self.cam.plane_point(&c.pose, self.cam.to_px([x0, yc]), plane),
-            self.cam.plane_point(&c.pose, self.cam.to_px([x1, yc]), plane),
-        ) {
-            (Some(a), Some(b)) => Some(kinematics::norm(&kinematics::sub(&b, &a))),
-            _ => None,
-        };
-        let box_y_m = match (
-            self.cam.plane_point(&c.pose, self.cam.to_px([xc, y0]), plane),
-            self.cam.plane_point(&c.pose, self.cam.to_px([xc, y1]), plane),
-        ) {
-            (Some(a), Some(b)) => Some(kinematics::norm(&kinematics::sub(&b, &a))),
-            _ => None,
-        };
-        let (box_long, box_short) = match (box_x_m, box_y_m) {
-            (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 => {
-                (Some(a.max(b)), Some(a.min(b)))
-            }
-            _ => (None, None),
-        };
-        let len_m = depth_meas
-            .and_then(|m| m.length_m)
-            .or(box_long);
-        let wid_m = measured_width_m
-            .or_else(|| depth_meas.and_then(|m| m.width_m))
-            .or(box_short);
-        (len_m, wid_m)
+        (depth_meas.and_then(|m| m.length_m),
+         measured_width_m.or_else(|| depth_meas.and_then(|m| m.width_m)))
     }
 
     /// Base-frame XY angle (rad) of the object's long axis when reliable mask angle is present.
@@ -831,7 +801,7 @@ impl Orchestrator {
         .await;
 
         let (obj_len_m, obj_wid_m) =
-            self.suction_object_span_m(&c, plane, measured_width_m, depth_meas.as_ref());
+            self.suction_object_span_m(measured_width_m, depth_meas.as_ref());
         let theta_long_rad = if s.align_j6 {
             self.suction_long_axis_rad(&c, plane)
         } else {
@@ -908,18 +878,7 @@ impl Orchestrator {
         match res {
             Ok(held) => Ok((held, None)),
             Err(stop) => {
-                // Respect safety.rs 30 s BoundedRetention on E-Stop; for every other failure or
-                // user cancel, release & vent cleanly so the pump never stays stuck ON.
-                let estop_retention =
-                    self.sup.e_stop_latched.load(Ordering::SeqCst) || rt.is_retention_active();
-                if !estop_retention {
-                    let _ = release_and_wait_vent(
-                        rt.handle().as_ref(),
-                        EndEffectorZone::All,
-                        spec.vent_ms,
-                    )
-                    .await;
-                }
+                rt.cleanup_after_failure(&self.sup, spec.vent_ms).await;
                 Err(stop)
             }
         }
