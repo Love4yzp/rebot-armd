@@ -218,6 +218,10 @@ function wjEnd(cause, vars = null) {
   if (WJ.state !== 'Active' || !g) { if (cause !== 'release') wjFence(cause); return; }
   wjFence(cause);
   WJ.endedAt = g.armed; WJ.g = null; WJ.stopResends = 0;
+  // the jaw target of this gesture ends with it (as clearLocalMotionTargets): the next gesture starts from the
+  // measured jaw, so a translation-only gesture never carries an old jaw target
+  const o = S.obs;
+  S.grip = o && Array.isArray(o.positions) && o.positions.length > GRIP && Number.isFinite(o.positions[GRIP]) ? gripFrac(o.positions[GRIP]) : null;
   WJ.lastEnd = { cause, vars, at: wjNow(), frames: g.seq, firstEchoMs: g.firstEchoMs };
   wjNote('end', { cause, armed: g.armed, frames: g.seq, firstEchoMs: g.firstEchoMs });
   if (S.ws === g.ws && S.leaseGeneration === g.leaseGen && g.ws && g.ws.readyState === 1) { wjSendStop(g); WJ.state = 'Stopping'; WJ.stoppingAt = wjNow(); }

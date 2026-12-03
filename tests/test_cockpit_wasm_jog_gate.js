@@ -116,7 +116,7 @@ function obsWith(over, prev) {
   };
 }
 
-const CASES = new Set((process.env.CASES || 'fence,lostptr').split(','));
+const CASES = new Set((process.env.CASES || 'fence,lostptr,grip').split(','));
 const results = [];
 async function run(name, fn) {
   if (!CASES.has(name)) return;
@@ -186,7 +186,7 @@ async function run(name, fn) {
     assert.ok(S.grip > 0.55, `jaw gesture moved the jaw target (${S.grip})`);
     P.key('keyup', 'KeyZ'); P.run(PERIOD);
     assert.notEqual(WJ.state, 'Active');
-    P.run(600, (o) => ({ jog_gen: 12, positions: o.positions }));
+    await P.flush(); P.run(600, (o) => ({ jog_gen: 12, positions: o.positions })); await P.flush();
     assert.equal(S.grip, 0.5, `gesture end resamples the jaw target from the observation (${S.grip})`);
     P.key('keydown', 'KeyW'); const t0 = P.now; P.run(200);
     const f = P.jogFrames(t0);
