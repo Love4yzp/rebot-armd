@@ -1334,4 +1334,59 @@ async fn pending_off_rt_stop_refuses_both_applied_and_requested_stop_generation(
     assert!((rig.latest().obs.commanded_positions[0] - q0).abs() < 1e-5);
 
     rig.shutdown().await;
+
+    // 4. No-pending-Stop active-jog sub-case: a future `stop_generation == 1 > stamp.stop_gen (0)`
+    //    returns tagged STOPPED without posting an off-RT abort, leaving both the active gesture
+    //    generation and retained target intact across subsequent RT releases.
+    let mut live = WsJogRig::default_dm().await;
+    assert!(!live.handle.stop_requests().pending());
+    let l0 = live.latest();
+    assert_eq!(l0.obs.stop_generation, 0);
+    let armed_live = l0.obs.jog_gen;
+    let q_live_1 = live.pose_offset(0.04);
+    live.send_jog(&q_live_1, armed_live, 1, 0).await;
+    wait_snap(&live.sup, Duration::from_secs(2), |s| {
+        s.obs.jog_echo.is_some_and(|e| {
+            e.lease_generation == live.gen && e.armed == armed_live && e.driven_seq == 1
+        })
+    })
+    .await;
+
+    let q_live_2 = live.pose_offset(0.06);
+    let rej_live_future = live.reply_jog(&q_live_2, armed_live, 2, 1, &["servo_reject"]).await;
+    assert_eq!(
+        (rej_live_future["code"].as_str(), rej_live_future["reason"].as_str()),
+        (Some("STOPPED"), Some("stopped")),
+        "{rej_live_future}"
+    );
+    assert_eq!(
+        rej_live_future["jog"],
+        json!({"armed": armed_live, "seq": 2}),
+        "{rej_live_future}"
+    );
+
+    let seq_after = live.latest().meta.seq;
+    let survived = wait_snap(&live.sup, Duration::from_secs(2), |s| {
+        s.meta.seq >= seq_after + 2
+    })
+    .await;
+    assert_eq!(survived.obs.jog_gen, armed_live);
+    assert_eq!(survived.obs.stop_generation, 0);
+    assert!(
+        survived.obs.jog_echo.is_some_and(|e| e.armed == armed_live && e.driven_seq == 1),
+        "active jog echo must survive future-stop refusal: {:?}",
+        survived.obs.jog_echo
+    );
+
+    let q_live_3 = live.pose_offset(0.08);
+    live.send_jog(&q_live_3, armed_live, 3, 0).await;
+    let progressed = wait_snap(&live.sup, Duration::from_secs(2), |s| {
+        s.obs.jog_echo.is_some_and(|e| {
+            e.lease_generation == live.gen && e.armed == armed_live && e.driven_seq == 3
+        })
+    })
+    .await;
+    assert_eq!(progressed.obs.jog_gen, armed_live);
+
+    live.shutdown().await;
 }
