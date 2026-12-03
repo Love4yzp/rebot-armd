@@ -36,7 +36,8 @@ function wjLegacyMayMove() { return !WJ.owns || (WJ.state === 'Idle' && WJ.gate 
 function wjAnyDown() { return WJ.inputs.size > 0; }
 function wjPress(id, rec) {
   if (WJ.inputs.has(id)) return; // a repeat never creates an edge
-  rec.at = wjNow(); rec.dead = WJ.gate !== 'Open';
+  // a press outside Cartesian mode (a joint jog key) never becomes a Cartesian command after a mode switch
+  rec.at = wjNow(); rec.dead = WJ.gate !== 'Open' || S.mode !== 'cart';
   WJ.inputs.set(id, rec);
 }
 // A release event that leaves the gated command at zero ends the gesture at once (no frame after the release).
@@ -407,11 +408,12 @@ function wjInstall() {
   if (!WJ.flag) return;
   wjInstallGate();
   // every legacy release / intent invalidation (Stop, E-stop, epoch change, lease loss, socket retire, descriptor
-  // change) also ends a WASM gesture; the originals run unchanged afterwards
+  // change, mode switch) ends a WASM gesture, and in Idle / Stopping fences: gate Closed, held inputs dead, so a
+  // key or button held before it never starts motion (wjEnd fences in every state); the originals run afterwards
   wjOrigReleaseAll = releaseAll;
   const origInvalidate = invalidateControlIntents;
-  releaseAll = function (opts) { if (WJ.owns && WJ.state === 'Active') wjEnd('release_all'); return wjOrigReleaseAll(opts); }; // eslint-disable-line no-func-assign
-  invalidateControlIntents = function (opts) { if (WJ.owns && WJ.state === 'Active') wjEnd('epoch'); return origInvalidate(opts); }; // eslint-disable-line no-func-assign
+  releaseAll = function (opts) { if (WJ.owns) wjEnd('release_all'); return wjOrigReleaseAll(opts); }; // eslint-disable-line no-func-assign
+  invalidateControlIntents = function (opts) { if (WJ.owns) wjEnd('epoch'); return origInvalidate(opts); }; // eslint-disable-line no-func-assign
   for (const r of document.querySelectorAll('.wj-rearm')) r.addEventListener('click', (e) => { e.preventDefault(); wjRearm(); });
   setInterval(wjRender, 100);
   i18nHooks.push(wjRender);
