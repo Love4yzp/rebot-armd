@@ -597,36 +597,6 @@ async fn restore_vision_put_500_after_rename_is_reverted() {
     assert!(!pub_cfg.calibration_busy);
 }
 
-// ---- busy flag guard (review L3) ----
-
-#[tokio::test]
-async fn busy_guard_clears_the_flag_on_panic_and_on_release() {
-    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
-    // panic while holding the supervisor lock: the guard clears the flag once the lock is free
-    sup.inner().write().await.calibration_busy = true;
-    let s2 = sup.clone();
-    let task = tokio::spawn(async move {
-        let _guard = calibration::BusyGuard::new(s2.clone());
-        let _lock = s2.inner().write().await;
-        panic!("forced panic in the apply task");
-    });
-    assert!(task.await.unwrap_err().is_panic());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while sup.inner().read().await.calibration_busy {
-        assert!(tokio::time::Instant::now() < deadline, "busy flag still set after the panic");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    // early return (guard dropped without release), lock free
-    sup.inner().write().await.calibration_busy = true;
-    async fn early(sup: Arc<ArmSupervisor>) -> Result<(), ()> { let _g = calibration::BusyGuard::new(sup); Err(()) }
-    assert!(early(sup.clone()).await.is_err());
-    assert!(!sup.inner().read().await.calibration_busy);
-    // normal release
-    sup.inner().write().await.calibration_busy = true;
-    calibration::BusyGuard::new(sup.clone()).release().await;
-    assert!(!sup.inner().read().await.calibration_busy);
-}
-
 // ---- calibration.json rejected at startup (review L4) ----
 
 #[tokio::test]

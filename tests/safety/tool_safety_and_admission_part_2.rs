@@ -277,25 +277,38 @@ async fn r4_m7_m8_m9_calibration_backup_reset_and_fingerprint_provenance() {
     let cal_path = dir.path().join("calibration.json");
     let gs_path = dir.path().join("grasp_setup.json");
     let deps = armd::calibration::CalibrationDeps::new(cal_path.clone(), Some(gs_path.clone()), up);
-    let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
+    let make_auth = |sup: &Arc<ArmSupervisor>, gen: u64| armd::calibration::ExecutorCalibAuth {
+        admission: armd::rt_core::requests::config::capture_config_admission(sup, 0, gen, None),
+        lease_holder: Some((armd::model::HolderLabel::new("test"), gen)),
+        operator_grant: armd::auth::OperatorGrant::unenforced(),
+        auth_check: Arc::new(|| Ok(())),
+        txn_id: None,
+    };
 
     // M7: Backup manifest under Tool A preserves tool_id & tool_config_digest.
     let mut tool_a = finray_cfg();
     tool_a.active_tool.commissioning_required = false;
+    tool_a.lease_timeout_ms = 60_000;
     {
         let s = tool_a.grasp.as_mut().unwrap();
         s.max_grasp_width_m = 0.071;
     }
     let sup_a = Arc::new(ArmSupervisor::new(tool_a.clone()));
+    let gen_a = sup_a.inner().write().await.acquire_lease("test").unwrap();
+    let handle_a = tokio::spawn({
+        let s = sup_a.clone();
+        async move { s.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap() }
+    }).await.unwrap();
     let apply_body = json!({
         "intrinsics": {"fx": 831.5, "fy": 829.0, "cx": 318.2, "cy": 183.4, "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0, "k3": 0.0, "width": 640, "height": 360},
         "camera_mount": {"offset_m": [-0.0728, 0.0012, 0.0655], "q_end_cam": kinematics::r_to_quat(&armd::chain::ArmModel::REBOT_DEV_ARM.cam_mount(false, 0.0, -15.0))},
         "table_z_m": 0.012
     });
     let req_a1 = armd::calibration::parse_apply(&apply_body).unwrap();
-    let res_a1 = armd::calibration::apply(&sup_a, &deps, req_a1, &check).await.unwrap();
+    let res_a1 = armd::calibration::apply_executor(&sup_a, &deps, req_a1, make_auth(&sup_a, gen_a)).await.unwrap();
     // Apply a second time so the backup captures Tool A's calibrated state + grasp_setup (max_grasp_width_m=0.071).
-    let res_a2 = armd::calibration::apply(&sup_a, &deps, armd::calibration::parse_apply(&apply_body).unwrap(), &check).await.unwrap();
+    let res_a2 = armd::calibration::apply_executor(&sup_a, &deps, armd::calibration::parse_apply(&apply_body).unwrap(), make_auth(&sup_a, gen_a)).await.unwrap();
+    tokio::task::spawn_blocking(move || handle_a.stop_and_join()).await.unwrap();
     let backup_dir = std::path::PathBuf::from(res_a2["backup"].as_str().unwrap());
     let manifest_val: Value = serde_json::from_str(&std::fs::read_to_string(backup_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest_val["tool_id"], tool_a.active_tool.id);
@@ -305,11 +318,17 @@ async fn r4_m7_m8_m9_calibration_backup_reset_and_fingerprint_provenance() {
     // Now switch to Tool B (`custom_tool_b`, max_grasp_width_m=0.041), persist Tool B's grasp_setup, and restore Tool A's backup!
     let mut tool_b = other_tool_cfg();
     tool_b.active_tool.commissioning_required = false;
+    tool_b.lease_timeout_ms = 60_000;
     tool_b.grasp.as_mut().unwrap().max_grasp_width_m = 0.041;
     std::fs::write(&gs_path, armd::grasp::serialize_setup_for_tool(tool_b.grasp.as_ref().unwrap(), &tool_b.active_tool)).unwrap();
     let sup_b = Arc::new(ArmSupervisor::new(tool_b.clone()));
+    let gen_b = sup_b.inner().write().await.acquire_lease("test").unwrap();
+    let handle_b = tokio::spawn({
+        let s = sup_b.clone();
+        async move { s.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap() }
+    }).await.unwrap();
     let backup_name = backup_dir.file_name().unwrap().to_string_lossy().into_owned();
-    let _restored = armd::calibration::restore(&sup_b, &deps, &json!({"backup": backup_name}), &check).await.unwrap();
+    let _restored = armd::calibration::restore_executor(&sup_b, &deps, &json!({"backup": backup_name}), make_auth(&sup_b, gen_b)).await.unwrap();
     // R4 M7 + R5 M3: Tool B's grasp_setup.json and live max_grasp_width_m MUST keep Tool B's 0.041
     // AND refresh Tool B's camera-derived fields (fx/fy/cx/cy/table_z_m/camera_tilt_deg/grip_pixel_norm)
     // in the same restore transaction so backprojection never stays stuck on old intrinsics.
@@ -323,11 +342,12 @@ async fn r4_m7_m8_m9_calibration_backup_reset_and_fingerprint_provenance() {
     assert!((gs_after_restore["cy_px"].as_f64().unwrap() - 183.4).abs() < 1e-6, "{gs_after_restore}");
     assert!((gs_after_restore["table_z_m"].as_f64().unwrap() - 0.012).abs() < 1e-6, "{gs_after_restore}");
     assert!((gs_after_restore["camera_tilt_deg"].as_f64().unwrap() - (-15.0)).abs() < 1e-4, "{gs_after_restore}");
-    let live_b_gs = sup_b.inner().read().await.grasp_setup().unwrap();
+    let live_b_gs = sup_b.published_config().await.unwrap().grasp_setup().unwrap();
     assert!((live_b_gs.max_grasp_width_m - 0.041).abs() < 1e-6);
     assert!((live_b_gs.fx_px - 831.5).abs() < 1e-6);
     assert!((live_b_gs.fy_px - 829.0).abs() < 1e-6);
     assert!((live_b_gs.table_z_m - 0.012).abs() < 1e-6);
+    tokio::task::spawn_blocking(move || handle_b.stop_and_join()).await.unwrap();
 
     // M8 + R5 m3: Startup invalid calibration.json resets grasp_setup camera model back to profile defaults
     // while preserving active_tool provenance (never dropping tool_id/digest).
@@ -367,11 +387,18 @@ async fn r4_m7_m8_m9_calibration_backup_reset_and_fingerprint_provenance() {
     assert_ne!(cfg_dx1.active_tool.config_digest, cfg_dx2.active_tool.config_digest);
 
     let sup_dx1 = Arc::new(ArmSupervisor::new(cfg_dx1));
+    let mut cfg_dx2 = cfg_dx2;
+    cfg_dx2.lease_timeout_ms = 60_000;
     let sup_dx2 = Arc::new(ArmSupervisor::new(cfg_dx2));
+    let gen_dx2 = sup_dx2.inner().write().await.acquire_lease("test").unwrap();
+    let handle_dx2 = tokio::spawn({
+        let s = sup_dx2.clone();
+        async move { s.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap() }
+    }).await.unwrap();
     let mut dry_body = apply_body.clone();
     dry_body["dry_run"] = json!(true);
-    let dry1 = armd::calibration::apply(&sup_dx1, &deps, armd::calibration::parse_apply(&dry_body).unwrap(), &check).await.unwrap();
-    let dry2 = armd::calibration::apply(&sup_dx2, &deps, armd::calibration::parse_apply(&dry_body).unwrap(), &check).await.unwrap();
+    let dry1 = armd::calibration::apply_executor(&sup_dx1, &deps, armd::calibration::parse_apply(&dry_body).unwrap(), make_auth(&sup_dx1, 0)).await.unwrap();
+    let dry2 = armd::calibration::apply_executor(&sup_dx2, &deps, armd::calibration::parse_apply(&dry_body).unwrap(), make_auth(&sup_dx2, gen_dx2)).await.unwrap();
     let fp1 = dry1["after"]["fingerprint"].as_str().unwrap();
     let fp2 = dry2["after"]["fingerprint"].as_str().unwrap();
     assert_ne!(fp1, fp2, "changing tcp_offset for same tool_id must change candidate_fingerprint");
@@ -386,8 +413,9 @@ async fn r4_m7_m8_m9_calibration_backup_reset_and_fingerprint_provenance() {
         "points": [],
         "summary": {"table_z_m": 0.012}
     });
-    let err = armd::calibration::apply(&sup_dx2, &deps, armd::calibration::parse_apply(&acc_body).unwrap(), &check).await.unwrap_err();
+    let err = armd::calibration::apply_executor(&sup_dx2, &deps, armd::calibration::parse_apply(&acc_body).unwrap(), make_auth(&sup_dx2, gen_dx2)).await.unwrap_err();
     assert_eq!(err.code, "ACCEPTANCE_STALE");
+    tokio::task::spawn_blocking(move || handle_dx2.stop_and_join()).await.unwrap();
 
     server.abort();
 }
@@ -593,14 +621,26 @@ async fn r5_m4_and_m5_fingertip_digest_binding_and_lateral_tcp_grip_pixel() {
     let cal_path = dir.path().join("calibration.json");
     let gs_path = dir.path().join("grasp_setup.json");
     let deps = armd::calibration::CalibrationDeps::new(cal_path.clone(), Some(gs_path), up);
-    let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
+    let make_auth = |sup: &Arc<ArmSupervisor>, gen: u64| armd::calibration::ExecutorCalibAuth {
+        admission: armd::rt_core::requests::config::capture_config_admission(sup, 0, gen, None),
+        lease_holder: Some((armd::model::HolderLabel::new("test"), gen)),
+        operator_grant: armd::auth::OperatorGrant::unenforced(),
+        auth_check: Arc::new(|| Ok(())),
+        txn_id: None,
+    };
 
     let mut tool_a = finray_cfg();
     tool_a.active_tool.commissioning_required = false;
     let mut tool_b = other_tool_cfg();
     tool_b.active_tool.commissioning_required = false;
+    tool_b.lease_timeout_ms = 60_000;
 
     let sup_b = Arc::new(ArmSupervisor::new(tool_b.clone()));
+    let gen_b = sup_b.inner().write().await.acquire_lease("test").unwrap();
+    let handle_b = tokio::spawn({
+        let s = sup_b.clone();
+        async move { s.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap() }
+    }).await.unwrap();
     let base_apply = json!({
         "intrinsics": {"fx": 824.0, "fy": 824.0, "cx": 320.0, "cy": 180.0, "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0, "k3": 0.0, "width": 640, "height": 360},
         "camera_mount": {"offset_m": [-0.0731, 0.0005, 0.066], "q_end_cam": kinematics::r_to_quat(&armd::chain::ArmModel::REBOT_DEV_ARM.cam_mount(false, 0.0, -15.0))},
@@ -608,7 +648,7 @@ async fn r5_m4_and_m5_fingertip_digest_binding_and_lateral_tcp_grip_pixel() {
     });
     let mut dry_b = base_apply.clone();
     dry_b["dry_run"] = json!(true);
-    let x_fp = armd::calibration::apply(&sup_b, &deps, armd::calibration::parse_apply(&dry_b).unwrap(), &check)
+    let x_fp = armd::calibration::apply_executor(&sup_b, &deps, armd::calibration::parse_apply(&dry_b).unwrap(), make_auth(&sup_b, gen_b))
         .await
         .unwrap()["after"]["x_fingerprint"]
         .as_str()
@@ -622,7 +662,7 @@ async fn r5_m4_and_m5_fingertip_digest_binding_and_lateral_tcp_grip_pixel() {
     ] {
         let mut body = base_apply.clone();
         body["tool"] = stale_tool;
-        let err = armd::calibration::apply(&sup_b, &deps, armd::calibration::parse_apply(&body).unwrap(), &check)
+        let err = armd::calibration::apply_executor(&sup_b, &deps, armd::calibration::parse_apply(&body).unwrap(), make_auth(&sup_b, gen_b))
             .await
             .unwrap_err();
         assert_eq!(err.code, "TOOL_STALE", "stale/omitted tool digest must be rejected: {err:?}");
@@ -637,7 +677,7 @@ async fn r5_m4_and_m5_fingertip_digest_binding_and_lateral_tcp_grip_pixel() {
         "tip_cam_m": [0.0, 0.0, 0.1],
         "x_fingerprint": x_fp
     });
-    let ok_res = armd::calibration::apply(&sup_b, &deps, armd::calibration::parse_apply(&ok_body).unwrap(), &check)
+    let ok_res = armd::calibration::apply_executor(&sup_b, &deps, armd::calibration::parse_apply(&ok_body).unwrap(), make_auth(&sup_b, gen_b))
         .await
         .unwrap();
     assert_eq!(ok_res["calibration"]["tool"]["tool_config_digest"], tool_b.active_tool.config_digest);
@@ -645,6 +685,7 @@ async fn r5_m4_and_m5_fingertip_digest_binding_and_lateral_tcp_grip_pixel() {
     let status_val = armd::calibration::status(&sup_b, &deps).await;
     assert_eq!(status_val["active_tool"]["id"], tool_b.active_tool.id);
     assert_eq!(status_val["active_tool"]["config_digest"], tool_b.active_tool.config_digest);
+    tokio::task::spawn_blocking(move || handle_b.stop_and_join()).await.unwrap();
 
     // M5: Lateral tcp_offset (y != 0) shifts grip_pixel_norm horizontally relative to y = 0.
     let make_lat_cfg = |dy: f64| {
@@ -660,8 +701,8 @@ async fn r5_m4_and_m5_fingertip_digest_binding_and_lateral_tcp_grip_pixel() {
     };
     let sup_c0 = Arc::new(ArmSupervisor::new(make_lat_cfg(0.0)));
     let sup_cy = Arc::new(ArmSupervisor::new(make_lat_cfg(0.03)));
-    let d0 = armd::calibration::apply(&sup_c0, &deps, armd::calibration::parse_apply(&dry_b).unwrap(), &check).await.unwrap();
-    let dy = armd::calibration::apply(&sup_cy, &deps, armd::calibration::parse_apply(&dry_b).unwrap(), &check).await.unwrap();
+    let d0 = armd::calibration::apply_executor(&sup_c0, &deps, armd::calibration::parse_apply(&dry_b).unwrap(), make_auth(&sup_c0, 0)).await.unwrap();
+    let dy = armd::calibration::apply_executor(&sup_cy, &deps, armd::calibration::parse_apply(&dry_b).unwrap(), make_auth(&sup_cy, 0)).await.unwrap();
     let gp0 = d0["after"]["grip_pixel_model"].as_array().unwrap();
     let gpy = dy["after"]["grip_pixel_model"].as_array().unwrap();
     assert!(
@@ -989,8 +1030,14 @@ async fn r7_m6_and_m7_startup_sync_atomicity_and_stock_legacy_hover_fingerprint(
             tool: None,
             acceptance: None,
         };
-        let check: calibration::LeaseCheck = Box::new(|_| Ok(()));
-        let dry = calibration::apply(&sup_arc, &deps, req, &check).await.unwrap();
+        let auth = calibration::ExecutorCalibAuth {
+            admission: armd::rt_core::requests::config::capture_config_admission(&sup_arc, 0, 0, None),
+            lease_holder: None,
+            operator_grant: armd::auth::OperatorGrant::unenforced(),
+            auth_check: Arc::new(|| Ok(())),
+            txn_id: None,
+        };
+        let dry = calibration::apply_executor(&sup_arc, &deps, req, auth).await.unwrap();
         srv.abort();
         assert_eq!(dry["before"]["floor"]["source"], "calibration_hover", "{dry}");
         assert!(

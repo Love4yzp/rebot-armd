@@ -837,11 +837,6 @@ async fn legacy_zero_and_staged_pose_write_are_mutually_exclusive_and_stale_mark
             .expect_err("motor_zero::check_restore must refuse while Poses reservation is held");
         assert_eq!(restore_check_err.status, 409);
         assert_eq!(restore_check_err.code, "CONFIG_BUSY");
-
-        let calib_err = armd::calibration::begin_checks(&inner)
-            .expect_err("calibration::begin_checks must refuse while Poses reservation is held");
-        assert_eq!(calib_err.status, 409);
-        assert_eq!(calib_err.code, "CONFIG_BUSY");
     }
 
     let ok_lease: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
