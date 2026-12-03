@@ -535,7 +535,7 @@ impl JogState {
                 return self.reject(m, status::BRANCH, lim, inp);
             }
         }
-        let (q_c, scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt, s_in);
+        let (q_c, scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
         lim |= bound_lim;
         // 8. residual after all scaling
         let f_c = m.frames(&q_c);
