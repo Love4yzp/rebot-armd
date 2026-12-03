@@ -99,12 +99,12 @@ this.callInvalidate = (o) => invalidateControlIntents(o);
   P.fetch = async (url) => {
     P.fetches.push(url);
     if (!P.operator) return { ok: false, status: 403, json: async () => ({ code: 'OPERATOR_REQUIRED' }) };
-    return { ok: true, status: 200, json: async () => ({ kin_abi: 1, build_id: 'b1', model_rev: MODEL_REV,
-      wasm_jog: { available: true, kin_abi: 1, build_id: 'b1' },
+    return { ok: true, status: 200, json: async () => ({ kin_abi: 2, build_id: 'b1', model_rev: MODEL_REV,
+      wasm_jog: { available: true, kin_abi: 2, build_id: 'b1' },
       snapshot: { caps: { linear_mps: 0.1, angular_rps: 0.5 }, arm_dof: 6, servo_max_lead_rad: 0.2, served_period_s: PERIOD / 1000 } }) };
   };
   Object.assign(ctx.WJ, {
-    lib: { KIN_ABI: 1, STATUS: {} },
+    lib: { KIN_ABI: 2, STATUS: {} },
     mod: { init: () => ({ ok: true, build_id: 'b1' }), io: () => io, step() { n++; for (let i = 0; i < 6; i++) io[40 + i] = 0.0001 * n; for (let i = 48; i < 54; i++) io[i] = 0; io[55] = 0; io[56] = 1; return 0; }, commit() {} },
   });
   P.ctx = ctx;

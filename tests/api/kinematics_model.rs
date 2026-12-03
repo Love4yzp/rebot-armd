@@ -66,7 +66,7 @@ async fn model_endpoint_serves_the_snapshot_and_its_revision() {
     let (status, cc, body) = get(addr, "/api/v1/kinematics/model").await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert_eq!(cc.as_deref(), Some("no-store"));
-    assert_eq!(body["kin_abi"], 1);
+    assert_eq!(body["kin_abi"], armd::jog::KIN_ABI);
     assert_eq!(body["build_id"], armd::wasm_api::jog::BUILD_ID);
     assert_eq!(body["self_test"]["ok"], true, "{body}");
     let rev = body["model_rev"].as_str().unwrap().to_string();

@@ -146,9 +146,25 @@ fn self_test_rejects_each_altered_row() {
         ("tcp_offset", |s| s.tcp_offset[2] += 1e-9, 0),
         ("position_limits", |s| s.position_limits[2][1] = f32::from_bits(s.position_limits[2][1].to_bits() - 1), 0),
         ("servo_velocity_limits", |s| s.servo_max_velocity[0] *= 0.5, 0),
-        ("servo_max_lead_rad", |s| s.servo_max_lead_rad *= 1.5, 0),
+        ("servo_max_lead_rad", |s| {
+            s.servo_max_lead_rad *= 1.5;
+            let lead = f64::from(s.servo_max_lead_rad);
+            for j in 0..s.arm_dof {
+                s.jog_lag.max_velocity[j] = armd::jog::lag::derive_joint_lag_cap(
+                    s.jog_lag.tau_s[j], s.jog_lag.dead_band_rad[j],
+                    s.jog_lag.feedback_age_s, s.jog_lag.period_s, lead,
+                ).unwrap();
+            }
+        }, 0),
         ("served_period", |s| s.served_period_s = 0.025, 0),
         ("caps", |s| s.caps.linear_mps *= 0.5, 0),
+        ("jog_lag", |s| {
+            s.jog_lag.tau_s[0] = 0.5;
+            s.jog_lag.max_velocity[0] = armd::jog::lag::derive_joint_lag_cap(
+                s.jog_lag.tau_s[0], s.jog_lag.dead_band_rad[0],
+                s.jog_lag.feedback_age_s, s.jog_lag.period_s, f64::from(s.servo_max_lead_rad),
+            ).unwrap();
+        }, 0),
         ("servo_velocity_limits", |s| s.servo_max_velocity[1] = f32::from_bits(s.servo_max_velocity[1].to_bits() + 1), 0),
     ];
     for cfg in [b601_modified(), so101_modified()] {
@@ -286,12 +302,12 @@ fn zero_twist_keeps_q_ref_and_degenerate_input_is_finite() {
 }
 
 #[test]
-fn velocity_cap_and_lag_taper_limit_the_step() {
+fn velocity_cap_lag_cap_and_hard_hold_limit_the_step() {
     let cfg = b601();
     let m = model(&cfg);
     let mut st = JogState::default();
     st.reseed(&m, &B601_INSPECT);
-    // lag at 95 % of the lead in the direction of motion: the step is held
+    // lag at 95 % of the lead in the direction of motion: unfiltered hard hold (LAG_HOLD) stops the step
     let lead = f64::from(cfg.servo_max_lead_rad);
     let out = st.step(&m, &input(&B601_INSPECT, [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_BASE));
     let dq0: Vec<f64> = (0..6).map(|i| out.q_target[i] - B601_INSPECT[i]).collect();
@@ -299,8 +315,12 @@ fn velocity_cap_and_lag_taper_limit_the_step() {
     let mut meas = B601_INSPECT;
     meas[j] -= dq0[j].signum() * 0.95 * lead;
     let out = st.step(&m, &JogInput { q_meas: meas, ..input(&B601_INSPECT, [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_BASE) });
-    assert_ne!(out.limited & armd::jog::step::limited::LAG_TAPER, 0);
+    assert_ne!(out.limited & armd::jog::step::limited::LAG_HOLD, 0);
     assert!(out.scale < 1e-9, "scale {}", out.scale);
+    // fast lateral twist: lag-model speed cap (LAG_CAP) binds before servo_max_velocity
+    let out = st.step(&m, &input(&B601_INSPECT, [0.0, 0.18, 0.0, 0.0, 0.0, 0.0], FRAME_BASE));
+    assert_ne!(out.limited & armd::jog::step::limited::LAG_CAP, 0);
+    assert_eq!(out.limited & armd::jog::step::limited::LAG_HOLD, 0);
     // echo 0.30 rad behind in the direction of motion: held
     let mut echo = B601_INSPECT;
     echo[j] -= dq0[j].signum() * 0.30;
@@ -332,9 +352,10 @@ fn joint_limit_clamp_is_refused_by_the_residual() {
 #[test]
 fn so_arm101_extended_pose_pitch_refuses_on_rot_only_drift_while_regular_poses_pass() {
     // Exercise the rot-only drift guard at ±0.5 / ±1.0 rad/s without the SO profile's
-    // jog_speed_scale_max (0.3) clamping those inputs to 0.3 rad/s.
+    // jog_speed_scale_max (0.3) or lag-model cap scaling those inputs down.
     let mut uncapped = so101();
     uncapped.jog_speed_scale_max = Some(1.0);
+    uncapped.jog_lag = Some(Box::new(armd::jog::JogLagPolicy { tau_s: vec![0.0; 5], dead_band_rad: None, feedback_age_s: None }));
     let m = model(&uncapped);
     let q_ext = [0.0, 0.809, -0.937, 0.921, 0.0, 0.0, 0.0, 0.0];
     let reach = k::norm(&m.tcp_pose(&q_ext).p);
@@ -364,7 +385,9 @@ fn so_arm101_extended_pose_pitch_refuses_on_rot_only_drift_while_regular_poses_p
         }
     }
 
-    // With the stock SO profile cap (0.3 rad/s), 40 ms steps at full angular cap still refuse on drift.
+    // With the stock SO profile (0.3 rad/s cap + Feetech LAG_CAP), 40 ms steps at full angular cap
+    // stay within the 0.3 mm rot-only drift guard (either scaled by LAG_CAP with residual <= 0.3 mm
+    // or refused without advancing q_cand).
     let m_capped = model(&so101());
     for wy in [-0.3, 0.3] {
         assert!(st.reseed(&m_capped, &q_ext));
@@ -373,8 +396,12 @@ fn so_arm101_extended_pose_pitch_refuses_on_rot_only_drift_while_regular_poses_p
             ..input(&q_ext, [0.0, 0.0, 0.0, 0.0, wy, 0.0], FRAME_BASE)
         };
         let out = st.step(&m_capped, &inp);
-        assert_eq!(out.status, status::REFUSED, "capped dt=0.04 wy={wy}: {out:?}");
-        assert_eq!(st.q_cand(), st.q_ref());
+        if out.status == status::REFUSED {
+            assert_eq!(st.q_cand(), st.q_ref());
+        } else {
+            assert!(out.limited & armd::jog::step::limited::LAG_CAP != 0, "capped dt=0.04 wy={wy}: {out:?}");
+            assert!(out.residual <= 0.3e-3, "capped dt=0.04 wy={wy}: residual={}", out.residual);
+        }
     }
 
     let home = [0.0, -0.2, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
@@ -437,9 +464,9 @@ fn parity_vectors() -> Value {
                 let frame = (i % 3) as u8;
                 let mut meas = q;
                 meas[0] += 0.002 * lcg(&mut seed);
-                // Exercise smoothed lag taper (LPF + asymmetric rise/fall) in the parity vectors too.
+                // Exercise LAG_CAP (fast twist) and LAG_HOLD (>= 0.9 * L) in the parity vectors.
                 if !fast && (10..18).contains(&i) {
-                    meas[1] = q[1] - 0.16;
+                    meas[1] = q[1] - 0.185;
                 }
                 let inp = JogInput { q_meas: meas, echo: q, twist, frame, dt_s: 0.02 + 0.01 * lcg(&mut seed).abs(), speed_scale: 0.5 + 0.5 * lcg(&mut seed).abs() };
                 let out = st.step(&m, &inp);
@@ -494,7 +521,7 @@ fn abi_slot_handles_reseed_and_staleness() {
     let r: Value = serde_json::from_str(&abi::init_json("{not json")).unwrap();
     assert_eq!(r["ok"], false);
     assert_eq!(r["code"], "INVALID_COMMAND");
-    let body = json!({"snapshot": snapshot(&cfg), "model_rev": "b-1-abcd0123", "build_id": abi::BUILD_ID, "kin_abi": 1});
+    let body = json!({"snapshot": snapshot(&cfg), "model_rev": "b-1-abcd0123", "build_id": abi::BUILD_ID, "kin_abi": armd::jog::KIN_ABI});
     let r: Value = serde_json::from_str(&abi::init_json(&body.to_string())).unwrap();
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["model_rev"], "b-1-abcd0123");

@@ -199,6 +199,27 @@ fn snapshot_field_mutations_change_the_kin_content_hash() {
     m.check("jog speed scale max", |x| {
         x.cfg.jog_speed_scale_max = Some(0.5);
     });
+    m.check("jog_lag tau_s override", |x| {
+        x.cfg.jog_lag = Some(Box::new(crate::jog::JogLagPolicy {
+            tau_s: vec![0.5, 0.5, 0.5, 0.15, 0.15, 0.15],
+            dead_band_rad: None,
+            feedback_age_s: None,
+        }));
+    });
+    m.check("jog_lag dead_band_rad override", |x| {
+        x.cfg.jog_lag = Some(Box::new(crate::jog::JogLagPolicy {
+            tau_s: vec![0.7, 0.7, 0.7, 0.185, 0.185, 0.185],
+            dead_band_rad: Some(vec![0.02; 6]),
+            feedback_age_s: None,
+        }));
+    });
+    m.check("jog_lag feedback_age_s override", |x| {
+        x.cfg.jog_lag = Some(Box::new(crate::jog::JogLagPolicy {
+            tau_s: vec![0.7, 0.7, 0.7, 0.185, 0.185, 0.185],
+            dead_band_rad: None,
+            feedback_age_s: Some(0.08),
+        }));
+    });
 
     let mut correction = Correction::default();
     correction[0].offset_rad = 0.01;

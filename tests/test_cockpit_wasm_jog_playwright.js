@@ -737,7 +737,7 @@ async function caseA8(browser) {
       const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buf)), (b) => b.toString(16).padStart(2, '0')).join('');
       return { abi, byteLength: buf.byteLength, digest };
     });
-    check(browserCheck.abi === 1, `A8 WebAssembly.instantiateStreaming over gzip succeeded (abi=${browserCheck.abi})`);
+    check(browserCheck.abi === 2, `A8 WebAssembly.instantiateStreaming over gzip succeeded (abi=${browserCheck.abi})`);
     check(browserCheck.byteLength === plainWasm.body.length && browserCheck.digest === expectedSha,
       `A8 browser fetch digest matches uncompressed jog.wasm (${browserCheck.byteLength} B, sha256=${browserCheck.digest.slice(0, 16)}...)`);
     check(errors.length === 0, `A8: no page errors (${errors.join(' | ')})`);

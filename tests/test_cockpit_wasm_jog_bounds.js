@@ -1,9 +1,6 @@
-// Run with node; verifies static offset compensation at arming in wasm_jog.js:
-// - wjArm records per-joint offset = clamp(seed - measured, ±0.6 × taper_start_threshold) for arm joints
-// - wjActiveTick feeds (measured + offset) into io[8..16] (q_meas)
-// - gripper slot (>= armDof) receives zero offset
-// - offset resets on every arming
-// - zero offset when commanded == measured (DM mock without sim) or commanded_positions absent
+// Run with node; verifies 1.6.5 A2 cockpit WASM jog contract in wasm_jog.js:
+// - browser arming-offset compensation (measOffset) is removed: io[8..] receives raw S.obs.positions
+// - active limiter bound (lag_cap vs lag_hold vs armd_lead vs velocity) is exposed on WJ.g.limitBound and WJ.trace
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -13,9 +10,15 @@ const assert = require('node:assert/strict');
 const ROOT = path.resolve(__dirname, '..');
 const armUiSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/shared/arm_ui.js'), 'utf8');
 const wasmJogSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/panels/motion/wasm_jog.js'), 'utf8');
+const jogWasmLib = require(path.join(ROOT, 'src/api/jog_wasm.js'));
 
-function makeHarness(dof = 6, armDof = 5, lead = 0.20) {
+assert.equal(jogWasmLib.KIN_ABI, 2);
+assert.equal(jogWasmLib.LIMITED.LAG_CAP, 1 << 11);
+assert.equal(jogWasmLib.LIMITED.LAG_HOLD, 1 << 14);
+
+function makeHarness(dof = 6, armDof = 5) {
   let nowMs = 1000;
+  let nextLimited = 0;
   const ioBuf = new Float64Array(64);
   const stepMeas = [];
   const ws = { readyState: 1, bufferedAmount: 0, send() {} };
@@ -24,7 +27,7 @@ function makeHarness(dof = 6, armDof = 5, lead = 0.20) {
     console: { warn() {}, log() {}, error() {} },
     Date, Math, Float64Array, URLSearchParams, Number, Array, Object, Map, Set, JSON,
     performance: { now: () => nowMs },
-    QS: new URLSearchParams('cart=wasm'),
+    QS: new URLSearchParams('cart=wasm&wj_trace=1'),
     window: { addEventListener() {} },
     document: { addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] },
     setInterval: () => 0,
@@ -75,6 +78,7 @@ function makeHarness(dof = 6, armDof = 5, lead = 0.20) {
       obs: {
         positions: Array(dof).fill(0),
         commanded_positions: Array(dof).fill(0),
+        motion_limit: null,
         tcp: { xyz_m: [0.2, 0, 0.2], rpy_rad: [0, 0, 0] },
         model_rev: '0123456789abcdef',
         jog_gen: 7,
@@ -111,20 +115,18 @@ this.wjEnd = wjEnd;
   ctx.WJ.load = 'ready';
   ctx.WJ.modelRev = '0123456789abcdef';
   ctx.WJ.armDof = armDof;
-  ctx.WJ.lead = lead;
-  ctx.WJ.body = { snapshot: { servo_max_lead_rad: lead } };
   ctx.WJ.period = 20;
   ctx.WJ.caps = { linear_mps: 0.3, angular_rps: 1.0 };
   ctx.WJ.lastObsAt = nowMs;
-  ctx.WJ.lib = { STATUS: {} };
+  ctx.WJ.lib = { KIN_ABI: 2, STATUS: {}, LIMITED: jogWasmLib.LIMITED };
   ctx.WJ.mod = {
     io: () => ioBuf,
     step() {
       stepMeas.push(Array.from(ioBuf.subarray(8, 8 + dof)));
       for (let i = 0; i < dof; i++) ioBuf[40 + i] = ctx.S.obs.commanded_positions[i];
       for (let i = 48; i < 54; i++) ioBuf[i] = 0;
-      ioBuf[55] = 0;
-      ioBuf[56] = 1;
+      ioBuf[55] = nextLimited;
+      ioBuf[56] = nextLimited === jogWasmLib.LIMITED.LAG_HOLD ? 0 : 0.5;
       return 0;
     },
     commit() {},
@@ -133,6 +135,7 @@ this.wjEnd = wjEnd;
   return {
     ctx,
     stepMeas,
+    setLimited(v) { nextLimited = v; },
     tick() {
       nowMs += 20;
       ctx.WJ.lastObsAt = nowMs;
@@ -141,54 +144,42 @@ this.wjEnd = wjEnd;
   };
 }
 
-const close = (a, b, tol = 1e-12) => assert.ok(Math.abs(a - b) <= tol, `${a} != ${b}`);
-
-// 1. SO J3 static offset (-0.044) recorded, extreme offsets clamped to ±0.072 (±0.6 * 0.6 * 0.20), gripper untouched.
+// 1. Raw q_meas passthrough: even when commanded differs from measured at arming, no measOffset is applied.
 {
-  const h = makeHarness(6, 5, 0.20);
-  const maxOff = 0.6 * 0.6 * 0.20; // 0.072 rad
+  const h = makeHarness(6, 5);
   h.ctx.S.obs.commanded_positions = [0.0, -0.45, 0.450, 0.95, 0.0, 0.30];
   h.ctx.S.obs.positions =           [0.25, -0.65, 0.494, 0.94, 0.0, 0.10];
   h.ctx.wjArm(h.ctx.S.obs);
+  assert.equal('measOffset' in h.ctx.WJ.g, false, 'measOffset must be removed');
 
-  close(h.ctx.WJ.g.measOffset[0], -maxOff);  // 0.0 - 0.25 = -0.25 -> clamped to -0.072
-  close(h.ctx.WJ.g.measOffset[1], +maxOff);  // -0.45 - (-0.65) = +0.20 -> clamped to +0.072
-  close(h.ctx.WJ.g.measOffset[2], -0.044);   // 0.450 - 0.494 = -0.044 (unclamped)
-  close(h.ctx.WJ.g.measOffset[3], +0.010);   // 0.95 - 0.94 = +0.010
-  close(h.ctx.WJ.g.measOffset[4], 0.0);
-  close(h.ctx.WJ.g.measOffset[5], 0.0);      // gripper >= armDof stays 0
-
-  // During motion, io[8..] receives measured + offset.
   h.ctx.S.obs.positions = [0.25, -0.65, 0.400, 0.90, 0.0, 0.10];
+  h.setLimited(jogWasmLib.LIMITED.LAG_CAP | 1);
   h.tick();
-  const qMeas = h.stepMeas[0];
-  close(qMeas[0], 0.25 - maxOff);
-  close(qMeas[1], -0.65 + maxOff);
-  close(qMeas[2], 0.400 - 0.044);
-  close(qMeas[3], 0.90 + 0.010);
-  close(qMeas[4], 0.0);
-  close(qMeas[5], 0.10);
+  assert.deepEqual(h.stepMeas[0], [0.25, -0.65, 0.400, 0.90, 0.0, 0.10]);
+  assert.equal(h.ctx.WJ.g.limitBound, 'lag_cap');
+  assert.equal(h.ctx.WJ.trace[0].limit_bound, 'lag_cap');
 
-  // 2. Reset on every arming: ending and re-arming with zero offset clears prior offset completely.
-  h.ctx.wjEnd('release');
-  h.ctx.S.obs.jog_gen = 8;
-  h.ctx.S.obs.commanded_positions = [0.1, -0.4, 0.5, 0.9, 0.0, 0.2];
-  h.ctx.S.obs.positions =           [0.1, -0.4, 0.5, 0.9, 0.0, 0.2];
-  h.ctx.wjArm(h.ctx.S.obs);
-  assert.deepEqual(h.ctx.WJ.g.measOffset, [0, 0, 0, 0, 0, 0]);
+  // 2. Hard hold (bit 14) takes precedence over lag_cap and armd_lead.
+  h.ctx.S.obs.motion_limit = { reason: 'lead', joint: 0 };
+  h.setLimited(jogWasmLib.LIMITED.LAG_CAP | jogWasmLib.LIMITED.LAG_HOLD | 1);
   h.tick();
-  assert.deepEqual(h.stepMeas[1], [0.1, -0.4, 0.5, 0.9, 0.0, 0.2]);
+  assert.equal(h.ctx.WJ.g.limitBound, 'lag_hold');
+  assert.equal(h.ctx.WJ.trace[1].limit_bound, 'lag_hold');
+
+  // 3. armd_lead exposed when observation.motion_limit.reason === 'lead' without client hard hold.
+  h.setLimited(jogWasmLib.LIMITED.LAG_CAP | 1);
+  h.tick();
+  assert.equal(h.ctx.WJ.g.limitBound, 'armd_lead');
+  assert.equal(h.ctx.WJ.trace[2].limit_bound, 'armd_lead');
+
+  // 4. Velocity cap vs uncapped.
+  h.ctx.S.obs.motion_limit = null;
+  h.setLimited(jogWasmLib.LIMITED.VELOCITY | 2);
+  h.tick();
+  assert.equal(h.ctx.WJ.g.limitBound, 'velocity');
+  h.setLimited(0);
+  h.tick();
+  assert.equal(h.ctx.WJ.g.limitBound, '');
 }
 
-// 3. Fallback when commanded_positions is absent: zero offset (fail-safe).
-{
-  const h = makeHarness(6, 5, 0.20);
-  h.ctx.S.obs.commanded_positions = null;
-  h.ctx.S.obs.positions = [0.0, -0.45, 0.494, 0.95, 0.0, 0.25];
-  h.ctx.wjArm(h.ctx.S.obs);
-  assert.deepEqual(h.ctx.WJ.g.measOffset, [0, 0, 0, 0, 0, 0]);
-  h.tick();
-  assert.deepEqual(h.stepMeas[0], [0.0, -0.45, 0.494, 0.95, 0.0, 0.25]);
-}
-
-console.log('PASS test_cockpit_wasm_jog_offset: clamping (±0.6 * taper_start), application to q_meas, gripper exclusion, re-arm reset, absent-commanded fallback');
+console.log('PASS test_cockpit_wasm_jog_bounds: raw q_meas passthrough, lag_cap/lag_hold/armd_lead/velocity bound attribution');

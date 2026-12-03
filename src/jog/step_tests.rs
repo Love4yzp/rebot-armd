@@ -1,29 +1,26 @@
-//! Unit tests for smoothed lag taper (offset compensation, low-pass filtering,
-//! rate-limited recovery, immediate fail-safe fall, and reseed/commit isolation).
+//! Unit tests for the 1.6.5 A2 per-joint lag-model speed cap (`LAG_CAP`) and unfiltered
+//! measured-lag hard hold (`LAG_HOLD`), including family defaults, profile `jog_lag` validation,
+//! Cartesian direction preservation, and deterministic closed-loop lag stability.
 
-use super::{
-    limited, status, JogInput, JogState, FRAME_BASE, TAPER_END, TAPER_LAG_TAU_S,
-    TAPER_RISE_RATE_PER_S, TAPER_START,
+use super::{limited, status, JogInput, JogState, FRAME_BASE};
+use crate::jog::lag::{
+    derive_joint_lag_cap, JogLagPolicy, ResolvedJogLag, DAMIAO_J1_J3_TAU_S, DAMIAO_J4_J6_TAU_S,
+    FEETECH_DEAD_BAND_RAD, FEETECH_SERVED_PERIOD_S, FEETECH_TAU_S, LAG_HOLD_FRAC, LAG_MARGIN_RAD,
 };
 use crate::jog::snapshot::{served_period_s, JogModel, KinSnapshot, JOG_MAX_DOF};
+use crate::kinematics as k;
 use crate::model::ArmConfig;
 
 const B601_INSPECT: [f64; JOG_MAX_DOF] = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0, 0.0, 0.0];
-const SO_INSPECT: [f64; JOG_MAX_DOF] = [0.0, -0.45, 0.45, 0.95, 0.0, 0.0, 0.0, 0.0];
+
+fn so_cfg() -> ArmConfig {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json");
+    ArmConfig::from_profile_file(p).expect("so_arm101 profile")
+}
 
 fn make_model(cfg: &ArmConfig) -> JogModel {
     let snap = KinSnapshot::from_config(cfg, Vec::new(), served_period_s(cfg), Vec::new()).unwrap();
     JogModel::from_snapshot(&snap).unwrap()
-}
-
-fn so_model() -> JogModel {
-    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json");
-    let cfg = ArmConfig::from_profile_file(p).expect("so_arm101 profile");
-    make_model(&cfg)
-}
-
-fn b601_model() -> JogModel {
-    make_model(&ArmConfig::rebot_dm())
 }
 
 fn dominant_joint(m: &JogModel, q0: &[f64; JOG_MAX_DOF], twist: [f64; 6]) -> (usize, f64) {
@@ -50,252 +47,255 @@ fn dominant_joint(m: &JogModel, q0: &[f64; JOG_MAX_DOF], twist: [f64; 6]) -> (us
 }
 
 #[test]
-fn offset_compensation_removes_static_bias_and_keeps_clamped_safety_bound() {
-    let m = so_model();
-    let lead = m.lead;
-    let taper_start_rad = TAPER_START * lead;
-    let max_offset = 0.6 * taper_start_rad;
-    let twist = [0.0, 0.0, 0.09, 0.0, 0.0, 0.0]; // z_up at 30% of 0.30 m/s
-    let (j, dir) = dominant_joint(&m, &SO_INSPECT, twist);
+fn lag_cap_math_and_family_defaults() {
+    // Direct formula check: v_j = (0.9 * L - 0.01 - b_j) / (tau_j + feedback_age + T_served).
+    let v_dm_big = derive_joint_lag_cap(0.70, 0.0, 0.05, 0.02, 0.20).unwrap().unwrap();
+    assert!((v_dm_big - 0.17 / 0.77).abs() < 1e-12, "got {v_dm_big}");
+    let v_dm_wrist = derive_joint_lag_cap(0.185, 0.0, 0.05, 0.02, 0.20).unwrap().unwrap();
+    assert!((v_dm_wrist - 0.17 / 0.255).abs() < 1e-12, "got {v_dm_wrist}");
+    let v_so = derive_joint_lag_cap(0.12, 0.03, 0.07, 0.04, 0.20).unwrap().unwrap();
+    assert!((v_so - 0.14 / 0.23).abs() < 1e-12, "got {v_so}");
+    // Zero tau and zero dead band disables the lag cap.
+    assert_eq!(derive_joint_lag_cap(0.0, 0.0, 0.05, 0.02, 0.20).unwrap(), None);
 
-    // Static servo bias of 0.044 rad opposite to motion direction (matches SO J3 static offset).
-    let static_bias = 0.044;
-    assert!(static_bias < max_offset);
-    let dynamic_lag = 0.095; // below 0.12 rad start threshold on its own, 0.139 rad with bias
+    // Damiao family default (B601-DM).
+    let dm_cfg = ArmConfig::rebot_dm();
+    let dm_lag = ResolvedJogLag::from_config(&dm_cfg, 0.02).unwrap();
+    assert_eq!(dm_lag.tau_s, vec![DAMIAO_J1_J3_TAU_S, DAMIAO_J1_J3_TAU_S, DAMIAO_J1_J3_TAU_S, DAMIAO_J4_J6_TAU_S, DAMIAO_J4_J6_TAU_S, DAMIAO_J4_J6_TAU_S]);
+    assert_eq!(dm_lag.dead_band_rad, vec![0.0; 6]);
+    assert!((dm_lag.feedback_age_s - 0.05).abs() < 1e-12);
+    assert!((dm_lag.period_s - 0.02).abs() < 1e-12);
+    let dm_lead = f64::from(dm_cfg.servo_max_lead_rad);
+    assert!((dm_lag.max_velocity[0].unwrap() - (0.9 * dm_lead - 0.01) / 0.77).abs() < 1e-12);
+    assert!((dm_lag.max_velocity[3].unwrap() - (0.9 * dm_lead - 0.01) / 0.255).abs() < 1e-12);
 
-    // Uncompensated: total lag 0.139 rad > 0.12 rad triggers LAG_TAPER.
-    let mut uncomp = JogState::default();
-    assert!(uncomp.reseed(&m, &SO_INSPECT));
-    let mut meas_raw = SO_INSPECT;
-    meas_raw[j] -= dir * (static_bias + dynamic_lag);
-    let out_raw = uncomp.step(
-        &m,
-        &JogInput {
-            q_meas: meas_raw,
-            echo: SO_INSPECT,
-            twist,
-            frame: FRAME_BASE,
-            dt_s: 0.02,
-            speed_scale: 1.0,
-        },
-    );
-    assert_eq!(out_raw.status, status::OK);
-    assert_ne!(out_raw.limited & limited::LAG_TAPER, 0);
-    assert!(out_raw.scale < 0.75, "expected uncompensated taper, got {}", out_raw.scale);
-
-    // Arming offset compensation: offset = clamp(seed - meas_at_arm, -max_offset, max_offset).
-    let mut meas_at_arm = SO_INSPECT;
-    meas_at_arm[j] -= dir * static_bias;
-    let offset = (SO_INSPECT[j] - meas_at_arm[j]).clamp(-max_offset, max_offset);
-    assert!((offset - dir * static_bias).abs() < 1e-12);
-
-    let mut comp = JogState::default();
-    assert!(comp.reseed(&m, &SO_INSPECT));
-    let mut meas_comp = meas_raw;
-    meas_comp[j] += offset;
-    let out_comp = comp.step(
-        &m,
-        &JogInput {
-            q_meas: meas_comp,
-            echo: SO_INSPECT,
-            twist,
-            frame: FRAME_BASE,
-            dt_s: 0.02,
-            speed_scale: 1.0,
-        },
-    );
-    assert_eq!(out_comp.status, status::OK);
-    assert_eq!(out_comp.limited & limited::LAG_TAPER, 0);
-    assert!((out_comp.scale - 1.0).abs() < 1e-12, "scale {}", out_comp.scale);
-
-    // Negative safety check: even with a huge arming mismatch clamped to ±max_offset,
-    // a real stall lag above TAPER_END * lead + max_offset still drives scale to 0.
-    let clamped_off = (dir * 0.50_f64).clamp(-max_offset, max_offset);
-    assert!((clamped_off.abs() - max_offset).abs() < 1e-12);
-    let mut stalled = SO_INSPECT;
-    stalled[j] = SO_INSPECT[j] - dir * (TAPER_END * lead + max_offset + 0.01) + clamped_off;
-    let mut safe_st = JogState::default();
-    assert!(safe_st.reseed(&m, &SO_INSPECT));
-    let out_stall = safe_st.step(
-        &m,
-        &JogInput {
-            q_meas: stalled,
-            echo: SO_INSPECT,
-            twist,
-            frame: FRAME_BASE,
-            dt_s: 0.02,
-            speed_scale: 1.0,
-        },
-    );
-    assert_ne!(out_stall.limited & limited::LAG_TAPER, 0);
-    assert!(out_stall.scale < 1e-9, "clamped offset must preserve taper stop: {}", out_stall.scale);
-}
-
-#[test]
-fn lag_low_pass_filters_chatter_and_resets_on_reseed_and_fence() {
-    let m = so_model();
-    let lead = m.lead;
-    let twist = [0.0, 0.0, 0.09, 0.0, 0.0, 0.0];
-    let (j, dir) = dominant_joint(&m, &SO_INSPECT, twist);
-    let dt = 0.02;
-    let alpha = dt / (TAPER_LAG_TAU_S + dt);
-
-    let mut st = JogState::default();
-    assert!(st.reseed(&m, &SO_INSPECT));
-
-    // Seed LPF at 0.08 rad lag (below 0.12 rad start).
-    let mut meas = SO_INSPECT;
-    meas[j] = SO_INSPECT[j] - dir * 0.08;
-    let out0 = st.step(
-        &m,
-        &JogInput { q_meas: meas, echo: SO_INSPECT, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
-    );
-    assert_eq!(out0.limited & limited::LAG_TAPER, 0);
-    assert!((out0.scale - 1.0).abs() < 1e-12);
-    st.commit();
-
-    // Uncommitted probe step with a huge spike must NOT advance committed LPF state.
-    let q_ref = *st.q_ref();
-    let mut spike = q_ref;
-    spike[j] = q_ref[j] - dir * 0.145;
-    let _probe = st.step(
-        &m,
-        &JogInput { q_meas: spike, echo: q_ref, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
-    );
-    assert!((st.lag_lpf[j] - dir * 0.08).abs() < 1e-12, "uncommitted step must not mutate lag_lpf");
-
-    // Single deadband spike to 0.145 rad is smoothed to 0.08 + alpha * (0.145 - 0.08) ≈ 0.0908 < 0.12.
-    let expected_lpf = 0.08 + alpha * (0.145 - 0.08);
-    assert!(expected_lpf < TAPER_START * lead);
-    let out1 = st.step(
-        &m,
-        &JogInput { q_meas: spike, echo: q_ref, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
-    );
-    assert_eq!(out1.limited & limited::LAG_TAPER, 0, "single 0.145 rad spike should be filtered below 0.12");
-    assert!((out1.scale - 1.0).abs() < 1e-12);
-    st.commit();
-    assert!((st.lag_lpf[j].abs() - expected_lpf).abs() < 1e-12);
-
-    // Sustained 0.16 rad lag converges past 0.12 rad and engages taper smoothly.
-    let mut engaged = false;
-    for _ in 0..12 {
-        let q = *st.q_ref();
-        let mut m_high = q;
-        m_high[j] = q[j] - dir * 0.16;
-        let out = st.step(
-            &m,
-            &JogInput { q_meas: m_high, echo: q, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
-        );
-        st.commit();
-        if out.limited & limited::LAG_TAPER != 0 {
-            engaged = true;
-            assert!(out.scale < 1.0 && out.scale > 0.0);
-        }
+    // Feetech family default (SO-ARM101): includes 40 ms served/feedback period even if live period is 20 ms (mock).
+    let so = so_cfg();
+    let so_lead = f64::from(so.servo_max_lead_rad);
+    for live_period in [0.02, 0.04] {
+        let so_lag = ResolvedJogLag::from_config(&so, live_period).unwrap();
+        assert_eq!(so_lag.tau_s, vec![FEETECH_TAU_S; 5]);
+        assert_eq!(so_lag.dead_band_rad, vec![FEETECH_DEAD_BAND_RAD; 5]);
+        assert!((so_lag.period_s - FEETECH_SERVED_PERIOD_S).abs() < 1e-12);
+        assert!((so_lag.feedback_age_s - 0.11).abs() < 1e-12);
+        assert!((so_lag.max_velocity[0].unwrap() - (0.9 * so_lead - 0.01 - 0.03) / 0.27).abs() < 1e-12);
     }
-    assert!(engaged, "sustained 0.16 rad lag must engage taper");
-    assert!(st.taper_scale < 1.0);
 
-    // Reseed resets LPF and taper scale immediately: zero-lag step runs at full scale 1.0.
-    assert!(st.reseed(&m, &SO_INSPECT));
-    assert!(!st.lag_lpf_valid);
-    assert!((st.taper_scale - 1.0).abs() < 1e-12);
-    let out_after_reseed = st.step(
-        &m,
-        &JogInput { q_meas: SO_INSPECT, echo: SO_INSPECT, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
-    );
-    assert_eq!(out_after_reseed.limited & limited::LAG_TAPER, 0);
-    assert!((out_after_reseed.scale - 1.0).abs() < 1e-12);
-    st.commit();
-
-    // Fence also resets taper state.
-    st.fence();
-    assert!(!st.lag_lpf_valid);
-    assert!((st.taper_scale - 1.0).abs() < 1e-12);
+    // Generic / mock profile (neither damiao_ranges nor feetech): uncapped by lag.
+    let mut generic = ArmConfig::rebot_dm();
+    generic.damiao_ranges = None;
+    let g_lag = ResolvedJogLag::from_config(&generic, 0.02).unwrap();
+    assert_eq!(g_lag.tau_s, vec![0.0; 6]);
+    assert_eq!(g_lag.max_velocity, vec![None; 6]);
 }
 
 #[test]
-fn lag_taper_rate_limited_rise_and_immediate_fall() {
-    let m = b601_model();
-    let lead = m.lead;
-    let twist = [0.05, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let (j, dir) = dominant_joint(&m, &B601_INSPECT, twist);
-    let dt = 0.02;
-    let max_rise = TAPER_RISE_RATE_PER_S * dt;
+fn jog_lag_profile_override_validation_fails_closed() {
+    let mut cfg = ArmConfig::rebot_dm();
+    // Valid override.
+    cfg.jog_lag = Some(Box::new(JogLagPolicy {
+        tau_s: vec![0.5, 0.5, 0.5, 0.15, 0.15, 0.0],
+        dead_band_rad: Some(vec![0.01, 0.01, 0.01, 0.0, 0.0, 0.0]),
+        feedback_age_s: Some(0.06),
+    }));
+    cfg.validate().unwrap();
+    let lag = ResolvedJogLag::from_config(&cfg, 0.02).unwrap();
+    let cfg_lead = f64::from(cfg.servo_max_lead_rad);
+    assert!((lag.max_velocity[0].unwrap() - (0.9 * cfg_lead - 0.01 - 0.01) / (0.5 + 0.06 + 0.02)).abs() < 1e-12);
+    assert_eq!(lag.max_velocity[5], None);
 
+    // Invalid overrides must be rejected by both ArmConfig::validate and KinSnapshot::from_config.
+    let bad_policies = [
+        // Wrong tau length
+        JogLagPolicy { tau_s: vec![0.5; 5], dead_band_rad: None, feedback_age_s: None },
+        // Wrong dead_band length
+        JogLagPolicy { tau_s: vec![0.5; 6], dead_band_rad: Some(vec![0.0; 3]), feedback_age_s: None },
+        // Negative tau
+        JogLagPolicy { tau_s: vec![-0.1, 0.5, 0.5, 0.1, 0.1, 0.1], dead_band_rad: None, feedback_age_s: None },
+        // Non-finite tau
+        JogLagPolicy { tau_s: vec![f64::NAN, 0.5, 0.5, 0.1, 0.1, 0.1], dead_band_rad: None, feedback_age_s: None },
+        // Dead band consumes entire headroom (0.9 * 0.20 - 0.01 = 0.17)
+        JogLagPolicy { tau_s: vec![0.5; 6], dead_band_rad: Some(vec![0.171; 6]), feedback_age_s: None },
+        // Negative dead band
+        JogLagPolicy { tau_s: vec![0.5; 6], dead_band_rad: Some(vec![-0.01; 6]), feedback_age_s: None },
+        // Negative feedback_age_s
+        JogLagPolicy { tau_s: vec![0.5; 6], dead_band_rad: None, feedback_age_s: Some(-0.01) },
+    ];
+    for bad in bad_policies {
+        let mut c = ArmConfig::rebot_dm();
+        c.jog_lag = Some(Box::new(bad.clone()));
+        assert!(c.validate().is_err(), "validate should reject {bad:?}");
+        assert!(
+            KinSnapshot::from_config(&c, Vec::new(), 0.02, Vec::new()).is_err(),
+            "from_config should reject {bad:?}"
+        );
+    }
+
+    // Tampered snapshot max_velocity must be rejected on rebuild.
+    let mut snap = KinSnapshot::from_config(&ArmConfig::rebot_dm(), Vec::new(), 0.02, Vec::new()).unwrap();
+    snap.jog_lag.max_velocity[0] = Some(1.0);
+    assert!(JogModel::from_snapshot(&snap).is_err());
+}
+
+#[test]
+fn lag_cap_scales_step_uniformly_preserving_direction_and_setting_bit11() {
+    let cfg = ArmConfig::rebot_dm();
+    let m = make_model(&cfg);
     let mut st = JogState::default();
     assert!(st.reseed(&m, &B601_INSPECT));
-
-    // Step 1: initial lag at 0.85 * lead -> raw taper = (0.90 - 0.85) / 0.30 = 1/6.
-    let mut meas_hi = B601_INSPECT;
-    meas_hi[j] = B601_INSPECT[j] - dir * 0.85 * lead;
-    let out0 = st.step(
+    let p0 = m.tcp_pose(&B601_INSPECT).p;
+    // Fast lateral twist (0.18 m/s = 60% of 0.30 m/s): J1 would ask ~0.72 rad/s, well above v_lag = 0.2208 rad/s.
+    let dt = 0.02;
+    let out = st.step(
         &m,
-        &JogInput { q_meas: meas_hi, echo: B601_INSPECT, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+        &JogInput {
+            q_meas: B601_INSPECT,
+            echo: B601_INSPECT,
+            twist: [0.0, 0.18, 0.0, 0.0, 0.0, 0.0],
+            frame: FRAME_BASE,
+            dt_s: dt,
+            speed_scale: 1.0,
+        },
     );
-    let expected0 = (TAPER_END - 0.85) / (TAPER_END - TAPER_START);
-    assert_ne!(out0.limited & limited::LAG_TAPER, 0);
-    assert!((out0.scale - expected0).abs() < 1e-12, "scale {} != {}", out0.scale, expected0);
-    st.commit();
-
-    // Steps 2..5: lag drops to 0 immediately, so filtered lag falls below 0.60 * lead after a few frames;
-    // scale must rise monotonically by at most TAPER_RISE_RATE_PER_S * dt per step.
-    let mut prev = out0.scale;
-    for step_idx in 0..8 {
-        let q = *st.q_ref();
-        let out = st.step(
-            &m,
-            &JogInput { q_meas: q, echo: q, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
-        );
-        assert!(out.scale >= prev - 1e-12, "step {step_idx}: scale dropped unexpectedly {} < {}", out.scale, prev);
-        assert!(
-            out.scale - prev <= max_rise + 1e-12,
-            "step {step_idx}: rise {} exceeded max_rise {}",
-            out.scale - prev,
-            max_rise
-        );
-        if out.scale < 1.0 {
-            assert_ne!(out.limited & limited::LAG_TAPER, 0, "step {step_idx}: LAG_TAPER must remain set while recovering");
-            assert_ne!(out.limited & (1 << j), 0, "step {step_idx}: bounding joint bit must remain set while recovering");
-        }
-        st.commit();
-        prev = out.scale;
+    assert_eq!(out.status, status::OK);
+    assert_ne!(out.limited & limited::LAG_CAP, 0, "LAG_CAP bit 11 must be set: {:#b}", out.limited);
+    assert_eq!(out.limited & limited::LAG_HOLD, 0, "LAG_HOLD bit 14 must be clear at zero lag");
+    assert_eq!(out.limited & limited::VELOCITY, 0, "VELOCITY bit 10 should not fire when LAG_CAP is tighter");
+    assert!(out.scale > 0.0 && out.scale < 1.0);
+    // Every arm joint respects its lag-model speed cap.
+    for j in 0..m.arm_dof {
+        let rate = (out.q_target[j] - B601_INSPECT[j]).abs() / dt;
+        assert!(rate <= m.v_lag[j] + 1e-9, "joint {j}: rate {rate} > v_lag {}", m.v_lag[j]);
     }
-    assert!(prev > expected0 && prev < 1.0, "expected partial recovery after 8 steps, got {prev}");
+    // Direction preserved: TCP moved strictly along +Y.
+    let dp = k::sub(&m.tcp_pose(&out.q_target).p, &p0);
+    assert!(dp[1] > 5e-4, "expected +Y progress, got {dp:?}");
+    assert!(dp[0].abs() < 2e-4 && dp[2].abs() < 2e-4, "direction deviated: {dp:?}");
+}
 
-    // Mid-recovery immediate fall (fail-safe): inject huge lag so filtered lag jumps past TAPER_END * lead.
-    let q_mid = *st.q_ref();
-    let mut meas_stall = q_mid;
-    // Pick raw lag so that LPF output exceeds TAPER_END * lead in a single step:
-    // lpf_next = lpf + alpha * (raw - lpf) > 0.95 * lead.
-    let alpha = dt / (TAPER_LAG_TAU_S + dt);
-    let raw_needed = (0.95 * lead - (1.0 - alpha) * st.lag_lpf[j].abs()) / alpha;
-    meas_stall[j] = q_mid[j] - dir * raw_needed;
-    let out_fall = st.step(
+#[test]
+fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
+    let m = make_model(&ArmConfig::rebot_dm());
+    let hold_rad = LAG_HOLD_FRAC * m.lead; // 0.18 rad
+    let twist = [0.0, 0.10, 0.0, 0.0, 0.0, 0.0];
+    let (j, dir) = dominant_joint(&m, &B601_INSPECT, twist);
+    let dt = 0.02;
+
+    // 1) Lag just below 0.9 * L (0.178 rad): step is clipped to land right on 0.9 * L with LAG_HOLD set.
+    let mut st = JogState::default();
+    assert!(st.reseed(&m, &B601_INSPECT));
+    let mut meas_near = B601_INSPECT;
+    meas_near[j] -= dir * (hold_rad - 0.001);
+    let out_near = st.step(
         &m,
-        &JogInput { q_meas: meas_stall, echo: q_mid, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+        &JogInput { q_meas: meas_near, echo: B601_INSPECT, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
     );
-    assert_ne!(out_fall.limited & limited::LAG_TAPER, 0);
+    assert_eq!(out_near.status, status::OK);
+    assert_ne!(out_near.limited & limited::LAG_HOLD, 0, "LAG_HOLD must engage near 0.9*L");
     assert!(
-        out_fall.scale < 1e-9,
-        "fail-safe fall must drop immediately from {prev} to 0.0, got {}",
-        out_fall.scale
+        ((out_near.q_target[j] - meas_near[j]).abs() - hold_rad).abs() < 1e-9,
+        "clipped step must land on 0.9*L: got {}",
+        (out_near.q_target[j] - meas_near[j]).abs()
     );
-    st.commit();
 
-    // Continue recovering at zero lag until scale reaches 1.0 and LAG_TAPER clears.
-    let mut reached_full = false;
-    for _ in 0..40 {
-        let q = *st.q_ref();
+    // 2) Lag at/above 0.9 * L (0.185 rad): immediate zero-scale hold (unfiltered, first frame).
+    let mut meas_over = B601_INSPECT;
+    meas_over[j] -= dir * (hold_rad + 0.005);
+    let out_hold = st.step(
+        &m,
+        &JogInput { q_meas: meas_over, echo: B601_INSPECT, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+    );
+    assert_eq!(out_hold.status, status::OK);
+    assert_ne!(out_hold.limited & limited::LAG_HOLD, 0);
+    assert_ne!(out_hold.limited & (1 << j), 0);
+    assert!(out_hold.scale < 1e-12, "hard hold must yield scale=0, got {}", out_hold.scale);
+    assert_eq!(out_hold.q_target, B601_INSPECT);
+
+    // 3) Reversing direction back toward q_meas is never held (even with lag > 0.9 * L),
+    // and unwinds opposite-sign lag up to servo_max_velocity without overshooting q_meas.
+    let rev_twist = [0.0, -0.10, 0.0, 0.0, 0.0, 0.0];
+    let out_rev = st.step(
+        &m,
+        &JogInput { q_meas: meas_over, echo: B601_INSPECT, twist: rev_twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+    );
+    assert_eq!(out_rev.status, status::OK);
+    assert_eq!(out_rev.limited & limited::LAG_HOLD, 0, "motion back toward q_meas must not be held");
+    assert_eq!(out_rev.limited & limited::LAG_CAP, 0, "unwinding opposite-sign lag should not hit LAG_CAP");
+    assert_ne!(out_rev.limited & limited::VELOCITY, 0, "reversal unwind should reach servo_max_velocity");
+    assert!(out_rev.scale > 0.7, "expected servo_max_velocity reversal unwind, got {}", out_rev.scale);
+    assert!((out_rev.q_target[j] - B601_INSPECT[j]) * dir < 0.0);
+
+    // 3b) Crossing q_meas on reversal lands at most one `v_lag * dt` past q_meas (zero overshoot).
+    let mut meas_close = B601_INSPECT;
+    meas_close[j] -= dir * 0.002;
+    let out_cross = st.step(
+        &m,
+        &JogInput { q_meas: meas_close, echo: B601_INSPECT, twist: [0.0, -0.18, 0.0, 0.0, 0.0, 0.0], frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+    );
+    assert_eq!(out_cross.status, status::OK);
+    let past_meas = (meas_close[j] - out_cross.q_target[j]) * dir;
+    assert!(past_meas <= m.v_lag[j] * dt + 1e-9, "overshot q_meas by {past_meas} > {}", m.v_lag[j] * dt);
+
+    // 4) Once lag drops back below 0.9 * L (e.g. 0.14 rad), recovery is immediate (no hysteresis/LPF lag).
+    let mut meas_ok = B601_INSPECT;
+    meas_ok[j] -= dir * 0.14;
+    let out_ok = st.step(
+        &m,
+        &JogInput { q_meas: meas_ok, echo: B601_INSPECT, twist: [0.0, 0.03, 0.0, 0.0, 0.0, 0.0], frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+    );
+    assert_eq!(out_ok.limited & limited::LAG_HOLD, 0);
+    assert!((out_ok.scale - 1.0).abs() < 1e-12, "recovery must be immediate without hysteresis");
+}
+
+#[test]
+fn closed_loop_first_order_lag_stays_smooth_without_hard_hold() {
+    let m = make_model(&ArmConfig::rebot_dm());
+    let mut st = JogState::default();
+    assert!(st.reseed(&m, &B601_INSPECT));
+    let mut q_meas = B601_INSPECT;
+    let dt = 0.02;
+    let taus = [0.70, 0.70, 0.70, 0.185, 0.185, 0.185];
+    let hold_rad = LAG_HOLD_FRAC * m.lead;
+    let mut speeds = Vec::new();
+    let mut hard_holds = 0usize;
+    let mut lag_caps = 0usize;
+    let mut max_lag = 0.0f64;
+
+    for tick in 0..125 {
+        let prev = *st.q_ref();
         let out = st.step(
             &m,
-            &JogInput { q_meas: q, echo: q, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+            &JogInput {
+                q_meas,
+                echo: prev,
+                twist: [0.0, 0.18, 0.0, 0.0, 0.0, 0.0], // 60% lateral
+                frame: FRAME_BASE,
+                dt_s: dt,
+                speed_scale: 1.0,
+            },
         );
+        assert_eq!(out.status, status::OK);
         st.commit();
-        if (out.scale - 1.0).abs() < 1e-12 {
-            assert_eq!(out.limited & limited::LAG_TAPER, 0);
-            reached_full = true;
-            break;
+        if out.limited & limited::LAG_CAP != 0 {
+            lag_caps += 1;
+        }
+        if out.limited & limited::LAG_HOLD != 0 {
+            hard_holds += 1;
+        }
+        if tick >= 25 {
+            speeds.push((out.q_target[0] - prev[0]).abs() / dt);
+        }
+        for j in 0..6 {
+            let alpha = 1.0 - (-dt / taus[j]).exp();
+            q_meas[j] += alpha * (out.q_target[j] - q_meas[j]);
+            max_lag = max_lag.max((out.q_target[j] - q_meas[j]).abs());
         }
     }
-    assert!(reached_full, "scale must eventually recover to 1.0");
+    let mean = speeds.iter().sum::<f64>() / speeds.len() as f64;
+    let std = (speeds.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / speeds.len() as f64).sqrt();
+    let cv = std / mean;
+    assert_eq!(hard_holds, 0, "lag cap should prevent LAG_HOLD in steady motion");
+    assert!(lag_caps > 100, "expected LAG_CAP active throughout 60% lateral hold");
+    assert!(max_lag < hold_rad - LAG_MARGIN_RAD * 0.5, "max_lag {max_lag} too close to {hold_rad}");
+    assert!(cv < 0.02, "commanded J1 CV should be near zero under lag cap, got {cv}");
 }
