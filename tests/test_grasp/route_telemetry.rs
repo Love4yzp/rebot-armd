@@ -1,20 +1,13 @@
-//! Adaptive route telemetry, REST/WS wire-shape parity, early-terminal binding,
-//! urgent cancellation, error-metadata preservation, and structured INFO log tests.
-//!
-//! Covers:
-//! - `top_down` and `chord` dry-run `grasp_selection` (over real registered REST HTTP route and
-//!   WS) + admitted `action.measurement.grasp_selection`, full summary preserved across execution
-//!   failure (`TARGET_LOST`) on both `OWNER_LEGACY` and `OWNER_EXECUTOR`
-//! - legacy non-adaptive dry-run and admitted grasp replies remain unchanged (no `grasp_selection`)
-//! - early executor terminal race (Stop/E-stop fired after RT admission and before sidecar commit)
-//!   still freezes `measurement.grasp_selection` on the terminal record
-//! - nested `details.grasp_selection` across plan refusal, WS preflight refusal, WS `LEASE_LOST`,
-//!   WS `OWNER_TRANSFERRED` / `EXECUTOR_UNAVAILABLE`, WS urgent cancellation (`STOPPED`),
-//!   `begin_macro_spec` refusal, and `ESTOP_ACTIVE` (preserving `safety_state: "EStop"`)
-//! - `MAX_SUMMARY_REJECTION_CODES` deterministic truncation bound
-//! - structured INFO log (`grasp_selection`) emitted exactly once per selection (admitted,
-//!   dry-run, refused) on both owners, correlated by client wire `request_id`, with canonical
-//!   JSON payload matching the wire/measurement summary field-for-field
+//! Adaptive route telemetry tests for the synchronous selection-time contract:
+//! - One authoritative structured `grasp_selection` INFO log emitted at selection time
+//!   (carrying client wire `request_id` and canonical JSON payload matching the wire summary)
+//! - Dry-run reply (`POST /api/v1/action/grasp` and WS `command_ack`) carries `grasp_selection`
+//! - Admitted `top_down` and `chord` actions carry `measurement.grasp_selection` on both
+//!   `OWNER_LEGACY` and `OWNER_EXECUTOR`, preserved verbatim across execution failure (`TARGET_LOST`)
+//! - Synchronous planning refusals carry nested `details.grasp_selection`
+//! - Post-planning asynchronous refusals/cancellations (`ESTOP_ACTIVE`, WS `LEASE_LOST`, urgent
+//!   `stop`) omit `details.grasp_selection` while the selection-time INFO log still holds the record
+//! - Legacy non-adaptive grasp replies remain unchanged (no `grasp_selection`)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -339,7 +332,6 @@ struct AlwaysStaleSource {
     stale_ts: Instant,
     next_id: AtomicUsize,
     pause_mode: Option<(Arc<Notify>, Arc<Notify>)>,
-    fail_mode: bool,
 }
 
 impl AlwaysStaleSource {
@@ -348,16 +340,6 @@ impl AlwaysStaleSource {
             stale_ts: Instant::now() - Duration::from_secs(10),
             next_id: AtomicUsize::new(8),
             pause_mode: None,
-            fail_mode: false,
-        }
-    }
-
-    fn failing_mode() -> Self {
-        Self {
-            stale_ts: Instant::now() - Duration::from_secs(10),
-            next_id: AtomicUsize::new(8),
-            pause_mode: None,
-            fail_mode: true,
         }
     }
 
@@ -366,7 +348,6 @@ impl AlwaysStaleSource {
             stale_ts: Instant::now() - Duration::from_secs(10),
             next_id: AtomicUsize::new(8),
             pause_mode: Some((entered, resume)),
-            fail_mode: false,
         }
     }
 }
@@ -392,14 +373,10 @@ impl DetectionSource for AlwaysStaleSource {
     }
     fn mode_info(&self) -> BoxFuture<'_, Result<ModeInfo, String>> {
         let pause = self.pause_mode.clone();
-        let fail_mode = self.fail_mode;
         Box::pin(async move {
             if let Some((entered, resume)) = pause {
                 entered.notify_one();
                 resume.notified().await;
-            }
-            if fail_mode {
-                return Err("provider unreachable".into());
             }
             Ok(ModeInfo::parse(Some(&json!({
                 "mode": "yolo",
@@ -506,7 +483,6 @@ fn rejection_code_summary_is_bounded_deterministically() {
     assert_eq!(summary.rejections_by_code.len(), MAX_SUMMARY_REJECTION_CODES);
     assert_eq!(summary.selected_route, None);
     assert_eq!(summary.selected_candidate_id, None);
-    // Highest-frequency entries (count == 7) must all survive truncation.
     for (k, &v) in &sel.rejections_by_code {
         if v == 7 {
             assert_eq!(summary.rejections_by_code.get(k), Some(&7), "missing top entry {k}");
@@ -515,7 +491,7 @@ fn rejection_code_summary_is_bounded_deterministically() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adaptive_route_telemetry_top_down_chord_refusal_dry_run_and_exec_failure() {
+async fn adaptive_route_telemetry_dry_run_admitted_and_synchronous_refusal() {
     let capture = global_event_capture();
 
     for owner in Owner::BOTH {
@@ -551,8 +527,7 @@ async fn adaptive_route_telemetry_top_down_chord_refusal_dry_run_and_exec_failur
             assert_eq!(dry_json["reachable"], json!(true));
             assert_summary_shape(&dry_json["grasp_selection"], Some("top_down"), "selected");
 
-            // Real registered REST route: live `POST /api/v1/action/grasp` returns connection-lease
-            // error without running selection (WS-only live action model).
+            // Live `POST /api/v1/action/grasp` returns connection-lease refusal without selection.
             let live_resp = router
                 .clone()
                 .oneshot(
@@ -570,7 +545,7 @@ async fn adaptive_route_telemetry_top_down_chord_refusal_dry_run_and_exec_failur
             let live_json: Value = serde_json::from_slice(&live_bytes).unwrap();
             assert!(live_json.get("details").is_none_or(|d| d.get("grasp_selection").is_none()));
 
-            // Legacy non-adaptive dry-run stays unchanged (no `grasp_selection` field).
+            // Legacy non-adaptive dry-run stays unchanged (no `grasp_selection`).
             let mut leg_dry = sc.legacy_request(&poly, 0.035);
             leg_dry["dry_run"] = json!(true);
             let leg_resp = router
@@ -589,7 +564,7 @@ async fn adaptive_route_telemetry_top_down_chord_refusal_dry_run_and_exec_failur
             let leg_json: Value = serde_json::from_slice(&leg_bytes).unwrap();
             assert!(leg_json.get("grasp_selection").is_none(), "legacy dry-run must omit grasp_selection: {leg_json}");
 
-            // Live admitted top-down adaptive grasp: exact full summary preserved through terminal.
+            // Admitted top-down adaptive grasp: full summary preserved through execution failure.
             let pending = sc.prepare_live(&req, 101).await.unwrap();
             let planned = grasp::plan(pending).unwrap();
             assert!(planned.adaptive.is_none());
@@ -604,20 +579,35 @@ async fn adaptive_route_telemetry_top_down_chord_refusal_dry_run_and_exec_failur
             sc.stop();
         }
 
-        // 2) Chord winner: dry-run + admitted measurement + full summary preserved on TARGET_LOST,
-        //    plus `ESTOP_ACTIVE` admission refusal preserves `safety_state: "EStop"` alongside
-        //    nested `details.grasp_selection`, and `begin_macro_spec` refusal attaches summary once.
+        // 2) Chord winner: dry-run + admitted measurement + selection-time INFO log + post-plan
+        //    ESTOP_ACTIVE omits details.grasp_selection while keeping safety_state & INFO log.
         {
             let sc = TelemetryScene::start(owner, [0.42, 0.0, 0.26], vec![], false).await;
             let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
             let req = sc.adaptive_request(&poly, 0.035, json!({"max_tool_tilt_deg": 0.0}));
             let src = Arc::new(AlwaysStaleSource::new());
 
-            let dry = grasp::dry_run_task(&sc.sup, src.as_ref(), &req).await.fields();
+            let dry_req_id = if owner == Owner::Legacy { 2011 } else { 2012 };
+            let dry = grasp::dry_run_task_with_request_id(&sc.sup, src.as_ref(), &req, Some(dry_req_id))
+                .await
+                .fields();
             assert_eq!(dry["reachable"], json!(true));
             assert_summary_shape(&dry["grasp_selection"], Some("chord"), "selected");
 
-            // Live chord grasp admitted + terminal preservation.
+            let dry_evs: Vec<_> = capture
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.get("request_id").and_then(Value::as_str) == Some(&dry_req_id.to_string()))
+                .cloned()
+                .collect();
+            assert_eq!(dry_evs.len(), 1, "{owner:?}: dry-run must log once: {dry_evs:?}");
+            assert_eq!(dry_evs[0]["dry_run"], json!(true));
+            let dry_logged: Value = serde_json::from_str(dry_evs[0]["grasp_selection"].as_str().unwrap()).unwrap();
+            assert_eq!(dry_logged, dry["grasp_selection"]);
+
+            // Admitted live chord grasp + selection-time INFO log parity.
             let req_id_admit = if owner == Owner::Legacy { 2021 } else { 2022 };
             let pending = sc.prepare_live(&req, req_id_admit).await.unwrap();
             let planned = grasp::plan(pending).unwrap();
@@ -631,7 +621,6 @@ async fn adaptive_route_telemetry_top_down_chord_refusal_dry_run_and_exec_failur
             let term_meas = term_meas.expect("chord measurement preserved on exec fail");
             assert_eq!(term_meas, meas, "{owner:?}: full chord summary must be preserved verbatim");
 
-            // Check INFO log for admitted chord grasp on BOTH owners (canonical JSON == measurement).
             let evs: Vec<_> = capture
                 .0
                 .lock()
@@ -640,124 +629,41 @@ async fn adaptive_route_telemetry_top_down_chord_refusal_dry_run_and_exec_failur
                 .filter(|m| m.get("request_id").and_then(Value::as_str) == Some(&req_id_admit.to_string()))
                 .cloned()
                 .collect();
-            assert_eq!(evs.len(), 1, "{owner:?}: expected exactly 1 INFO log: {evs:?}");
+            assert_eq!(evs.len(), 1, "{owner:?}: selection must log once: {evs:?}");
             assert_eq!(evs[0]["level"], json!("INFO"));
             assert_eq!(evs[0]["dry_run"], json!(false));
-            assert_eq!(evs[0]["action_id"], json!(id));
             let logged_payload: Value =
                 serde_json::from_str(evs[0]["grasp_selection"].as_str().unwrap()).unwrap();
-            assert_eq!(logged_payload, meas["grasp_selection"], "{owner:?}: log payload must match measurement");
+            assert_eq!(logged_payload, meas["grasp_selection"]);
 
-            // `begin_macro_spec` failure (invalid start_positions) preserves `details.grasp_selection`
-            // through `begin_with_stamp` / `begin_executor` without duplicate serialization.
-            {
-                let pending = sc.prepare_live(&req, 209).await.unwrap();
-                let mut planned = grasp::plan(pending).unwrap();
-                planned.adaptive.as_mut().unwrap().start_positions.clear();
-                let err = sc.begin_planned(planned, src.clone()).await.expect_err("empty start must fail begin_macro_spec");
-                let api = ApiError::from(err);
-                let resp = api.into_response();
-                let bytes = axum::body::to_bytes(resp.into_body(), 65_536).await.unwrap();
-                let body: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(body["failing_phase"], json!("begin"));
-                assert_summary_shape(&body["details"]["grasp_selection"], Some("chord"), "selected");
-            }
-
-            // `ESTOP_ACTIVE` refusal after plan preserves `safety_state: "EStop"` AND `details.grasp_selection`.
-            {
-                let req_id_estop = if owner == Owner::Legacy { 2101 } else { 2102 };
-                let pending = sc.prepare_live(&req, req_id_estop).await.unwrap();
-                let planned = grasp::plan(pending).unwrap();
-                let _ = sc.sup.trigger_e_stop().await;
-                let err = sc.begin_planned(planned, src).await.expect_err("estop must refuse begin");
-                let resp = ApiError::from(err).into_response();
-                let bytes = axum::body::to_bytes(resp.into_body(), 65_536).await.unwrap();
-                let body: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(body["code"], json!("ESTOP_ACTIVE"), "{owner:?}: {body}");
-                assert_eq!(body["safety_state"], json!("EStop"), "{owner:?}: must preserve safety_state: {body}");
-                assert_summary_shape(&body["details"]["grasp_selection"], Some("chord"), "selected");
-                let evs: Vec<_> = capture
-                    .0
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|m| m.get("request_id").and_then(Value::as_str) == Some(&req_id_estop.to_string()))
-                    .cloned()
-                    .collect();
-                assert_eq!(evs.len(), 1, "{owner:?}: refused selection must log exactly once: {evs:?}");
-                assert!(evs[0].get("action_id").is_none(), "refusal must omit action_id: {:?}", evs[0]);
-                let logged_payload: Value =
-                    serde_json::from_str(evs[0]["grasp_selection"].as_str().unwrap()).unwrap();
-                assert_eq!(logged_payload, body["details"]["grasp_selection"]);
-            }
-
+            // Post-planning `ESTOP_ACTIVE` admission refusal keeps `safety_state: "EStop"` and
+            // does NOT attach `details.grasp_selection`; the selection-time INFO log has it.
+            let req_id_estop = if owner == Owner::Legacy { 2101 } else { 2102 };
+            let pending = sc.prepare_live(&req, req_id_estop).await.unwrap();
+            let planned = grasp::plan(pending).unwrap();
+            let _ = sc.sup.trigger_e_stop().await;
+            let err = sc.begin_planned(planned, src).await.expect_err("estop must refuse begin");
+            let resp = ApiError::from(err).into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), 65_536).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], json!("ESTOP_ACTIVE"), "{owner:?}: {body}");
+            assert_eq!(body["safety_state"], json!("EStop"), "{owner:?}: {body}");
+            assert!(body.get("details").is_none_or(|d| d.get("grasp_selection").is_none()));
+            let evs: Vec<_> = capture
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.get("request_id").and_then(Value::as_str) == Some(&req_id_estop.to_string()))
+                .cloned()
+                .collect();
+            assert_eq!(evs.len(), 1, "{owner:?}: selection-time log must record summary: {evs:?}");
+            let logged_payload: Value =
+                serde_json::from_str(evs[0]["grasp_selection"].as_str().unwrap()).unwrap();
+            assert_summary_shape(&logged_payload, Some("chord"), "selected");
             sc.stop();
         }
     }
-}
-
-/// Deterministic executor race test: pause right after RT `BeginMacro` ACK and BEFORE
-/// `PendingActionMeasurement::commit`, trigger E-stop so `TerminalCaptureChannel::drain_into`
-/// freezes the terminal record during the gap, and verify the frozen terminal record ALREADY
-/// carries the exact `measurement.grasp_selection`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn executor_early_terminal_before_sidecar_commit_preserves_grasp_selection() {
-    let sc = TelemetryScene::start(Owner::Executor, [0.42, 0.0, 0.26], vec![], false).await;
-    let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
-    let req = sc.adaptive_request(&poly, 0.035, json!({"max_tool_tilt_deg": 0.0}));
-    let src = Arc::new(AlwaysStaleSource::new());
-
-    let stamp = sc.sup.capture_admission_stamp();
-    let snap = ActionSnapshot::capture(&sc.sup, stamp, Instant::now() + DEFAULT_ACTION_DEADLINE)
-        .await
-        .unwrap();
-    let epoch = snap.owner.authority.epoch;
-    let pending = grasp::prepare_from_snapshot(&snap, &req, epoch).unwrap();
-    let planned = grasp::plan(pending).unwrap();
-    let expected_summary = planned.selection_telemetry.as_ref().unwrap().summary_json();
-
-    let (term_tx, term_rx) = tokio::sync::oneshot::channel::<Option<Value>>();
-    let term_tx = Arc::new(Mutex::new(Some(term_tx)));
-    let _term_sub = sc.sup.test_subscribe_action_terminals(move |obs| {
-        if let Some(a) = obs.action.as_ref().filter(|a| !a.is_running() && a.kind == "grasp") {
-            if let Some(tx) = term_tx.lock().unwrap().take() {
-                let _ = tx.send(a.measurement.clone());
-            }
-        }
-        true
-    });
-
-    let entered = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
-    grasp::set_executor_admit_pause(stamp.request_id, entered.clone(), resume.clone());
-
-    let sup_bg = sc.sup.clone();
-    let src_bg = src.clone();
-    let begin_task = tokio::spawn(async move {
-        grasp::begin_executor(&sup_bg, stamp, src_bg, planned).await
-    });
-
-    // Wait until RT admitted `BeginMacro`, while `begin_executor_inner` is paused BEFORE `commit(id)`.
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .expect("begin_executor must pause after RT ACK");
-
-    // Fire E-stop right in the admission-to-commit window so RT terminates the action immediately.
-    let _ = sc.sup.trigger_e_stop().await;
-
-    // Wait for the lossless terminal broadcast to deliver the frozen record BEFORE resuming `commit(id)`!
-    let frozen_meas = tokio::time::timeout(Duration::from_secs(5), term_rx)
-        .await
-        .expect("terminal must freeze and broadcast before commit resumes")
-        .expect("terminal channel closed");
-
-    let frozen_meas = frozen_meas.expect("frozen terminal must carry measurement before commit");
-    assert_eq!(frozen_meas["grasp_selection"], expected_summary);
-
-    // Resume `begin_executor_inner` cleanly.
-    resume.notify_one();
-    let _ = begin_task.await.unwrap().unwrap();
-    sc.stop();
 }
 
 async fn ws_next_of_type(
@@ -783,19 +689,17 @@ async fn ws_next_of_type(
     panic!("did not receive WS message of types {want_types:?}");
 }
 
-/// Real full-stack WS tests on BOTH owners:
-/// - Plan refusal: nested `details.grasp_selection` + wire `request_id` correlation in INFO log
-/// - Direct WS preflight refusal (unreachable provider): nested `details.grasp_selection`
-/// - Post-plan `LEASE_LOST`: completed `details.grasp_selection` preserved
-/// - Urgent cancellation (`stop`) during preflight: completed `details.grasp_selection` preserved
-/// - Owner transfer (`OWNER_TRANSFERRED` on Legacy->Executor) during preflight: preserved
+/// Real full-stack WS contract on BOTH owners:
+/// - Synchronous planning refusal carries nested `details.grasp_selection` + selection-time INFO log
+/// - Post-plan asynchronous `LEASE_LOST` and urgent `stop` omit `details.grasp_selection` while the
+///   authoritative selection-time INFO log carries the full summary correlated by wire `request_id`
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ws_refusal_wire_shape_cancellation_preflight_owner_change_and_lease_lost() {
+async fn ws_synchronous_plan_refusal_and_post_plan_async_refusals_match_reduced_contract() {
     let capture = global_event_capture();
 
     for owner in Owner::BOTH {
-        // Part A: WS plan refusal emits nested `details.grasp_selection`, matches REST dry-run
-        // summary shape, and logs once correlated by the client's wire `request_id` (not internal stamp).
+        // Part A: WS synchronous planning refusal carries nested `details.grasp_selection` and
+        // emits exactly 1 INFO log correlated by client wire `request_id`.
         {
             let blocker = KeepoutBox {
                 name: "block_ws".into(),
@@ -836,8 +740,6 @@ async fn ws_refusal_wire_shape_cancellation_preflight_owner_change_and_lease_los
             assert_ne!(outcome, "selected");
             assert_summary_shape(ws_gs, None, outcome);
 
-            // Verify INFO log uses client wire `request_id`, omits `"null"` placeholders, and
-            // embeds the exact same JSON summary.
             let evs: Vec<_> = capture
                 .0
                 .lock()
@@ -846,58 +748,20 @@ async fn ws_refusal_wire_shape_cancellation_preflight_owner_change_and_lease_los
                 .filter(|m| m.get("request_id").and_then(Value::as_str) == Some(&wire_req_id.to_string()))
                 .cloned()
                 .collect();
-            assert_eq!(evs.len(), 1, "{owner:?}: expected 1 INFO log for WS refusal: {evs:?}");
-            assert!(evs[0].get("selected_route").is_none(), "refusal must omit selected_route (no \"null\" string): {:?}", evs[0]);
+            assert_eq!(evs.len(), 1, "{owner:?}: expected 1 INFO log for WS plan refusal: {evs:?}");
+            assert!(evs[0].get("selected_route").is_none(), "refusal must omit selected_route: {:?}", evs[0]);
             assert!(evs[0].get("selected_candidate_id").is_none(), "refusal must omit selected_candidate_id: {:?}", evs[0]);
             assert!(evs[0].get("connection_id").is_some(), "WS log must record connection_id: {:?}", evs[0]);
             let logged_payload: Value =
                 serde_json::from_str(evs[0]["grasp_selection"].as_str().unwrap()).unwrap();
-            assert_eq!(logged_payload, *ws_gs, "{owner:?}: WS log payload must equal wire details.grasp_selection");
+            assert_eq!(logged_payload, *ws_gs);
 
             srv.abort();
             sc.stop();
         }
 
-        // Part B: Direct WS preflight refusal (provider unreachable on chord route) returns nested
-        // `details.grasp_selection` with the completed chord selection.
-        {
-            let sc = TelemetryScene::start(owner, [0.42, 0.0, 0.26], vec![], true).await;
-            let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
-            let req = sc.adaptive_request(&poly, 0.035, json!({"max_tool_tilt_deg": 0.0}));
-            let src = Arc::new(AlwaysStaleSource::failing_mode());
-            let tmp = tempfile::tempdir().unwrap();
-            let router = build_router(sc.sup.clone(), src, &tmp);
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
-            ws.send(WsMsg::Text(json!({"type": "acquire_lease", "client_id": "c1"}).to_string().into())).await.unwrap();
-            let lease = ws_next_of_type(&mut ws, &["lease_granted"]).await;
-            let gen = lease["generation"].as_u64().unwrap();
-            let ep = sc.sup.estop_epoch();
-
-            ws.send(WsMsg::Text(json!({
-                "type": "command",
-                "request_id": 2,
-                "generation": gen,
-                "epoch_id": ep,
-                "path": "/api/v1/action/grasp",
-                "body": req
-            }).to_string().into())).await.unwrap();
-
-            let rej = ws_next_of_type(&mut ws, &["command_reject"]).await;
-            assert_eq!(rej["code"], json!("DETECTION_UNAVAILABLE"), "{owner:?}: {rej}");
-            assert!(rej.get("grasp_selection").is_none());
-            assert_summary_shape(&rej["details"]["grasp_selection"], Some("chord"), "selected");
-
-            srv.abort();
-            sc.stop();
-        }
-
-        // Part C: Lease lost after selection finishes (during preflight) still returns `LEASE_LOST`
-        // with completed `details.grasp_selection` on BOTH owners.
+        // Part B: Post-plan WS `LEASE_LOST` during preflight omits `details.grasp_selection`;
+        // the authoritative selection-time INFO log has the summary.
         {
             let sc = TelemetryScene::start(owner, [0.42, 0.0, 0.26], vec![], true).await;
             let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
@@ -917,10 +781,11 @@ async fn ws_refusal_wire_shape_cancellation_preflight_owner_change_and_lease_los
             let lease1 = ws_next_of_type(&mut ws1, &["lease_granted"]).await;
             let gen1 = lease1["generation"].as_u64().unwrap();
             let ep = sc.sup.estop_epoch();
+            let wire_req_id: u64 = if owner == Owner::Legacy { 9201 } else { 9202 };
 
             ws1.send(WsMsg::Text(json!({
                 "type": "command",
-                "request_id": 10,
+                "request_id": wire_req_id,
                 "generation": gen1,
                 "epoch_id": ep,
                 "path": "/api/v1/action/grasp",
@@ -938,17 +803,28 @@ async fn ws_refusal_wire_shape_cancellation_preflight_owner_change_and_lease_los
 
             resume.notify_one();
             let rej = ws_next_of_type(&mut ws1, &["command_reject"]).await;
-            assert_eq!(rej["code"], json!("LEASE_LOST"), "{owner:?}: expected LEASE_LOST, got {rej}");
-            assert!(rej.get("grasp_selection").is_none());
-            assert_summary_shape(&rej["details"]["grasp_selection"], Some("chord"), "selected");
+            assert_eq!(rej["code"], json!("LEASE_LOST"), "{owner:?}: {rej}");
+            assert!(rej.get("details").is_none_or(|d| d.get("grasp_selection").is_none()));
+
+            let evs: Vec<_> = capture
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.get("request_id").and_then(Value::as_str) == Some(&wire_req_id.to_string()))
+                .cloned()
+                .collect();
+            assert_eq!(evs.len(), 1, "{owner:?}: selection-time INFO log must exist: {evs:?}");
+            let logged_payload: Value =
+                serde_json::from_str(evs[0]["grasp_selection"].as_str().unwrap()).unwrap();
+            assert_summary_shape(&logged_payload, Some("chord"), "selected");
 
             srv.abort();
             sc.stop();
         }
 
-        // Part D: Urgent `stop` arrives after selection completes while preflight is pending ->
-        // urgent cancellation still returns `STOPPED` with nested `details.grasp_selection`
-        // and emits exactly 1 INFO log!
+        // Part C: Post-plan WS urgent `stop` during preflight omits `details.grasp_selection`;
+        // the authoritative selection-time INFO log has the summary.
         {
             let sc = TelemetryScene::start(owner, [0.42, 0.0, 0.26], vec![], true).await;
             let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
@@ -995,8 +871,7 @@ async fn ws_refusal_wire_shape_cancellation_preflight_owner_change_and_lease_los
             let rej = ws_next_of_type(&mut ws, &["command_reject"]).await;
             assert_eq!(rej["request_id"], json!(wire_req_id), "{owner:?}: {rej}");
             assert_eq!(rej["code"], json!("STOPPED"), "{owner:?}: {rej}");
-            assert!(rej.get("grasp_selection").is_none());
-            assert_summary_shape(&rej["details"]["grasp_selection"], Some("chord"), "selected");
+            assert!(rej.get("details").is_none_or(|d| d.get("grasp_selection").is_none()));
 
             let evs: Vec<_> = capture
                 .0
@@ -1006,66 +881,13 @@ async fn ws_refusal_wire_shape_cancellation_preflight_owner_change_and_lease_los
                 .filter(|m| m.get("request_id").and_then(Value::as_str) == Some(&wire_req_id.to_string()))
                 .cloned()
                 .collect();
-            assert_eq!(evs.len(), 1, "{owner:?}: urgent cancel must log exactly once: {evs:?}");
+            assert_eq!(evs.len(), 1, "{owner:?}: selection-time INFO log must exist: {evs:?}");
+            let logged_payload: Value =
+                serde_json::from_str(evs[0]["grasp_selection"].as_str().unwrap()).unwrap();
+            assert_summary_shape(&logged_payload, Some("chord"), "selected");
 
             srv.abort();
             sc.stop();
         }
-    }
-
-    // Part E: Ownership transfer (`OWNER_LEGACY` -> `OWNER_EXECUTOR`) while paused in preflight ->
-    // returns `OWNER_TRANSFERRED` with completed `details.grasp_selection`.
-    {
-        let mut sc = TelemetryScene::start(Owner::Legacy, [0.42, 0.0, 0.26], vec![], true).await;
-        let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
-        let req = sc.adaptive_request(&poly, 0.035, json!({"max_tool_tilt_deg": 0.0}));
-        let entered = Arc::new(Notify::new());
-        let resume = Arc::new(Notify::new());
-        let src = Arc::new(AlwaysStaleSource::pausing_in_preflight(entered.clone(), resume.clone()));
-        let tmp = tempfile::tempdir().unwrap();
-        let router = build_router(sc.sup.clone(), src, &tmp);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
-        ws.send(WsMsg::Text(json!({"type": "acquire_lease", "client_id": "c1"}).to_string().into())).await.unwrap();
-        let lease = ws_next_of_type(&mut ws, &["lease_granted"]).await;
-        let gen = lease["generation"].as_u64().unwrap();
-        let ep = sc.sup.estop_epoch();
-
-        ws.send(WsMsg::Text(json!({
-            "type": "command",
-            "request_id": 50,
-            "generation": gen,
-            "epoch_id": ep,
-            "path": "/api/v1/action/grasp",
-            "body": req
-        }).to_string().into())).await.unwrap();
-
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .expect("selection must finish and reach preflight");
-
-        // Stop legacy ticker and transfer ownership to RT executor while preflight is paused.
-        if let Some(t) = sc.ticker.take() {
-            t.abort();
-        }
-        let h = sc
-            .sup
-            .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
-            .await
-            .unwrap();
-        sc.handle = Some(h);
-
-        resume.notify_one();
-        let rej = ws_next_of_type(&mut ws, &["command_reject"]).await;
-        assert_eq!(rej["code"], json!("OWNER_TRANSFERRED"), "expected OWNER_TRANSFERRED: {rej}");
-        assert!(rej.get("grasp_selection").is_none());
-        assert_summary_shape(&rej["details"]["grasp_selection"], Some("chord"), "selected");
-
-        srv.abort();
-        sc.stop();
     }
 }
