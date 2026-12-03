@@ -1,0 +1,137 @@
+// Run with node: verifies cockpit graspGo() sends `strategy` only when no task is selected,
+// and renderGrasp() displays the selected task's planner and disables the manual strategy toggle.
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+const graspJs = fs.readFileSync(
+  path.resolve(__dirname, '../src/api/cockpit/panels/vision/grasp.js'),
+  'utf8',
+);
+
+// Extract the exact top-level functions we want to test from grasp.js.
+function sliceFn(src, sig) {
+  const start = src.indexOf(sig);
+  assert.ok(start >= 0, `missing ${sig}`);
+  let depth = 0, inStr = null, esc = false, i = src.indexOf('{', start);
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { inStr = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return src.slice(start, i + 1); }
+  }
+  throw new Error(`unterminated ${sig}`);
+}
+
+const els = {};
+const mkEl = (id) => {
+  const el = {
+    id, hidden: false, disabled: false, textContent: '', style: {},
+    classList: { toggle() {} },
+    querySelector: () => ({ classList: { toggle() {} } }),
+  };
+  els[id] = el;
+  return el;
+};
+for (const id of [
+  'grasp-bar', 'grasp-pick', 'btn-gset', 'grasp-info', 'grasp-label', 'grasp-score',
+  'grasp-src', 'grasp-sub', 'meas-sub', 'grasp-task', 'grasp-task-name',
+  'grasp-orient', 'grasp-orient-name', 'grasp-prog', 'grasp-go', 'grasp-cancel',
+  'grasp-stop', 'meas-go', 'grasp-phase', 'grasp-fill',
+]) mkEl(id);
+
+const sent = [];
+const ctx = {
+  $: (id) => els[id] || null,
+  t: (k) => k,
+  setText: (el, txt) => { if (el) el.textContent = txt; },
+  S: { ui: 'expert', leaseGeneration: 1, caps: { grasp: true } },
+  VM: { kind: 'segment', models: { resident: { detector: 'seg' } } },
+  MS: { state: null },
+  MS_REQ: { baseline_m: 0.06 },
+  GR: {
+    sel: { label: 'banana', score: 0.9, box: [0.2, 0.3, 0.5, 0.6] },
+    id: null,
+    sending: false,
+    pickGrip: false,
+    supported: true,
+    strategy: 'legacy',
+    task: null,
+    setup: {
+      tasks: {
+        plain: { overrides: {} },
+        oblique: { planner: 'adaptive', overrides: {} },
+      },
+    },
+  },
+  armUi: { allows: () => true, why: () => '' },
+  armRefusal() {},
+  isLocked: () => false,
+  lockReason: () => '',
+  flashLock() {},
+  leaseModalOrPending: () => false,
+  promptTakeControl() {},
+  releaseAll() {},
+  graspRunningAction: () => null,
+  graspDetOn: () => true,
+  placeObjCard() {},
+  selContour: () => null,
+  graspLoadSetup() {},
+  graspRPC: async (p, body) => { sent.push({ path: p, body }); return { action_id: 1 }; },
+  Date, Math, Object,
+};
+
+vm.createContext(ctx);
+const snippet = [
+  sliceFn(graspJs, 'function graspTasks()'),
+  sliceFn(graspJs, 'function taskUsable(tk)'),
+  sliceFn(graspJs, 'function graspTaskCur()'),
+  sliceFn(graspJs, 'async function graspGo()'),
+  sliceFn(graspJs, 'function renderGrasp()'),
+].join('\n\n');
+vm.runInContext(snippet, ctx);
+
+(async () => {
+  // 1. No task selected -> sends strategy, no task; orient toggle enabled.
+  ctx.GR.task = null;
+  ctx.GR.strategy = 'adaptive';
+  ctx.renderGrasp();
+  assert.equal(els['grasp-orient'].disabled, false);
+  assert.equal(els['grasp-orient-name'].textContent, 'oc.orient.adaptive');
+  await ctx.graspGo();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].body.strategy, 'adaptive');
+  assert.equal('task' in sent[0].body, false);
+
+  // 2. Adaptive task selected -> sends task, omits strategy; shows adaptive & disables toggle.
+  ctx.GR.task = 'oblique';
+  ctx.GR.strategy = 'legacy';
+  ctx.renderGrasp();
+  assert.equal(els['grasp-orient'].disabled, true);
+  assert.equal(els['grasp-orient-name'].textContent, 'oc.orient.adaptive');
+  await ctx.graspGo();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].body.task, 'oblique');
+  assert.equal('strategy' in sent[1].body, false);
+
+  // 3. Default-planner task selected -> sends task, omits strategy; shows legacy & disables toggle.
+  ctx.GR.task = 'plain';
+  ctx.GR.strategy = 'adaptive';
+  ctx.renderGrasp();
+  assert.equal(els['grasp-orient'].disabled, true);
+  assert.equal(els['grasp-orient-name'].textContent, 'oc.orient.legacy');
+  await ctx.graspGo();
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].body.task, 'plain');
+  assert.equal('strategy' in sent[2].body, false);
+
+  console.log('PASS cockpit grasp planner: strategy omitted with task, shown per task planner');
+})();
