@@ -497,9 +497,9 @@ async function caseA7(browser, prof) {
 }
 
 /* ---------- T16: no change without the flag ---------- */
-async function legacyRun(browser, prof, oldPage) {
+async function legacyRun(browser, prof, oldPage, query = '?ui=expert') {
   const armd = await startArmd(PROFILES[prof]);
-  const c = await openCockpit(browser, armd, prof, { query: '?ui=expert', page: oldPage });
+  const c = await openCockpit(browser, armd, prof, { query, page: oldPage });
   const P = c.page;
   try {
     await prepare(c, prof, { wasm: false });
@@ -511,27 +511,34 @@ async function legacyRun(browser, prof, oldPage) {
     const seq = sent.map((m) => m.type + (m.path ? ':' + m.path : '') + (m.jog ? ':jog' : '') + (m.rev ? ':rev' : ''));
     const collapse = (a) => a.filter((x, i) => i === 0 || x !== a[i - 1]);
     const posts = c.http.slice(h0).map((h) => h.path);
-    return { seq: collapse(seq), servo: sent.filter((m) => m.type === 'servo').length, posts: collapse(posts), errors: c.errors.slice(), wjDefined: await P.evaluate(() => typeof WJ !== 'undefined' ? WJ.owns : 'absent') };
+    return { seq: collapse(seq), servo: sent.filter((m) => m.type === 'servo').length, posts: collapse(posts), errors: c.errors.slice(), wjDefined: await P.evaluate(() => typeof WJ !== 'undefined' ? WJ.owns : 'absent'), wjFlag: await P.evaluate(() => typeof WJ !== 'undefined' ? WJ.flag : 'absent') };
   } finally { await c.ctx.close(); await armd.stop(); }
 }
+// The baseline is the cockpit before the WASM jog branch (origin/main), not HEAD: a HEAD baseline would hide a
+// legacy change already committed on the branch. T16_BASE=<rev> overrides.
+const T16_BASE = process.env.T16_BASE || 'origin/main';
 async function caseT16(browser, prof) {
   const oldDir = path.join(tmp, 'old-api');
   if (!fs.existsSync(oldDir)) {
     fs.mkdirSync(oldDir, { recursive: true });
-    const base = process.env.T16_BASE || 'HEAD';
-    execFileSync('sh', ['-c', `git -C "${ROOT}" archive ${base} src/api | tar -x -C "${oldDir}"`]);
+    const sha = execFileSync('git', ['-C', ROOT, 'rev-parse', '--verify', T16_BASE + '^{commit}'], { encoding: 'utf8' }).trim();
+    log(`T16 baseline ${T16_BASE} = ${sha}`);
+    execFileSync('sh', ['-c', `git -C "${ROOT}" archive ${sha} src/api | tar -x -C "${oldDir}"`]);
   }
   const oldPage = require(path.join(ROOT, 'src/api/cockpit/assembler/assemble.cjs')).assemble(path.join(oldDir, 'src/api'));
-  {
-    const a = await legacyRun(browser, prof, oldPage);
-    const b = await legacyRun(browser, prof, null);
-    log(`T16 ${prof} baseline ${JSON.stringify(a.seq)} servo ${a.servo} posts ${JSON.stringify(a.posts)}`);
-    log(`T16 ${prof} current  ${JSON.stringify(b.seq)} servo ${b.servo} posts ${JSON.stringify(b.posts)}`);
-    check(JSON.stringify(a.seq) === JSON.stringify(b.seq), `T16 ${prof}: legacy hold / release frame sequence equals the baseline`);
-    check(JSON.stringify(a.posts) === JSON.stringify(b.posts), `T16 ${prof}: legacy HTTP command sequence equals the baseline`);
-    check(Math.abs(a.servo - b.servo) <= Math.max(3, 0.1 * a.servo), `T16 ${prof}: servo frame count ${b.servo} vs baseline ${a.servo} (timing tolerance)`);
-    check(b.wjDefined === false, `T16 ${prof}: without the flag the WASM path does not own input (WJ.owns ${b.wjDefined})`);
-    results.metrics[`t16_${prof}`] = { baseline: a, current: b };
+  const a = await legacyRun(browser, prof, oldPage);
+  log(`T16 ${prof} baseline ${JSON.stringify(a.seq)} servo ${a.servo} posts ${JSON.stringify(a.posts)}`);
+  results.metrics[`t16_${prof}`] = { baseline: a };
+  // no flag, and ?cart=legacy (which wins over ?cart=wasm): the legacy family is unchanged
+  for (const [label, query] of [['no flag', '?ui=expert'], ['cart=legacy', '?ui=expert&cart=legacy'], ['cart=wasm&cart=legacy', '?ui=expert&cart=wasm&cart=legacy']]) {
+    const b = await legacyRun(browser, prof, null, query);
+    log(`T16 ${prof} ${label} current  ${JSON.stringify(b.seq)} servo ${b.servo} posts ${JSON.stringify(b.posts)}`);
+    check(JSON.stringify(a.seq) === JSON.stringify(b.seq), `T16 ${prof} ${label}: legacy hold / release frame sequence equals the baseline`);
+    check(JSON.stringify(a.posts) === JSON.stringify(b.posts), `T16 ${prof} ${label}: legacy HTTP command sequence equals the baseline`);
+    check(Math.abs(a.servo - b.servo) <= Math.max(3, 0.1 * a.servo), `T16 ${prof} ${label}: servo frame count ${b.servo} vs baseline ${a.servo} (timing tolerance)`);
+    // WJ.flag false: the WASM path is off from the start (not only after a fallback, which also clears WJ.owns)
+    check(b.wjDefined === false && b.wjFlag === false, `T16 ${prof} ${label}: the WASM path is off (WJ.flag ${b.wjFlag}, WJ.owns ${b.wjDefined})`);
+    results.metrics[`t16_${prof}`][label] = b;
   }
 }
 
