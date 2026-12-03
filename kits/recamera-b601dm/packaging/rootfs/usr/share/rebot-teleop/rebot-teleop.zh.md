@@ -3,7 +3,7 @@
 将 Seeed reCamera SG2002 打造为集机器视觉与机械臂驱动于一体的具身智能主控终端。
 
 ## 核心特性
-- **开机自动开启 Wi-Fi 热点**：自动广播 `reCamera-Arm-Teleop-XXXX`（XXXX 为 Wi-Fi MAC 地址末 4 位十六进制；连上外部 Wi-Fi 时使用其信道；IP `192.168.42.1`），手机免配网、免路由器直接操控。
+- **开机自动开启 Wi-Fi 热点**：在 `wlan1` 上自动广播 `reCamera-Arm-Teleop-XXXX`（XXXX 为 Wi-Fi MAC 地址末 4 位十六进制；连上外部 Wi-Fi 时使用其信道；默认 IP `192.168.16.1`），手机免配网、免路由器直接操控；可在设置中将 `network.hotspot` 设为 `off` 关闭（默认 `on`）。`192.168.42.1` 为 USB 网卡 `usb0` 的地址；业务服务（`armd` `:8765`、`rebot-vision` `:8001` / `:8090`）默认监听所有网卡，上述任一可达 IP 均可访问。
 - **内置视觉（rebot-vision）**：H.264 视频、SG2002 TPU 运行 YOLO 物体识别、ArUco 标记识别，在驾驶舱中选择 关 / YOLO / ArUco / 两者。无需其他相机应用；在控制台启用其他相机应用会停止本应用。
 - **YOLO 模型**：安装包不含模型，使用设备上已有的模型（`/userdata/rebot-teleop/models/yolo11n.cvimodel`，否则使用控制台或 yolo-detector 自带的 yolo11n）。没有模型时 ArUco 仍可使用。
 - **reBot B601-DM 机械臂驱动**：达妙电机，经 B4 底板 CAN 总线。

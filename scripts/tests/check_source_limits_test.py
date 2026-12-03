@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,8 +14,17 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent.parent / "check_source_limits"
 
 
-def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+def run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    merged_env = os.environ.copy()
+    # Isolate unit tests from GitHub Actions PR env vars (e.g. GITHUB_BASE_REF).
+    merged_env.pop("GITHUB_BASE_REF", None)
+    if env:
+        merged_env.update(env)
+    return subprocess.run(cmd, cwd=cwd, env=merged_env, text=True, capture_output=True)
 
 
 def make_lines(n: int) -> str:
@@ -165,6 +175,15 @@ class CheckSourceLimitsTest(unittest.TestCase):
         res = self.check()
         self.assertEqual(res.returncode, 2)
         self.assertIn("cannot resolve a merge-base comparison ref", res.stderr)
+
+    def test_missing_github_base_ref_fails_closed(self) -> None:
+        self.git("branch", "-m", "main", "other-base")
+        res = run(
+            [sys.executable, str(SCRIPT), "--root", str(self.repo)],
+            env={"GITHUB_BASE_REF": "main"},
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("GITHUB_BASE_REF='main' is set but merge-base could not be resolved", res.stderr)
 
 
 if __name__ == "__main__":
