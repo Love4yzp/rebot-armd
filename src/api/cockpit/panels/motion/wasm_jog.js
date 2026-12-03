@@ -143,14 +143,14 @@ function wjInput() {
 /* ---------- twist ---------- */
 // UI command -> [vx, vy, vz, wx, wy, wz] (m/s, rad/s, before speed_scale) and the io frame (0 base, 2 camera).
 // Base frame: x forward, y left, z up; pitch down (+) about the horizontal axis across the arm plane; r = yaw
-// about base z on 6-DOF arms, roll about the tool x axis on 5-DOF arms (yaw is coupled there).
+// about base -z on 6-DOF arms (right turns right), roll about the tool x axis on 5-DOF arms (yaw is coupled there).
 // Camera frame (B601 view frame): forward = +z_cam, left = -x_cam, up = -y_cam, look down = -x rotation, look right = +y.
 function wjTwist(v, tcp) {
   const L = WJ.caps.linear_mps, A = WJ.caps.angular_rps;
   if (viewActive()) return { frame: 2, tw: [-v.y * L, -v.z * L, v.x * L, -v.p * A, v.r * A, 0] };
   const pitch = tcp[4], yaw = tcp[5];
   const w = [-Math.sin(yaw) * v.p * A, Math.cos(yaw) * v.p * A, 0];
-  if (WJ.armDof >= 6) w[2] += v.r * A;
+  if (WJ.armDof >= 6) w[2] -= v.r * A; // r right (+) turns the tool to -y, as the legacy J5+ swing
   else {
     const tx = [Math.cos(yaw) * Math.cos(pitch), Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch)];
     for (let i = 0; i < 3; i++) w[i] += tx[i] * v.r * A;
