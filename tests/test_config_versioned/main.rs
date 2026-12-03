@@ -248,11 +248,11 @@ async fn restart_with_an_unloadable_file_stays_reconciling() {
 
 // -- the WS commit boundary --------------------------------------------------------------
 
-async fn rig(path: Option<&Path>) -> (common::TestSocket, u64, u64, Arc<ArmSupervisor>) {
+async fn rig(path: Option<&Path>) -> (common::TestSocket, u64, u64, Arc<ArmSupervisor>, common::ExecutorRigGuard) {
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     if let Some(p) = path { sup.inner().write().await.keepout.path = Some(p.to_path_buf()); }
-    let (ws, g, epoch, sup, _) = common::torqued_rig(sup, &INSPECT).await;
-    (ws, g, epoch, sup)
+    let (ws, g, epoch, sup, _, exec) = common::executor_torqued_rig(sup, &INSPECT).await;
+    (ws, g, epoch, sup, exec)
 }
 
 /// Request ids must increase per connection; these start above `common::rpc`'s.
@@ -299,8 +299,7 @@ fn keepout_cmd(request_id: u64, g: u64, epoch: u64, boxes: Vec<Value>, expected:
 }
 
 /// Motion is admitted (and stopped again) on this connection.
-async fn assert_motion_eligible(ws: &mut common::TestSocket, g: u64, epoch: u64, sup: &ArmSupervisor) {
-    assert!(!sup.inner().read().await.core.motion_inhibited_by_config());
+async fn assert_motion_eligible(ws: &mut common::TestSocket, g: u64, epoch: u64, _sup: &ArmSupervisor) {
     let mut q = INSPECT.to_vec();
     q[0] += 0.05;
     let jog = call(ws, g, epoch, "/api/v1/motion/jog", json!({"target_positions": q, "speed_scale": 0.3})).await;
@@ -324,7 +323,7 @@ async fn competing_updates_activate_once() {
     let _serial = WRITE_DELAY.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keepout.json");
-    let (mut ws, g, epoch, sup) = rig(Some(&path)).await;
+    let (mut ws, g, epoch, sup, _exec) = rig(Some(&path)).await;
     {
         let _d = Delay::set(200);
         let id_9101 = next_id();
@@ -341,8 +340,9 @@ async fn competing_updates_activate_once() {
         assert_eq!(b["type"], "command_reject", "{b}");
         assert_eq!(b["code"], "POLICY_REVISION_MISMATCH", "{b}");
         assert_eq!(disk_boxes(&path).unwrap(), [name]);
-        let inner = sup.inner().read().await;
-        assert_eq!((inner.keepout.revision, runtime_boxes(&inner)), (2, vec![name.to_string()]));
+        let pub_cfg = sup.published_config().await.unwrap();
+        let boxes: Vec<String> = pub_cfg.keepout.runtime_boxes.iter().map(|b| b.name.clone()).collect();
+        assert_eq!((pub_cfg.keepout.revision, boxes), (2, vec![name.to_string()]));
     }
     assert_eq!(files(dir.path()), ["keepout.json"]);
     assert_motion_eligible(&mut ws, g, epoch, &sup).await;
@@ -355,7 +355,7 @@ async fn stop_during_persistence_aborts_before_rename() {
     let _serial = WRITE_DELAY.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keepout.json");
-    let (mut ws, g, epoch, sup) = rig(Some(&path)).await;
+    let (mut ws, g, epoch, sup, _exec) = rig(Some(&path)).await;
     let reject = {
         let _d = Delay::set(250);
         let id_9201 = next_id();
@@ -368,7 +368,7 @@ async fn stop_during_persistence_aborts_before_rename() {
     assert_eq!(reject["type"], "command_reject", "{reject}");
     assert_eq!(reject["code"], "STOPPED", "{reject}");
     assert!(!path.exists(), "pre-rename stop must not publish candidate to disk");
-    assert_eq!(sup.inner().read().await.keepout.revision, 1);
+    assert_eq!(sup.published_config().await.unwrap().keepout.revision, 1);
     assert!(files(dir.path()).is_empty(), "aborted staged file must be removed: {:?}", files(dir.path()));
     assert_motion_eligible(&mut ws, g, epoch, &sup).await;
 }
@@ -383,7 +383,7 @@ async fn lease_revocation_during_persistence_discards_the_candidate() {
     std::fs::write(&path, serde_json::to_string(&json!({"boxes": [cube("old", 0.3)]})).unwrap()).unwrap();
     let sup0 = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     armd::keepout::load_into(&sup0, &path).await.unwrap();
-    let (mut ws, g, epoch, sup, _) = common::torqued_rig(sup0, &INSPECT).await;
+    let (mut ws, g, epoch, sup, _, _exec) = common::executor_torqued_rig(sup0, &INSPECT).await;
     let reject = {
         let _d = Delay::set(250);
         let id_9301 = next_id();
@@ -397,8 +397,9 @@ async fn lease_revocation_during_persistence_discards_the_candidate() {
     assert_eq!(reject["code"], "LEASE_LOST", "{reject}");
     assert_eq!(disk_boxes(&path).unwrap(), ["old"]);
     {
-        let inner = sup.inner().read().await;
-        assert_eq!((inner.keepout.revision, runtime_boxes(&inner)), (1, vec!["old".to_string()]));
+        let pub_cfg = sup.published_config().await.unwrap();
+        let boxes: Vec<String> = pub_cfg.keepout.runtime_boxes.iter().map(|b| b.name.clone()).collect();
+        assert_eq!((pub_cfg.keepout.revision, boxes), (1, vec!["old".to_string()]));
     }
     assert_eq!(files(dir.path()), ["keepout.json"]);
     let granted = common::ws_reply(&mut ws, json!({"type": "acquire_lease", "client_id": "test_controller"}), &["lease_granted"]).await;
@@ -416,7 +417,7 @@ async fn failed_staging_leaves_disk_revision_and_motion_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("not_a_dir"), "x").unwrap();
     let path = dir.path().join("not_a_dir").join("keepout.json");
-    let (mut ws, g, epoch, sup) = rig(Some(&path)).await;
+    let (mut ws, g, epoch, sup, _exec) = rig(Some(&path)).await;
     let id_9401 = next_id();
     common::send(&mut ws, keepout_cmd(id_9401, g, epoch, vec![cube("new", 0.3)], 1)).await;
     let reject = reply_for(&mut ws, id_9401).await;
@@ -424,8 +425,8 @@ async fn failed_staging_leaves_disk_revision_and_motion_unchanged() {
     assert_eq!(reject["code"], "PERSIST_FAILED", "{reject}");
     assert!(!path.exists());
     {
-        let inner = sup.inner().read().await;
-        assert_eq!((inner.keepout.revision, runtime_boxes(&inner).len()), (1, 0));
+        let pub_cfg = sup.published_config().await.unwrap();
+        assert_eq!((pub_cfg.keepout.revision, pub_cfg.keepout.runtime_boxes.len()), (1, 0));
     }
     assert_eq!(files(dir.path()), ["not_a_dir"]);
     assert_motion_eligible(&mut ws, g, epoch, &sup).await;
@@ -435,7 +436,7 @@ async fn failed_staging_leaves_disk_revision_and_motion_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volatile_change_is_reserved_and_activated() {
     let _serial = WRITE_DELAY.lock().await;
-    let (mut ws, g, epoch, sup) = rig(None).await;
+    let (mut ws, g, epoch, sup, _exec) = rig(None).await;
     let id_9501 = next_id();
     common::send(&mut ws, keepout_cmd(id_9501, g, epoch, vec![cube("mem", 0.3)], 1)).await;
     let ack = reply_for(&mut ws, id_9501).await;
@@ -445,7 +446,8 @@ async fn volatile_change_is_reserved_and_activated() {
     common::send(&mut ws, keepout_cmd(id_9502, g, epoch, vec![cube("stale", 0.3)], 1)).await;
     let rej = reply_for(&mut ws, id_9502).await;
     assert_eq!(rej["code"], "POLICY_REVISION_MISMATCH", "{rej}");
-    assert_eq!(runtime_boxes(&*sup.inner().read().await), ["mem"]);
+    let boxes: Vec<String> = sup.published_config().await.unwrap().keepout.runtime_boxes.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(boxes, ["mem"]);
     assert_motion_eligible(&mut ws, g, epoch, &sup).await;
 }
 

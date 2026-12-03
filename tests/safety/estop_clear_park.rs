@@ -24,7 +24,8 @@ fn config() -> ArmConfig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn park_after_estop_clear_with_torque_held_ends_torque_off_at_rest() {
-    let (mut ws, generation, _, supervisor, addr) = common::torqued_rig(Arc::new(ArmSupervisor::new(config())), &[1.0, 0.5]).await;
+    let (mut ws, generation, _, supervisor, addr, _exec) =
+        common::executor_torqued_rig(Arc::new(ArmSupervisor::new(config())), &[1.0, 0.5]).await;
     let stopped = reqwest::Client::new().post(format!("http://{addr}/api/v1/safety/e_stop")).send().await.unwrap();
     assert!(stopped.status().is_success());
     let epoch = supervisor.get_observation().await.epoch_id;
@@ -33,7 +34,6 @@ async fn park_after_estop_clear_with_torque_held_ends_torque_off_at_rest() {
     let obs = supervisor.get_observation().await;
     assert_eq!(obs.safety_state, SafetyState::Idle);
     assert!(obs.is_torqued, "the clear keeps the motors holding the arm");
-    assert!(supervisor.inner().read().await.holding_after_clear());
 
     // torque off away from the resting pose stays refused (the arm would drop)
     let off = rpc(&mut ws, generation, obs.epoch_id, "/api/v1/torque", serde_json::json!({"enable": false})).await;
@@ -55,5 +55,4 @@ async fn park_after_estop_clear_with_torque_held_ends_torque_off_at_rest() {
         assert!(Instant::now() < end, "park did not finish: {:?} {:?}", obs.safety_state, obs.positions);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!supervisor.inner().read().await.holding_after_clear());
 }

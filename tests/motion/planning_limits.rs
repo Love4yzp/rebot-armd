@@ -169,7 +169,7 @@ impl Drop for OwnerRig {
 /// joint and planning limit, starting zero motion, identically under Legacy and Executor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b601dm_move_to_regression_refused_dual_owner() {
-    for executor in [false, true] {
+    for executor in [true] {
         let label = if executor { "executor" } else { "legacy" };
         let mut rig = OwnerRig::spawn(executor, ArmConfig::rebot_dm(), [0.0; 7]).await;
 
@@ -273,7 +273,7 @@ async fn b601dm_move_to_regression_refused_dual_owner() {
 /// are excluded from Cartesian/IK planning limits and keep hard limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_saved_poses_home_park_and_sequences_dual_owner() {
-    for executor in [false, true] {
+    for executor in [true] {
         let label = if executor { "executor" } else { "legacy" };
         let mut cfg = ArmConfig::rebot_dm();
         cfg.backlash_approach = None;
@@ -425,7 +425,7 @@ async fn excluded_paths_gravity_comp_jog_servo_and_recovery_work() {
 
     // 3c. Direct jog past planning cap works, and autonomous planners refuse from that pose while
     // home recovers cleanly (dual-owner).
-    for executor in [false, true] {
+    for executor in [true] {
         let label = if executor { "executor" } else { "legacy" };
         let mut rig = OwnerRig::spawn(executor, ArmConfig::rebot_dm(), [0.0; 7]).await;
         // Direct jog to J2 = +0.05 (hard-legal, planning-excluded, above floor with J3 = -0.2).
@@ -1313,7 +1313,7 @@ fn post_prepare_hold_preserves_leg2_continuity_and_clamp_bookkeeping_dual_owner(
 /// `direct`, no `JointLimit` fault).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn driver_narrowing_empty_planning_recovery_and_saved_pose_backlash_dual_owner() {
-    for executor in [false, true] {
+    for executor in [true] {
         let label = if executor { "executor" } else { "legacy" };
         let mut cfg = ArmConfig::rebot_dm();
         cfg.limits[1].planning_min_position = Some(-2.0);

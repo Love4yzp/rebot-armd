@@ -112,6 +112,15 @@ impl DummyDriver {
 }
 
 impl ArmDriver for DummyDriver {
+    fn supports_rt_executor(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> {
+        Some(self)
+    }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> {
+        Some(self)
+    }
     fn capabilities(&self) -> DriverCapabilities {
         self.capabilities
     }
@@ -122,6 +131,20 @@ impl ArmDriver for DummyDriver {
 
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
         vec![Some(self.feedback_age); self.velocities.len()]
+    }
+
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        if !self.feedback_valid {
+            return None;
+        }
+        out.clear();
+        out.extend(self.velocities.iter().map(|&v| JointState {
+            position: 0.0,
+            velocity: v,
+            torque: 0.1,
+            temperature: 25.0,
+        }));
+        Some(())
     }
 
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
@@ -152,6 +175,67 @@ impl ArmDriver for DummyDriver {
 
     fn is_feedback_valid(&self) -> bool {
         self.feedback_valid
+    }
+}
+
+impl armd::driver::rt_contract::RtDriverExt for DummyDriver {
+    fn startup_probe(
+        &mut self,
+        _deadline: Instant,
+        axes: &mut [armd::driver::rt_contract::AxisProbe],
+    ) -> armd::driver::rt_contract::ProbeReport {
+        use armd::driver::rt_contract::*;
+        let torque = match self.enable_state {
+            EnableState::Enabled => TorqueReg::On,
+            EnableState::Disabled => TorqueReg::Off,
+            EnableState::Unknown => TorqueReg::Unknown,
+        };
+        axes.fill(AxisProbe::Answered {
+            torque,
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: Instant::now(),
+        });
+        ProbeReport::PASSIVE
+    }
+    fn rt_io_bounds(&self) -> armd::driver::rt_contract::RtIoBounds {
+        use armd::driver::rt_contract::*;
+        RtIoBounds {
+            unit: IoUnit::CanFrame,
+            max_tx_per_release: 16,
+            max_rx_per_release: 16,
+            worst_unit_time: Duration::from_micros(500),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(100),
+            evidence_reads_required: 1,
+            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+        }
+    }
+    fn begin_release(&mut self, _io: armd::driver::rt_contract::ReleaseIo) {}
+    fn end_release(&mut self) -> armd::driver::rt_contract::ReleaseIoUsed {
+        armd::driver::rt_contract::ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
+    }
+    fn torque_evidence_into(&self, out: &mut [armd::driver::rt_contract::TorqueEvidence]) -> usize {
+        use armd::driver::rt_contract::*;
+        let n = self.velocities.len().min(out.len());
+        let state = match self.enable_state {
+            EnableState::Enabled => TorqueReg::On,
+            EnableState::Disabled => TorqueReg::Off,
+            EnableState::Unknown => TorqueReg::Unknown,
+        };
+        out[..n].fill(TorqueEvidence {
+            state,
+            request_seq: 1,
+            last_torque_tx_seq: 1,
+            at: Some(Instant::now()),
+            reads: 1,
+        });
+        n
+    }
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<armd::driver::rt_contract::StopOutput, ArmDriverError> {
+        let mask = (1u64 << hold.len()) - 1;
+        Ok(armd::driver::rt_contract::StopOutput::Sent { mask })
     }
 }
 
@@ -563,20 +647,43 @@ async fn test_websocket_preemption_cooldown_error() {
 #[tokio::test]
 async fn test_websocket_handover_settling_rejection_409() {
     static REQ: AtomicU64 = AtomicU64::new(1);
-    let (addr, supervisor) = spawn_test_server().await;
+    let mut drv = DummyDriver::new_settled(2);
+    drv.enable_state = EnableState::Disabled;
+    drv.velocities = vec![0.5, 0.5];
+    let supervisor = Arc::new(ArmSupervisor::new(test_config()).with_driver(Box::new(drv)));
+    let exec = supervisor
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .unwrap();
+    let router = create_router(supervisor.clone(), armd::OperatorAuth::disabled());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
 
     let (mut ws1, _) = connect_async(format!("ws://{}/api/v1/ws", addr)).await.unwrap();
     let (mut ws2, _) = connect_async(format!("ws://{}/api/v1/ws", addr)).await.unwrap();
 
     // Client 1 acquires, enables torque, starts jogging
-    let g1 = ws_reply(&mut ws1, json!({"type":"acquire_lease", "client_id":"c1"}), &["lease_granted"]).await["generation"].as_u64().unwrap();
-    ws_reply(&mut ws1, json!({"type":"command", "request_id":REQ.fetch_add(1, Ordering::Relaxed), "generation":g1, "epoch_id":1, "path":"/api/v1/torque", "body":{"enable":true}}), &["command_ack"]).await;
+    let g1 = ws_reply(&mut ws1, json!({"type":"acquire_lease", "client_id":"c1"}), &["lease_granted", "lease_rejected"]).await;
+    assert_eq!(g1["type"], "lease_granted", "c1 acquire: {g1}");
+    let g1 = g1["generation"].as_u64().unwrap();
+    let ep = supervisor.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    let t_ack = ws_reply(&mut ws1, json!({"type":"command", "request_id":REQ.fetch_add(1, Ordering::Relaxed), "generation":g1, "epoch_id":ep, "path":"/api/v1/torque", "body":{"enable":true}}), &["command_ack", "command_reject"]).await;
+    assert_eq!(t_ack["type"], "command_ack", "c1 torque: {t_ack}");
 
     // Set arm in motion
-    supervisor.jog(supervisor.capture_admission_stamp(), vec![0.5, -0.5], Some(1.0), Some(1)).await.unwrap();
+    let j_ack = ws_reply(&mut ws1, json!({"type":"command", "request_id":REQ.fetch_add(1, Ordering::Relaxed), "generation":g1, "epoch_id":ep, "path":"/api/v1/motion/jog", "body":{"target_positions":[0.5, -0.5], "duration_secs":1.0}}), &["command_ack", "command_reject"]).await;
+    assert_eq!(j_ack["type"], "command_ack", "c1 jog: {j_ack}");
+    tokio::time::sleep(Duration::from_millis(40)).await;
 
     // Client 2 preempts while arm is moving -> enters Cat 4 settling gate!
-    let g2 = ws_reply(&mut ws2, json!({"type":"acquire_lease", "client_id":"c2", "force":true}), &["lease_granted"]).await["generation"].as_u64().unwrap();
+    let g2_rep = ws_reply(&mut ws2, json!({"type":"acquire_lease", "client_id":"c2", "force":true}), &["lease_granted", "lease_rejected"]).await;
+    assert_eq!(g2_rep["type"], "lease_granted", "c2 preempt: {g2_rep}");
+    let g2 = g2_rep["generation"].as_u64().unwrap();
 
     // Client 2 attempts jog while settling -> rejected with status 409 and HANDOVER_SETTLING
     let reject = ws_reply(
@@ -585,11 +692,11 @@ async fn test_websocket_handover_settling_rejection_409() {
             "type": "command",
             "request_id": REQ.fetch_add(1, Ordering::Relaxed),
             "generation": g2,
-            "epoch_id": 1,
+            "epoch_id": ep,
             "path": "/api/v1/motion/jog",
             "body": {"target_positions": [0.2, 0.2]}
         }),
-        &["command_reject"],
+        &["command_ack", "command_reject"],
     )
     .await;
 
@@ -598,6 +705,8 @@ async fn test_websocket_handover_settling_rejection_409() {
     assert_eq!(reject["code"], "HANDOVER_SETTLING");
     assert_eq!(reject["error"], "HANDOVER_SETTLING");
     assert!(reject["message"].as_str().unwrap().contains("motion gate locked"));
+    srv.abort();
+    exec.stop_and_join();
 }
 
 #[tokio::test]

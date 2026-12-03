@@ -453,6 +453,12 @@ async fn expected_revision_mismatch_and_persist_failed_preserve_memory() {
     }
 
     let auth = OperatorAuth::enforced("123456", 1800);
+    let _exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .unwrap();
     let addr = spawn_auth_server(sup.clone(), auth).await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
@@ -654,6 +660,12 @@ async fn keepout_motion_between_stage_and_publish_leaves_disk_and_memory_unchang
     }
 
     let auth = OperatorAuth::enforced("123456", 1800);
+    let _exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .unwrap();
     let addr = spawn_auth_server(sup.clone(), auth).await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");

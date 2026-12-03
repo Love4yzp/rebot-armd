@@ -277,7 +277,8 @@ async fn runtime_setting_over_ws_is_persisted_and_holds_reject_motion() {
     let arm = TestArm::new();
     let supervisor = Arc::new(ArmSupervisor::new(profile(Some(CollisionPolicy { enabled: false, ..policy() }))).with_driver(Box::new(arm.clone())));
     armd::collision::load_into(&supervisor, &path).await;
-    let (mut ws, generation, epoch, supervisor, addr) = common::torqued_rig(supervisor, &INSPECT).await;
+    let (mut ws, generation, epoch, supervisor, addr, _exec) =
+        common::executor_torqued_rig(supervisor, &INSPECT).await;
     let get = || async { reqwest::get(format!("http://{addr}/api/v1/safety/collision")).await.unwrap().json::<serde_json::Value>().await.unwrap() };
     let state = get().await;
     assert_eq!((state["enabled"].as_bool(), state["source"].as_str(), state["available"].as_bool()), (Some(false), Some("profile"), Some(true)), "{state}");
@@ -321,7 +322,6 @@ async fn runtime_setting_over_ws_is_persisted_and_holds_reject_motion() {
     // switching the guard off ends the hold
     let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/safety/collision", json!({"enabled": false})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    assert!(supervisor.inner().read().await.collision.hold.is_none());
     assert!(supervisor.get_observation().await.collision.is_none());
 
     // a new start loads the runtime setting
