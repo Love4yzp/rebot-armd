@@ -82,6 +82,10 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
 
     let auth = OperatorAuth::enforced("123456", 1800);
     sup.set_operator_auth_enforced(true).await;
+    let _main_exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .unwrap();
     let det_up = armd::api::proxy::DetectorUpstream::parse(&format!("http://{vision_addr}")).unwrap();
     let grasp_deps = armd::grasp::GraspDeps::http(det_up.clone(), Some(setup_path.clone()));
     let cal_deps = armd::calibration::CalibrationDeps::new(
@@ -167,19 +171,32 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
     // 5. PERSIST_FAILED before rename preserves disk, memory, and revision (blocker on poses_path + unreachable setup_path)
     let blocker = dir.path().join("blocker_file");
     std::fs::write(&blocker, b"x").unwrap();
+    let sup_ps_fail = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(TestArm::new())));
     {
-        let mut inner = sup.inner().write().await;
+        let mut inner = sup_ps_fail.inner().write().await;
         inner.poses.path = Some(blocker.join("poses.json"));
+        inner.commanded_positions = INSPECT.to_vec();
+        inner.measured_positions = INSPECT.to_vec();
+        inner.target_positions = INSPECT.to_vec();
     }
-    let fail_ps = common::rpc(&mut ws, g, epoch, "/api/v1/poses/save", json!({"name": "bad", "expected_revision": 3})).await;
-    assert_eq!(fail_ps["code"], "PERSIST_FAILED");
-    let g_poses_after_fail: Value = client.get(format!("{base}/api/v1/poses")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(g_poses_after_fail["revision"], 3);
+    let (addr_ps, _ps_exec_guard) = spawn_executor_auth_server(sup_ps_fail.clone(), OperatorAuth::enforced("123456", 1800)).await;
+    let tok_ps = client.post(format!("http://{addr_ps}/api/v1/auth/unlock")).json(&json!({"pin": "123456"})).send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let mut ws_ps = connect_ws_with_header(addr_ps, "Authorization", Some(&format!("Bearer {tok_ps}"))).await;
+    let g_ps = acquire(&mut ws_ps, "op_ps", false).await["generation"].as_u64().unwrap();
+    let ep_ps = sup_ps_fail.get_observation().await.epoch_id;
+    let fail_ps = common::rpc(&mut ws_ps, g_ps, ep_ps, "/api/v1/poses/save", json!({"name": "bad", "expected_revision": 1})).await;
+    assert_eq!(fail_ps["code"], "PERSIST_FAILED", "{fail_ps}");
+    let g_poses_after_fail: Value = client.get(format!("http://{addr_ps}/api/v1/poses")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(g_poses_after_fail["revision"], 1);
     assert_eq!(g_poses_after_fail["poses"].as_array().unwrap().len(), 0);
 
     // For grasp/setup PERSIST_FAILED: spawn an auth router whose GraspDeps.setup_path is under blocker
     let sup_gs_fail = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(TestArm::new())));
     sup_gs_fail.set_operator_auth_enforced(true).await;
+    let gs_exec = sup_gs_fail
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .unwrap();
     let auth_gs = OperatorAuth::enforced("123456", 1800);
     let det_gs = armd::api::proxy::DetectorUpstream::from_env();
     let router_gs = armd::api::create_router_with(
@@ -199,12 +216,7 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
     assert_eq!(fail_gs["code"], "PERSIST_FAILED", "{fail_gs}");
     let g_grasp_after_fail: Value = client.get(format!("http://{addr_gs}/api/v1/grasp/setup")).send().await.unwrap().json().await.unwrap();
     assert_eq!(g_grasp_after_fail["revision"], 1);
-
-    // Restore writable poses path for post-stage lock re-checks
-    {
-        let mut inner = sup.inner().write().await;
-        inner.poses.path = Some(poses_path.clone());
-    }
+    let _ = tokio::task::spawn_blocking(move || gs_exec.stop_and_join()).await;
 
     // 6. Post-stage re-check: auth/lock during poses/save staging -> OPERATOR_REQUIRED, zero mutation, zero temp files
     use futures_util::StreamExt;
@@ -336,6 +348,10 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
     }
+    let sim_exec = sup_sim
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .unwrap();
     let det_sim = armd::api::proxy::DetectorUpstream::from_env();
     let router_sim = armd::api::create_router_with(
         sup_sim.clone(),
@@ -355,6 +371,8 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
     let sim_gs = common::rpc(&mut ws_sim, g_sim, ep_sim, "/api/v1/grasp/setup", json!({"table_z_m": 0.04})).await;
     assert_eq!(sim_gs["type"], "command_ack", "{sim_gs}");
     assert_eq!(sim_gs["revision"], 2);
+    let _ = tokio::task::spawn_blocking(move || sim_exec.stop_and_join()).await;
+    let _ = tokio::task::spawn_blocking(move || _main_exec.stop_and_join()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -618,7 +636,7 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
 async fn ws_auth_message_switches_the_operator_session_without_reconnecting() {
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     let auth = OperatorAuth::enforced("123456", 1800);
-    let addr = spawn_auth_server(sup.clone(), auth).await;
+    let (addr, _exec_guard) = spawn_executor_auth_server(sup.clone(), auth).await;
     let mut ws = connect_ws_with_header(addr, "Authorization", None).await;
     let granted = acquire(&mut ws, "cockpit", false).await;
     let gen = granted["generation"].as_u64().unwrap();
@@ -637,7 +655,7 @@ async fn ws_auth_message_switches_the_operator_session_without_reconnecting() {
     let ok = common::rpc(&mut ws, gen, epoch, "/api/v1/workspace/keepout", json!({"boxes": []})).await;
     assert_eq!(ok["code"], "INVALID_COMMAND", "same socket, same lease: {ok}");
     assert!(ok["message"].as_str().unwrap().contains("expected_revision"), "{ok}");
-    assert_eq!(sup.inner().read().await.active_lease.as_ref().unwrap().generation, gen);
+    assert_eq!(sup.get_observation().await.lease_holder.as_deref(), Some("cockpit"));
 
     let ack = common::ws_reply(&mut ws, json!({"type": "auth", "token": null}), &["auth_ack"]).await;
     assert_eq!(ack["role"], "program", "{ack}");

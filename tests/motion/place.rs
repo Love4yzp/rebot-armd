@@ -78,11 +78,88 @@ impl ArmDriver for RecordingArm {
         self.0.lock().unwrap().torqued = enabled;
         Ok(())
     }
+    fn has_driver_fresh_position_api(&self) -> bool { true }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        let s = self.0.lock().unwrap();
+        let mut q6 = [0.0; 6];
+        q6.copy_from_slice(&s.q[..6]);
+        let g = armd::compute_gravity_torques(&q6).unwrap();
+        out.clear();
+        out.extend((0..7).map(|i| JointState {
+            position: s.q[i], velocity: 0.0, temperature: 30.0,
+            torque: if i < 6 { g[i] } else { 0.0 },
+        }));
+        Some(())
+    }
+    fn fresh_joint_positions_into(&self, indices: &[usize], _max_age: Duration, out: &mut [f32]) -> bool {
+        if out.len() < indices.len() { return false; }
+        let s = self.0.lock().unwrap();
+        for (slot, &i) in out.iter_mut().zip(indices.iter()) {
+            let Some(&p) = s.q.get(i) else { return false; };
+            *slot = p;
+        }
+        true
+    }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for RecordingArm {
     fn supports_mit_mode_switch(&self) -> bool { true }
     fn set_joint_modes(&mut self, _modes: &[JointMode], _hold: &[JointTarget]) -> Result<(), ArmDriverError> { Ok(()) }
+}
+impl armd::driver::rt_contract::RtDriverExt for RecordingArm {
+    fn startup_probe(
+        &mut self,
+        _deadline: Instant,
+        axes: &mut [armd::driver::rt_contract::AxisProbe],
+    ) -> armd::driver::rt_contract::ProbeReport {
+        use armd::driver::rt_contract::*;
+        let torqued = self.0.lock().unwrap().torqued;
+        axes.fill(AxisProbe::Answered {
+            torque: if torqued { TorqueReg::On } else { TorqueReg::Off },
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: Instant::now(),
+        });
+        ProbeReport::PASSIVE
+    }
+    fn rt_io_bounds(&self) -> armd::driver::rt_contract::RtIoBounds {
+        use armd::driver::rt_contract::*;
+        RtIoBounds {
+            unit: IoUnit::CanFrame,
+            max_tx_per_release: 16,
+            max_rx_per_release: 16,
+            worst_unit_time: Duration::from_micros(500),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(100),
+            evidence_reads_required: 1,
+            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+        }
+    }
+    fn begin_release(&mut self, _io: armd::driver::rt_contract::ReleaseIo) {}
+    fn end_release(&mut self) -> armd::driver::rt_contract::ReleaseIoUsed {
+        armd::driver::rt_contract::ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
+    }
+    fn torque_evidence_into(&self, out: &mut [armd::driver::rt_contract::TorqueEvidence]) -> usize {
+        use armd::driver::rt_contract::*;
+        let n = 7usize.min(out.len());
+        let state = if self.0.lock().unwrap().torqued { TorqueReg::On } else { TorqueReg::Off };
+        out[..n].fill(TorqueEvidence {
+            state,
+            request_seq: 1,
+            last_torque_tx_seq: 1,
+            at: Some(Instant::now()),
+            reads: 1,
+        });
+        n
+    }
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<armd::driver::rt_contract::StopOutput, ArmDriverError> {
+        let mask = (1u64 << hold.len()) - 1;
+        Ok(armd::driver::rt_contract::StopOutput::Sent { mask })
+    }
 }
 
 struct Rig {
@@ -90,13 +167,7 @@ struct Rig {
     generation: u64,
     epoch: u64,
     sup: Arc<ArmSupervisor>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        for t in self.tasks.drain(..) { t.abort(); }
-    }
+    _exec: common::ExecutorRigGuard,
 }
 
 async fn rig(boxes: Vec<KeepoutBox>) -> Rig {
@@ -110,36 +181,8 @@ async fn rig_with_driver(boxes: Vec<KeepoutBox>, driver: Option<Box<dyn ArmDrive
         Some(d) => Arc::new(ArmSupervisor::new(config).with_driver(d)),
         None => Arc::new(ArmSupervisor::new(config)),
     };
-    let router = armd::create_router(sup.clone(), armd::OperatorAuth::disabled());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    // Advance 50 Hz simulated trajectories at accelerated wall-clock rate while moving.
-    let tick_task = tokio::spawn(async move {
-        loop {
-            let moving = ticker.inner().read().await.active_trajectory.is_some();
-            if moving {
-                ticker.tick(0.02).await;
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                ticker.tick(0.02).await;
-            }
-        }
-    });
-    let (mut ws, generation) = common::controller(addr).await;
-    let epoch = sup.get_observation().await.epoch_id;
-    let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
-    assert_eq!(ack["type"], "command_ack", "{ack}");
-    {
-        let mut inner = sup.inner().write().await;
-        inner.commanded_positions = START.to_vec();
-        inner.measured_positions = START.to_vec();
-        inner.target_positions = START.to_vec();
-    }
-    let epoch = sup.get_observation().await.epoch_id;
-    Rig { ws, generation, epoch, sup, tasks: vec![srv, tick_task] }
+    let (ws, generation, epoch, sup, _addr, _exec) = common::executor_torqued_rig(sup, &START).await;
+    Rig { ws, generation, epoch, sup, _exec }
 }
 
 impl Rig {
@@ -198,7 +241,7 @@ impl Rig {
         (phases, at_open, a)
     }
 
-    async fn q(&self) -> Vec<f32> { self.sup.inner().read().await.commanded_positions.clone() }
+    async fn q(&self) -> Vec<f32> { self.sup.get_observation().await.commanded_positions }
 }
 
 fn open_rad() -> f32 { profile().gripper_policy.unwrap().open_rad }
@@ -228,7 +271,7 @@ async fn place_at_a_named_pose_lifts_approaches_descends_opens_and_retreats() {
     let r_end = kinematics::fk(&kinematics::q6(&q)).r;
     let r_pose = kinematics::fk(&kinematics::q6(&bin)).r;
     assert!(kinematics::norm(&kinematics::log_v(&kinematics::mul_t(&r_end, &r_pose))) < 1e-2);
-    assert!(r.sup.inner().read().await.macro_run.is_none());
+    assert!(!r.sup.get_observation().await.action.as_ref().is_some_and(|a| a.is_running()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -305,7 +348,7 @@ async fn motion_stop_cancels_mid_way() {
     assert_eq!((a.state.as_str(), a.code.as_deref(), a.phase.as_deref()), ("cancelled", Some("STOPPED"), Some("approach")), "{a:?}");
     tokio::time::sleep(Duration::from_millis(100)).await;
     let q0 = r.q().await;
-    assert!(r.sup.inner().read().await.macro_run.is_none());
+    assert!(!r.sup.get_observation().await.action.as_ref().is_some_and(|a| a.is_running()));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let inner = r.sup.inner().read().await;
     assert!(inner.active_trajectory.is_none(), "no motion after the stop");

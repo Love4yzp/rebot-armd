@@ -4626,8 +4626,10 @@ fn install_begin_macro_committed(
         let _ = this.quiesce_macro_children_rt(old_id);
     }
     let id = if this.rt_executor_owned {
-        this.begin_action_rt_tagged(spec.kind.action_kind_str(),
-            (spec.kind == MacroKind::GripperCalibrate && spec.tag_present).then_some(spec.tag))
+        this.begin_action_rt_tagged(
+            spec.kind.action_kind_str(),
+            (spec.tag_present || !spec.tag.is_empty()).then_some(spec.tag),
+        )
     } else {
         let tag = legacy_tag.or_else(|| (!spec.tag.is_empty()).then(|| spec.tag.as_str().to_owned()));
         this.begin_action(spec.kind.action_kind_str(), tag)

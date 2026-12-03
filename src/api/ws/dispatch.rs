@@ -299,7 +299,6 @@ pub(super) struct OwnerDispatchCtx<'a> {
     pub(super) recv_deps: &'a crate::grasp::GraspDeps,
     pub(super) recv_calib: &'a crate::calibration::CalibrationDeps,
     pub(super) action_pending: &'a mut actions::ActionPending,
-    pub(super) pending_config_write: &'a mut Option<config::PendingConfigJob>,
 }
 
 /// Lightweight WS reply payload captured under `SupervisorLock` and formatted into JSON

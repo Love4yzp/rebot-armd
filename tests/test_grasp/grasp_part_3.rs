@@ -410,12 +410,12 @@ async fn grasp_tasks_through_the_setup_api_persist_and_reload() {
         let reply = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup", json!({"tasks": bad})).await;
         assert_eq!(reply["code"], "INVALID_COMMAND", "{bad}: {reply}");
     }
-    let stored = w.rig.sup.inner().read().await.grasp_setup().unwrap();
-    assert_eq!(serde_json::to_value(&stored.tasks).unwrap(), tasks, "rejected updates change nothing");
+    let v_after: Value = reqwest::get(format!("http://{}/api/v1/grasp/setup", w.addr)).await.unwrap().json().await.unwrap();
+    assert_eq!(v_after["setup"]["tasks"], tasks, "rejected updates change nothing");
     // the file reloads with the tasks
     let fresh = ArmSupervisor::new(ArmConfig::rebot_dm());
     grasp::load_into(&fresh, &path).await;
-    assert_eq!(fresh.inner().read().await.grasp_setup().unwrap().tasks, stored.tasks);
+    assert_eq!(serde_json::to_value(&fresh.inner().read().await.grasp_setup().unwrap().tasks).unwrap(), tasks);
     // a file whose task does not fit its setup is ignored as a whole
     let base = GraspSetup::default();
     let bad = dir.path().join("bad.json");

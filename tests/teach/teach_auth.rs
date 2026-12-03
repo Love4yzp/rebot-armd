@@ -20,15 +20,16 @@ use common::{TestSocket, INSPECT};
 
 async fn spawn(sup: Arc<ArmSupervisor>, auth: OperatorAuth) -> SocketAddr {
     sup.set_operator_auth_enforced(auth.is_enforced()).await;
+    let _exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .expect("start RT executor");
     let router = create_router_with_auth(sup.clone(), auth);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop { interval.tick().await; ticker.tick(0.02).await; }
-    });
     addr
 }
 
@@ -90,7 +91,7 @@ async fn rc9_commands_are_classified_in_the_operator_matrix() {
     // the owner can always end a recording without saving it
     let r = common::rpc(&mut prog, g, epoch, "/api/v1/record/stop", json!({"save": false})).await;
     assert_ne!(r["code"], "OPERATOR_REQUIRED", "{r}");
-    assert!(sup.inner().read().await.sequences.file.sequences.is_empty());
+    assert!(sup.published_config().await.unwrap().sequences.file.sequences.is_empty());
     assert!(!dir.path().join("sequences.json").exists());
 
     // REST: the GETs stay open, the writes need an operator
@@ -126,7 +127,7 @@ async fn rc9_commands_are_classified_in_the_operator_matrix() {
     // a stale store revision is refused and changes nothing
     let r = common::rpc(&mut op, g, epoch, "/api/v1/sequences/delete", json!({"id": id, "expected_revision": 0})).await;
     assert_eq!(r["code"], "POLICY_REVISION_MISMATCH", "{r}");
-    assert_eq!(sup.inner().read().await.sequences.file.sequences.len(), 1);
+    assert_eq!(sup.published_config().await.unwrap().sequences.file.sequences.len(), 1);
     let r = common::rpc(&mut op, g, epoch, "/api/v1/sequences/delete", json!({"id": id, "expected_revision": 1})).await;
     assert_eq!((r["type"].as_str(), r["revision"].as_u64()), (Some("command_ack"), Some(2)), "{r}");
     let file: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("sequences.json")).unwrap()).unwrap();

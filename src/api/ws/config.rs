@@ -14,7 +14,7 @@
 use super::*;
 use super::dispatch::{
     AdmissionClass, AuthRequirement, DispatchEntry, DispatchHandler, DispatchKey, ExecutorWsRoute,
-    FrameKind, LeaseRequirement, OwnerDispatchCtx, OwnerReply, ReplyPolicy,
+    FrameKind, LeaseRequirement, ReplyPolicy,
 };
 use crate::api::routes::{FaultAvailability, RouteOwnership};
 use crate::model::{HolderLabel, KeepoutBox};
@@ -31,8 +31,8 @@ macro_rules! config_entry {
     ($path:expr) => {
         DispatchEntry {
             key: DispatchKey::command($path),
-            handler: DispatchHandler::Owner(dispatch_config_entry),
-            handler_name: "ws::config::dispatch_config_entry",
+            handler: DispatchHandler::ExecutorOnly,
+            handler_name: "ws::config::handle_executor_ws_command",
             admission: AdmissionClass::Ordinary,
             lease: LeaseRequirement::Required,
             auth: AuthRequirement::Operator(None),
@@ -62,7 +62,7 @@ pub(super) fn is_config_path(path: &str) -> bool {
     ENTRIES.iter().any(|e| e.key.path == Some(path))
 }
 
-/// Deferred config job captured under the short legacy ingress check (zero JSON/FK/IO under lock).
+/// Deferred config job captured under the off-lock ingress check.
 pub(super) struct PendingConfigJob {
     pub(super) request_id: Value,
     pub(super) path: &'static str,
@@ -71,23 +71,6 @@ pub(super) struct PendingConfigJob {
     pub(super) epoch: u64,
     pub(super) stamp: AdmissionStamp,
     pub(super) require_expected_revision: bool,
-}
-
-fn dispatch_config_entry(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {
-    let static_path = ENTRIES
-        .iter()
-        .find_map(|e| e.key.path.filter(|&p| p == ctx.path))
-        .expect("registered config path");
-    *ctx.pending_config_write = Some(PendingConfigJob {
-        request_id: ctx.value["request_id"].clone(),
-        path: static_path,
-        body: ctx.value["body"].clone(),
-        generation: ctx.local_generation,
-        epoch: ctx.epoch,
-        stamp: ctx.stamp,
-        require_expected_revision: ctx.ws_auth.is_enforced(),
-    });
-    None
 }
 
 /// Domain-specific off-thread payload and metadata prepared from [`PublishedConfig`].

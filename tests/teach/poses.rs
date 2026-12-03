@@ -14,50 +14,6 @@ use common::INSPECT;
 
 const READY: [f32; 7] = [0.3, -0.9, -1.3, 1.2, 0.1, 1.2, -1.0];
 
-struct RigTasks(Vec<tokio::task::JoinHandle<()>>);
-
-impl Drop for RigTasks {
-    fn drop(&mut self) {
-        for t in self.0.drain(..) { t.abort(); }
-    }
-}
-
-async fn fast_torqued_rig(
-    supervisor: Arc<ArmSupervisor>,
-    q: &[f32],
-) -> (common::TestSocket, u64, u64, Arc<ArmSupervisor>, std::net::SocketAddr, RigTasks) {
-    let router = armd::create_router(supervisor.clone(), armd::OperatorAuth::disabled());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = supervisor.clone();
-    // Advance 50 Hz simulated trajectories at 20x wall clock while moving (keeps ~165 ms window for MOTION_BUSY).
-    let tick_task = tokio::spawn(async move {
-        loop {
-            let moving = ticker.inner().read().await.active_trajectory.is_some();
-            if moving {
-                ticker.tick(0.02).await;
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                ticker.tick(0.02).await;
-            }
-        }
-    });
-    let (mut ws, generation) = common::controller(addr).await;
-    let epoch = supervisor.get_observation().await.epoch_id;
-    let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
-    assert_eq!(ack["type"], "command_ack", "{ack}");
-    {
-        let mut inner = supervisor.inner().write().await;
-        inner.commanded_positions = q.to_vec();
-        inner.measured_positions = q.to_vec();
-        inner.target_positions = q.to_vec();
-    }
-    let epoch = supervisor.get_observation().await.epoch_id;
-    (ws, generation, epoch, supervisor, addr, RigTasks(vec![srv, tick_task]))
-}
-
 async fn wait_action(ws: &mut common::TestSocket, supervisor: &ArmSupervisor, generation: u64, epoch: u64, id: u64) -> armd::motion::ActionStatus {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut last_hb = Instant::now();
@@ -136,7 +92,7 @@ async fn ws_save_list_move_to_pose_and_delete() {
     let path = dir.path().join("poses.json");
     let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     armd::poses::load_into(&supervisor, &path).await;
-    let (mut ws, generation, epoch, supervisor, addr, _tasks) = fast_torqued_rig(supervisor, &INSPECT).await;
+    let (mut ws, generation, epoch, supervisor, addr, _tasks) = common::executor_torqued_rig(supervisor, &INSPECT).await;
     let rpc = |path: &'static str, body: serde_json::Value| (path, body);
 
     // Save the measured pose (default) and an explicit one.
@@ -179,7 +135,7 @@ async fn ws_save_list_move_to_pose_and_delete() {
     assert_eq!(busy["code"], "MOTION_BUSY", "{busy}");
     let a = wait_action(&mut ws, &supervisor, generation, epoch, id).await;
     assert_eq!((a.kind.as_str(), a.state.as_str(), a.tag.as_deref()), ("move_to_pose", "done", Some("t1")), "{a:?}");
-    let q = supervisor.inner().read().await.commanded_positions.clone();
+    let q = supervisor.get_observation().await.commanded_positions;
     assert!(q[..6].iter().zip(&READY[..6]).all(|(a, b)| (a - b).abs() < 1e-3), "{q:?}");
     assert!((q[6] - INSPECT[6]).abs() < 1e-6, "gripper untouched");
 
@@ -193,7 +149,7 @@ async fn ws_save_list_move_to_pose_and_delete() {
     assert!(half > full * 1.5, "speed_scale 0.5: {full} -> {half}");
     let id = ack["action_id"].as_u64().unwrap();
     wait_action(&mut ws, &supervisor, generation, epoch, id).await;
-    assert!((supervisor.inner().read().await.commanded_positions[6] - READY[6]).abs() < 1e-3, "include_gripper moves J7");
+    assert!((supervisor.get_observation().await.commanded_positions[6] - READY[6]).abs() < 1e-3, "include_gripper moves J7");
 
     // Errors.
     for (body, code) in [
@@ -289,7 +245,7 @@ async fn move_to_pose_include_gripper_enforces_tool_provenance() {
     cfg_b.active_tool.commissioning_required = false;
     let sup_b = Arc::new(ArmSupervisor::new(cfg_b));
     armd::poses::load_into(&sup_b, &poses_path).await;
-    let (mut ws, generation, epoch, sup_b, _addr, _tasks) = fast_torqued_rig(sup_b, &INSPECT).await;
+    let (mut ws, generation, epoch, sup_b, _addr, _tasks) = common::executor_torqued_rig(sup_b, &INSPECT).await;
 
     // 3. move_to_pose with include_gripper: true MUST be rejected with TOOL_MISMATCH.
     let rej = common::rpc(
@@ -319,9 +275,9 @@ async fn move_to_pose_include_gripper_enforces_tool_provenance() {
 
     // 5. Sequence Pose step with gripper: "pose" MUST also be rejected with TOOL_MISMATCH.
     let pose_id = sup_b
-        .inner()
-        .read()
+        .published_config()
         .await
+        .unwrap()
         .poses
         .list
         .poses

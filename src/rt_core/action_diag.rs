@@ -826,8 +826,13 @@ impl ActionDiagEntry {
     /// preserved just as on Legacy.
     pub(crate) fn apply_to_action(&self, a: &mut ActionStatus) {
         if a.state.as_str() != "done" {
-            if let Some(p) = self.phase {
-                a.phase = Some(p);
+            // Preserve the RT-owned `final_approach` phase emitted when a macro child
+            // enters its backlash approach segment; `apply_action_step` clears it when
+            // that child completes so subsequent off-RT macro phases apply normally.
+            if a.phase.as_deref() != Some("final_approach") {
+                if let Some(p) = self.phase {
+                    a.phase = Some(p);
+                }
             }
             if let Some(prog) = self.progress {
                 a.progress = prog;

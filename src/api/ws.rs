@@ -2165,7 +2165,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 replay: None,
                 dry_run_grasp: None,
             };
-            let mut pending_config_write: Option<config::PendingConfigJob> = None;
             #[cfg(any(test, feature = "testing"))]
             maybe_pause_worker_before_lock(&recv_connection).await;
             let command_label: &'static str = entry
@@ -2204,7 +2203,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             recv_deps: &recv_deps,
                             recv_calib: &recv_calib,
                             action_pending: &mut action_pending,
-                            pending_config_write: &mut pending_config_write,
                         };
                         ($handler)(&mut ctx)
                     }};
@@ -2413,27 +2411,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 if let Some((request_id, body)) = action_pending.dry_run_grasp.take() {
                     response = Some(actions::complete_dry_run_grasp(request_id, body, &recv_supervisor, &recv_deps).await);
                 }
-                // Atomic two-phase persist-before-commit config writes (PR C / A8, off-lock prepare + requests::config).
-                if let Some(job) = pending_config_write.take() {
-                    response = config::complete_or_spawn_config_write(
-                        job,
-                        recv_conn_id,
-                        &recv_supervisor,
-                        &recv_deps,
-                        &ack_tx,
-                        &ws_auth,
-                        &recv_connection,
-                        &recv_generation,
-                        &worker_tasks,
-                    )
-                    .await;
-                }
             } else {
                 let unexpected_deferred = action_pending.plan.is_some()
                     || action_pending.macro_action.is_some()
                     || action_pending.replay.is_some()
-                    || action_pending.dry_run_grasp.is_some()
-                    || pending_config_write.is_some();
+                    || action_pending.dry_run_grasp.is_some();
                 debug_assert!(
                     !unexpected_deferred,
                     "non-CommandDeferred entry populated a deferred async slot"

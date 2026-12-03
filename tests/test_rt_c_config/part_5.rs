@@ -429,11 +429,6 @@ async fn run_sequence_pins_lifecycle_test(owner: RtOwner) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sequence_pins_enforced_while_running_and_released_before_cleanup_legacy() {
-    run_sequence_pins_lifecycle_test(RtOwner::Legacy).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sequence_pins_enforced_while_running_and_released_before_cleanup_executor() {
     run_sequence_pins_lifecycle_test(RtOwner::Executor).await;
 }

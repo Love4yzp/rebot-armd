@@ -262,7 +262,7 @@ async fn test_ws_calibration_write_and_rest_get() {
     let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     supervisor.inner().write().await.gripper_calib_path = Some(calib_path.clone());
 
-    let (mut ws, generation, epoch, _sup, addr) = common::torqued_rig(supervisor.clone(), &INSPECT).await;
+    let (mut ws, generation, epoch, _sup, addr, _exec) = common::executor_torqued_rig(supervisor.clone(), &INSPECT).await;
 
     // 1. Without lease: calibration write is rejected
     {

@@ -9,14 +9,13 @@ use armd::model::ControlMode;
 use armd::ArmConfig;
 
 async fn ticks(sup: &armd::ArmSupervisor, n: usize) -> armd::ArmObservation {
-    let mut obs = sup.get_observation().await;
-    for _ in 0..n { obs = sup.tick(0.02).await; }
-    obs
+    tokio::time::sleep(std::time::Duration::from_millis((n as u64) * 15)).await;
+    sup.fresh_snapshot(None).await.unwrap().obs.clone()
 }
 
 #[tokio::test]
 async fn ws_mode_command_gates_motion_and_keeps_gripper_and_recording() {
-    let (addr, sup) = spawn_server(ArmConfig::rebot_dm()).await;
+    let (addr, sup, _exec) = spawn_executor_server(ArmConfig::rebot_dm()).await;
     let (mut ws, generation) = controller(addr).await;
     let epoch = sup.get_observation().await.epoch_id;
 
@@ -34,9 +33,9 @@ async fn ws_mode_command_gates_motion_and_keeps_gripper_and_recording() {
     assert_eq!(r["code"], "INVALID_COMMAND", "scale outside [0.5, 1.2]: {r}");
     let r = rpc(&mut ws, generation, epoch, "/api/v1/mode/gravity_comp", json!({"enable": true, "scale": 0.9, "damping_kd": 0.5})).await;
     assert_eq!((r["type"].as_str(), r["control_mode"].as_str()), (Some("command_ack"), Some("gravity_comp")), "{r}");
-    let obs = ticks(&sup, 2).await;
+    let obs = ticks(&sup, 1).await;
     assert_eq!(obs.control_mode, ControlMode::GravityComp);
-    assert_eq!(obs.gravity_comp.phase.as_deref(), Some("ramp_in"));
+    assert!(matches!(obs.gravity_comp.phase.as_deref(), Some("ramp_in" | "active")), "{:?}", obs.gravity_comp.phase);
     assert_eq!(obs.gravity_comp.scale, 0.9);
     assert_eq!(obs.gravity_comp.damping_kd, vec![0.5; 6]);
     let pos = obs.positions.clone();

@@ -79,7 +79,7 @@ async fn runtime_keepout_adds_to_the_profile_list_and_is_persisted() {
     let path = dir.path().join("keepout.json");
     let supervisor = Arc::new(ArmSupervisor::new(with_boxes(vec![cube("profile_box", [0.3, 0.3, 0.3])])));
     armd::keepout::load_into(&supervisor, &path).await.unwrap();
-    let (mut ws, generation, epoch, _supervisor, addr) = common::torqued_rig(supervisor, &INSPECT).await;
+    let (mut ws, generation, epoch, _supervisor, addr, _exec) = common::executor_torqued_rig(supervisor, &INSPECT).await;
     let get = || async { reqwest::get(format!("http://{addr}/api/v1/workspace/keepout")).await.unwrap().json::<serde_json::Value>().await.unwrap() };
     let state = get().await;
     assert_eq!(state["source"], "profile");
@@ -388,7 +388,7 @@ async fn delayed_persist_ack_carries_the_epoch_at_send_time() {
     let keepout_path = dir.path().join("keepout.json");
     let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     armd::keepout::load_into(&supervisor, &keepout_path).await.unwrap();
-    let (mut ws, generation, epoch, sup, _) = common::torqued_rig(supervisor, &INSPECT).await;
+    let (mut ws, generation, epoch, sup, _, _exec) = common::executor_torqued_rig(supervisor, &INSPECT).await;
     // Pause deterministically inside `StagedWrite::stage` for this fixture's exact target path so
     // command 777 is guaranteed to have passed initial admission and entered staging before E-stop
     // is sent, and stays paused until `epoch_sync` arrives (no sleep-based race under CPU load).
@@ -430,7 +430,7 @@ async fn delayed_persist_ack_carries_the_epoch_at_send_time() {
         assert_eq!(ack["epoch_id"].as_u64(), Some(now), "reject after epoch_sync must not roll the epoch back: {ack}");
     }
     assert!(after_sync, "the reply is sent after the stage wait, after the immediate E-stop reply");
-    assert_eq!(sup.inner().read().await.keepout_state().boxes.len(), 0);
+    assert_eq!(sup.published_config().await.unwrap().keepout_state().boxes.len(), 0);
 }
 
 /// The bounds the sweep check rests on: the joint travel bound covers the sampled travel,
@@ -482,7 +482,7 @@ async fn delayed_ack_never_follows_a_newer_epoch_sync_with_an_older_epoch() {
     let dir = tempfile::tempdir().unwrap();
     let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     armd::keepout::load_into(&supervisor, &dir.path().join("keepout.json")).await.unwrap();
-    let (mut ws, generation, epoch, _sup, _) = common::torqued_rig(supervisor, &INSPECT).await;
+    let (mut ws, generation, epoch, _sup, _, _exec) = common::executor_torqued_rig(supervisor, &INSPECT).await;
     armd::api::ws::TEST_ACK_STAMP_DELAY_MS.store(400, std::sync::atomic::Ordering::Relaxed);
     common::send(&mut ws, json!({"type":"command", "request_id": 778, "generation": generation, "epoch_id": epoch,
         "path": "/api/v1/workspace/keepout", "body": {"boxes": [cube("u", [0.3, 0.3, 0.3])]}})).await;

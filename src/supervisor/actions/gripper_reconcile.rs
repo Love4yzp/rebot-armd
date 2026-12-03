@@ -436,6 +436,13 @@ impl SupervisorInner {
                 let is_gripper = self.active_reference_drives_gripper();
                 let clear_releasing = self.releasing && is_gripper_ref;
                 let target = if macro_sub {
+                    if self.rt_executor_owned {
+                        if let Some(a) = self.last_action.as_mut().filter(|a| {
+                            Some(a.id) == action_id && a.phase.as_deref() == Some("final_approach")
+                        }) {
+                            a.phase = Some("start".into());
+                        }
+                    }
                     match (action_id, self.macro_run.as_ref().and_then(|m| m.ticket())) {
                         (Some(id), Some(ticket)) => DeferredCompletionTarget::MacroSub { action_id: id, ticket },
                         (Some(id), None) => DeferredCompletionTarget::Action(id),

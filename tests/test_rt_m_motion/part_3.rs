@@ -760,41 +760,52 @@ async fn run_legacy_ws_ordinary_owner_handlers_lock_hold_audit() {
     assert_eq!(ack["type"], "command_ack", "{ack}");
     reset_test_arm_state(&arm, &sup, INSPECT).await;
 
-    // Seed an initial grasp_setup + saved pose + sequence so grasp/place/move_to_pose/measure_multiview/run_sequence
+    // Seed an initial grasp_setup + saved pose + sequence directly on inner so action handlers
     // execute REAL planning rather than rejecting with MISSING_SETUP / POSE_NOT_FOUND.
-    let ep = sup.get_observation().await.epoch_id;
-    let setup_ack = common::rpc(&mut ws, gen, ep, "/api/v1/grasp/setup", json!({"table_z_m": 0.01})).await;
-    assert_eq!(setup_ack["type"], "command_ack", "seed grasp_setup: {setup_ack}");
-    let mut pose_q = INSPECT.to_vec();
-    pose_q[0] += 0.18;
-    pose_q[3] -= 0.12;
-    let pose_ack = common::rpc(
-        &mut ws,
-        gen,
-        sup.get_observation().await.epoch_id,
-        "/api/v1/poses/save",
-        json!({"name": "seed_pose", "positions": pose_q}),
-    )
-    .await;
-    assert_eq!(pose_ack["type"], "command_ack", "seed pose: {pose_ack}");
-    let seed_pose_id = pose_ack["pose"]["id"].as_str().unwrap().to_string();
-    let seq_ack = common::rpc(
-        &mut ws,
-        gen,
-        sup.get_observation().await.epoch_id,
-        "/api/v1/sequences/save",
-        json!({
-            "name": "seed_seq",
-            "steps": [
-                {"type": "pose", "pose_id": seed_pose_id},
-                {"type": "gripper", "action": "open"},
-                {"type": "replay", "episode_id": "ep_wave", "speed": 1.0, "gripper": true}
-            ]
-        }),
-    )
-    .await;
-    assert_eq!(seq_ack["type"], "command_ack", "seed sequence: {seq_ack}");
-    let seed_seq_id = seq_ack["sequence"]["id"].as_str().unwrap().to_string();
+    let seed_seq_id = {
+        let mut inner = sup.inner().write().await;
+        let mut setup = inner.config.grasp.clone().unwrap_or_default();
+        setup.table_z_m = 0.01;
+        inner.set_grasp_setup(setup);
+        let mut pose_q = INSPECT.to_vec();
+        pose_q[0] += 0.18;
+        pose_q[3] -= 0.12;
+        let pose_id = armd::recording::new_ulid();
+        inner.poses.list.poses.push(armd::poses::NamedPose {
+            id: pose_id.clone(),
+            name: "seed_pose".into(),
+            positions: pose_q,
+            tcp: None,
+            saved_at_ms: 1,
+            ..Default::default()
+        });
+        let seq_id = armd::recording::new_ulid();
+        inner.sequences.file.sequences.push(armd::sequences::Sequence {
+            id: seq_id.clone(),
+            name: "seed_seq".into(),
+            description: String::new(),
+            steps: vec![
+                armd::sequences::Step::Pose {
+                    pose_id,
+                    speed_scale: 0.5,
+                    gripper: Default::default(),
+                },
+                armd::sequences::Step::Gripper {
+                    action: armd::sequences::GripperAction::Open,
+                    fraction: None,
+                },
+                armd::sequences::Step::Replay {
+                    episode_id: "ep_wave".into(),
+                    speed: 1.0,
+                    gripper: true,
+                },
+            ],
+            created_at: String::new(),
+            updated_at: String::new(),
+            rev: 1,
+        });
+        seq_id
+    };
     let tcp = sup.inner().read().await.config.tcp_pose_f32(&INSPECT).expect("FK TCP pose at INSPECT");
     let tcp_pos = tcp.p;
     let tcp_rpy = armd::kinematics::r_to_rpy(&tcp.r);
@@ -857,19 +868,7 @@ async fn run_legacy_ws_ordinary_owner_handlers_lock_hold_audit() {
         reset_test_arm_state(&arm, &sup, INSPECT).await;
     }
 
-    // --- 4. Config family (all 10 DispatchHandler::Owner entries with real persistence + EvalBufs) ---
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/workspace/keepout", "/api/v1/workspace/keepout", json!({"boxes": [{"name": "dyn_box", "min_m": [0.45, -0.45, 0.05], "max_m": [0.55, -0.35, 0.20]}]}), true, &mut measurements).await;
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/safety/collision", "/api/v1/safety/collision", json!({"enabled": true, "sensitivity": "medium"}), true, &mut measurements).await;
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/gripper/calibration", "/api/v1/gripper/calibration", json!({"jaw_opening": {"points": [[0.0, 0.0], [-5.7, 0.08]], "calibrated": true}, "offset_rad": 0.02}), true, &mut measurements).await;
-    let saved_pose = measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/poses/save", "/api/v1/poses/save", json!({"name": "tmp_pose", "positions": INSPECT}), true, &mut measurements).await;
-    let tmp_pose_id = saved_pose["pose"]["id"].as_str().unwrap().to_string();
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/poses/rename", "/api/v1/poses/rename", json!({"id": tmp_pose_id, "name": "tmp_pose_renamed"}), true, &mut measurements).await;
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/poses/delete", "/api/v1/poses/delete", json!({"name": "tmp_pose_renamed"}), true, &mut measurements).await;
-    let saved_seq = measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/sequences/save", "/api/v1/sequences/save", json!({"name": "tmp_seq", "steps": [{"type": "wait", "s": 0.1}]}), true, &mut measurements).await;
-    let tmp_seq_id = saved_seq["sequence"]["id"].as_str().unwrap().to_string();
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/sequences/delete", "/api/v1/sequences/delete", json!({"id": tmp_seq_id}), true, &mut measurements).await;
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/grasp/setup", "/api/v1/grasp/setup", json!({"table_z_m": 0.015}), true, &mut measurements).await;
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/tool/commissioning/confirm", "/api/v1/tool/commissioning/confirm", json!({"operator_confirmed": true}), false, &mut measurements).await;
+    // --- 4. Config family is ExecutorOnly (verified in test_rt_c_config) ---
 
     // --- 6. Torque off (calibration WS commands are now ExecutorOnly) ---
     arm.set_residual(2, 7.62);

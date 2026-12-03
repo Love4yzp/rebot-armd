@@ -37,6 +37,38 @@ async fn spawn_auth_server(
     addr
 }
 
+struct AuthExecGuard {
+    handle: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AuthExecGuard {
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Some(h) = self.handle.take() {
+            h.stop_and_join();
+        }
+    }
+}
+
+async fn spawn_executor_auth_server(
+    supervisor: Arc<ArmSupervisor>,
+    auth: OperatorAuth,
+) -> (SocketAddr, AuthExecGuard) {
+    supervisor.set_operator_auth_enforced(auth.is_enforced()).await;
+    let handle = supervisor
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .expect("start RT executor");
+    let router = create_router_with_auth(supervisor.clone(), auth);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+    (addr, AuthExecGuard { handle: Some(handle), server })
+}
+
 async fn connect_ws_with_header(addr: SocketAddr, header_name: &str, header_val: Option<&str>) -> TestSocket {
     let mut req = format!("ws://{addr}/api/v1/ws").into_client_request().unwrap();
     if let Some(val) = header_val {
@@ -228,7 +260,7 @@ async fn permission_matrix_program_vs_operator_and_live_revocation() {
     }
 
     let auth = OperatorAuth::enforced("123456", 1800);
-    let addr = spawn_auth_server(sup.clone(), auth).await;
+    let (addr, _exec_guard) = spawn_executor_auth_server(sup.clone(), auth).await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -245,7 +277,7 @@ async fn permission_matrix_program_vs_operator_and_live_revocation() {
     assert_eq!(preempt_rej["code"], "OPERATOR_REQUIRED");
     assert_eq!(preempt_rej["error"], "operator_required");
     // Original lease holder still owns lease
-    assert!(sup.inner().read().await.active_lease.as_ref().unwrap().generation == prog_gen);
+    assert_eq!(sup.get_observation().await.lease_holder.as_deref(), Some("operator"));
 
     let epoch = sup.get_observation().await.epoch_id;
 
@@ -264,7 +296,7 @@ async fn permission_matrix_program_vs_operator_and_live_revocation() {
 
     let r = common::rpc(&mut prog_ws, prog_gen, epoch, "/api/v1/mode/gravity_comp", json!({"enable": true})).await;
     assert_eq!(r["code"], "OPERATOR_REQUIRED");
-    assert!(sup.inner().read().await.gravity_comp.is_none());
+    assert!(!sup.get_observation().await.gravity_compensated);
 
     let r = common::rpc(&mut prog_ws, prog_gen, epoch, "/api/v1/gripper/calibration", json!({
         "jaw_opening": {"points": [[0.0, 0.0], [-5.0, 0.08]], "calibrated": true},
@@ -282,7 +314,7 @@ async fn permission_matrix_program_vs_operator_and_live_revocation() {
     // gripper_zero_check(store_offset=true) denied for program
     let r = common::rpc(&mut prog_ws, prog_gen, epoch, "/api/v1/action/gripper_zero_check", json!({"store_offset": true, "threshold_rad": 0.1})).await;
     assert_eq!(r["code"], "OPERATOR_REQUIRED");
-    assert!(sup.inner().read().await.last_action.is_none());
+    assert!(sup.get_observation().await.action.is_none());
 
     // calibration/apply, calibration/restore, grasp/setup denied for program
     let r = common::rpc(&mut prog_ws, prog_gen, epoch, "/api/v1/calibration/apply", json!({"dry_run": true})).await;
@@ -306,25 +338,35 @@ async fn permission_matrix_program_vs_operator_and_live_revocation() {
     let r = common::rpc(&mut prog_ws, prog_gen, epoch, "/api/v1/motion/stop", json!({})).await;
     assert_eq!(r["type"], "command_ack", "{r}");
 
-    // Program CAN clear recoverable fault (WatchdogTimeout) with matching epoch_id
+    // Program CAN clear recoverable fault (WatchdogTimeout) and CANNOT clear non-recoverable Collision fault
     {
-        let mut inner = sup.inner().write().await;
-        inner.safety.trigger_fault(FaultReason::WatchdogTimeout);
-    }
-    let w_epoch = sup.get_observation().await.epoch_id;
-    let r = common::rpc(&mut prog_ws, prog_gen, w_epoch, "/api/v1/safety/clear_fault", json!({})).await;
-    assert_eq!(r["type"], "command_ack", "{r}");
-    assert_eq!(sup.get_observation().await.safety_state, SafetyState::Idle);
+        let sup_f = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(TestArm::new())));
+        let auth_f = OperatorAuth::enforced("123456", 1800);
+        let addr_f = spawn_auth_server(sup_f.clone(), auth_f).await;
+        let base_f = format!("http://{addr_f}");
+        let mut p_ws = connect_ws_with_header(addr_f, "User-Agent", Some("prog")).await;
+        let p_gen = acquire(&mut p_ws, "prog", false).await["generation"].as_u64().unwrap();
+        sup_f.inner().write().await.safety.trigger_fault(FaultReason::WatchdogTimeout);
+        let w_epoch = sup_f.get_observation().await.epoch_id;
+        let r = common::rpc(&mut p_ws, p_gen, w_epoch, "/api/v1/safety/clear_fault", json!({})).await;
+        assert_eq!(r["type"], "command_ack", "{r}");
+        assert_eq!(sup_f.get_observation().await.safety_state, SafetyState::Idle);
 
-    // Program CANNOT clear non-recoverable Collision fault
-    {
-        let mut inner = sup.inner().write().await;
-        inner.safety.trigger_fault_coded(FaultCode::Collision, FaultReason::Other("too many trips".into()));
+        sup_f.inner().write().await.safety.trigger_fault_coded(FaultCode::Collision, FaultReason::Other("too many trips".into()));
+        let c_epoch = sup_f.get_observation().await.epoch_id;
+        let r = common::rpc(&mut p_ws, p_gen, c_epoch, "/api/v1/safety/clear_fault", json!({})).await;
+        assert_eq!(r["code"], "OPERATOR_REQUIRED", "{r}");
+        assert!(matches!(sup_f.get_observation().await.safety_state, SafetyState::Fault(_)));
+
+        let ul: Value = client.post(format!("{base_f}/api/v1/auth/unlock")).json(&json!({"pin": "123456"})).send().await.unwrap().json().await.unwrap();
+        let tok_f = ul["token"].as_str().unwrap();
+        let mut o_ws = connect_ws_with_header(addr_f, "Cookie", Some(&format!("rebot_op={tok_f}"))).await;
+        let o_gen = acquire(&mut o_ws, "cockpit_op", true).await["generation"].as_u64().unwrap();
+        let cur_e = sup_f.get_observation().await.epoch_id;
+        let r = common::rpc(&mut o_ws, o_gen, cur_e, "/api/v1/safety/clear_fault", json!({})).await;
+        assert_eq!(r["type"], "command_ack", "{r}");
+        assert_eq!(sup_f.get_observation().await.safety_state, SafetyState::Idle);
     }
-    let c_epoch = sup.get_observation().await.epoch_id;
-    let r = common::rpc(&mut prog_ws, prog_gen, c_epoch, "/api/v1/safety/clear_fault", json!({})).await;
-    assert_eq!(r["code"], "OPERATOR_REQUIRED", "{r}");
-    assert!(matches!(sup.get_observation().await.safety_state, SafetyState::Fault(_)));
 
     // 2. Unlock operator and connect via Cookie AND Bearer
     let unlock: Value = client
@@ -343,12 +385,6 @@ async fn permission_matrix_program_vs_operator_and_live_revocation() {
     let granted_op = acquire(&mut op_ws, "cockpit_op", true).await;
     assert_eq!(granted_op["type"], "lease_granted", "{granted_op}");
     let op_gen = granted_op["generation"].as_u64().unwrap();
-
-    // Operator clears Collision fault -> Idle
-    let cur_epoch = sup.get_observation().await.epoch_id;
-    let r = common::rpc(&mut op_ws, op_gen, cur_epoch, "/api/v1/safety/clear_fault", json!({})).await;
-    assert_eq!(r["type"], "command_ack", "{r}");
-    assert_eq!(sup.get_observation().await.safety_state, SafetyState::Idle);
 
     // EStop (no lease needed via REST) cannot be cleared by program, CAN be cleared by operator
     let es_resp: Value = client.post(format!("{base}/api/v1/safety/e_stop")).send().await.unwrap().json().await.unwrap();
@@ -566,7 +602,7 @@ async fn zero_check_store_offset_persists_before_commit_and_disabled_auth_checks
         inner.target_positions[6] = -0.15;
         inner.set_mock_gripper_stall_offset(Some(0.05));
     }
-    let addr = spawn_auth_server(sup.clone(), OperatorAuth::disabled()).await;
+    let (addr, _exec_guard) = spawn_executor_auth_server(sup.clone(), OperatorAuth::disabled()).await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -605,20 +641,31 @@ async fn zero_check_store_offset_persists_before_commit_and_disabled_auth_checks
     assert!(gc_after_fail.offset_rad.is_none());
     assert_eq!(gc_after_fail.revision, 1);
 
-    // Now switch to writable path and verify zero_check(store_offset=true) commits & bumps revision
+    // Now test writable path on a fresh executor supervisor and verify zero_check(store_offset=true) commits & bumps revision
+    let sup2 = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     {
-        let mut inner = sup.inner().write().await;
+        let mut inner = sup2.inner().write().await;
         inner.gripper_calib_path = Some(good_calib.clone());
+        inner.commanded_positions = INSPECT.to_vec();
+        inner.measured_positions = INSPECT.to_vec();
+        inner.target_positions = INSPECT.to_vec();
         inner.measured_positions[6] = -0.15;
         inner.commanded_positions[6] = -0.15;
         inner.target_positions[6] = -0.15;
+        inner.set_mock_gripper_stall_offset(Some(0.05));
     }
-    let z2 = common::rpc(&mut ws, g, epoch, "/api/v1/action/gripper_zero_check", json!({"threshold_rad": 0.1, "store_offset": true})).await;
+    let (addr2, _exec_guard2) = spawn_executor_auth_server(sup2.clone(), OperatorAuth::disabled()).await;
+    let mut ws2 = connect_ws_with_header(addr2, "User-Agent", Some("prog")).await;
+    let g2 = acquire(&mut ws2, "prog", false).await["generation"].as_u64().unwrap();
+    let epoch2 = sup2.get_observation().await.epoch_id;
+    let ack2 = common::rpc(&mut ws2, g2, epoch2, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(ack2["type"], "command_ack", "{ack2}");
+    let z2 = common::rpc(&mut ws2, g2, epoch2, "/api/v1/action/gripper_zero_check", json!({"threshold_rad": 0.1, "store_offset": true})).await;
     let aid2 = z2["action_id"].as_u64().unwrap();
     let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
     let done_act = loop {
-        common::send(&mut ws, json!({"type": "heartbeat", "generation": g, "epoch_id": epoch})).await;
-        if let Some(a) = sup.get_observation().await.action.filter(|a| a.id == aid2 && !a.is_running()) {
+        common::send(&mut ws2, json!({"type": "heartbeat", "generation": g2, "epoch_id": epoch2})).await;
+        if let Some(a) = sup2.get_observation().await.action.filter(|a| a.id == aid2 && !a.is_running()) {
             break a;
         }
         assert!(std::time::Instant::now() < deadline2, "zero_check 2 did not finish");
@@ -627,9 +674,9 @@ async fn zero_check_store_offset_persists_before_commit_and_disabled_auth_checks
     assert_eq!(done_act.state, "done", "{done_act:?}");
     assert_eq!(done_act.durability_confirmed, Some(true), "{done_act:?}");
     assert!(done_act.durability_warning.is_none(), "{done_act:?}");
-    assert!(sup.inner().read().await.zero_check_persisting.is_none());
+    assert!(!sup2.fresh_snapshot(None).await.unwrap().rt.owner.zero_check_persisting);
     assert!(good_calib.exists());
-    let gc_after_ok = sup.gripper_calibration_response().await;
+    let gc_after_ok = sup2.gripper_calibration_response().await;
     assert!((gc_after_ok.offset_rad.unwrap() - 0.05).abs() < 1e-2);
     assert_eq!(gc_after_ok.revision, 2);
 }
@@ -978,12 +1025,18 @@ async fn gripper_calib_driver_rejection_between_stage_and_publish_preserves_disk
         fn is_feedback_valid(&self) -> bool { self.inner.is_feedback_valid() }
         fn is_enabled(&self) -> bool { self.inner.is_enabled() }
         fn feedback_ages(&self) -> Vec<Option<Duration>> { self.inner.feedback_ages() }
+        fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+            self.inner.read_cached_joint_states_into(out)
+        }
         fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> { self.inner.read_joint_states() }
         fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> { self.inner.write_joint_targets(targets) }
         fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> { self.inner.set_torque(enabled) }
         fn position_limits(&self, joint_index: usize) -> Option<(f32, f32)> {
             if joint_index == 6 { *self.j7_hw_limit.lock().unwrap() } else { None }
         }
+        fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
+        fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext() }
+        fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext_mut() }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -999,7 +1052,7 @@ async fn gripper_calib_driver_rejection_between_stage_and_publish_preserves_disk
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
     armd::gripper_calib::load_into(&sup, &calib_path).await;
 
-    let addr = spawn_auth_server(sup.clone(), OperatorAuth::disabled()).await;
+    let (addr, _exec_guard) = spawn_executor_auth_server(sup.clone(), OperatorAuth::disabled()).await;
     let mut ws = connect_ws_with_header(addr, "User-Agent", Some("op")).await;
     let g = acquire(&mut ws, "op", false).await["generation"].as_u64().unwrap();
     let epoch = sup.get_observation().await.epoch_id;
