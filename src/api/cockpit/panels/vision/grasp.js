@@ -217,7 +217,7 @@ async function graspGo() {
   try {
     const b = s.box.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000);
     const task = graspTaskCur();
-    const ack = await graspRPC('/api/v1/action/grasp', { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', strategy: GR.strategy, ...(task ? { task } : {}) });
+    const ack = await graspRPC('/api/v1/action/grasp', { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', ...(task ? { task } : { strategy: GR.strategy }) });
     GR.id = ack.action_id ?? null;
     if (GR.setup == null) graspLoadSetup(true);
   } catch (_) {
@@ -247,9 +247,14 @@ function renderGrasp() {
   setText($('meas-sub'), t('oc.meas.sub', { cm: (MS_REQ.baseline_m * 50).toFixed(0) }));
   $('grasp-task').hidden = !!run || !(GR.supported || (S.caps && S.caps.grasp));
   const tk = graspTaskCur();
+  const tkObj = tk ? graspTasks()[tk] : null;
+  const orientKey = tk
+    ? (tkObj && tkObj.planner === 'adaptive' ? 'oc.orient.adaptive' : 'oc.orient.legacy')
+    : (GR.strategy === 'legacy' ? 'oc.orient.legacy' : 'oc.orient.adaptive');
   setText($('grasp-task-name'), tk || t('oc.task.def'));
   $('grasp-orient').hidden = $('grasp-task').hidden;
-  setText($('grasp-orient-name'), t(GR.strategy === 'legacy' ? 'oc.orient.legacy' : 'oc.orient.adaptive'));
+  $('grasp-orient').disabled = !!tk;
+  setText($('grasp-orient-name'), t(orientKey));
   bar.querySelector('.grasp-acts').classList.toggle('one', !!run || !measOk || !graspOk);
   $('grasp-prog').hidden = !run;
   $('grasp-go').hidden = !!run || !graspOk;
@@ -635,7 +640,12 @@ function initSVis() {
   $('sv-gset').addEventListener('click', () => { visPopOpen(false); gsetOpen(true); });
   $('grasp-x').addEventListener('click', () => { GR.sel = null; renderGrasp(); });
   $('grasp-task').addEventListener('click', () => gsetOpen(true));
-  $('grasp-orient').addEventListener('click', () => { GR.strategy = GR.strategy === 'legacy' ? 'adaptive' : 'legacy'; store('rebot.grasp.strategy', GR.strategy); renderGrasp(); });
+  $('grasp-orient').addEventListener('click', () => {
+    if (graspTaskCur()) return;
+    GR.strategy = GR.strategy === 'legacy' ? 'adaptive' : 'legacy';
+    store('rebot.grasp.strategy', GR.strategy);
+    renderGrasp();
+  });
   i18nHooks.push(renderSVis);
   renderSVis();
 }
