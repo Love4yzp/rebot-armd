@@ -88,6 +88,8 @@ STA_PASS=""
 # Operator PIN (console setting security.operator_pin, 4-12 digits). Empty: armd writes a random
 # PIN to /userdata/rebot-teleop/operator.pin (root only) at every start.
 OPERATOR_PIN=""
+TOOL_PATH=""
+TOOL_URL=""
 CONFIG_JSON="/userdata/local/apps/$NAME.config.json"
 
 # config_shell_vars <config.json>: shell assignments for the settings in the file, each value
@@ -105,6 +107,11 @@ try:
     sec = cfg.get('security', {})
     if 'follower_model' in arm and arm['follower_model']: put('FOLLOWER_MODEL', arm['follower_model'])
     if 'serial_port' in arm and arm['serial_port']: put('FOLLOWER_PORT', arm['serial_port'])
+    tool_cfg = cfg.get('tool', {}) if isinstance(cfg.get('tool'), dict) else {}
+    tool_path = str(arm.get('tool_path') or tool_cfg.get('path') or '').strip()
+    if tool_path: put('TOOL_PATH', tool_path)
+    tool_url = str(arm.get('tool_url') or tool_cfg.get('url') or '').strip()
+    if tool_url: put('TOOL_URL', tool_url)
     port = str(cfg.get('port') or '').strip()
     if port: put('PORT', port)
     if net.get('ap_ssid') and net['ap_ssid'] != 'reCamera-Arm-Teleop': put('AP_SSID', net['ap_ssid'])
@@ -969,6 +976,13 @@ start() {
     # armd runs as root; it falls back to stdout only when these cannot be written
     mkdir -p "$PERSIST_LOG_DIR" "$BLACKBOX_DIR" "$EPISODES_DIR" 2>/dev/null || true
     set -- "$@" --log-dir "$PERSIST_LOG_DIR" --blackbox-dir "$BLACKBOX_DIR" --episodes-dir "$EPISODES_DIR"
+    if [ -n "$TOOL_PATH" ] && [ -z "${ARMD_TOOL:-}" ]; then
+        set -- "$@" --tool "$TOOL_PATH"
+    fi
+    if [ -n "$TOOL_URL" ] && [ -z "${ARMD_TOOL_URL:-}" ]; then
+        set -- "$@" --tool-url "$TOOL_URL"
+    fi
+
     if [ "$OPERATOR_PIN_INVALID" = 1 ]; then
         echo "[rebot-teleop] Operator PIN setting ignored (use 4-12 digits); armd writes a random PIN to /userdata/rebot-teleop/operator.pin"
     fi
