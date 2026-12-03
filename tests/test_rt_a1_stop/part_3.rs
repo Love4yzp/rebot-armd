@@ -735,27 +735,72 @@ async fn teardown_closes_connection_under_owner_lock_and_acquire_release_stops_m
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
 
-        let _exec = sup
-            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
-                Duration::from_millis(10),
-            ))
+        let exec = sup
+            .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
             .await
             .unwrap();
+        wait_until(Duration::from_secs(1), || exec.stats().steps.load(Ordering::Relaxed) >= 2).await;
         let (mut ws, gen) = controller(addr).await;
-        let ep = sup.get_observation().await.epoch_id;
+        let conn = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
+        let _worker_guard = WorkerLockHookGuard(conn.clone());
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+
+        // Arm the executor policy/start install-boundary pause hook (`src/api/ws/policy.rs:630-635`,
+        // immediately before `ws_closed_c.load`) and confirm the worker reaches it before disconnect.
+        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn, true);
         send(&mut ws, json!({
             "type": "command", "request_id": 9301, "generation": gen, "epoch_id": ep,
             "path": "/api/v1/action/policy/start",
             "body": {"policy_id": "td_deploy_pol", "mode": "shadow"}
         })).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_until(Duration::from_secs(2), || {
+            armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn) >= 1
+        }).await;
+
+        // Disconnect while the policy task is paused right before the closed check / install,
+        // wait deterministically for teardown to fence/release the lease, then unpause it.
         drop(ws);
         wait_until(Duration::from_secs(2), || {
             sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
         }).await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let obs = sup.get_observation().await;
-        assert!(obs.policy.as_ref().is_none_or(|p| !p.active), "teardown must not install policy_run");
+        assert!(
+            armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn) >= 1,
+            "policy worker must still be paused at the install boundary before unpausing"
+        );
+        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn, false);
+        wait_until(Duration::from_secs(2), || {
+            !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn)
+                && armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn) == 0
+        }).await;
+        let snap = sup.fresh_snapshot(None).await.unwrap();
+        assert_eq!(snap.owner.lease_generation, 0, "teardown must release lease");
+        assert!(
+            snap.obs.policy.as_ref().is_none_or(|p| !p.active),
+            "resuming policy/start after teardown must NOT install"
+        );
+        // Verify live on the executor that neither a policy run nor a load reservation remains:
+        // `/api/v1/action/policy/stop` reports `stopped: true` if either `policy_run` or
+        // `policy_loading` is still set.
+        {
+            let (mut ws_check, gen_check) = controller(addr).await;
+            let ep_check = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+            let stop_ack = rpc(&mut ws_check, gen_check, ep_check, "/api/v1/action/policy/stop", json!({})).await;
+            assert_eq!(stop_ack["type"], "command_ack", "{stop_ack}");
+            assert_eq!(stop_ack["stopped"], false, "policy_run and policy_loading must both be clear on executor: {stop_ack}");
+            drop(ws_check);
+            wait_until(Duration::from_secs(2), || {
+                sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
+            }).await;
+        }
+        // Hand ownership back from the executor to inspect the live `SupervisorInner` directly.
+        sup.handback_to_legacy(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(sup.owner_mode(), armd::supervisor::OWNER_LEGACY, "handback must restore real SupervisorInner");
+        let inner = sup.inner().read().await;
+        assert!(inner.active_lease.is_none(), "teardown must release lease");
+        assert!(inner.policy_run.is_none(), "resuming policy/start after teardown must NOT install");
+        assert!(!inner.policy_loading, "policy_loading must be cleared");
+        drop(inner);
+        drop(exec);
     }
 
     // (c) Acquire path releasing an existing lease during closing MUST stop that lease's motion first.
