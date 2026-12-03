@@ -2,7 +2,7 @@
 //! measured-lag hard hold (`LAG_HOLD`), including family defaults, profile `jog_lag` validation,
 //! Cartesian direction preservation, and deterministic closed-loop lag stability.
 
-use super::{limited, status, JogInput, JogState, FRAME_BASE, FRAME_CAMERA};
+use super::{limited, status, JogInput, JogState, FRAME_BASE, FRAME_CAMERA, MODE_CARTESIAN, MODE_JOINT_RATE};
 use crate::jog::lag::{
     derive_joint_lag_cap, JogLagPolicy, ResolvedJogLag, DAMIAO_J1_J3_TAU_S, DAMIAO_J4_J6_TAU_S,
     FEETECH_DEAD_BAND_RAD, FEETECH_SERVED_PERIOD_S, FEETECH_TAU_S, LAG_HOLD_FRAC, LAG_MARGIN_RAD,
@@ -33,6 +33,7 @@ fn dominant_joint(m: &JogModel, q0: &[f64; JOG_MAX_DOF], twist: [f64; 6]) -> (us
             echo: *q0,
             twist,
             frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
             dt_s: 0.02,
             speed_scale: 1.0,
         },
@@ -193,6 +194,7 @@ fn lag_cap_scales_step_uniformly_preserving_direction_and_setting_bit11() {
             echo: B601_INSPECT,
             twist: [0.0, 0.18, 0.0, 0.0, 0.0, 0.0],
             frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
             dt_s: dt,
             speed_scale: 1.0,
         },
@@ -228,7 +230,7 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
     meas_near[j] -= dir * (hold_rad - 0.001);
     let out_near = st.step(
         &m,
-        &JogInput { q_meas: meas_near, echo: B601_INSPECT, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+        &JogInput { q_meas: meas_near, echo: B601_INSPECT, twist, frame: FRAME_BASE, mode: MODE_CARTESIAN, dt_s: dt, speed_scale: 1.0 },
     );
     assert_eq!(out_near.status, status::OK);
     assert_ne!(out_near.limited & limited::LAG_HOLD, 0, "LAG_HOLD must engage near 0.9*L");
@@ -243,7 +245,7 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
     meas_over[j] -= dir * (hold_rad + 0.005);
     let out_hold = st.step(
         &m,
-        &JogInput { q_meas: meas_over, echo: B601_INSPECT, twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+        &JogInput { q_meas: meas_over, echo: B601_INSPECT, twist, frame: FRAME_BASE, mode: MODE_CARTESIAN, dt_s: dt, speed_scale: 1.0 },
     );
     assert_eq!(out_hold.status, status::OK);
     assert_ne!(out_hold.limited & limited::LAG_HOLD, 0);
@@ -256,7 +258,7 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
     let rev_twist = [0.0, -0.18, 0.0, 0.0, 0.0, 0.0];
     let out_rev = st.step(
         &m,
-        &JogInput { q_meas: meas_over, echo: B601_INSPECT, twist: rev_twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+        &JogInput { q_meas: meas_over, echo: B601_INSPECT, twist: rev_twist, frame: FRAME_BASE, mode: MODE_CARTESIAN, dt_s: dt, speed_scale: 1.0 },
     );
     assert_eq!(out_rev.status, status::OK);
     assert_eq!(out_rev.limited & limited::LAG_HOLD, 0, "motion back toward q_meas must not be held");
@@ -270,7 +272,7 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
     meas_close[j] -= dir * 0.002;
     let out_cross = st.step(
         &m,
-        &JogInput { q_meas: meas_close, echo: B601_INSPECT, twist: [0.0, -0.18, 0.0, 0.0, 0.0, 0.0], frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+        &JogInput { q_meas: meas_close, echo: B601_INSPECT, twist: [0.0, -0.18, 0.0, 0.0, 0.0, 0.0], frame: FRAME_BASE, mode: MODE_CARTESIAN, dt_s: dt, speed_scale: 1.0 },
     );
     assert_eq!(out_cross.status, status::OK);
     let past_meas = (meas_close[j] - out_cross.q_target[j]) * dir;
@@ -294,7 +296,7 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
     // Large opposite twist wants dq >> 0.025 rad in one 40 ms step (crossing q_meas past -0.018).
     let out_t = st_t.step(
         &m_tight,
-        &JogInput { q_meas: meas_t, echo: B601_INSPECT, twist: [0.0, -0.30, 0.0, 0.0, 0.0, 0.0], frame: FRAME_BASE, dt_s: 0.04, speed_scale: 1.0 },
+        &JogInput { q_meas: meas_t, echo: B601_INSPECT, twist: [0.0, -0.30, 0.0, 0.0, 0.0, 0.0], frame: FRAME_BASE, mode: MODE_CARTESIAN, dt_s: 0.04, speed_scale: 1.0 },
     );
     assert_eq!(out_t.status, status::OK);
     assert_ne!(out_t.limited & limited::LAG_HOLD, 0, "crossover past -0.9*L must set LAG_HOLD");
@@ -310,7 +312,7 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
     meas_ok[j] -= dir * 0.14;
     let out_ok = st.step(
         &m,
-        &JogInput { q_meas: meas_ok, echo: B601_INSPECT, twist: [0.0, 0.03, 0.0, 0.0, 0.0, 0.0], frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
+        &JogInput { q_meas: meas_ok, echo: B601_INSPECT, twist: [0.0, 0.03, 0.0, 0.0, 0.0, 0.0], frame: FRAME_BASE, mode: MODE_CARTESIAN, dt_s: dt, speed_scale: 1.0 },
     );
     assert_eq!(out_ok.limited & limited::LAG_HOLD, 0);
     assert!((out_ok.scale - 1.0).abs() < 1e-12, "recovery must be immediate without hysteresis");
@@ -340,6 +342,7 @@ fn limited_bits_report_only_winning_tightest_scaling_bound() {
             echo: B601_INSPECT,
             twist: [0.0, 0.18, 0.0, 0.0, 0.0, 0.0],
             frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
             dt_s: 0.02,
             speed_scale: 1.0,
         },
@@ -374,6 +377,7 @@ fn closed_loop_first_order_lag_stays_smooth_without_hard_hold() {
                 echo: prev,
                 twist: [0.0, 0.18, 0.0, 0.0, 0.0, 0.0], // 60% lateral
                 frame: FRAME_BASE,
+                mode: MODE_CARTESIAN,
                 dt_s: dt,
                 speed_scale: 1.0,
             },
@@ -420,6 +424,7 @@ fn speed_scale_scales_lag_cap_without_exceeding_lead() {
                 echo: B601_INSPECT,
                 twist,
                 frame: FRAME_BASE,
+                mode: MODE_CARTESIAN,
                 dt_s: dt,
                 speed_scale,
             },
@@ -461,6 +466,7 @@ fn base_frame_6dof_frees_yaw_while_camera_frame_holds_orientation_and_base_yaw_r
                 echo: q_base,
                 twist: [0.0, -0.18, 0.0, 0.0, 0.0, 0.0],
                 frame: FRAME_BASE,
+                mode: MODE_CARTESIAN,
                 dt_s: dt,
                 speed_scale: 1.0,
             },
@@ -494,6 +500,7 @@ fn base_frame_6dof_frees_yaw_while_camera_frame_holds_orientation_and_base_yaw_r
                 echo: q_cam,
                 twist: [0.18, 0.0, 0.0, 0.0, 0.0, 0.0],
                 frame: FRAME_CAMERA,
+                mode: MODE_CARTESIAN,
                 dt_s: dt,
                 speed_scale: 1.0,
             },
@@ -526,6 +533,7 @@ fn base_frame_6dof_frees_yaw_while_camera_frame_holds_orientation_and_base_yaw_r
                 echo: q_yaw,
                 twist: [0.0, 0.0, 0.0, 0.0, 0.0, -0.5],
                 frame: FRAME_BASE,
+                mode: MODE_CARTESIAN,
                 dt_s: dt,
                 speed_scale: 1.0,
             },
@@ -536,4 +544,146 @@ fn base_frame_6dof_frees_yaw_while_camera_frame_holds_orientation_and_base_yaw_r
     }
     let rpy_yaw = k::r_to_rpy(&m.tcp_pose(&q_yaw).r);
     assert!(rpy_yaw[2] < -0.05, "base R command must rotate yaw: {rpy0:?} -> {rpy_yaw:?}");
+}
+
+#[test]
+fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
+    let m = make_model(&ArmConfig::rebot_dm());
+    let dt = 0.02;
+    let mut st = JogState::default();
+    assert!(st.reseed(&m, &B601_INSPECT));
+
+    // 1) Look up (-0.8 rad/s on J4 at 60%): only J4 moves, clamped by speed-scaled LAG_CAP.
+    let out_j4 = st.step(
+        &m,
+        &JogInput {
+            q_meas: B601_INSPECT,
+            echo: B601_INSPECT,
+            twist: [0.0, 0.0, 0.0, -0.8, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.6,
+        },
+    );
+    assert_eq!(out_j4.status, status::OK);
+    assert_eq!(out_j4.residual, 0.0);
+    assert_ne!(out_j4.limited & limited::LAG_CAP, 0);
+    assert_ne!(out_j4.limited & (1 << 3), 0);
+    for j in [0, 1, 2, 4, 5] {
+        assert_eq!(out_j4.q_target[j], B601_INSPECT[j], "joint {j} must be unchanged");
+    }
+    let want_dq4 = -(m.v_lag[3] * 0.6 * dt);
+    assert!((out_j4.q_target[3] - B601_INSPECT[3] - want_dq4).abs() < 1e-12);
+
+    // 2) Look right (+0.8 rad/s on J5 at 60%): only J5 moves.
+    let out_j5 = st.step(
+        &m,
+        &JogInput {
+            q_meas: B601_INSPECT,
+            echo: B601_INSPECT,
+            twist: [0.0, 0.0, 0.0, 0.0, 0.8, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.6,
+        },
+    );
+    assert_eq!(out_j5.status, status::OK);
+    for j in [0, 1, 2, 3, 5] {
+        assert_eq!(out_j5.q_target[j], B601_INSPECT[j], "joint {j} must be unchanged");
+    }
+    let want_dq5 = m.v_lag[4] * 0.6 * dt;
+    assert!((out_j5.q_target[4] - B601_INSPECT[4] - want_dq5).abs() < 1e-12);
+
+    // 3) LAG_HOLD and ECHO_HOLD still stop joint-rate steps cleanly.
+    let mut meas_hold = B601_INSPECT;
+    meas_hold[3] += m.lead + 0.01; // q_ref[3] - q_meas[3] < -L while dq4 < 0
+    let out_hold = st.step(
+        &m,
+        &JogInput {
+            q_meas: meas_hold,
+            echo: B601_INSPECT,
+            twist: [0.0, 0.0, 0.0, -0.5, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 1.0,
+        },
+    );
+    assert_eq!(out_hold.status, status::OK);
+    assert_ne!(out_hold.limited & limited::LAG_HOLD, 0);
+    assert!(out_hold.scale < 1e-12);
+
+    let mut echo_hold = B601_INSPECT;
+    echo_hold[4] -= 0.30; // q_ref[4] - echo[4] == +0.30 while dq5 > 0
+    let out_echo = st.step(
+        &m,
+        &JogInput {
+            q_meas: B601_INSPECT,
+            echo: echo_hold,
+            twist: [0.0, 0.0, 0.0, 0.0, 0.5, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 1.0,
+        },
+    );
+    assert_eq!(out_echo.status, status::OK);
+    assert_ne!(out_echo.limited & limited::ECHO_HOLD, 0);
+    assert!(out_echo.scale < 1e-12);
+
+    // 4) Joint limit clamps cleanly with POSITION_LIMIT (does not refuse in joint-rate mode).
+    let mut at_lim = B601_INSPECT;
+    at_lim[4] = m.hi[4];
+    assert!(st.reseed(&m, &at_lim));
+    let out_lim = st.step(
+        &m,
+        &JogInput {
+            q_meas: at_lim,
+            echo: at_lim,
+            twist: [0.0, 0.0, 0.0, 0.0, 0.5, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 1.0,
+        },
+    );
+    assert_eq!(out_lim.status, status::OK);
+    assert_ne!(out_lim.limited & limited::POSITION_LIMIT, 0);
+    assert_ne!(out_lim.limited & (1 << 4), 0);
+    assert_eq!(out_lim.q_target[4], m.hi[4]);
+
+    // 5) Unknown mode and 5-DOF non-zero 6th joint rate are rejected fail-closed.
+    let out_bad_mode = st.step(
+        &m,
+        &JogInput {
+            q_meas: at_lim,
+            echo: at_lim,
+            twist: [0.0; 6],
+            frame: FRAME_BASE,
+            mode: 2,
+            dt_s: dt,
+            speed_scale: 1.0,
+        },
+    );
+    assert_eq!(out_bad_mode.status, status::INVALID_INPUT);
+
+    let m_so = make_model(&so_cfg());
+    let q_so = [0.0, -0.4, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
+    let mut st_so = JogState::default();
+    assert!(st_so.reseed(&m_so, &q_so));
+    let out_so_bad = st_so.step(
+        &m_so,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: [0.0, 0.0, 0.0, 0.0, 0.0, 0.2],
+            frame: FRAME_BASE,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 1.0,
+        },
+    );
+    assert_eq!(out_so_bad.status, status::INVALID_INPUT);
 }

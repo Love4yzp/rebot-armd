@@ -1,4 +1,4 @@
-//! WASM exports of the Cartesian jog (`kin_abi = 1`, design `wasm-jog-spec` §1.3).
+//! WASM exports of the Cartesian & joint-rate jog (`kin_abi = 3`, design `wasm-jog-spec` §1.3).
 //!
 //! One model slot: `armd_jog_init` replaces it and invalidates the old handle. The IO block is
 //! 64 `f64` owned by the slot (`armd_jog_io`), stable until free or re-init:
@@ -8,9 +8,10 @@
 //! | `[0..8)` | in: reseed `q` (armd joint order) |
 //! | `[8..16)` | in: `q_meas` |
 //! | `[16..24)` | in: last echoed target |
-//! | `[24..30)` | in: twist `[vx, vy, vz, wx, wy, wz]` |
+//! | `[24..30)` | in: twist `[vx, vy, vz, wx, wy, wz]` (mode 0) or joint rates `[dq0..dq5]` (mode 1) |
 //! | `30` / `31` / `32` | in: frame (0 base, 1 tool, 2 camera), `dt_s`, `speed_scale` |
 //! | `33` | in: flags, bit 0 reseed (cleared by the step that consumes it) |
+//! | `34` | in: step mode (0 Cartesian, 1 joint-rate) |
 //! | `[40..48)` | out: `q_target`; indices >= `arm_dof` are copied from `[0..8)` when finite |
 //! | `[48..54)` | out: TCP xyz + rpy |
 //! | `54` .. `58` | out: status, limited bits, applied scale, lag (rad), residual (m) |
@@ -37,6 +38,7 @@ pub const IO_FRAME: usize = 30;
 pub const IO_DT: usize = 31;
 pub const IO_SPEED_SCALE: usize = 32;
 pub const IO_FLAGS: usize = 33;
+pub const IO_MODE: usize = 34;
 pub const IO_Q_TARGET: usize = 40;
 pub const IO_TCP: usize = 48;
 pub const IO_STATUS: usize = 54;
@@ -109,11 +111,13 @@ pub fn step(handle: u32) -> u32 {
             io[IO_FLAGS] = f64::from((io[IO_FLAGS] as u32) & !FLAG_RESEED);
         }
         let frame = io[IO_FRAME];
+        let mode = io[IO_MODE];
         let inp = JogInput {
             q_meas: rd(io, IO_Q_MEAS),
             echo: rd(io, IO_ECHO),
             twist: std::array::from_fn(|i| io[IO_TWIST + i]),
             frame: if (0.0..=255.0).contains(&frame) && frame.fract() == 0.0 { frame as u8 } else { u8::MAX },
+            mode: if (0.0..=255.0).contains(&mode) && mode.fract() == 0.0 { mode as u8 } else { u8::MAX },
             dt_s: io[IO_DT],
             speed_scale: io[IO_SPEED_SCALE],
         };

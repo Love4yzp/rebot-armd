@@ -1659,6 +1659,9 @@ pub struct ArmConfig {
     /// Optional per-joint servo lag model for the WASM jog speed cap; None uses actuator-family defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog_lag: Option<Box<crate::jog::JogLagPolicy>>,
+    /// Optional jog tuning block (e.g. `jog.view.wmax`, default 0.8 rad/s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jog: Option<crate::jog::JogProfileConfig>,
     /// Same-side (backlash-free) final approach (`src/backlash.rs`); None = direct motions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlash_approach: Option<crate::backlash::BacklashApproach>,
@@ -1831,6 +1834,7 @@ impl Default for ArmConfig {
             speed_cap: None,
             jog_speed_scale_max: None,
             jog_lag: None,
+            jog: None,
             backlash_approach: None,
             collision: None,
             torque_guard: None,
@@ -2353,6 +2357,7 @@ impl ArmConfig {
                 return Err("jog_speed_scale_max must be finite in (0, 1]".into());
             }
         }
+        if let Some(j) = &self.jog { j.validate()?; }
         crate::jog::lag::validate_config(self)?;
         if let Some(b) = &self.backlash_approach { b.validate(&self.joint_names, &self.arm_joint_indices())?; }
         if let Some(c) = &self.collision { c.validate()?; }
@@ -3701,6 +3706,7 @@ impl ArmConfig {
             speed_cap: None,
             jog_speed_scale_max: None,
             jog_lag: None,
+            jog: None,
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
             backlash_approach: Some(crate::backlash::BacklashApproach::default()),

@@ -38,6 +38,10 @@ pub const FRAME_BASE: u8 = 0;
 pub const FRAME_TOOL: u8 = 1;
 pub const FRAME_CAMERA: u8 = 2;
 
+/// Step mode (`io[34]`): Cartesian twist IK or direct per-joint angular rates.
+pub const MODE_CARTESIAN: u8 = 0;
+pub const MODE_JOINT_RATE: u8 = 1;
+
 /// Largest joint step of one solve before it counts as a branch jump (rad).
 pub const BRANCH_RAD: f64 = 0.3;
 /// Largest distance of a joint target from the last echoed target while moving away (rad);
@@ -59,9 +63,11 @@ const JACOBI_SWEEPS: usize = 8;
 pub struct JogInput {
     pub q_meas: [f64; JOG_MAX_DOF],
     pub echo: [f64; JOG_MAX_DOF],
-    /// `[vx, vy, vz, wx, wy, wz]` in [`Self::frame`] (m/s, rad/s) before `speed_scale`.
+    /// In `MODE_CARTESIAN`: `[vx, vy, vz, wx, wy, wz]` in [`Self::frame`] (m/s, rad/s) before `speed_scale`.
+    /// In `MODE_JOINT_RATE`: per-joint angular rates `[dq0..dq5]` (rad/s) before `speed_scale`.
     pub twist: [f64; 6],
     pub frame: u8,
+    pub mode: u8,
     pub dt_s: f64,
     pub speed_scale: f64,
 }
@@ -225,6 +231,110 @@ fn scale3(v: &Vec3, s: f64) -> Vec3 { [v[0] * s, v[1] * s, v[2] * s] }
 
 fn all_finite(v: &[f64]) -> bool { v.iter().all(|x| x.is_finite()) }
 
+/// Uniformly scale a proposed joint increment `dq` against per-joint velocity, speed-scaled
+/// `LAG_CAP`, unfiltered `LAG_HOLD`, `ECHO_HOLD`, and clamp to joint limits.
+fn clamp_joint_step(
+    m: &JogModel,
+    q_ref: &[f64; JOG_MAX_DOF],
+    dq: &[f64; JOG_MAX_DOF],
+    inp: &JogInput,
+    dt: f64,
+    s_in: f64,
+) -> ([f64; JOG_MAX_DOF], f64, u32) {
+    let n = m.arm_dof;
+    let mut scale = 1.0f64;
+    let mut scale_lim = 0u32;
+    const BOUND_TIE_EPS: f64 = 1e-12;
+    let apply_bound = |s: f64, j: usize, flag: u32, scale: &mut f64, scale_lim: &mut u32| {
+        let s_clamped = s.max(0.0);
+        if s_clamped >= 1.0 {
+            return;
+        }
+        if s_clamped + BOUND_TIE_EPS < *scale {
+            *scale = s_clamped;
+            *scale_lim = flag | (1 << j);
+        } else if (s_clamped - *scale).abs() <= BOUND_TIE_EPS {
+            *scale = (*scale).min(s_clamped);
+            *scale_lim |= flag | (1 << j);
+        }
+    };
+    for j in 0..n {
+        if dq[j] == 0.0 {
+            continue;
+        }
+        let vel_max = m.vmax[j] * dt;
+        let lag = q_ref[j] - inp.q_meas[j];
+        let toward_meas = lag != 0.0 && lag.signum() != dq[j].signum();
+        // Lag-model cap restricts motion extending lag away from q_meas; when reversing back
+        // toward q_meas, allow up to `servo_max_velocity` to unwind the opposite-sign lag
+        // without overshooting past `q_meas` by more than one `v_lag_eff * dt` increment.
+        // `speed_scale` multiplies `v_lag` alongside the Cartesian caps so 30/60/100 % differ
+        // on lag-limited arms while staying strictly within `servo_max_lead_rad` / `LAG_HOLD`.
+        let lag_max = if m.v_lag[j].is_finite() {
+            let v_lag_eff = m.v_lag[j] * s_in;
+            if toward_meas {
+                lag.abs() + v_lag_eff * dt
+            } else {
+                v_lag_eff * dt
+            }
+        } else {
+            f64::INFINITY
+        };
+        let step_max = vel_max.min(lag_max);
+        if dq[j].abs() > step_max {
+            let flag = if (lag_max - vel_max).abs() <= BOUND_TIE_EPS * vel_max.max(1.0) {
+                limited::LAG_CAP | limited::VELOCITY
+            } else if lag_max < vel_max {
+                limited::LAG_CAP
+            } else {
+                limited::VELOCITY
+            };
+            apply_bound(step_max / dq[j].abs(), j, flag, &mut scale, &mut scale_lim);
+        }
+    }
+    // Directional bounds: unfiltered measured-lag hard hold at L (preserving recovery toward
+    // q_meas from outside the envelope while bounding crossover on the far side), and echo hold.
+    let hold_rad = super::lag::LAG_HOLD_FRAC * m.lead;
+    for j in 0..n {
+        if dq[j] == 0.0 {
+            continue;
+        }
+        let lag = q_ref[j] - inp.q_meas[j];
+        let room = if lag == 0.0 || lag.signum() == dq[j].signum() {
+            hold_rad - lag.abs()
+        } else {
+            lag.abs() + hold_rad
+        };
+        if room <= 0.0 || room < dq[j].abs() * scale {
+            apply_bound(room / dq[j].abs(), j, limited::LAG_HOLD, &mut scale, &mut scale_lim);
+        }
+    }
+    for j in 0..n {
+        if dq[j] == 0.0 {
+            continue;
+        }
+        let gap = q_ref[j] - inp.echo[j];
+        if gap == 0.0 || gap.signum() == dq[j].signum() {
+            let room = ECHO_HOLD_RAD - gap.abs();
+            if room <= 0.0 || room < dq[j].abs() * scale {
+                apply_bound(room / dq[j].abs(), j, limited::ECHO_HOLD, &mut scale, &mut scale_lim);
+            }
+        }
+    }
+    let mut lim = scale_lim;
+    let mut q_c = *q_ref;
+    for j in 0..n {
+        let lo = m.lo[j].min(q_ref[j]);
+        let hi = m.hi[j].max(q_ref[j]);
+        let v = q_ref[j] + scale * dq[j];
+        q_c[j] = v.clamp(lo, hi);
+        if q_c[j] != v {
+            lim |= limited::POSITION_LIMIT | (1 << j);
+        }
+    }
+    (q_c, scale, lim)
+}
+
 impl JogState {
     /// Committed target.
     pub fn q_ref(&self) -> &[f64; JOG_MAX_DOF] { &self.q_ref }
@@ -300,8 +410,39 @@ impl JogState {
         let mut lim = 0u32;
         // 1. no catch-up after a long tick
         let dt = inp.dt_s.min(1.5 * m.period);
-        // 2. twist: speed_scale, caps, frame
         let s_in = inp.speed_scale;
+        let q_ref = self.q_ref;
+        if inp.mode == MODE_JOINT_RATE {
+            if (n..6).any(|j| inp.twist[j] != 0.0) {
+                return self.reject(m, status::INVALID_INPUT, 0, inp);
+            }
+            let mut dq = [0.0f64; JOG_MAX_DOF];
+            let mut nonzero = false;
+            for j in 0..n {
+                let d = inp.twist[j] * s_in * dt;
+                if !d.is_finite() {
+                    return self.reject(m, status::INVALID_INPUT, 0, inp);
+                }
+                dq[j] = d;
+                if d != 0.0 {
+                    nonzero = true;
+                }
+            }
+            if !nonzero {
+                self.q_cand = q_ref;
+                return self.output(m, &q_ref, status::OK, 0, 1.0, 0.0, &inp.q_meas);
+            }
+            let (q_c, scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt, s_in);
+            if !all_finite(&q_c[..n]) {
+                return self.reject(m, status::BRANCH, bound_lim, inp);
+            }
+            self.q_cand = q_c;
+            return self.output(m, &q_c, status::OK, bound_lim, scale, 0.0, &inp.q_meas);
+        }
+        if inp.mode != MODE_CARTESIAN {
+            return self.reject(m, status::INVALID_INPUT, 0, inp);
+        }
+        // 2. twist: speed_scale, caps, frame
         let mut v = scale3(&[inp.twist[0], inp.twist[1], inp.twist[2]], s_in);
         let mut w = scale3(&[inp.twist[3], inp.twist[4], inp.twist[5]], s_in);
         let (nv, nw) = (k::norm(&v), k::norm(&w));
@@ -313,7 +454,6 @@ impl JogState {
             w = scale3(&w, m.caps.angular_rps / nw);
             lim |= limited::ANGULAR_CAP;
         }
-        let q_ref = self.q_ref;
         let f_ref = m.frames(&q_ref);
         let tcp_ref = m.tcp_of(&f_ref.end);
         let rot = match inp.frame {
@@ -377,7 +517,7 @@ impl JogState {
                 q[j] += dq;
             }
         }
-        // 6. branch check on the raw solve, then the uniform velocity scale
+        // 6.-7. branch check on the raw solve, then uniform velocity / lag / echo / limit bounds
         let mut dq = [0.0f64; JOG_MAX_DOF];
         for j in 0..n {
             dq[j] = q[j] - q_ref[j];
@@ -385,97 +525,8 @@ impl JogState {
                 return self.reject(m, status::BRANCH, lim, inp);
             }
         }
-        let mut scale = 1.0f64;
-        let mut scale_lim = 0u32;
-        const BOUND_TIE_EPS: f64 = 1e-12;
-        let apply_bound = |s: f64, j: usize, flag: u32, scale: &mut f64, scale_lim: &mut u32| {
-            let s_clamped = s.max(0.0);
-            if s_clamped >= 1.0 {
-                return;
-            }
-            if s_clamped + BOUND_TIE_EPS < *scale {
-                *scale = s_clamped;
-                *scale_lim = flag | (1 << j);
-            } else if (s_clamped - *scale).abs() <= BOUND_TIE_EPS {
-                *scale = (*scale).min(s_clamped);
-                *scale_lim |= flag | (1 << j);
-            }
-        };
-        for j in 0..n {
-            if dq[j] == 0.0 {
-                continue;
-            }
-            let vel_max = m.vmax[j] * dt;
-            let lag = q_ref[j] - inp.q_meas[j];
-            let toward_meas = lag != 0.0 && lag.signum() != dq[j].signum();
-            // Lag-model cap restricts motion extending lag away from q_meas; when reversing back
-            // toward q_meas, allow up to `servo_max_velocity` to unwind the opposite-sign lag
-            // without overshooting past `q_meas` by more than one `v_lag_eff * dt` increment.
-            // `speed_scale` multiplies `v_lag` alongside the Cartesian caps so 30/60/100 % differ
-            // on lag-limited arms while staying strictly within `servo_max_lead_rad` / `LAG_HOLD`.
-            let lag_max = if m.v_lag[j].is_finite() {
-                let v_lag_eff = m.v_lag[j] * s_in;
-                if toward_meas {
-                    lag.abs() + v_lag_eff * dt
-                } else {
-                    v_lag_eff * dt
-                }
-            } else {
-                f64::INFINITY
-            };
-            let step_max = vel_max.min(lag_max);
-            if dq[j].abs() > step_max {
-                let flag = if (lag_max - vel_max).abs() <= BOUND_TIE_EPS * vel_max.max(1.0) {
-                    limited::LAG_CAP | limited::VELOCITY
-                } else if lag_max < vel_max {
-                    limited::LAG_CAP
-                } else {
-                    limited::VELOCITY
-                };
-                apply_bound(step_max / dq[j].abs(), j, flag, &mut scale, &mut scale_lim);
-            }
-        }
-        // 7. directional bounds: unfiltered measured-lag hard hold at L (preserving recovery
-        // toward q_meas from outside the envelope while bounding crossover on the far side),
-        // and hold against echo.
-        let hold_rad = super::lag::LAG_HOLD_FRAC * m.lead;
-        for j in 0..n {
-            if dq[j] == 0.0 {
-                continue;
-            }
-            let lag = q_ref[j] - inp.q_meas[j];
-            let room = if lag == 0.0 || lag.signum() == dq[j].signum() {
-                hold_rad - lag.abs()
-            } else {
-                lag.abs() + hold_rad
-            };
-            if room <= 0.0 || room < dq[j].abs() * scale {
-                apply_bound(room / dq[j].abs(), j, limited::LAG_HOLD, &mut scale, &mut scale_lim);
-            }
-        }
-        for j in 0..n {
-            if dq[j] == 0.0 {
-                continue;
-            }
-            let gap = q_ref[j] - inp.echo[j];
-            if gap == 0.0 || gap.signum() == dq[j].signum() {
-                let room = ECHO_HOLD_RAD - gap.abs();
-                if room <= 0.0 || room < dq[j].abs() * scale {
-                    apply_bound(room / dq[j].abs(), j, limited::ECHO_HOLD, &mut scale, &mut scale_lim);
-                }
-            }
-        }
-        lim |= scale_lim;
-        let mut q_c = q_ref;
-        for j in 0..n {
-            let lo = m.lo[j].min(q_ref[j]);
-            let hi = m.hi[j].max(q_ref[j]);
-            let v = q_ref[j] + scale * dq[j];
-            q_c[j] = v.clamp(lo, hi);
-            if q_c[j] != v {
-                lim |= limited::POSITION_LIMIT | (1 << j);
-            }
-        }
+        let (q_c, scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt, s_in);
+        lim |= bound_lim;
         // 8. residual after all scaling
         let f_c = m.frames(&q_c);
         let tcp_c = m.tcp_of(&f_c.end);

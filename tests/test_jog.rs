@@ -4,7 +4,7 @@
 
 use armd::jog::selftest::probe_poses;
 use armd::jog::snapshot::{served_period_s, JogModel, KinModelSpec, KinSnapshot};
-use armd::jog::step::{status, FRAME_BASE, FRAME_CAMERA, FRAME_TOOL};
+use armd::jog::step::{status, FRAME_BASE, FRAME_CAMERA, FRAME_TOOL, MODE_CARTESIAN, MODE_JOINT_RATE};
 use armd::jog::{self_test, JogInput, JogState, LiveState};
 use armd::kinematics::{self as k, JointCorrection};
 use armd::model::ArmConfig;
@@ -58,7 +58,7 @@ fn start_pose(cfg: &ArmConfig) -> [f64; 8] {
 }
 
 fn input(q: &[f64; 8], twist: [f64; 6], frame: u8) -> JogInput {
-    JogInput { q_meas: *q, echo: *q, twist, frame, dt_s: 0.02, speed_scale: 1.0 }
+    JogInput { q_meas: *q, echo: *q, twist, frame, mode: MODE_CARTESIAN, dt_s: 0.02, speed_scale: 1.0 }
 }
 
 #[test]
@@ -70,10 +70,11 @@ fn jog_caps_honour_speed_cap_and_jog_speed_scale_max() {
     assert!((so_snap.caps.linear_mps - 0.09).abs() < 1e-12, "{:?}", so_snap.caps);
     assert!((so_snap.caps.angular_rps - 0.3).abs() < 1e-12, "{:?}", so_snap.caps);
 
-    // B601-DM built-in and kit profile: unchanged defaults 0.30 m/s, 1.0 rad/s.
+    // B601-DM built-in and kit profile: unchanged defaults 0.30 m/s, 1.0 rad/s, view.wmax 0.8 rad/s.
     let dm_builtin = snapshot(&b601());
     assert!((dm_builtin.caps.linear_mps - 0.30).abs() < 1e-12, "{:?}", dm_builtin.caps);
     assert!((dm_builtin.caps.angular_rps - 1.0).abs() < 1e-12, "{:?}", dm_builtin.caps);
+    assert!((dm_builtin.caps.view_wmax_rps - 0.8).abs() < 1e-12, "{:?}", dm_builtin.caps);
     let dm_file = ArmConfig::from_profile_file(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/kits/recamera-b601dm/profile/rebot-b601dm.json"
@@ -82,6 +83,18 @@ fn jog_caps_honour_speed_cap_and_jog_speed_scale_max() {
     let dm_file_snap = snapshot(&dm_file);
     assert!((dm_file_snap.caps.linear_mps - 0.30).abs() < 1e-12, "{:?}", dm_file_snap.caps);
     assert!((dm_file_snap.caps.angular_rps - 1.0).abs() < 1e-12, "{:?}", dm_file_snap.caps);
+    assert!((dm_file_snap.caps.view_wmax_rps - 0.8).abs() < 1e-12, "{:?}", dm_file_snap.caps);
+    // Custom jog.view.wmax overrides the default; invalid values fail closed.
+    let mut custom_w = b601();
+    custom_w.jog = Some(armd::jog::JogProfileConfig { view: armd::jog::JogViewConfig { wmax: 0.65 } });
+    custom_w.validate().unwrap();
+    assert!((snapshot(&custom_w).caps.view_wmax_rps - 0.65).abs() < 1e-12);
+    for bad in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+        let mut c = b601();
+        c.jog = Some(armd::jog::JogProfileConfig { view: armd::jog::JogViewConfig { wmax: bad } });
+        assert!(c.validate().is_err(), "validate view.wmax={bad:?}");
+        assert!(KinSnapshot::from_config(&c, Vec::new(), served_period_s(&c), Vec::new()).is_err(), "from_config view.wmax={bad:?}");
+    }
 
     // speed_cap below default combines with jog_speed_scale_max via min(default, speed_cap) * scale.
     let mut cfg = b601();
@@ -158,6 +171,7 @@ fn self_test_rejects_each_altered_row() {
         }, 0),
         ("served_period", |s| s.served_period_s = 0.025, 0),
         ("caps", |s| s.caps.linear_mps *= 0.5, 0),
+        ("caps", |s| s.caps.view_wmax_rps *= 0.5, 0),
         ("jog_lag", |s| {
             s.jog_lag.tau_s[0] = 0.5;
             s.jog_lag.max_velocity[0] = armd::jog::lag::derive_joint_lag_cap(
@@ -479,10 +493,12 @@ fn parity_vectors() -> Value {
                 let lin = if fast { 3.0 } else { 0.08 };
                 let mut twist: [f64; 6] = std::array::from_fn(|a| if a < 3 { lin * lcg(&mut seed) } else { 0.6 * lcg(&mut seed) });
                 let mut frame = (i % 3) as u8;
+                let mut mode = MODE_CARTESIAN;
                 let mut meas = q;
                 meas[0] += 0.002 * lcg(&mut seed);
-                // Deterministically exercise LAG_CAP, reversal unwind (toward q_meas), and LAG_HOLD
-                // (both moving away at >= 0.9*L and crossing q_meas) in the parity vectors.
+                // Deterministically exercise LAG_CAP, reversal unwind (toward q_meas), LAG_HOLD
+                // (both moving away at >= L and crossing q_meas), and MODE_JOINT_RATE (J4/J5 look)
+                // in the parity vectors.
                 if !fast && i == 10 {
                     frame = FRAME_BASE;
                     twist = [0.0, 0.25, 0.0, 0.0, 0.0, 0.0];
@@ -495,8 +511,17 @@ fn parity_vectors() -> Value {
                     twist = [0.0, 0.20, 0.0, 0.0, 0.0, 0.0];
                     meas[0] = q[0] - 0.205; // >= L moving away -> LAG_HOLD
                     meas[1] = q[1] - 0.205;
+                } else if !fast && (16..20).contains(&i) {
+                    frame = FRAME_BASE;
+                    mode = MODE_JOINT_RATE;
+                    twist = match i {
+                        16 => [0.0, 0.0, 0.0, -0.8, 0.0, 0.0],
+                        17 => [0.0, 0.0, 0.0, 0.0, 0.8, 0.0],
+                        18 => [0.0, 0.0, 0.0, 0.6, -0.6, 0.0],
+                        _ => [0.0; 6],
+                    };
                 }
-                let inp = JogInput { q_meas: meas, echo: q, twist, frame, dt_s: 0.02 + 0.01 * lcg(&mut seed).abs(), speed_scale: 0.5 + 0.5 * lcg(&mut seed).abs() };
+                let inp = JogInput { q_meas: meas, echo: q, twist, frame, mode, dt_s: 0.02 + 0.01 * lcg(&mut seed).abs(), speed_scale: 0.5 + 0.5 * lcg(&mut seed).abs() };
                 let out = st.step(&m, &inp);
                 let commit = out.status == status::OK || out.status == status::SINGULAR;
                 if commit {
@@ -505,7 +530,7 @@ fn parity_vectors() -> Value {
                 }
                 steps.push(json!({
                     "q_meas": inp.q_meas, "echo": inp.echo, "twist": inp.twist, "frame": inp.frame,
-                    "dt_s": inp.dt_s, "speed_scale": inp.speed_scale,
+                    "mode": inp.mode, "dt_s": inp.dt_s, "speed_scale": inp.speed_scale,
                     "q_target": out.q_target, "tcp": out.tcp, "status": out.status, "limited": out.limited,
                     "scale": out.scale, "lag": out.lag, "residual": out.residual, "commit": commit,
                 }));
@@ -594,7 +619,7 @@ fn parity_vectors_are_deterministic_and_exercise_statuses() {
 
 #[test]
 fn abi_slot_handles_reseed_and_staleness() {
-    use armd::wasm_api::jog::{self as abi, IO_FLAGS, IO_Q_RESEED, IO_Q_TARGET, IO_STATUS};
+    use armd::wasm_api::jog::{self as abi, IO_FLAGS, IO_MODE, IO_Q_RESEED, IO_Q_TARGET, IO_STATUS};
     let cfg = b601();
     let r: Value = serde_json::from_str(&abi::init_json("{not json")).unwrap();
     assert_eq!(r["ok"], false);
@@ -621,6 +646,21 @@ fn abi_slot_handles_reseed_and_staleness() {
     assert_eq!(io[IO_Q_TARGET + 6], 0.42);
     assert_ne!(io[IO_Q_TARGET], seed[0] + 1.0);
     assert_eq!(abi::commit(h), status::OK);
+    // joint-rate mode through IO_MODE moves only J4/J5 and keeps J1-J3 and J6 unchanged
+    let prev: [f64; 8] = std::array::from_fn(|i| io[IO_Q_TARGET + i]);
+    io[8..16].copy_from_slice(&prev);
+    io[16..24].copy_from_slice(&prev);
+    io[24..30].copy_from_slice(&[0.0, 0.0, 0.0, -0.8, 0.8, 0.0]);
+    io[IO_MODE] = 1.0;
+    io[32] = 0.6;
+    assert_eq!(abi::step(h), status::OK);
+    for j in [0, 1, 2, 5] {
+        assert_eq!(io[IO_Q_TARGET + j], prev[j], "joint-rate ABI must leave J{} unchanged", j + 1);
+    }
+    assert!(io[IO_Q_TARGET + 3] < prev[3], "J4 must move negatively");
+    assert!(io[IO_Q_TARGET + 4] > prev[4], "J5 must move positively");
+    assert_eq!(abi::commit(h), status::OK);
+    io[IO_MODE] = 0.0;
     // a second init replaces the slot and invalidates the handle
     let r2: Value = serde_json::from_str(&abi::init_json(&serde_json::to_string(&snapshot(&cfg)).unwrap())).unwrap();
     let h2 = r2["handle"].as_u64().unwrap() as u32;

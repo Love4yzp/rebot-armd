@@ -199,6 +199,11 @@ fn snapshot_field_mutations_change_the_kin_content_hash() {
     m.check("jog speed scale max", |x| {
         x.cfg.jog_speed_scale_max = Some(0.5);
     });
+    m.check("jog view wmax override", |x| {
+        x.cfg.jog = Some(crate::jog::JogProfileConfig {
+            view: crate::jog::JogViewConfig { wmax: 0.6 },
+        });
+    });
     m.check("jog_lag tau_s override", |x| {
         x.cfg.jog_lag = Some(Box::new(crate::jog::JogLagPolicy {
             tau_s: vec![0.5, 0.5, 0.5, 0.15, 0.15, 0.15],

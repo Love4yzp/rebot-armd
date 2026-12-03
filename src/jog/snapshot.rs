@@ -15,9 +15,9 @@ use crate::kinematics::{self as k, Correction, Mat3, Pose};
 use crate::model::{ArmConfig, KeepoutBox, WorkspacePolicy};
 
 /// ABI version of the jog exports (`armd_jog_abi`).
-pub const KIN_ABI: u32 = 2;
+pub const KIN_ABI: u32 = 3;
 /// Version of the [`KinSnapshot`] JSON layout.
-pub const SNAPSHOT_SCHEMA: u32 = 2;
+pub const SNAPSHOT_SCHEMA: u32 = 3;
 /// Joint mapping convention stated in the snapshot.
 pub const JOINT_MAP_CONVENTION: &str = "model = sign * q + offset_rad";
 /// Most joints a jog model carries (= the target frame's `MAX_DOF`).
@@ -26,9 +26,43 @@ pub const JOG_MAX_DOF: usize = crate::rt_core::ids::MAX_DOF;
 /// Default Cartesian caps when the profile `speed_cap` sets none (the cockpit's jog setting).
 pub const DEFAULT_LINEAR_CAP_MPS: f64 = 0.30;
 pub const DEFAULT_ANGULAR_CAP_RPS: f64 = 1.0;
+/// Default view-frame look wrist rate for J4/J5 at 100% speed (rad/s, matches legacy `CFG.view.wmax`).
+pub const DEFAULT_VIEW_LOOK_WMAX_RPS: f64 = 0.8;
 /// Damping threshold on the smallest singular value of the weighted task Jacobian (§1.2 item 5).
 /// Placeholder until measured per profile in sim (open question 1).
 pub const DEFAULT_SIGMA0: f64 = 0.02;
+
+fn default_view_wmax() -> f64 { DEFAULT_VIEW_LOOK_WMAX_RPS }
+
+/// Optional `jog.view` sub-block of an arm profile.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct JogViewConfig {
+    /// Max J4/J5 angular rate for view-frame look stick and taps at 100% speed (rad/s).
+    #[serde(default = "default_view_wmax")]
+    pub wmax: f64,
+}
+
+impl Default for JogViewConfig {
+    fn default() -> Self { Self { wmax: DEFAULT_VIEW_LOOK_WMAX_RPS } }
+}
+
+/// Optional `jog` profile block on [`ArmConfig`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct JogProfileConfig {
+    #[serde(default)]
+    pub view: JogViewConfig,
+}
+
+impl JogProfileConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.view.wmax.is_finite() || self.view.wmax <= 0.0 {
+            return Err(format!("jog.view.wmax must be positive and finite (got {})", self.view.wmax));
+        }
+        Ok(())
+    }
+}
 
 /// The arm model: the built-in B601-DM code (motor -> model offsets and kinematic correction)
 /// or a URDF chain's FK geometry.
@@ -39,18 +73,21 @@ pub enum KinModelSpec {
     Chain { geometry: ChainGeometry },
 }
 
-/// Cartesian speed caps of the jog (before `speed_scale`).
+/// Cartesian and view-look speed caps of the jog (before `speed_scale`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JogCaps {
     pub linear_mps: f64,
     pub angular_rps: f64,
+    /// View-frame J4/J5 look rate at 100% speed (rad/s, from profile `jog.view.wmax`).
+    pub view_wmax_rps: f64,
 }
 
 impl JogCaps {
-    /// Effective Cartesian caps of the WASM jog:
-    /// `min(default, profile speed_cap if set) * jog_speed_scale_max`.
-    /// When `jog_speed_scale_max` is omitted, Feetech arms default to 0.3 and others to 1.0.
+    /// Effective caps of the WASM jog:
+    /// Cartesian: `min(default, profile speed_cap if set) * jog_speed_scale_max`
+    /// (when `jog_speed_scale_max` is omitted, Feetech arms default to 0.3 and others to 1.0).
+    /// View look: `jog.view.wmax` (default 0.8 rad/s).
     pub fn from_config(cfg: &ArmConfig) -> Self {
         let min_cap = |default: f64, prof: Option<f32>| match prof.map(f64::from) {
             Some(v) if v.is_finite() => default.min(v),
@@ -59,9 +96,11 @@ impl JogCaps {
         };
         let cap = cfg.speed_cap.as_ref();
         let scale = cfg.jog_speed_scale_max.unwrap_or_else(|| default_jog_speed_scale_max(cfg));
+        let view_wmax_rps = cfg.jog.map_or(DEFAULT_VIEW_LOOK_WMAX_RPS, |j| j.view.wmax);
         Self {
             linear_mps: min_cap(DEFAULT_LINEAR_CAP_MPS, cap.and_then(|c| c.linear_mps)) * scale,
             angular_rps: min_cap(DEFAULT_ANGULAR_CAP_RPS, cap.and_then(|c| c.angular_rps)) * scale,
+            view_wmax_rps,
         }
     }
 }
@@ -156,10 +195,14 @@ impl KinSnapshot {
                 return Err("jog_speed_scale_max must be finite in (0, 1]".into());
             }
         }
+        if let Some(j) = &cfg.jog {
+            j.validate()?;
+        }
         let caps = JogCaps::from_config(cfg);
-        if !(caps.linear_mps > 0.0 && caps.angular_rps > 0.0)
+        if !(caps.linear_mps > 0.0 && caps.angular_rps > 0.0 && caps.view_wmax_rps > 0.0)
             || !caps.linear_mps.is_finite()
             || !caps.angular_rps.is_finite()
+            || !caps.view_wmax_rps.is_finite()
         {
             return Err("jog caps must be positive and finite".into());
         }
@@ -277,8 +320,8 @@ impl JogModel {
         }
         let c = s.caps;
         let t = s.tuning;
-        if !(c.linear_mps > 0.0 && c.angular_rps > 0.0 && t.rot_weight > 0.0 && t.sigma0 > 0.0)
-            || ![c.linear_mps, c.angular_rps, t.rot_weight, t.sigma0].iter().all(|v| v.is_finite())
+        if !(c.linear_mps > 0.0 && c.angular_rps > 0.0 && c.view_wmax_rps > 0.0 && t.rot_weight > 0.0 && t.sigma0 > 0.0)
+            || ![c.linear_mps, c.angular_rps, c.view_wmax_rps, t.rot_weight, t.sigma0].iter().all(|v| v.is_finite())
         {
             return Err("caps and tuning must be positive and finite".into());
         }

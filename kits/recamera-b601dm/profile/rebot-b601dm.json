@@ -126,6 +126,11 @@
     null
   ],
   "servo_max_lead_rad": 0.2,
+  "jog": {
+    "view": {
+      "wmax": 0.8
+    }
+  },
   "kinematics": "RebotDevArm",
   "workspace": {
     "floor_z_m": 0.0,

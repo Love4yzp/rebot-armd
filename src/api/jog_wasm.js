@@ -1,4 +1,4 @@
-// Loader of the armd jog WASM module (kin_abi 2, wasm-jog-spec 1.3 / 1.6.5 A2). No DOM access:
+// Loader of the armd jog WASM module (kin_abi 3, wasm-jog-spec 1.3 / 1.6.5 P2). No DOM access:
 // the same file runs in the cockpit and in Node (scripts/jog_wasm_parity.mjs). CommonJS or a
 // global `ArmdJogWasm`.
 (function (root, factory) {
@@ -6,11 +6,12 @@
   else root.ArmdJogWasm = factory();
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
-  const KIN_ABI = 2;
+  const KIN_ABI = 3;
   const IO = {
-    Q_RESEED: 0, Q_MEAS: 8, ECHO: 16, TWIST: 24, FRAME: 30, DT: 31, SPEED_SCALE: 32, FLAGS: 33,
+    Q_RESEED: 0, Q_MEAS: 8, ECHO: 16, TWIST: 24, FRAME: 30, DT: 31, SPEED_SCALE: 32, FLAGS: 33, MODE: 34,
     Q_TARGET: 40, TCP: 48, STATUS: 54, LIMITED: 55, SCALE: 56, LAG: 57, RESIDUAL: 58, LEN: 64,
   };
+  const STEP_MODE = { CARTESIAN: 0, JOINT_RATE: 1 };
   const LIMITED = {
     LINEAR_CAP: 1 << 8,
     ANGULAR_CAP: 1 << 9,
@@ -93,5 +94,5 @@
     free() { const s = this.x.armd_jog_free(this.handle); this.handle = 0; this._io = null; return s; }
   }
 
-  return { JogWasm, IO, LIMITED, STATUS, KIN_ABI };
+  return { JogWasm, IO, STEP_MODE, LIMITED, STATUS, KIN_ABI };
 });

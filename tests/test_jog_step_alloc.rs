@@ -6,6 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::Ordering;
 
 use armd::jog::snapshot::{served_period_s, JogModel, KinSnapshot};
+use armd::jog::step::{MODE_CARTESIAN, MODE_JOINT_RATE};
 use armd::jog::{JogInput, JogState};
 use armd::model::ArmConfig;
 
@@ -78,14 +79,16 @@ fn jog_step_is_alloc_free_on_both_profiles() {
             let tw = twists[i % twists.len()];
             let mut meas = *st.q_ref();
             meas[i % 5] += if i % 7 == 0 { 0.5 } else { 0.0 };
-            let out = st.step(&m, &JogInput { q_meas: meas, echo: *st.q_ref(), twist: tw, frame: (i % 3) as u8, dt_s: 0.02, speed_scale: 1.0 });
+            let mode = if i % 5 == 0 { MODE_JOINT_RATE } else { MODE_CARTESIAN };
+            let tw_in = if mode == MODE_JOINT_RATE { [0.0, 0.0, 0.0, -0.8, 0.8, 0.0] } else { tw };
+            let out = st.step(&m, &JogInput { q_meas: meas, echo: *st.q_ref(), twist: tw_in, frame: (i % 3) as u8, mode, dt_s: 0.02, speed_scale: 1.0 });
             statuses |= 1 << out.status;
             if out.status <= 1 { st.commit(); }
             if i % 50 == 49 { st.reseed(&m, &q); }
         }
         // unseeded state
         st.fence();
-        let _ = st.step(&m, &JogInput { q_meas: q, echo: q, twist: twists[0], frame: 0, dt_s: 0.02, speed_scale: 1.0 });
+        let _ = st.step(&m, &JogInput { q_meas: q, echo: q, twist: twists[0], frame: 0, mode: MODE_CARTESIAN, dt_s: 0.02, speed_scale: 1.0 });
         COUNTING.store(false, Ordering::Relaxed);
         assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "arm_dof {}", cfg.arm_dof());
         assert!(statuses & 1 != 0 && statuses & (1 << 4) != 0, "statuses {statuses:#b}");
