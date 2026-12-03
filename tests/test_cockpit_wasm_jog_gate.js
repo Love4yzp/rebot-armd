@@ -116,7 +116,7 @@ function obsWith(over, prev) {
   };
 }
 
-const CASES = new Set((process.env.CASES || 'fence,lostptr,grip,session').split(','));
+const CASES = new Set((process.env.CASES || 'fence,lostptr,grip,session,confirm').split(','));
 const results = [];
 async function run(name, fn) {
   if (!CASES.has(name)) return;
