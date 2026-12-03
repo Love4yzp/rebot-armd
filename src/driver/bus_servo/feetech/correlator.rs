@@ -241,6 +241,9 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.feedback_continuity_epoch[joint_idx].wrapping_add(1);
         }
         self.last_feedback_instant[joint_idx] = Some(pkt_rx_at);
+        if let Some(slot) = self.last_feedback_rx_instant.get_mut(joint_idx) {
+            *slot = Some(pkt_rx_at);
+        }
         self.feedback_seq[joint_idx] = self.feedback_seq[joint_idx].wrapping_add(1);
         // Feed the post-motion sample into whole-arm rest evidence.
         let after_motion = self.last_motion_write_at[joint_idx].is_none_or(|w| {

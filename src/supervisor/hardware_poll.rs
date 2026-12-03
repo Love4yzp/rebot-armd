@@ -790,13 +790,26 @@ impl SupervisorInner {
                 }
             }
         } else {
-            // Driverless simulation mode: advance feedback every tick unless a mock servo model
-            // is installed (which reports exact per-axis refresh events in `tick_reconcile_output`).
+            // Driverless simulation mode: follow hardware poll-before-push ordering. When a mock
+            // servo model is installed, step it here against the previous tick's released command
+            // before Step 3 computes this tick's command, and emit exact per-axis refresh events.
             self.driver_feedback_confirmed_cached = false;
             let sim_now = Instant::now();
-            if self.mock_servo.is_none()
-                || self.core.feedback().seqs().iter().take(self.config.dof).any(|&s| s == 0)
-            {
+            if let Some(model) = self.mock_servo.as_mut() {
+                let default_dt = 1.0 / f64::from(self.config.control_frequency_hz.max(1));
+                let step_dt = model.next_step_dt(default_dt);
+                model.step(
+                    &self.commanded_positions,
+                    &self.commanded_velocities,
+                    step_dt,
+                    self.is_torqued,
+                    &mut self.measured_positions,
+                    &mut self.measured_velocities,
+                );
+                let mask = model.last_refreshed_mask();
+                self.core
+                    .simulate_feedback_masked(self.config.dof, sim_now, mask);
+            } else {
                 self.core.simulate_feedback(self.config.dof, sim_now);
             }
             if self.feedback_numeric_valid {

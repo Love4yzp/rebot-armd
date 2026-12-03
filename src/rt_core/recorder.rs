@@ -30,6 +30,11 @@ pub const RECORDER_DISPATCH_DRAIN_BOUND: usize = 64;
 /// Maximum uncollected sessions retained in [`RecorderAssembly`] before evicting the oldest.
 pub const MAX_PENDING_RECORDER_SESSIONS: usize = 4;
 
+/// High bit set on `op_id` by servo-identification capture sessions so [`RecorderAssembly`]
+/// retains raw [`RecorderSample`]s only for identification sessions (leaving ordinary teach
+/// recordings unchanged in memory).
+pub const RAW_SAMPLE_OP_ID_BIT: u64 = 1u64 << 63;
+
 /// Driver submission status for the control release that produced a [`RecorderSample`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +63,8 @@ pub struct RecorderSampleMeta {
     pub phase_hash: u32,
     /// Driver submission outcome for this release.
     pub driver_submit_status: DriverSubmitStatus,
+    /// True iff `feedback_seq` came from a driver declaring genuine per-frame feedback sequences.
+    pub sequence_verified: bool,
 }
 
 impl Default for RecorderSampleMeta {
@@ -70,6 +77,7 @@ impl Default for RecorderSampleMeta {
             child_seq: 0,
             phase_hash: 0,
             driver_submit_status: DriverSubmitStatus::Driverless,
+            sequence_verified: false,
         }
     }
 }
@@ -103,6 +111,10 @@ pub struct RecorderSample {
     pub phase_hash: u32,
     /// Driver submission outcome for this release.
     pub driver_submit_status: DriverSubmitStatus,
+    /// True iff `feedback_seq` came from a driver declaring genuine per-frame sequences.
+    pub sequence_verified: bool,
+    /// True only for identification capture sessions (`op_id & RAW_SAMPLE_OP_ID_BIT != 0`).
+    pub capture_raw: bool,
 }
 
 /// RT acknowledgement returned when `SessionSlot::Recorder` is admitted.
@@ -390,6 +402,8 @@ impl RtRecorder {
             child_seq: meta.child_seq,
             phase_hash: meta.phase_hash,
             driver_submit_status: meta.driver_submit_status,
+            sequence_verified: meta.sequence_verified,
+            capture_raw: (self.active_op_id & RAW_SAMPLE_OP_ID_BIT) != 0,
         };
         match tx.try_push(sample) {
             Ok(seq) => {
@@ -502,7 +516,9 @@ impl AssemblyInner {
                     observation_state: p.observation_state[..dof].to_vec(),
                     action: p.action[..dof].to_vec(),
                 });
-                b.samples.push(p);
+                if p.capture_raw {
+                    b.samples.push(p);
+                }
                 b.first_release_seq.get_or_insert(p.release_seq);
                 b.last_release_seq = Some(p.release_seq);
                 return;
@@ -530,7 +546,9 @@ impl AssemblyInner {
             observation_state: p.observation_state[..dof].to_vec(),
             action: p.action[..dof].to_vec(),
         });
-        b.samples.push(p);
+        if p.capture_raw {
+            b.samples.push(p);
+        }
         b.first_release_seq.get_or_insert(p.release_seq);
         b.last_release_seq = Some(p.release_seq);
     }

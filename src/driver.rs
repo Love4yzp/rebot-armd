@@ -740,6 +740,9 @@ pub trait ArmDriver: Send {
     fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.feedback_instants()); }
     /// [`Self::feedback_seqs`] into `out`.
     fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); out.extend_from_slice(&self.feedback_seqs()); }
+    /// True iff this driver maintains genuine per-frame monotonic feedback sequence counters
+    /// (incremented on every distinct received actuator frame, never synthesized from polls).
+    fn has_per_frame_feedback_seq(&self) -> bool { false }
     /// [`Self::feedback_queue_bounds`] into `out`.
     fn feedback_queue_bounds_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.feedback_queue_bounds()); }
     /// [`Self::feedback_receive_instants`] into `out`.

@@ -256,20 +256,12 @@ impl SupervisorInner {
             }
         }
 
-        // If in simulation (no hardware driver attached), advance mock servo model or mirror commanded into measured
+        // If in simulation (no hardware driver attached), mirror commanded into measured when no
+        // mock servo model is installed (mock_servo steps in Step 2 hardware_poll to match
+        // hardware poll-before-push ordering).
         if self.driver.is_none() {
             if let Some(model) = self.mock_servo.as_mut() {
-                model.step(
-                    &self.commanded_positions,
-                    &self.commanded_velocities,
-                    servo_dt,
-                    self.is_torqued,
-                    &mut self.measured_positions,
-                    &mut self.measured_velocities,
-                );
-                let refreshed_mask = model.last_refreshed_mask();
-                self.core
-                    .simulate_feedback_masked(self.config.dof, now_fn(), refreshed_mask);
+                model.set_next_step_dt(servo_dt);
             } else {
                 copy_into(&mut self.measured_positions, &self.commanded_positions);
                 copy_into(&mut self.measured_velocities, &self.commanded_velocities);
@@ -365,10 +357,10 @@ impl SupervisorInner {
         let mut feedback_rx_s = [f64::NAN; MAX_DOF];
         let mut feedback_seq = [0u64; MAX_DOF];
         let fb = self.core.feedback();
-        let instants = fb.instants();
+        let rx_instants = fb.rx_instants();
         let seqs = fb.seqs();
         for j in 0..dof {
-            if let Some(inst) = instants.get(j).copied().flatten() {
+            if let Some(inst) = rx_instants.get(j).copied().flatten().or_else(|| fb.instant(j)) {
                 feedback_rx_s[j] = match inst.checked_duration_since(self.start_time) {
                     Some(d) => d.as_secs_f64(),
                     None => -self.start_time.saturating_duration_since(inst).as_secs_f64(),
@@ -402,6 +394,7 @@ impl SupervisorInner {
             child_seq,
             phase_hash,
             driver_submit_status: self.rt_recorder.last_submit_status(),
+            sequence_verified: fb.sequence_verified(),
         };
         self.rt_recorder.try_push_sample_with_meta(
             self.control_release_seq,

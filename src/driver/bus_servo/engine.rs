@@ -33,6 +33,9 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) cached_loads: Vec<f32>,
     pub motor_status: Vec<u8>,
     pub(super) last_feedback_instant: Vec<Option<Instant>>,
+    /// Actual host receive instant (`rx_at`) of each axis's latest reply frame (distinct from
+    /// `last_feedback_instant`, which may hold `req_started_at` for conservative freshness bounds).
+    pub(super) last_feedback_rx_instant: Vec<Option<Instant>>,
     pub(super) feedback_seq: Vec<u64>,
     /// Incremented whenever a joint's feedback continuity breaks (`> 100 ms` gap or non-finite).
     pub(super) feedback_continuity_epoch: Vec<u64>,
@@ -150,6 +153,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             cached_loads: vec![0.0; dof],
             motor_status: vec![0; dof],
             last_feedback_instant: vec![None; dof],
+            last_feedback_rx_instant: vec![None; dof],
             feedback_seq: vec![0; dof],
             feedback_continuity_epoch: vec![0; dof],
             reported_enable: vec![None; dof],
@@ -281,6 +285,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.cached_loads = vec![0.0; dof];
             self.motor_status = vec![0; dof];
             self.last_feedback_instant = vec![None; dof];
+            self.last_feedback_rx_instant = vec![None; dof];
             self.feedback_seq.resize(dof, 0);
             self.feedback_continuity_epoch.resize(dof, 0);
             self.cached_raw_steps = vec![0; dof];
@@ -662,7 +667,13 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
 
     fn feedback_seqs(&self) -> Vec<u64> { self.feedback_seq.clone() }
 
-    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> { self.last_feedback_instant.clone() }
+    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
+        self.last_feedback_rx_instant
+            .iter()
+            .zip(self.last_feedback_instant.iter())
+            .map(|(rx, inst)| rx.or(*inst))
+            .collect()
+    }
 
     fn fresh_joint_positions_into(
         &self,
@@ -867,13 +878,25 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         out.extend_from_slice(&self.feedback_seq);
     }
 
+    fn has_per_frame_feedback_seq(&self) -> bool {
+        true
+    }
+
     fn feedback_queue_bounds_into(&self, out: &mut Vec<Option<Instant>>) {
         out.clear();
     }
 
     fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) {
         out.clear();
-        out.extend_from_slice(&self.last_feedback_instant);
+        for i in 0..self.last_feedback_instant.len() {
+            let rx = self
+                .last_feedback_rx_instant
+                .get(i)
+                .copied()
+                .flatten()
+                .or(self.last_feedback_instant[i]);
+            out.push(rx);
+        }
     }
 
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {

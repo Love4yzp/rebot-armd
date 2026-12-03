@@ -45,16 +45,27 @@ impl std::ops::DerefMut for ObservationBuffer {
 /// Written only by [`ArmCore::poll_feedback`] / [`ArmCore::simulate_feedback`].
 pub struct FeedbackState {
     instants: Vec<Option<Instant>>,
+    /// Actual reply receive instants (distinct from `instants` on drivers like Feetech where
+    /// `instants` may carry `req_started_at` for conservative freshness checks).
+    rx_instants: Vec<Option<Instant>>,
     seqs: Vec<u64>,
+    /// True iff `seqs` came from a driver declaring genuine per-frame feedback sequences (or mock).
+    sequence_verified: bool,
 }
 
 impl FeedbackState {
-    /// Monotonic hardware receive instant of each joint's latest feedback.
+    /// Monotonic hardware freshness instant of each joint's latest feedback.
     pub fn instants(&self) -> &[Option<Instant>] { &self.instants }
+    /// Monotonic reply receive instant of each joint's latest feedback.
+    pub fn rx_instants(&self) -> &[Option<Instant>] { &self.rx_instants }
     /// Per-joint count of distinct feedback samples.
     pub fn seqs(&self) -> &[u64] { &self.seqs }
     pub fn instant(&self, joint: usize) -> Option<Instant> { self.instants.get(joint).copied().flatten() }
+    pub fn rx_instant(&self, joint: usize) -> Option<Instant> {
+        self.rx_instants.get(joint).copied().flatten().or_else(|| self.instant(joint))
+    }
     pub fn seq(&self, joint: usize) -> u64 { self.seqs.get(joint).copied().unwrap_or(0) }
+    pub fn sequence_verified(&self) -> bool { self.sequence_verified }
 }
 
 /// The RT-owned state of one arm.
@@ -109,7 +120,12 @@ impl ArmCore {
         Self {
             id: ArmId::LOCAL,
             bus: BusId::LOCAL,
-            feedback: FeedbackState { instants: vec![None; dof], seqs: vec![0; dof] },
+            feedback: FeedbackState {
+                instants: vec![None; dof],
+                rx_instants: vec![None; dof],
+                seqs: vec![0; dof],
+                sequence_verified: false,
+            },
             publisher,
             record: RecordProducer::new(dof),
             buffer_out: false,
@@ -133,8 +149,14 @@ impl ArmCore {
     /// driver (read into `sc`, no allocation), and the driver's receive-queue bounds into
     /// `queue_bounds` (cleared when the driver reports none for every joint).
     pub fn poll_feedback(&mut self, queue_bounds: &mut Vec<Option<Instant>>, dof: usize, driver: &dyn ArmDriver, sc: &mut FeedbackScratch) {
-        let FeedbackState { instants: joint_feedback_instants, seqs: joint_feedback_seqs } = &mut self.feedback;
+        let FeedbackState {
+            instants: joint_feedback_instants,
+            rx_instants: joint_feedback_rx_instants,
+            seqs: joint_feedback_seqs,
+            sequence_verified,
+        } = &mut self.feedback;
         driver.feedback_instants_into(&mut sc.instants);
+        driver.feedback_receive_instants_into(&mut sc.rx_instants);
         driver.feedback_seqs_into(&mut sc.seqs);
         driver.feedback_queue_bounds_into(&mut sc.bounds);
         if sc.bounds.len() == dof {
@@ -147,7 +169,9 @@ impl ArmCore {
         }
         if sc.seqs.len() == dof {
             copy_into(joint_feedback_seqs, &sc.seqs);
+            *sequence_verified = driver.has_per_frame_feedback_seq();
         } else {
+            *sequence_verified = false;
             for i in 0..dof {
                 let prev = joint_feedback_instants.get(i).copied().flatten();
                 let cur = sc.instants.get(i).copied().flatten();
@@ -159,6 +183,11 @@ impl ArmCore {
             }
         }
         copy_into(joint_feedback_instants, &sc.instants);
+        if sc.rx_instants.len() == dof {
+            copy_into(joint_feedback_rx_instants, &sc.rx_instants);
+        } else {
+            copy_into(joint_feedback_rx_instants, &sc.instants);
+        }
     }
 
     /// Driverless simulation: every joint got a fresh sample at `now`.
@@ -174,13 +203,18 @@ impl ArmCore {
         if f.instants.len() != dof {
             f.instants.resize(dof, None);
         }
+        if f.rx_instants.len() != dof {
+            f.rx_instants.resize(dof, None);
+        }
         if f.seqs.len() != dof {
             f.seqs.resize(dof, 0);
         }
+        f.sequence_verified = true;
         for j in 0..dof {
             let refreshed = j >= 32 || (refreshed_mask & (1u32 << j)) != 0;
             if refreshed || f.seqs[j] == 0 {
                 f.instants[j] = Some(now);
+                f.rx_instants[j] = Some(now);
                 f.seqs[j] = f.seqs[j].wrapping_add(1);
             }
         }
