@@ -162,6 +162,7 @@ async function openCockpit(browser, armd, prof, { query = '?ui=expert&cart=wasm&
     // the page of this working tree (assembled now), or the baseline of T16; EMBEDDED=1 uses the page built into armd
     const pageBody = oldPage || (process.env.EMBEDDED ? null : currentPage());
     if (pageBody && (u.pathname === '/' || u.pathname === '/index.html')) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: pageBody });
+    if (!process.env.EMBEDDED && u.pathname === '/assets/jog_wasm.js') return route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: fs.readFileSync(path.join(ROOT, 'src/api/jog_wasm.js'), 'utf8') });
     if (u.pathname.startsWith('/api/v1/detection/') || u.pathname.startsWith('/api/v1/vision/')) return route.fulfill({ status: 200, contentType: 'application/json', body: '{"enabled":false,"mode":"off","available":{}}' });
     if (u.pathname === '/api/v1/kinematics/jog.wasm' && wasm404) return route.fulfill({ status: 404, contentType: 'application/json', body: '{"code":"NOT_FOUND"}' });
     if (u.pathname === '/api/v1/kinematics/model') {
