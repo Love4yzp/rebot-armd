@@ -20,7 +20,7 @@ use armd::grasp::GraspDeps;
 use armd::joint_zero::ZeroOffsetDriver;
 use armd::mit::{self, MitJointQualification, MitQualificationFile, MIT_DEADLINE};
 use armd::model::ArmConfig;
-use armd::motor_zero::{self, MotorZeroRequest};
+use armd::motor_zero;
 use armd::protocol::damiao::{self, DamiaoLimits};
 use armd::rt_core::config_iface::{ConfigDomain, HoldState};
 use armd::rt_core::executor::{ExecutorConfig, RtExecutorHandle, RtOwner};
@@ -1277,40 +1277,9 @@ async fn legacy_vs_executor_ws_parity_direct_guards_and_real_follower_gate() {
     assert_eq!((exec_res[4]["type"].as_str(), exec_res[4]["stored"].as_bool()), (Some("command_ack"), Some(true)));
     assert_eq!((exec_res[5]["type"].as_str(), exec_res[5]["dry_run"].as_bool()), (Some("command_ack"), Some(true)));
 
-    // Part B: Direct Rust legacy guards ALL still fail closed with EXECUTOR_UNSUPPORTED!
+    // Part B: Direct executor handle zero hooks still fail closed with EXECUTOR_UNSUPPORTED!
     {
         let rig = HwRig::new(RtOwner::Executor, true, None, |_| {}).await;
-        let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
-        let e1 = motor_zero::run(
-            &rig.sup,
-            &rig.cal_deps,
-            MotorZeroRequest {
-                joints: vec![0],
-                dry_run: false,
-                force: false,
-                method: Some("motor".into()),
-            },
-            &check,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!((e1.status, e1.code.as_str()), (409, "EXECUTOR_UNSUPPORTED"));
-
-        let e2 = motor_zero::restore(&rig.sup, &rig.cal_deps, "b1".into(), &check)
-            .await
-            .unwrap_err();
-        assert_eq!((e2.status, e2.code.as_str()), (409, "EXECUTOR_UNSUPPORTED"));
-
-        let e3 = mit::store_qualification(
-            &rig.sup,
-            &rig.cal_deps,
-            CalibrationFile::default(),
-            &check,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!((e3.status, e3.code.as_str()), (409, "EXECUTOR_UNSUPPORTED"));
-
         let h = rig.handle.as_ref().unwrap();
         assert!(h
             .set_motor_zero(0)

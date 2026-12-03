@@ -1142,17 +1142,6 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Res
     }
 }
 
-/// Write (or with None remove) a file durably.
-pub(crate) async fn put_file(path: PathBuf, text: Option<String>) -> Result<(), String> {
-    blocking(move || match text {
-        Some(t) => crate::persist::write_atomic(&path, &t),
-        None => match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        },
-    }).await
-}
-
 pub(crate) fn read_if_file(path: &Path) -> std::io::Result<Option<String>> {
     if !path.is_file() { return Ok(None); }
     std::fs::read_to_string(path).map(Some)
@@ -1222,107 +1211,6 @@ pub fn list_backups(deps: &CalibrationDeps) -> Vec<Value> {
 }
 
 // ---- transaction ----
-
-/// Re-checks the caller's lease and epoch before each write.
-pub type LeaseCheck = Box<dyn Fn(&mut SupervisorInner) -> Result<(), CalibError> + Send + Sync>;
-
-/// After a zero (motor or software) of `joints` (1-based) whose readings moved by `changes`
-/// (rad, same order): remove the kinematic correction (live, and from `calibration.json`), mark
-/// the camera calibration stale, write `joint_zero` (`new_zero`: None = unchanged, Some(None) =
-/// removed), and, for joints that moved by more than [`crate::joint_zero::STALE_THRESHOLD_RAD`],
-/// mark the saved poses stale and, for the gripper joint, the gripper calibration (nothing is
-/// deleted). The caller holds `calibration_busy` and torque is off. Returns `{kinematics_removed,
-/// camera_stale, poses_stale, gripper_calibration_stale, removed_kinematics, at, error?}`; a
-/// failed file write leaves the live state changed and reports `error`.
-pub async fn invalidate_after_zero(sup: &ArmSupervisor, deps: &CalibrationDeps, joints: &[usize], changes: &[f32],
-    method: &str, new_zero: Option<Option<crate::joint_zero::JointZero>>) -> Value {
-    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let moved: Vec<usize> = joints.iter().zip(changes).filter(|(_, d)| f64::from(d.abs()) > crate::joint_zero::STALE_THRESHOLD_RAD)
-        .map(|(j, _)| *j).collect();
-    let (file, removed, had_live, camera_stale, file_changes) = {
-        let inner = sup.inner().read().await;
-        let mut file = inner.calibration.clone();
-        let removed = file.as_mut().and_then(|c| c.kinematics.take());
-        let camera_stale = file.as_ref().is_some_and(CalibrationFile::has_camera);
-        if let Some(c) = file.as_mut().filter(|c| c.has_camera()) {
-            c.stale = Some(CalibrationStale { reason: format!("{method} zero of joints {joints:?}; the camera calibration was measured with the old zero"), at: at.clone() });
-            // the hovers (and a hover table height) were measured with the old zero
-            if let Some(a) = c.acceptance.as_mut() {
-                a.invalidated = Some(CalibrationStale { reason: format!("{method} zero of joints {joints:?}; the acceptance was measured with the old zero"), at: at.clone() });
-            }
-        }
-        let mut file_changes = removed.is_some() || camera_stale;
-        // an MIT qualification of a zeroed joint was measured with the old zero
-        if let Some(c) = file.as_mut() {
-            if crate::mit::invalidate_record(c, joints, &format!("{method} zero of joints {joints:?}; the MIT qualification was measured with the old zero"), &at) {
-                file_changes = true;
-            }
-        }
-        if let Some(z) = new_zero {
-            if file.as_ref().and_then(|c| c.joint_zero.as_ref()) != z.as_ref() { file_changes = true; }
-            match file.as_mut() {
-                Some(c) => c.joint_zero = z,
-                None if z.is_some() => file = Some(CalibrationFile { joint_zero: z, ..Default::default() }),
-                None => {}
-            }
-        }
-        // nothing left in the file (no camera, no joint zero): remove it
-        if file.as_ref().is_some_and(|c| !c.has_camera() && c.joint_zero.is_none() && c.kinematics.is_none() && c.mit_qualification.is_none()) { file = None; }
-        (file, removed, inner.config.arm_model.correction().is_some(), camera_stale, file_changes)
-    };
-    let mut error = None;
-    if file_changes {
-        if let Err(e) = put_file(deps.path.clone(), file.as_ref().map(|c| serde_json::to_string_pretty(c).unwrap_or_default())).await {
-            error = Some(format!("calibration file {}: {e}", deps.path.display()));
-        }
-    }
-    let (poses_write, gripper_write, poses_stale, gripper_stale) = {
-        let mut inner = sup.inner().write().await;
-        if let Err(e) = inner.set_kinematics_correction(None) { error.get_or_insert(format!("kinematic correction not removed: {e}")); }
-        if file_changes { inner.set_calibration(file); }
-        let reason = format!("{method} zero of joints {moved:?}; taught with the old zero");
-        let mut poses_stale = Vec::new();
-        if !moved.is_empty() {
-            for p in inner.poses.list.poses.iter_mut() {
-                p.stale = Some(CalibrationStale { reason: reason.clone(), at: at.clone() });
-                poses_stale.push(p.name.clone());
-            }
-        }
-        if !poses_stale.is_empty() { inner.poses.revision += 1; }
-        let poses_write = (!poses_stale.is_empty()).then(|| inner.poses_write()).flatten();
-        let grip = inner.config.gripper_index().map(|g| g + 1);
-        let has_grip_calib = inner.gripper_calib_offset.is_some() || inner.gripper_calib_jaw_opening.is_some();
-        let gripper_stale = grip.is_some_and(|g| moved.contains(&g)) && has_grip_calib;
-        // the free-motion baseline is indexed by jaw position (crate::gripper_baseline)
-        if grip.is_some_and(|g| moved.contains(&g)) && inner.gripper_baseline.is_some() { inner.reset_gripper_baseline(); }
-        let gripper_write = gripper_stale.then(|| {
-            inner.gripper_calib_stale = Some(CalibrationStale { reason: reason.clone(), at: at.clone() });
-            inner.gripper_calib_revision += 1;
-            let f = crate::gripper_calib::GripperCalibFile {
-                offset_rad: inner.gripper_calib_offset,
-                jaw_opening: inner.gripper_calib_jaw_opening.clone(),
-                ts: Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())),
-                stale: inner.gripper_calib_stale.clone(),
-                tool_id: Some(inner.config.active_tool.id.clone()),
-                tool_config_digest: Some(inner.config.active_tool.config_digest.clone()),
-            };
-            let path = inner.gripper_calib_path.clone().unwrap_or_else(crate::gripper_calib::path_from_env);
-            crate::persist::PendingWrite::new(path, serde_json::to_string_pretty(&f).unwrap_or_default())
-        });
-        (poses_write, gripper_write, poses_stale, gripper_stale)
-    };
-    for (what, w) in [("poses file", poses_write), ("gripper calibration file", gripper_write)] {
-        if let Some(w) = w {
-            if let Err(e) = w.run().await { error.get_or_insert(format!("{what}: {e}")); }
-        }
-    }
-    if let Some(e) = &error { tracing::error!("zero invalidation: {e}"); }
-    tracing::warn!("{method} zero of joints {joints:?}: kinematic correction {}, camera calibration {}, {} poses and gripper calibration {} marked stale",
-        if removed.is_some() || had_live { "removed" } else { "none" }, if camera_stale { "marked stale" } else { "none" },
-        poses_stale.len(), if gripper_stale { "" } else { "not" });
-    json!({"kinematics_removed": removed.is_some() || had_live, "camera_stale": camera_stale, "poses_stale": poses_stale,
-        "gripper_calibration_stale": gripper_stale, "removed_kinematics": removed, "at": at, "error": error})
-}
 
 /// Off-RT caller authority context for executor-mode calibration and software joint-zero commits.
 pub struct ExecutorCalibAuth {
@@ -3020,26 +2908,6 @@ pub async fn status(sup: &ArmSupervisor, deps: &CalibrationDeps) -> Value {
         Ok(v) => v,
         Err(e) => json!({"error": e.to_string()}),
     }
-}
-
-/// Before a zero of `joints` (1-based) is written: mark an MIT qualification record that holds
-/// one of them invalidated and persist that first (atomic write), then publish it live. A failed
-/// write refuses the zero (nothing changed), so a crash or write error never leaves a valid
-/// record next to a changed physical zero. Nothing to do without such a record.
-pub async fn invalidate_mit_before_zero(sup: &ArmSupervisor, deps: &CalibrationDeps, joints: &[usize], method: &str) -> Result<(), CalibError> {
-    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let file = {
-        let inner = sup.inner().read().await;
-        let Some(mut c) = inner.calibration.clone() else { return Ok(()) };
-        let reason = format!("{method} zero of joints {joints:?}; the MIT qualification was measured with the old zero");
-        if !crate::mit::invalidate_record(&mut c, joints, &reason, &at) { return Ok(()); }
-        c
-    };
-    let text = serde_json::to_string_pretty(&file).map_err(|e| CalibError::new(500, "INTERNAL", e.to_string()))?;
-    put_file(deps.path.clone(), Some(text)).await.map_err(|e| CalibError::new(500, "PERSIST_FAILED",
-        format!("the MIT qualification could not be invalidated in {} ({e}); the zero was refused, nothing was changed", deps.path.display())))?;
-    sup.inner().write().await.set_calibration(Some(file));
-    Ok(())
 }
 
 #[cfg(test)]

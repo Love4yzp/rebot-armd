@@ -700,33 +700,6 @@ pub(crate) async fn run_mit_qualification_for_enable_executor(
     }
 }
 
-/// WS [`QUALIFICATION_PATH`] task (the calibration busy flag is held, so no other calibration
-/// write changes `calibration.json` meanwhile): recheck the lease, write the complete document
-/// atomically (temporary file + rename), then publish it live. A failed write changes nothing.
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn store_qualification(sup: &crate::supervisor::ArmSupervisor, deps: &crate::calibration::CalibrationDeps,
-    file: crate::calibration::CalibrationFile, check: &crate::calibration::LeaseCheck) -> Result<Value, CalibError> {
-    if sup.owner_mode() != crate::supervisor::OWNER_LEGACY {
-        return Err(CalibError::new(
-            409,
-            "EXECUTOR_UNSUPPORTED",
-            format!("{QUALIFICATION_PATH} is unavailable on the RT executor in this armd version. Check the API documentation for supported operations."),
-        ));
-    }
-    {
-        let mut inner = sup.inner().write().await;
-        check(&mut inner)?;
-    }
-    let text = serde_json::to_string_pretty(&file).map_err(|e| CalibError::new(500, "INTERNAL", e.to_string()))?;
-    crate::calibration::put_file(deps.path.clone(), Some(text)).await
-        .map_err(|e| CalibError::new(500, "PERSIST_FAILED", format!("calibration file {}: {e}; nothing changed", deps.path.display())))?;
-    let joints: Vec<usize> = file.mit_record().ok().flatten().map_or_else(Vec::new, |q| q.joints.iter().map(|j| j.joint).collect());
-    let mut inner = sup.inner().write().await;
-    inner.set_calibration(Some(file));
-    tracing::warn!("MIT qualification stored for joints {joints:?}");
-    Ok(json!({"stored": true, "joints": joints}))
-}
-
 /// `v` is above `max` or not a number.
 fn exceeds(v: f32, max: f32) -> bool { v.is_nan() || v > max }
 

@@ -386,19 +386,7 @@ async fn executor_routes_in_scope_calibration_paths_through_lease_gate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_refuses_hardware_motor_zero_without_side_effects() {
     let body = json!({ "joints": [1], "method": "motor", "dry_run": false });
-    let req = MotorZeroRequest {
-        joints: vec![0],
-        dry_run: false,
-        force: false,
-        method: Some("motor".into()),
-    };
-    assert_executor_refuses_op_cleanly(motor_zero::PATH, body, move |sup, deps| {
-        Box::pin(async move {
-            let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
-            Some(motor_zero::run(sup, deps, req, &check).await)
-        })
-    })
-    .await;
+    assert_executor_refuses_op_cleanly(motor_zero::PATH, body, |_, _| Box::pin(async { None })).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -423,7 +411,6 @@ async fn executor_refuses_driver_backed_software_zero_and_restore_without_side_e
     let grasp_deps = GraspDeps::http(det_up.clone(), Some(setup_path.clone()));
     let calib_path_chk = calib_path.clone();
     let cal_deps = CalibrationDeps::new(calib_path, Some(setup_path), det_up.clone());
-    let cal_deps_direct = cal_deps.clone();
     let router = armd::api::create_router_calibration(
         sup.clone(),
         det_up,
@@ -464,34 +451,6 @@ async fn executor_refuses_driver_backed_software_zero_and_restore_without_side_e
         assert_eq!(rej["code"], "LEASE_LOST", "{path}: {rej}");
     }
 
-    // Direct legacy Rust APIs still fail closed with 409 EXECUTOR_UNSUPPORTED on Executor.
-    let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
-    let direct_run_err = motor_zero::run(
-        &sup,
-        &cal_deps_direct,
-        MotorZeroRequest {
-            joints: vec![0],
-            dry_run: false,
-            force: false,
-            method: Some("software".into()),
-        },
-        &check,
-    )
-    .await
-    .expect_err("legacy motor_zero::run must fail closed on executor");
-    assert_eq!(direct_run_err.status, 409);
-    assert_eq!(direct_run_err.code, "EXECUTOR_UNSUPPORTED");
-    let direct_restore_err = motor_zero::restore(
-        &sup,
-        &cal_deps_direct,
-        "2026-01-01T00-00-00Z".into(),
-        &check,
-    )
-    .await
-    .expect_err("legacy motor_zero::restore must fail closed on executor");
-    assert_eq!(direct_restore_err.status, 409);
-    assert_eq!(direct_restore_err.code, "EXECUTOR_UNSUPPORTED");
-
     assert!(!calib_path_chk.exists(), "refused driver-backed zero must not touch disk");
     assert_eq!(
         sup.published_config().await.unwrap().joint_zero_offsets,
@@ -517,16 +476,9 @@ async fn executor_refuses_mit_timeout_without_side_effects() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_refuses_mit_qualification_without_side_effects() {
-    assert_executor_refuses_op_cleanly(
-        armd::mit::QUALIFICATION_PATH,
-        json!({ "joints": [1] }),
-        |sup, deps| {
-            Box::pin(async move {
-                let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
-                Some(armd::mit::store_qualification(sup, deps, CalibrationFile::default(), &check).await)
-            })
-        },
-    )
+    assert_executor_refuses_op_cleanly(armd::mit::QUALIFICATION_PATH, json!({ "joints": [1] }), |_, _| {
+        Box::pin(async { None })
+    })
     .await;
 }
 
