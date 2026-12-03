@@ -932,8 +932,9 @@ pub fn fit_joint(input: &JointFitInput<'_>) -> JointFitResult {
         .max(eff_dt);
     let half_fb_period = 0.5 * fb_period_s;
 
-    // Delay uncertainty: half-width of delays within 10% + 0.5*quantum of best held-out RMS.
-    let unc_thresh = (best_ho_rms * 1.10).max(best_ho_rms + 0.5 * quant_rad + 1e-4);
+    // Delay uncertainty: half-width of delays within 10% (min +5e-5 rad floor) of best held-out RMS.
+    // Note: `best_ho_rms` already includes quantization variance (`q^2/12`), so we do not add `0.5*q` on top.
+    let unc_thresh = (best_ho_rms * 1.10).max(best_ho_rms + 5e-5);
     let mut d_lo = d_best;
     let mut d_hi = d_best;
     for (d, &(_, rms)) in delay_fits.iter().enumerate() {
