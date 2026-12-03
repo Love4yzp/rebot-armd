@@ -249,15 +249,21 @@ function stats(xs) {
 }
 
 function analyzeWindow(obsSlice, armDof, tPressWall, tReleaseWall, traceSlice, endCause, tPressPerf, tReleasePerf) {
+  const nTr = traceSlice.length;
+  const bit10 = traceSlice.filter((x) => (x.limited & (1 << 10)) !== 0).length;
+  const bit11 = traceSlice.filter((x) => (x.limited & (1 << 11)) !== 0).length;
+  const bit12 = traceSlice.filter((x) => (x.limited & (1 << 12)) !== 0).length;
+  const bit13 = traceSlice.filter((x) => (x.limited & (1 << 13)) !== 0).length;
+  const bit14 = traceSlice.filter((x) => (x.limited & (1 << 14)) !== 0).length;
   const inGesture = obsSlice.filter((o) => o.t >= tPressWall && o.t <= tReleaseWall);
   if (inGesture.length < 6) {
-    return { bins: 0, dom: -1, cv_cmd: 0, mean_cmd: 0, cv_tcp: 0, mean_tcp_mm: 0, stall_frac: 1, max_lag: 0, bit11: 0, bit11_pct: 0, bit10: 0, bit12: 0, bit13: 0, bit14: 0, steadyBit14: null, armd_lead: 0, end_cause: endCause || '-' };
+    return { bins: 0, dom: -1, cv_cmd: 0, mean_cmd: 0, cv_tcp: 0, mean_tcp_mm: 0, stall_frac: 1, max_lag: 0, frames: nTr, bit11, bit11_pct: nTr ? (100 * bit11) / nTr : 0, bit10, bit12, bit13, bit14, steadyBit14: null, armd_lead: 0, end_cause: endCause || '-' };
   }
   const ts0 = inGesture[0].ts + STEADY_SKIP_S;
   const tsEnd = inGesture[inGesture.length - 1].ts;
   const win = inGesture.filter((o) => o.ts >= ts0 && o.ts <= tsEnd);
   if (win.length < 4) {
-    return { bins: 0, dom: -1, cv_cmd: 0, mean_cmd: 0, cv_tcp: 0, mean_tcp_mm: 0, stall_frac: 1, max_lag: 0, bit11: 0, bit11_pct: 0, bit10: 0, bit12: 0, bit13: 0, bit14: 0, steadyBit14: null, armd_lead: 0, end_cause: endCause || '-' };
+    return { bins: 0, dom: -1, cv_cmd: 0, mean_cmd: 0, cv_tcp: 0, mean_tcp_mm: 0, stall_frac: 1, max_lag: 0, frames: nTr, bit11, bit11_pct: nTr ? (100 * bit11) / nTr : 0, bit10, bit12, bit13, bit14, steadyBit14: null, armd_lead: 0, end_cause: endCause || '-' };
   }
   // Dominant arm joint by total commanded travel in steady window.
   let dom = 0, maxTravel = -1;
@@ -287,12 +293,6 @@ function analyzeWindow(obsSlice, armDof, tPressWall, tReleaseWall, traceSlice, e
     for (let j = 0; j < armDof; j++) maxLag = Math.max(maxLag, Math.abs(o.c[j] - o.p[j]));
     if (o.ml && o.ml.reason === 'lead') armdLead++;
   }
-  const nTr = traceSlice.length;
-  const bit10 = traceSlice.filter((x) => (x.limited & (1 << 10)) !== 0).length;
-  const bit11 = traceSlice.filter((x) => (x.limited & (1 << 11)) !== 0).length;
-  const bit12 = traceSlice.filter((x) => (x.limited & (1 << 12)) !== 0).length;
-  const bit13 = traceSlice.filter((x) => (x.limited & (1 << 13)) !== 0).length;
-  const bit14 = traceSlice.filter((x) => (x.limited & (1 << 14)) !== 0).length;
   const trSteadyStart = Number.isFinite(tPressPerf) ? tPressPerf + STEADY_SKIP_S * 1000 : Infinity;
   const trSteadyEnd = Number.isFinite(tReleasePerf) ? tReleasePerf : Infinity;
   const steadyBit14 = traceSlice.filter((x) => x.t >= trSteadyStart && x.t <= trSteadyEnd && (x.limited & (1 << 14)) !== 0).length;

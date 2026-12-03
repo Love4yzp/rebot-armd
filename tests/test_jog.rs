@@ -312,6 +312,12 @@ fn velocity_cap_lag_cap_and_hard_hold_limit_the_step() {
     let out = st.step(&m, &input(&B601_INSPECT, [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_BASE));
     let dq0: Vec<f64> = (0..6).map(|i| out.q_target[i] - B601_INSPECT[i]).collect();
     let j = (0..6).max_by(|a, b| dq0[*a].abs().total_cmp(&dq0[*b].abs())).unwrap();
+    // lag at 95 % of the lead in the direction of motion: below L, must NOT trigger LAG_HOLD
+    let mut meas_95 = B601_INSPECT;
+    meas_95[j] -= dq0[j].signum() * 0.95 * lead;
+    let out_95 = st.step(&m, &JogInput { q_meas: meas_95, ..input(&B601_INSPECT, [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_BASE) });
+    assert_eq!(out_95.limited & armd::jog::step::limited::LAG_HOLD, 0, "0.95*L must not trigger LAG_HOLD: {out_95:?}");
+    assert!(out_95.scale > 0.5, "0.95*L must advance freely, got scale {}", out_95.scale);
     let mut meas = B601_INSPECT;
     meas[j] -= dq0[j].signum() * 1.02 * lead;
     let out = st.step(&m, &JogInput { q_meas: meas, ..input(&B601_INSPECT, [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_BASE) });
@@ -517,6 +523,28 @@ fn self_test_accepts_json_roundtrip_one_ulp_lag_cap() {
     let v0 = snap.jog_lag.max_velocity[0].unwrap();
     snap.jog_lag.max_velocity[0] = Some(f64::from_bits(v0.to_bits() - 1));
     self_test(&cfg, &snap, &live(&cfg)).expect("1-ULP shift must pass self_test");
+    // Over-tolerance shift on max_velocity[0] must be rejected (rebuild validates derived cap).
+    let mut bad_v = snap.clone();
+    bad_v.jog_lag.max_velocity[0] = Some(v0 + 2e-12 * v0.abs().max(1.0));
+    assert_eq!(
+        self_test(&cfg, &bad_v, &live(&cfg)).expect_err("over-tolerance max_velocity must fail").check,
+        "rebuild"
+    );
+    // Over-tolerance shift on tau_s[0] with consistent derived cap must be rejected by jog_lag check.
+    let mut bad_tau = snapshot(&cfg);
+    bad_tau.jog_lag.tau_s[0] += 2e-12;
+    bad_tau.jog_lag.max_velocity[0] = armd::jog::lag::derive_joint_lag_cap(
+        bad_tau.jog_lag.tau_s[0],
+        bad_tau.jog_lag.dead_band_rad[0],
+        bad_tau.jog_lag.feedback_age_s,
+        bad_tau.jog_lag.period_s,
+        f64::from(bad_tau.servo_max_lead_rad),
+    )
+    .unwrap();
+    assert_eq!(
+        self_test(&cfg, &bad_tau, &live(&cfg)).expect_err("over-tolerance tau_s must fail").check,
+        "jog_lag"
+    );
 }
 
 #[test]

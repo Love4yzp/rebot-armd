@@ -172,6 +172,7 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> R
     }
     let want_lag = super::lag::ResolvedJogLag::from_config(cfg, driver_served_period_s)
         .map_err(|e| SelfTestFailure { check: "jog_lag", detail: e })?;
+    // Accepted: 1e-12 absolute floor below |y| = 1 tolerates JSON decimal round-trip ULP drift.
     let f64_close = |x: f64, y: f64| {
         x.is_finite() && y.is_finite() && (x - y).abs() <= 1e-12 * y.abs().max(1.0)
     };
