@@ -483,10 +483,13 @@ async fn handle_executor_ws_servo_inner(
         return None;
     }
 
-    // Ingress order rule: for any frame with a parseable strict `jog` tag, the causal
-    // `tag.stop_generation > stamp.stop_gen -> tagged STOPPED (no abort)` check is the
-    // FIRST decision in servo ingress — ahead of generation, routing/handle, lease/closed-gen,
-    // epoch_id, model_rev, kin_hash, positions, and every other field validation.
+    // Ingress order for a jog-tagged frame (r12 delta 8):
+    // jog-tag parse -> transport capacity (abort) -> causal future-stop (tagged STOPPED, no abort)
+    // -> frame field validation (frame-caused refusals may abort) -> RT decides all state.
+    // Within servo ingress (after reader-side transport capacity checks), the causal
+    // `tag.stop_generation > stamp.stop_gen -> tagged STOPPED (no abort)` check runs ahead of
+    // generation, routing/handle, lease/closed-gen, epoch_id, model_rev, kin_hash, positions,
+    // and every other field validation.
     let strict_jog_result = parse_jog_tag_strict(value);
     if let Ok(Some(tag)) = strict_jog_result {
         if tag.stop_generation > stamp.stop_gen {
