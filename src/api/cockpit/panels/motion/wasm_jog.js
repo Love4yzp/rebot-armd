@@ -59,8 +59,9 @@ function wjPress(id, rec) {
   rec.at = wjNow(); rec.dead = WJ.gate !== 'Open' || S.mode !== 'cart';
   WJ.inputs.set(id, rec);
 }
-// A release event that leaves the gated command at zero ends the gesture at once (no frame after the release).
-function wjReleased() { if (WJ.owns && WJ.state === 'Active' && !wjInput().any) wjEnd('release'); wjTryOpen(); }
+// A release event that leaves no gated input held ends the gesture at once (no frame after the release). A stick
+// still held at its centre keeps the gesture (zero twist), so it can cross the centre without a new press.
+function wjReleased() { if (WJ.owns && WJ.state === 'Active' && !wjInput().held) wjEnd('release'); wjTryOpen(); }
 function wjRelease(id) { if (WJ.inputs.delete(id)) wjReleased(); }
 function wjReleasePointer(pid) { let hit = false; for (const [id, r] of WJ.inputs) if (r.pid === pid) { WJ.inputs.delete(id); hit = true; } if (hit) wjReleased(); }
 function wjTryOpen() {
@@ -115,11 +116,13 @@ function wjInstallGate() {
 // The gated command: only inputs whose press edge happened with the gate Open contribute.
 function wjInput() {
   const v = { x: 0, y: 0, z: 0, p: 0, r: 0 };
-  let gv = 0;
-  if (S.mode !== 'cart') return { v, gv, any: false };
+  let gv = 0, held = false;
+  if (S.mode !== 'cart') return { v, gv, any: false, held };
   const now = wjNow();
   for (const r of WJ.inputs.values()) {
     if (r.dead) continue;
+    // a live gated input is physically held; a button only once its hold began (a tap stays the legacy step)
+    if (r.kind !== 'btn' || now - r.at >= CFG.cart.holdDelay) held = true;
     if (r.kind === 'key') {
       if (r.code === 'KeyZ') gv += 1; else if (r.code === 'KeyX') gv -= 1;
       else { const m = CART_CODES[r.code]; if (m) v[m[0]] += m[1]; }
@@ -137,7 +140,7 @@ function wjInput() {
   const n = Math.hypot(v.x, v.y, v.z);
   if (n > 1) { v.x /= n; v.y /= n; v.z /= n; }
   gv = ARM.jaw ? clamp(gv, -1, 1) : 0;
-  return { v, gv, any: !!(v.x || v.y || v.z || v.p || v.r || gv) };
+  return { v, gv, any: !!(v.x || v.y || v.z || v.p || v.r || gv), held };
 }
 
 /* ---------- twist ---------- */
@@ -341,7 +344,7 @@ function wjActiveTick(inp, now) {
   if (S.epoch !== g.epoch) return wjEnd('epoch');
   if (S.mode !== 'cart' || !armUi.allows('cart_mode') || (typeof CWZ !== 'undefined' && CWZ.running)) return wjEnd('mode');
   if (!canMove() || gcOn()) return wjEnd('stopped');
-  if (!inp.any) return wjEnd('release');
+  if (!inp.held) return wjEnd('release'); // held at zero (stick through centre): zero twist, echoes keep flowing
   if (now - WJ.lastObsAt > 250) return wjEnd('no_obs');
   const echoWait = Math.max(500, 3 * WJ.obsIntervalMs);
   if (g.firstSentAt && !g.firstEchoAt && now - g.firstSentAt > echoWait) return wjEnd('no_echo');
