@@ -4626,10 +4626,8 @@ fn install_begin_macro_committed(
         let _ = this.quiesce_macro_children_rt(old_id);
     }
     let id = if this.rt_executor_owned {
-        this.begin_action_rt_tagged(
-            spec.kind.action_kind_str(),
-            (spec.tag_present || !spec.tag.is_empty()).then_some(spec.tag),
-        )
+        let tag = (spec.tag_present || !spec.tag.is_empty()).then_some(spec.tag);
+        this.begin_action_rt_tagged(spec.kind.action_kind_str(), tag)
     } else {
         let tag = legacy_tag.or_else(|| (!spec.tag.is_empty()).then(|| spec.tag.as_str().to_owned()));
         this.begin_action(spec.kind.action_kind_str(), tag)
@@ -4647,11 +4645,7 @@ fn install_begin_macro_committed(
         this.j7_admitted_stamp = None;
     }
     if let Some(d) = spec.macro_deadline {
-        let tc = if spec.timeout_code.is_empty() {
-            "TIMEOUT"
-        } else {
-            spec.timeout_code.as_str()
-        };
+        let tc = if spec.timeout_code.is_empty() { "TIMEOUT" } else { spec.timeout_code.as_str() };
         run = run.with_deadline(Some(d), tc);
     }
     this.macro_run = Some(run);
