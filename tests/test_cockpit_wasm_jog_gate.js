@@ -335,16 +335,18 @@ async function run(name, fn) {
     assert.equal(r.frame, 2, 'no r_end_cam: camera frame');
     near(r.tw, [0, -L, 0, 0, 0, 0], 1e-12, 'no r_end_cam: lift = -y_cam');
     WJ.body = { snapshot: { r_end_cam: DM_R_END_CAM } };
+    const Rc = P.ctx.wjCamR(DM_INSPECT_TCP);
+    const toBase = (v3) => [0, 1, 2].map((i) => Rc[i][0] * v3[0] + Rc[i][1] * v3[1] + Rc[i][2] * v3[2]);
     r = P.ctx.wjTwist(V({ z: 1 }), DM_INSPECT_TCP);
-    assert.equal(r.frame, 0, 'view twist is sent in the base frame');
-    near(r.tw, [0, 0, L, 0, 0, 0], 1e-9, 'lift = base +z');
+    assert.equal(r.frame, 2, 'view twist stays on FRAME_CAMERA (full 6-DOF orientation hold)');
+    near(toBase(r.tw.slice(0, 3)), [0, 0, L], 1e-9, 'lift = base +z');
     // forward = optical axis (59.4 deg below horizontal at this pose), left = -x_cam (base +y)
     const p = DM_INSPECT_TCP[4];
-    near(P.ctx.wjTwist(V({ x: 1 }), DM_INSPECT_TCP).tw, [L * Math.cos(p), 0, -L * Math.sin(p), 0, 0, 0], 1e-3, 'forward = +z_cam');
-    near(P.ctx.wjTwist(V({ y: 1 }), DM_INSPECT_TCP).tw, [0, L, 0, 0, 0, 0], 1e-3, 'left = -x_cam');
-    // look: the same rotation as the camera-frame twist (R_cam · [-p, r, 0])
-    near(P.ctx.wjTwist(V({ r: 1 }), DM_INSPECT_TCP).tw, [0, 0, 0, -A * Math.sin(p), 0, -A * Math.cos(p)], 1e-3, 'look right = +y_cam rotation');
-    near(P.ctx.wjTwist(V({ p: 1 }), DM_INSPECT_TCP).tw, [0, 0, 0, 0, A, 0], 1e-3, 'look down = -x_cam rotation = pitch down about base +y');
+    near(toBase(P.ctx.wjTwist(V({ x: 1 }), DM_INSPECT_TCP).tw.slice(0, 3)), [L * Math.cos(p), 0, -L * Math.sin(p)], 1e-3, 'forward = +z_cam');
+    near(toBase(P.ctx.wjTwist(V({ y: 1 }), DM_INSPECT_TCP).tw.slice(0, 3)), [0, L, 0], 1e-3, 'left = -x_cam');
+    // angular twist in camera frame: look right = +y_cam, look down = -x_cam
+    near(toBase(P.ctx.wjTwist(V({ r: 1 }), DM_INSPECT_TCP).tw.slice(3, 6)), [-A * Math.sin(p), 0, -A * Math.cos(p)], 1e-3, 'look right = +y_cam rotation');
+    near(toBase(P.ctx.wjTwist(V({ p: 1 }), DM_INSPECT_TCP).tw.slice(3, 6)), [0, A, 0], 1e-3, 'look down = -x_cam rotation = pitch down about base +y');
   });
 
   for (const r of results) console.log(r);

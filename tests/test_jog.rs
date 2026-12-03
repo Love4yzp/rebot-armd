@@ -343,14 +343,25 @@ fn velocity_cap_lag_cap_and_hard_hold_limit_the_step() {
 
 #[test]
 fn joint_limit_clamp_is_refused_by_the_residual() {
+    // 1) FRAME_CAMERA (full 6-DOF orientation hold): J1 pinned at upper limit -> sideways move
+    //    (-x_cam = base +Y) must be refused by the residual check.
     let mut cfg = b601();
-    // J1 pinned at its upper limit: a sideways move needs J1 and must be refused
     cfg.limits[0].min_position = -0.001;
     cfg.limits[0].max_position = 0.0;
     let m = model(&cfg);
     let mut st = JogState::default();
     st.reseed(&m, &B601_INSPECT);
-    let out = st.step(&m, &input(&B601_INSPECT, [0.0, 0.1, 0.0, 0.0, 0.0, 0.0], FRAME_BASE));
+    let out = st.step(&m, &input(&B601_INSPECT, [-0.1, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_CAMERA));
+    assert_eq!(out.status, status::REFUSED, "{out:?}");
+    assert_eq!(st.q_cand(), st.q_ref());
+
+    // 2) FRAME_BASE (6-DOF free yaw): J1 and J5 both pinned -> sideways move (+Y) cannot satisfy
+    //    the translation residual and must be refused.
+    cfg.limits[4].min_position = 0.0;
+    cfg.limits[4].max_position = 0.001;
+    let m_base = model(&cfg);
+    st.reseed(&m_base, &B601_INSPECT);
+    let out = st.step(&m_base, &input(&B601_INSPECT, [0.0, 0.1, 0.0, 0.0, 0.0, 0.0], FRAME_BASE));
     assert_eq!(out.status, status::REFUSED, "{out:?}");
     assert_eq!(st.q_cand(), st.q_ref());
 }

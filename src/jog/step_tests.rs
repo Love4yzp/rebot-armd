@@ -2,7 +2,7 @@
 //! measured-lag hard hold (`LAG_HOLD`), including family defaults, profile `jog_lag` validation,
 //! Cartesian direction preservation, and deterministic closed-loop lag stability.
 
-use super::{limited, status, JogInput, JogState, FRAME_BASE};
+use super::{limited, status, JogInput, JogState, FRAME_BASE, FRAME_CAMERA};
 use crate::jog::lag::{
     derive_joint_lag_cap, JogLagPolicy, ResolvedJogLag, DAMIAO_J1_J3_TAU_S, DAMIAO_J4_J6_TAU_S,
     FEETECH_DEAD_BAND_RAD, FEETECH_SERVED_PERIOD_S, FEETECH_TAU_S, LAG_HOLD_FRAC, LAG_MARGIN_RAD,
@@ -253,7 +253,7 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
 
     // 3) Reversing direction back toward q_meas is never held (even with lag > 0.9 * L),
     // and unwinds opposite-sign lag up to servo_max_velocity without overshooting q_meas.
-    let rev_twist = [0.0, -0.10, 0.0, 0.0, 0.0, 0.0];
+    let rev_twist = [0.0, -0.18, 0.0, 0.0, 0.0, 0.0];
     let out_rev = st.step(
         &m,
         &JogInput { q_meas: meas_over, echo: B601_INSPECT, twist: rev_twist, frame: FRAME_BASE, dt_s: dt, speed_scale: 1.0 },
@@ -262,7 +262,7 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
     assert_eq!(out_rev.limited & limited::LAG_HOLD, 0, "motion back toward q_meas must not be held");
     assert_eq!(out_rev.limited & limited::LAG_CAP, 0, "unwinding opposite-sign lag should not hit LAG_CAP");
     assert_ne!(out_rev.limited & limited::VELOCITY, 0, "reversal unwind should reach servo_max_velocity");
-    assert!(out_rev.scale > 0.7, "expected servo_max_velocity reversal unwind, got {}", out_rev.scale);
+    assert!(out_rev.scale > 0.5, "expected servo_max_velocity reversal unwind, got {}", out_rev.scale);
     assert!((out_rev.q_target[j] - B601_INSPECT[j]) * dir < 0.0);
 
     // 3b) Crossing q_meas on reversal lands at most one `v_lag * dt` past q_meas (zero overshoot).
@@ -439,4 +439,101 @@ fn speed_scale_scales_lag_cap_without_exceeding_lead() {
     }
     assert!(rates[2] > 1.5 * rates[1], "100% ({}) must beat 60% ({})", rates[2], rates[1]);
     assert!(rates[1] > 1.5 * rates[0], "60% ({}) must beat 30% ({})", rates[1], rates[0]);
+}
+
+#[test]
+fn base_frame_6dof_frees_yaw_while_camera_frame_holds_orientation_and_base_yaw_rotates() {
+    let m = make_model(&ArmConfig::rebot_dm());
+    let dt = 0.02;
+
+    // 1) FRAME_BASE strafe right (-Y): free tool yaw -> status::OK (not SINGULAR), J1 drives
+    //    the strafe without J5/J6 counter-rotation, TCP moves along -Y, pitch/roll stay held.
+    let mut st_base = JogState::default();
+    assert!(st_base.reseed(&m, &B601_INSPECT));
+    let mut q_base = B601_INSPECT;
+    let p0 = m.tcp_pose(&B601_INSPECT).p;
+    let r0 = m.tcp_pose(&B601_INSPECT).r;
+    for _ in 0..25 {
+        let out = st_base.step(
+            &m,
+            &JogInput {
+                q_meas: q_base,
+                echo: q_base,
+                twist: [0.0, -0.18, 0.0, 0.0, 0.0, 0.0],
+                frame: FRAME_BASE,
+                dt_s: dt,
+                speed_scale: 1.0,
+            },
+        );
+        assert_eq!(out.status, status::OK, "base free-yaw step must not be SINGULAR: {out:?}");
+        st_base.commit();
+        q_base = out.q_target;
+    }
+    let dp_base = k::sub(&m.tcp_pose(&q_base).p, &p0);
+    let dq_base: [f64; 6] = std::array::from_fn(|i| q_base[i] - B601_INSPECT[i]);
+    assert!(dp_base[1] < -0.025, "expected strong -Y travel in base frame, got {dp_base:?}");
+    assert!(dq_base[0] < -0.08, "expected J1 to drive base strafe, got {dq_base:?}");
+    // J5 must not counter-rotate negatively against J1- strafe.
+    assert!(dq_base[4] >= -0.01, "J5 must not counter-rotate in base strafe: {dq_base:?}");
+    // Pitch and roll stay held (yaw turns with J1).
+    let rpy0 = k::r_to_rpy(&r0);
+    let rpy_base = k::r_to_rpy(&m.tcp_pose(&q_base).r);
+    assert!((rpy_base[0] - rpy0[0]).abs() < 0.02, "roll drifted: {rpy0:?} -> {rpy_base:?}");
+    assert!((rpy_base[1] - rpy0[1]).abs() < 0.02, "pitch drifted: {rpy0:?} -> {rpy_base:?}");
+    assert!(rpy_base[2] < -0.05, "tool yaw should turn with J1: {rpy0:?} -> {rpy_base:?}");
+
+    // 2) FRAME_CAMERA strafe right (+x_cam -> base -Y): full 6-DOF orientation still held.
+    let mut st_cam = JogState::default();
+    assert!(st_cam.reseed(&m, &B601_INSPECT));
+    let mut q_cam = B601_INSPECT;
+    for _ in 0..25 {
+        let out = st_cam.step(
+            &m,
+            &JogInput {
+                q_meas: q_cam,
+                echo: q_cam,
+                twist: [0.18, 0.0, 0.0, 0.0, 0.0, 0.0],
+                frame: FRAME_CAMERA,
+                dt_s: dt,
+                speed_scale: 1.0,
+            },
+        );
+        assert_eq!(out.status, status::OK, "camera strafe step: {out:?}");
+        st_cam.commit();
+        q_cam = out.q_target;
+    }
+    let dp_cam = k::sub(&m.tcp_pose(&q_cam).p, &p0);
+    assert!(
+        k::angle_between(&r0, &m.tcp_pose(&q_cam).r) < 0.01,
+        "camera frame must hold full 6-DOF orientation"
+    );
+    assert!(
+        dp_base[1].abs() > 1.5 * dp_cam[1].abs(),
+        "base free-yaw strafe ({:.4} m) should outpace fixed-yaw camera strafe ({:.4} m)",
+        dp_base[1].abs(),
+        dp_cam[1].abs()
+    );
+
+    // 3) FRAME_BASE explicit yaw command (w_z != 0, Expert base R): yaw still rotates as commanded.
+    let mut st_yaw = JogState::default();
+    assert!(st_yaw.reseed(&m, &B601_INSPECT));
+    let mut q_yaw = B601_INSPECT;
+    for _ in 0..15 {
+        let out = st_yaw.step(
+            &m,
+            &JogInput {
+                q_meas: q_yaw,
+                echo: q_yaw,
+                twist: [0.0, 0.0, 0.0, 0.0, 0.0, -0.5],
+                frame: FRAME_BASE,
+                dt_s: dt,
+                speed_scale: 1.0,
+            },
+        );
+        assert_eq!(out.status, status::OK, "base R yaw step: {out:?}");
+        st_yaw.commit();
+        q_yaw = out.q_target;
+    }
+    let rpy_yaw = k::r_to_rpy(&m.tcp_pose(&q_yaw).r);
+    assert!(rpy_yaw[2] < -0.05, "base R command must rotate yaw: {rpy0:?} -> {rpy_yaw:?}");
 }

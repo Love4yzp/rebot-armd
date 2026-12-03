@@ -148,8 +148,9 @@ function wjInput() {
 // Base frame: x forward, y left, z up; pitch down (+) about the horizontal axis across the arm plane; r = yaw
 // about base -z on 6-DOF arms (right turns right), roll about the tool x axis on 5-DOF arms (yaw is coupled there).
 // View frame (B601): forward = +z_cam, left = -x_cam, look down = -x_cam rotation, look right = +y_cam; lift = base +z
-// (world up, as the legacy view jog). Sent in the base frame, built from R_cam = R(tcp rpy) · r_end_cam; without
-// r_end_cam in the snapshot the camera frame is sent and lift is image up (-y_cam).
+// (world up, as the legacy view jog), projected into the camera frame via R_cam^T so view frame stays on FRAME_CAMERA
+// (full 6-DOF orientation hold) while Expert base frame (FRAME_BASE) frees tool yaw. Without r_end_cam in the snapshot,
+// lift falls back to image up (-y_cam).
 function wjRpyR(r, p, y) { // URDF fixed-axis rpy: Rz(y) Ry(p) Rx(r), as kinematics::rpy_to_r
   const cr = Math.cos(r), sr = Math.sin(r), cp = Math.cos(p), sp = Math.sin(p), cy = Math.cos(y), sy = Math.sin(y);
   return [[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr], [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr], [-sp, cp * sr, cp * cr]];
@@ -166,11 +167,8 @@ function wjTwist(v, tcp) {
   if (viewActive()) {
     const Rc = wjCamR(tcp);
     if (!Rc) return { frame: 2, tw: [-v.y * L, -v.z * L, v.x * L, -v.p * A, v.r * A, 0] };
-    const c = [-v.y * L, 0, v.x * L], wc = [-v.p * A, v.r * A, 0];
-    const lin = [0, 1, 2].map((i) => Rc[i][0] * c[0] + Rc[i][2] * c[2]);
-    lin[2] += v.z * L;
-    const ang = [0, 1, 2].map((i) => Rc[i][0] * wc[0] + Rc[i][1] * wc[1]);
-    return { frame: 0, tw: [lin[0], lin[1], lin[2], ang[0], ang[1], ang[2]] };
+    const vz = v.z * L;
+    return { frame: 2, tw: [-v.y * L + Rc[2][0] * vz, Rc[2][1] * vz, v.x * L + Rc[2][2] * vz, -v.p * A, v.r * A, 0] };
   }
   const pitch = tcp[4], yaw = tcp[5];
   const w = [-Math.sin(yaw) * v.p * A, Math.cos(yaw) * v.p * A, 0];

@@ -90,8 +90,13 @@ pub struct JogState {
     seeded: bool,
 }
 
-/// Goal orientation handling of 5-DOF arms (chain.rs `solve_dls_ex`): yaw constrained at
-/// `perp <= 0.045`, free at `>= 0.14`, smoothstep between; off within 0.03 m of the base axis.
+/// Goal orientation handling:
+/// - 5-DOF arms (`chain.rs` `solve_dls_ex`): yaw constrained at `perp <= 0.045`, free at `>= 0.14`,
+///   smoothstep between; off within 0.03 m of the base axis.
+/// - 6-DOF arms in `FRAME_BASE` without commanded base-Z yaw (`w_b_z == 0`): free tool yaw about
+///   base Z (`free_yaw = 1`, `z_weight = 0`) so base strafe moves J1 without J5/J6 counter-rotation,
+///   matching legacy Expert base jog; `FRAME_CAMERA` / `FRAME_TOOL` and explicit base-Z yaw stay
+///   fully constrained.
 #[derive(Debug, Clone, Copy)]
 struct YawRule {
     free_yaw: f64,
@@ -99,9 +104,19 @@ struct YawRule {
 }
 
 impl YawRule {
-    fn new(arm_dof: usize, goal_r: &Mat3, goal_p: &Vec3) -> Self {
+    fn new(arm_dof: usize, frame: u8, w_b_z: f64, goal_r: &Mat3, goal_p: &Vec3) -> Self {
         let r_xy = (goal_p[0] * goal_p[0] + goal_p[1] * goal_p[1]).sqrt();
-        if arm_dof != 5 || r_xy < 0.03 {
+        if r_xy < 0.03 {
+            return Self { free_yaw: 0.0, z_weight: 1.0 };
+        }
+        if arm_dof == 6 {
+            return if frame == FRAME_BASE && w_b_z == 0.0 {
+                Self { free_yaw: 1.0, z_weight: 0.0 }
+            } else {
+                Self { free_yaw: 0.0, z_weight: 1.0 }
+            };
+        }
+        if arm_dof != 5 {
             return Self { free_yaw: 0.0, z_weight: 1.0 };
         }
         let x_z = k::column(goal_r, 0)[2];
@@ -185,6 +200,25 @@ pub fn sigma_min(jac: &[[f64; 6]; JOG_MAX_DOF], n: usize) -> f64 {
         }
     }
     min_eigenvalue(g, n).max(0.0).sqrt()
+}
+
+/// σ_min over `rows` active task rows and `n` joints; for redundant tasks (`rows < n`, e.g.
+/// 5-DOF free-yaw task on a 6-DOF arm) uses `J_rows J_rowsᵀ` so the null space does not report a
+/// spurious zero singular value.
+fn task_sigma_min(jac: &[[f64; 6]; JOG_MAX_DOF], rows: usize, n: usize) -> f64 {
+    if rows < n {
+        let mut g = [[0.0f64; 6]; 6];
+        for r in 0..rows {
+            for c in r..rows {
+                let s: f64 = jac[..n].iter().map(|col| col[r] * col[c]).sum();
+                g[r][c] = s;
+                g[c][r] = s;
+            }
+        }
+        min_eigenvalue(g, rows).max(0.0).sqrt()
+    } else {
+        sigma_min(jac, n)
+    }
 }
 
 fn scale3(v: &Vec3, s: f64) -> Vec3 { [v[0] * s, v[1] * s, v[2] * s] }
@@ -303,7 +337,8 @@ impl JogState {
         let dr_i = scale3(&w_b, dt);
         let p_g = k::add(&tcp_ref.p, &dp_i);
         let r_g = k::mat_mul(&k::exp_r(&dr_i), &tcp_ref.r);
-        let yaw = YawRule::new(n, &r_g, &p_g);
+        let yaw = YawRule::new(n, inp.frame, w_b[2], &r_g, &p_g);
+        let task_rows = if yaw.z_weight == 0.0 { 5 } else { 6 };
         let wr = m.tuning.rot_weight;
         // 4.-5. damped least squares, ≤ MAX_ITERS iterations
         let mut q = q_ref;
@@ -317,7 +352,7 @@ impl JogState {
             if it > 0 && k::norm(&dp) <= PAR.tol_pos / 10.0 && k::norm(&yaw.weigh(&dr)) <= PAR.tol_rot / 10.0 {
                 break;
             }
-            let smin = sigma_min(&jac, n);
+            let smin = task_sigma_min(&jac, task_rows, n);
             let sigma0 = m.tuning.sigma0;
             if it == 0 && smin < sigma0 {
                 singular = true;
