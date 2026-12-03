@@ -125,12 +125,14 @@ I18N.zh = {
   // 7-DOF arm: J5 swings the wrist sideways, J6 rolls the tool (variants picked by t() when dof = 7).
   'c.roll@7': 'Swing 腕摆', 'vl.roll@7': '腕摆', 'vl.roll.sub@7': 'Swing', 'stick.j5@7': 'J5 腕摆', 'kb.j5@7': 'J5 手腕 摆左 / 摆右', 'kb.j6roll': 'J6 手腕 旋左 / 旋右', 'kb.j6@7': 'J7 夹爪 张开 / 夹紧（G 切换）', 'kb.r@7': '腕摆 Swing', 'pad.pose@7': '姿态摇杆（俯仰 / 腕摆）',
   'd.fwd': '前', 'd.back': '后', 'd.left': '左', 'd.right': '右', 'd.rise': '升', 'd.lower': '降', 'd.lift': '抬', 'd.press': '压', 'd.open': '开', 'd.close': '闭',
-  'cb.pup': '上抬', 'cb.pdn': '下压', 'cb.rr': '右旋', 'cb.rl': '左旋',
+  'cb.pup': '上抬', 'cb.pdn': '下压', 'cb.rr': '右旋', 'cb.rl': '左旋', 'cb.rr@7': '右摆', 'cb.rl@7': '左摆',
   'pl.up': '仰', 'pl.dn': '俯', 'pl.rl': '左滚', 'pl.rr': '右滚',
   'st.pan': '水平平移', 'step': '步长', 'step.title': '每次点按 {n} mm / {n}°',
   // camera-view cartesian frame (keys ending in @view win over @7 and the plain key while it is active)
   'frame': '坐标系', 'frame.view': '视角', 'frame.base': '底座', 'hub.xy': 'XY', 'hub.xy@view': '视角',
-  'vr.up': '抬头', 'vr.dn': '低头', 'vr.l': '左转', 'vr.r': '右转', 'pad.rot': '视角摇杆（只动手腕：J4 抬头低头 / J5 左转右转）',
+  'vr.up': '上抬', 'vr.dn': '下压', 'vr.l': '左旋', 'vr.r': '右旋', 'pad.rot': '手腕摇杆（J4 上抬下压 / J5 左旋右旋）',
+  'vr.up@view': '抬头', 'vr.dn@view': '低头', 'vr.l@view': '左转', 'vr.r@view': '右转', 'pad.rot@view': '视角摇杆（只动手腕：J4 抬头低头 / J5 左转右转）',
+  'pad.wrist': '手腕摇杆（↕ 俯仰 / ↔ 腕转）', 'pad.wrist@7': '手腕摇杆（↕ 俯仰 / ↔ J5 腕摆）', 'pad.wrist@view': '视角摇杆（↕ J4 抬头低头 / ↔ J5 左转右转）',
   'pad.move@view': '移动摇杆（沿视线前进后退 / 画面左右平移）', 'st.pan@view': '视角移动', 'cap.fb': '前后', 'cap.lr': '左右',
   'd.lift@view': '抬头', 'd.press@view': '低头', 'cb.pup@view': '抬头', 'cb.pdn@view': '低头', 'cb.rr@view': '右转', 'cb.rl@view': '左转',
   'vl.roll@view': '环视', 'vl.roll.sub@view': 'J5', 'c.roll@view': 'Roll 腕转',
