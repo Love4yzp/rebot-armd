@@ -361,7 +361,19 @@ function wjSendStop(g) {
   WJ.stop = rec; WJ.lastStopAt = rec.at;
   wjNote('stop_sent');
   api('/api/v1/motion/stop', {}, { quiet: true })
-    .then((ack) => { rec.acked = S.ws === rec.ws && S.leaseGeneration === rec.leaseGen; rec.ack = ack; wjNote('stop_ack', { stop_generation: ack && ack.stop_generation }); })
+    .then((ack) => {
+      rec.acked = S.ws === rec.ws && S.leaseGeneration === rec.leaseGen;
+      rec.ack = ack;
+      if (WJ.restart && WJ.stop === rec) {
+        const sg = ack && ack.stop_generation;
+        if (!rec.acked || !Number.isSafeInteger(sg) || sg <= WJ.restart.stopGen || sg > WJ.restart.stopGen + WJ.restart.stopsSent) {
+          WJ.restart = null;
+        } else {
+          WJ.restart.ackStopGen = sg;
+        }
+      }
+      wjNote('stop_ack', { stop_generation: ack && ack.stop_generation });
+    })
     .catch((e) => { wjNote('stop_err', { code: e && e.code }); })
     .finally(() => { rec.done = true; });
 }
@@ -381,6 +393,29 @@ function wjNewSession(o) {
 function wjIsStallCause(cause, vars) {
   return cause === 'no_obs' || cause === 'no_echo' || (cause === 'jog_gen' && !!(vars && vars.code === 'MOTION_TIMEOUT'));
 }
+function wjRestartUnsafeObs(o, rs) {
+  if (!o) return false;
+  if (!canMove() || gcOn() || S.presetRunning) return true;
+  if (o.fault || (o.collision && o.collision.active)) return true;
+  if (o.motion_limit && (['blocked', 'torque', 'joint_limit', 'workspace'].includes(o.motion_limit.reason)
+      || (o.motion_limit.reason === 'power' && !!(o.power && o.power.hold)))) return true;
+  if (WJ.endedAt != null && Number.isSafeInteger(o.jog_gen) && o.jog_gen > WJ.endedAt
+      && o.jog_cause && o.jog_cause.code && o.jog_cause.code !== 'STOPPED' && o.jog_cause.code !== 'MOTION_TIMEOUT') return true;
+  if (Number.isSafeInteger(o.stop_generation)) {
+    if (o.stop_generation > rs.stopGen + rs.stopsSent) return true;
+    if (rs.ackStopGen != null && o.stop_generation > rs.ackStopGen) return true;
+  }
+  return false;
+}
+function wjObserveRestart(o) {
+  if (WJ.restart && wjRestartUnsafeObs(o, WJ.restart)) WJ.restart = null;
+}
+function wjWouldMove(entries) {
+  for (const [, r] of entries) r.dead = false;
+  const any = wjInput().any;
+  for (const [, r] of entries) r.dead = true;
+  return any;
+}
 function wjMaybeRestart(o, now) {
   const rs = WJ.restart;
   if (!rs) return false;
@@ -390,35 +425,20 @@ function wjMaybeRestart(o, now) {
   if (WJ.fallbackPending || WJ.load !== 'ready' || WJ.focusAt === Infinity
       || S.ws !== rs.ws || S.leaseGeneration !== rs.leaseGen || S.epoch !== rs.epoch
       || S.mode !== 'cart' || !armUi.allows('cart_mode') || (typeof CWZ !== 'undefined' && CWZ.running)
-      || !canMove() || gcOn() || S.presetRunning || WJ.reason === 'wj.e.stop_unconfirmed') {
-    WJ.restart = null;
-    return false;
-  }
-  if (o && WJ.endedAt != null && Number.isSafeInteger(o.jog_gen) && o.jog_gen > WJ.endedAt
-      && o.jog_cause && o.jog_cause.code && o.jog_cause.code !== 'STOPPED' && o.jog_cause.code !== 'MOTION_TIMEOUT') {
-    WJ.restart = null;
-    return false;
-  }
-  if (o && WJ.stop && WJ.stop.acked && WJ.stop.ack && Number.isSafeInteger(WJ.stop.ack.stop_generation)
-      && WJ.stop.ack.stop_generation > rs.stopGen && Number.isSafeInteger(o.stop_generation)
-      && o.stop_generation > WJ.stop.ack.stop_generation) {
-    WJ.restart = null;
-    return false;
-  }
-  if (o && o.motion_limit && (['blocked', 'torque', 'joint_limit', 'workspace'].includes(o.motion_limit.reason)
-      || (o.motion_limit.reason === 'power' && !!(o.power && o.power.hold)))) {
-    WJ.restart = null;
-    return false;
-  }
-  if (o && (o.fault || (o.collision && o.collision.active))) {
+      || !canMove() || gcOn() || S.presetRunning || WJ.reason === 'wj.e.stop_unconfirmed'
+      || wjRestartUnsafeObs(o, rs)) {
     WJ.restart = null;
     return false;
   }
   if (wjStopOutstanding() || now - WJ.focusAt < 300) return false;
-  if (!o || !isLive() || !obsFresh() || now - WJ.lastObsAt > 250) return false;
+  if (rs.ackStopGen == null || !WJ.stop || !WJ.stop.acked) return false;
+  if (!o || o === rs.endObs || !isLive() || !obsFresh() || now - WJ.lastObsAt > 250) return false;
+  if (!Number.isSafeInteger(o.stop_generation) || o.stop_generation < rs.ackStopGen) return false;
+  if (o.stop_generation > rs.ackStopGen) { WJ.restart = null; return false; }
   const why = wjGuard(o);
   if (why === 'wj.g.gen' || why === 'wj.g.stop' || why === 'wj.g.epoch') return false;
   if (why) { WJ.restart = null; return false; }
+  if (!wjWouldMove(live)) return false;
   WJ.restart = null;
   WJ.gate = 'Open';
   let n = 0;
@@ -437,7 +457,7 @@ function wjEnd(cause, vars = null) {
   const now = wjNow();
   const wasTap = !!WJ.tap;
   let restartEntries = null;
-  if (!wasTap && !(g.limited & WJ_LIM.LAG_HOLD) && wjIsStallCause(cause, vars)) {
+  if (!wasTap && !(g.limited & (WJ_LIM.LAG_HOLD | WJ_LIM.POSITION_LIMIT)) && wjIsStallCause(cause, vars)) {
     const entries = [];
     for (const [id, r] of WJ.inputs) {
       if (r.dead) continue;
@@ -461,7 +481,8 @@ function wjEnd(cause, vars = null) {
       && !(typeof CWZ !== 'undefined' && CWZ.running) && canMove() && !gcOn() && !S.presetRunning) {
     WJ.restart = {
       cause: cause === 'jog_gen' && vars && vars.code ? vars.code : cause,
-      entries: restartEntries, ws: g.ws, leaseGen: g.leaseGen, epoch: g.epoch, stopGen: g.stopGen, at: now,
+      entries: restartEntries, ws: g.ws, leaseGen: g.leaseGen, epoch: g.epoch,
+      stopGen: g.stopGen, stopsSent: 1, ackStopGen: null, endObs: o, at: now,
     };
   }
   if (S.ws === g.ws && S.leaseGeneration === g.leaseGen && g.ws && g.ws.readyState === 1) { wjSendStop(g); WJ.state = 'Stopping'; WJ.stoppingAt = now; }
@@ -561,9 +582,9 @@ function wjActiveTick(inp, now) {
   const MODES = wjStepModes();
   const hasTrans = !!(inp.v.x || inp.v.y || inp.v.z || inp.transHeld);
   const hasLook = !!(inp.v.p || inp.v.r);
-  const useLookJointRate = WJ.armDof >= 5 && (viewActive()
+  const useLookJointRate = WJ.armDof >= 5 && (S.ui !== 'expert' && viewActive()
     ? (!!WJ.tap || hasLook || (!hasTrans && !!inp.lookHeld))
-    : (!hasTrans && (hasLook || !!inp.lookHeld)));
+    : (!!WJ.tap || (!hasTrans && (hasLook || !!inp.lookHeld))));
   let mode = MODES.CARTESIAN, frame = 0, tw;
   let tapDriven = false;
   const periodS = (WJ.body && WJ.body.snapshot && Number.isFinite(WJ.body.snapshot.served_period_s))
@@ -683,6 +704,7 @@ function wjTick() {
     if (WJ.lastObsAt) WJ.obsIntervalMs = 0.8 * WJ.obsIntervalMs + 0.2 * Math.min(1000, now - WJ.lastObsAt);
     WJ.obsSeen = o; WJ.lastObsAt = now;
     if (WJ.state === 'Active') { wjOnObs(o, now); if (WJ.state !== 'Active') return; }
+    else wjObserveRestart(o);
     // a published model change reloads the module in Idle (the gesture guard refuses until then)
     if (WJ.state === 'Idle' && WJ.load === 'ready' && typeof o.model_rev === 'string' && o.model_rev !== WJ.modelRev && now - WJ.loadAt >= 1000) wjLoad();
   }
@@ -712,7 +734,12 @@ function wjTick() {
     wjNote('stop_confirmed', { jog_gen: o.jog_gen });
   }
   if (WJ.endedAt != null && o && o.jog_gen === WJ.endedAt && !wjStopOutstanding() && now - WJ.lastStopAt >= 500 && canSendStop()) {
-    if (WJ.stopResends < 3) { WJ.stopResends++; wjSendStop({ ws: S.ws, leaseGen: S.leaseGeneration }); if (WJ.stopResends === 3) wjReason('wj.e.stop_unconfirmed'); }
+    if (WJ.stopResends < 3) {
+      WJ.stopResends++;
+      if (WJ.restart) WJ.restart.stopsSent++;
+      wjSendStop({ ws: S.ws, leaseGen: S.leaseGeneration });
+      if (WJ.stopResends === 3) { WJ.restart = null; wjReason('wj.e.stop_unconfirmed'); }
+    }
   }
   if (wjMaybeRestart(o, now)) inp = wjInput();
   if (!inp.any && !wjTapHasRem()) return;
