@@ -1176,10 +1176,13 @@ fn after_state(inner: &SupervisorInner, req: &ApplyRequest) -> Result<ArmdState,
                 ));
             }
             let spec = inner.config.calibration_tool.as_ref().filter(|s| s.tool_id == t.tool_id);
+            let edge_to_low_m = spec
+                .and_then(|s| s.edge_to_low_m)
+                .or_else(|| (inner.config.active_tool.kind == "suction").then_some(0.0));
             let tool = ToolCalibration {
                 tool_id: t.tool_id.clone(),
                 tip_cam_m: t.tip_cam_m,
-                edge_to_low_m: spec.and_then(|s| s.edge_to_low_m),
+                edge_to_low_m,
                 gripper_opening: t.gripper_opening,
                 measured_at: t.measured_at.clone().filter(|m| !m.is_empty()).unwrap_or_else(now),
                 x_fingerprint: t.x_fingerprint.clone(),
@@ -2186,10 +2189,13 @@ fn after_state_from_published(
                 .calibration_tool
                 .as_ref()
                 .filter(|s| s.tool_id == t.tool_id);
+            let edge_to_low_m = spec
+                .and_then(|s| s.edge_to_low_m)
+                .or_else(|| (pub_cfg.config.active_tool.kind == "suction").then_some(0.0));
             let tool = ToolCalibration {
                 tool_id: t.tool_id.clone(),
                 tip_cam_m: t.tip_cam_m,
-                edge_to_low_m: spec.and_then(|s| s.edge_to_low_m),
+                edge_to_low_m,
                 gripper_opening: t.gripper_opening,
                 measured_at: t
                     .measured_at
