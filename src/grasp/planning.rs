@@ -10,8 +10,8 @@ use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
 use super::backend::{body_requests_adaptive, check_availability};
 use super::{
     box_centre, camera_down_mode, camera_down_pose, look_down, refuse_calibrated_request,
-    task_verdict_detail, CamModel, DetectionSource, GraspSetup, HeightProbeMode, ModeInfo, Planner,
-    PlannerSource, TaskModels, TaskRequires, TASK_UNSUPPORTED,
+    run_preflight, CamModel, DetectionSource, GraspSetup, HeightProbeMode, ModeInfo, Planner,
+    PlannerSource, PreflightMode, PreflightSpec, TaskModels, TaskRequires,
 };
 
 // ---- request ----
@@ -678,10 +678,11 @@ pub async fn dry_run(supervisor: &Arc<ArmSupervisor>, body: &Value) -> (bool, Op
     (res.reachable, res.code, res.message)
 }
 
-/// [`dry_run`] plus the task check ([`task_verdict_detail`]): one `/api/mode` reading when the
-/// request's task has requirements or models, or when an adaptive chord route is selected (matching
-/// live `preflight`); never a model switch (reports `needs_model_switch: true` when the task's
-/// `models` would change the loaded set).
+/// [`dry_run`] plus the shared ordered preflight ([`run_preflight`] in [`PreflightMode::DryRun`]):
+/// when prepare/plan already refused (`!reachable`), returns that first refusal unchanged without
+/// probing the provider; when reachable, runs the exact same preflight sequence as live
+/// [`super::preflight`] without switching models (reporting `needs_model_switch: true` when the
+/// task's `models` would change the loaded set).
 pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn DetectionSource, body: &Value) -> DryRun {
     let DryRunPlanResult {
         mut reachable,
@@ -690,72 +691,48 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
         planner,
         selected_chord,
         task_refusal,
-        request,
+        preflight_spec,
         mut adaptive,
         admission,
     } = dry_run_plan(supervisor, body).await;
-    let is_adaptive = adaptive.is_some();
-    let mut needs_model_switch = false;
-    let mut chord_provider_err: Option<String> = None;
-    let task = if let Some(reason) = task_refusal {
-        Some((false, Some(reason)))
-    } else {
-        match request {
-            Some((Some(name), requires, models)) => Some(if requires.is_empty() && models.is_none() {
-                if selected_chord {
-                    if let Err(e) = source.mode_info().await {
-                        (false, Some(format!("vision provider unreachable: {e}")))
-                    } else {
-                        (true, None)
-                    }
-                } else {
-                    (true, None)
-                }
-            } else {
-                match source.mode_info().await {
-                    Ok(m) => {
-                        let (ok, reason, sw) = task_verdict_detail(&name, &requires, models.as_ref(), &m);
-                        needs_model_switch = sw;
-                        (ok, reason)
-                    }
-                    Err(e) if is_adaptive => (false, Some(format!("vision provider unreachable: {e}"))),
-                    Err(_) => (true, None),
-                }
-            }),
-            Some((None, _, _)) if selected_chord => {
-                if let Err(e) = source.mode_info().await {
-                    chord_provider_err = Some(format!("vision provider unreachable: {e}"));
-                }
-                None
-            }
-            _ => None,
-        }
-    };
-    if is_adaptive {
-        let fail_reason = match (&task, &chord_provider_err) {
-            (Some((false, reason)), _) => Some(reason.clone()),
-            (_, Some(err)) => Some(Some(err.clone())),
-            _ => None,
+
+    if !reachable {
+        let task = task_refusal.map(|reason| (false, Some(reason)));
+        return DryRun {
+            reachable,
+            code,
+            message,
+            planner,
+            task,
+            needs_model_switch: false,
+            adaptive,
+            admission,
         };
-        if let Some(reason) = fail_reason {
-            let is_unreach = reason.as_deref().is_some_and(|r| r.starts_with("vision provider unreachable:"));
-            let err_code = if is_unreach { "DETECTION_UNAVAILABLE" } else { TASK_UNSUPPORTED };
-            let phase = if is_unreach { "vision_preflight" } else { "task" };
-            reachable = false;
-            code = Some(err_code.to_string());
-            message = reason.clone();
-            if let Some(Value::Object(ref mut obj)) = adaptive {
-                let br = crate::grasp_select::BestRefusal {
-                    candidate_id: None,
-                    phase: phase.to_string(),
-                    code: err_code.to_string(),
-                    message: reason.unwrap_or_default(),
-                    value: None,
-                    bound: None,
-                };
-                obj.insert("outcome".into(), serde_json::json!("infeasible"));
-                obj.insert("failing_phase".into(), serde_json::json!(phase));
-                obj.insert("best_refusal".into(), br.to_json());
+    }
+
+    let mut task = None;
+    let mut needs_model_switch = false;
+    if let Some(spec) = preflight_spec {
+        if let Ok(outcome) = run_preflight(source, &spec, selected_chord, PreflightMode::DryRun).await {
+            task = outcome.task;
+            needs_model_switch = outcome.needs_model_switch;
+            if let Some(refusal) = outcome.refusal {
+                if let Some(Value::Object(ref mut obj)) = adaptive {
+                    let br = crate::grasp_select::BestRefusal {
+                        candidate_id: None,
+                        phase: refusal.phase.to_string(),
+                        code: refusal.code.to_string(),
+                        message: refusal.message.clone(),
+                        value: None,
+                        bound: None,
+                    };
+                    reachable = false;
+                    code = Some(refusal.code.to_string());
+                    message = Some(refusal.message);
+                    obj.insert("outcome".into(), serde_json::json!("infeasible"));
+                    obj.insert("failing_phase".into(), serde_json::json!(refusal.phase));
+                    obj.insert("best_refusal".into(), br.to_json());
+                }
             }
         }
     }
@@ -779,7 +756,7 @@ struct DryRunPlanResult {
     /// `planned.adaptive.is_some()` in live `preflight`.
     selected_chord: bool,
     task_refusal: Option<String>,
-    request: Option<(Option<String>, TaskRequires, Option<TaskModels>)>,
+    preflight_spec: Option<PreflightSpec>,
     adaptive: Option<Value>,
     admission: Option<serde_json::Map<String, Value>>,
 }
@@ -825,7 +802,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
     match pending_res {
         Ok(mut pending) => {
             let planner = (pending.request.planner_source == PlannerSource::Task).then_some(pending.request.planner);
-            let request = Some((pending.request.task.clone(), pending.request.requires, pending.request.models.clone()));
+            let preflight_spec = Some(PreflightSpec::from_request(&pending.request));
             let pa = pending.adaptive.take();
             let joined = tokio::task::spawn_blocking(move || {
                 match pa {
@@ -851,7 +828,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     let (reachable, code, message) = match legacy { Ok(_) => (true, None, None), Err(e) => rejected(e) };
                     DryRunPlanResult {
                         reachable, code, message, planner, selected_chord: false,
-                        task_refusal: None, request, adaptive: None, admission,
+                        task_refusal: None, preflight_spec, adaptive: None, admission,
                     }
                 }
                 Ok((None, Some((snap, sel)))) => {
@@ -862,7 +839,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     let message = sel.selection.message;
                     DryRunPlanResult {
                         reachable, code, message, planner, selected_chord,
-                        task_refusal: None, request, adaptive: Some(v), admission: None,
+                        task_refusal: None, preflight_spec, adaptive: Some(v), admission: None,
                     }
                 }
                 Ok(_) => DryRunPlanResult {
@@ -872,7 +849,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     planner,
                     selected_chord: false,
                     task_refusal: None,
-                    request,
+                    preflight_spec,
                     adaptive: None,
                     admission: None,
                 },
@@ -883,7 +860,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     planner,
                     selected_chord: false,
                     task_refusal: None,
-                    request,
+                    preflight_spec,
                     adaptive: None,
                     admission: None,
                 },
@@ -933,7 +910,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                 planner: err_planner,
                 selected_chord: false,
                 task_refusal,
-                request: None,
+                preflight_spec: None,
                 adaptive,
                 admission: None,
             }

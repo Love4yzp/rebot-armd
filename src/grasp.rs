@@ -103,4 +103,4 @@ use setup::refuse_calibrated_request;
 pub use tasks::{
     preflight, DepthReq, GraspTask, ModelKind, TaskModels, TaskRequires, TASK_UNSUPPORTED,
 };
-use tasks::{task_verdict_detail, valid_task_name};
+use tasks::{run_preflight, valid_task_name, PreflightMode, PreflightSpec};

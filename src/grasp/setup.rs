@@ -363,6 +363,7 @@ impl GraspSetup {
                 check(task.description.as_ref().is_none_or(|d| d.len() <= 200), &format!("grasp task {name}: description must be at most 200 bytes"))?;
                 check(!task.overrides.contains_key("tasks"), &format!("grasp task {name}: overrides cannot contain tasks"))?;
                 if let Some(m) = &task.models { m.validate().map_err(|e| format!("grasp task {name}: {e}"))?; }
+                task.validate_static_requirements(name)?;
                 base.apply_fields(&task.overrides).and_then(|s| s.validate()).map_err(|e| format!("grasp task {name}: {e}"))?;
             }
         }
@@ -394,6 +395,31 @@ impl GraspSetup {
         let Some(obj) = patch.as_object() else { return Err("grasp setup must be a JSON object".into()); };
         let out = self.apply_fields(obj)?;
         out.validate()?;
+        Ok(out)
+    }
+
+    /// Like [`Self::patched`], mapping a statically unsatisfiable task whose `models` unloads a
+    /// slot its `requires` needs to `422 TASK_UNSUPPORTED`, and other validation errors to
+    /// `INVALID_COMMAND`.
+    pub fn patched_arm(&self, patch: &Value) -> Result<Self, ArmError> {
+        let Some(obj) = patch.as_object() else {
+            return Err(MotionError::InvalidCommand("grasp setup must be a JSON object".into()).into());
+        };
+        let out = self.apply_fields(obj).map_err(MotionError::InvalidCommand)?;
+        if let Err(err) = out.validate() {
+            for (name, task) in &out.tasks {
+                if let Err(why) = task.validate_static_requirements(name) {
+                    if why == err {
+                        return Err(ArmError::Rejected {
+                            status: 422,
+                            code: super::TASK_UNSUPPORTED.to_string(),
+                            message: why,
+                        });
+                    }
+                }
+            }
+            return Err(MotionError::InvalidCommand(err).into());
+        }
         Ok(out)
     }
 
@@ -659,7 +685,7 @@ pub fn prepare_setup_update(
         refuse_calibrated_fields(&base, &patch, "")?;
     }
     let width_patched = patch.contains_key("max_grasp_width_m");
-    let setup = base.patched(&Value::Object(patch)).map_err(MotionError::InvalidCommand)?;
+    let setup = base.patched_arm(&Value::Object(patch))?;
     // a new max_grasp_width_m beyond the jaw curve is refused; other edits keep a stored width
     // (grasps are clamped to the curve), and without a curve the width stays unverified
     match inner.grasp_width_check(setup.max_grasp_width_m) {
