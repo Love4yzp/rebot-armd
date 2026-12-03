@@ -1392,8 +1392,10 @@ fn mailbox_jog_seq_monotonicity_busy_message_and_unleased_abort_guard() {
     );
 }
 
-/// r5.2 Item 2: Mailbox coalescing refuses descending or duplicate `jog.seq <= pending.jog.seq`
-/// on the same stream and `armed` with tagged `INVALID_JOG`, keeping the newer pending frame intact.
+/// r12 delta 5 / r5.3: Mailbox coalescing refuses descending or duplicate
+/// `jog.seq <= pending.jog.seq` on the same stream and `armed` with tagged `INVALID_JOG`,
+/// and ends the gesture via `SubmitRefused` abort; neither `seq 8` nor pending `seq 9`
+/// installs after the bump, and `driven_seq` is never `8`.
 #[test]
 fn mailbox_coalesce_refuses_regressive_or_duplicate_pending_jog_seq() {
     let mut r = RtJogRig::default_dm();
@@ -1426,8 +1428,7 @@ fn mailbox_coalesce_refuses_regressive_or_duplicate_pending_jog_seq() {
         }
     }
 
-    // Pending seq 9, incoming seq 8 and duplicate seq 9 -> both refused INVALID_JOG (tagged),
-    // pending seq 9 preserved and installs (driven_seq == 9, never 8).
+    // Pending seq 9, incoming seq 8 and duplicate seq 9 -> both refused INVALID_JOG (tagged).
     assert!(r.port.submit_servo(&mut stream, &mk(&q_hi, auth, kin_hash, armed, 9, now)).is_none());
     for bad_seq in [8u32, 9u32] {
         let rej = r
@@ -1440,31 +1441,30 @@ fn mailbox_coalesce_refuses_regressive_or_duplicate_pending_jog_seq() {
             "seq={bad_seq}: {rej}"
         );
         assert_eq!(rej["jog"], serde_json::json!({"armed": armed, "seq": bad_seq}), "{rej}");
+        // Mirror WS worker's SubmitRefused abort on immediate submit_servo refusal.
+        let _ = r.fx.core.core.hub().jog_fence().request_abort(
+            r.gen,
+            armed,
+            OffRtAbortClass::SubmitRefused,
+        );
     }
-    let rep9 = r.fx.step();
-    assert!(matches!(rep9.target, Some((_, Ok(())))), "{rep9:?}");
-    assert!((r.fx.core.servo_target.as_ref().unwrap()[0] - q_hi[0]).abs() < 1e-6);
-    assert_eq!(r.jog_snapshot().0, armed);
-    assert_eq!(r.fill_obs(0.02).jog_echo.map(|e| (e.armed, e.driven_seq)), Some((armed, 9)));
 
-    // With installed_seq == 9: pending seq 11, incoming seq 10 (> installed_seq but <= pending)
-    // must still be refused so seq 11 installs; then strictly increasing 12 -> 13 coalesces.
+    // Next RT step drains the SubmitRefused abort -> jog_gen advances, pending seq 9 is refused
+    // JOG_ENDED, neither seq 8 nor seq 9 installs, and driven_seq is never 8.
+    let rep = r.fx.step();
+    assert!(matches!(rep.target, Some((_, Err("JOG_ENDED")))), "{rep:?}");
+    assert_eq!(r.jog_snapshot(), (armed + 1, "SUBMIT_REFUSED".to_string()));
+    assert!(r.fx.core.servo_target.is_none(), "neither seq 8 nor pending seq 9 may install");
+    assert!(r.fill_obs(0.02).jog_echo.is_none(), "driven_seq must never be 8 or 9");
+
+    // On the new gesture `armed2 = armed + 1`, strictly increasing 12 -> 13 still coalesces.
+    let armed2 = armed + 1;
     let now2 = r.fx.now();
-    assert!(r.port.submit_servo(&mut stream, &mk(&q_hi, auth, kin_hash, armed, 11, now2)).is_none());
-    let rej10 = r
-        .port
-        .submit_servo(&mut stream, &mk(&q_lo, auth, kin_hash, armed, 10, now2))
-        .expect("seq 10 <= pending 11 must be refused");
-    assert_eq!(rej10["code"], "INVALID_JOG", "{rej10}");
-    assert_eq!(rej10["jog"], serde_json::json!({"armed": armed, "seq": 10}), "{rej10}");
-    let rep11 = r.fx.step();
-    assert!(matches!(rep11.target, Some((_, Ok(())))), "{rep11:?}");
-    assert_eq!(r.fill_obs(0.04).jog_echo.map(|e| (e.armed, e.driven_seq)), Some((armed, 11)));
-
-    let now3 = r.fx.now();
-    assert!(r.port.submit_servo(&mut stream, &mk(&q_lo, auth, kin_hash, armed, 12, now3)).is_none());
-    assert!(r.port.submit_servo(&mut stream, &mk(&q_hi, auth, kin_hash, armed, 13, now3)).is_none());
+    assert!(r.port.submit_servo(&mut stream, &mk(&q_lo, auth, kin_hash, armed2, 12, now2)).is_none());
+    assert!(r.port.submit_servo(&mut stream, &mk(&q_hi, auth, kin_hash, armed2, 13, now2)).is_none());
     let rep13 = r.fx.step();
     assert!(matches!(rep13.target, Some((_, Ok(())))), "{rep13:?}");
-    assert_eq!(r.fill_obs(0.06).jog_echo.map(|e| (e.armed, e.driven_seq)), Some((armed, 13)));
+    assert!((r.fx.core.servo_target.as_ref().unwrap()[0] - q_hi[0]).abs() < 1e-6);
+    assert_eq!(r.jog_snapshot().0, armed2);
+    assert_eq!(r.fill_obs(0.04).jog_echo.map(|e| (e.armed, e.driven_seq)), Some((armed2, 13)));
 }

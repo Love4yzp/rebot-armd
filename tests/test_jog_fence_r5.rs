@@ -6,12 +6,13 @@
 //! 4. `jog_frames_ignore_and_preserve_ordinary_sequence_watermark` (P2)
 //! 5. `rt_armed_jog_with_zero_kin_hash_refused_and_fenced` (r5.1 Major 1)
 //! 6. `future_stop_precedes_every_servo_ingress_refusal_without_abort` (r5.2 Item 1)
+//! 7. `ws_mailbox_regressive_pending_jog_seq_refused_invalid_jog_and_aborts_gesture` (r5.3)
 
 #[path = "common/mod.rs"]
 mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use armd::auth::OperatorGrant;
@@ -30,9 +31,10 @@ use armd::supervisor::targets::{servo_stream, ServoStream};
 use armd::supervisor::AdmissionStamp;
 use armd::{create_router, ArmConfig, ArmSupervisor, OperatorAuth, SupervisorInner};
 use common::{controller, rpc, send, ws_reply, TestSocket};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
 
 const CONN: &str = "connection:1";
 const BOOT: BootId = BootId(0xB505);
@@ -261,12 +263,16 @@ struct WsJogRig {
 
 impl WsJogRig {
     async fn start(cfg: ArmConfig) -> Self {
+        Self::start_with_hooks(cfg, PersistTestHooks::default()).await
+    }
+
+    async fn start_with_hooks(cfg: ArmConfig, hooks: PersistTestHooks) -> Self {
         let sup = Arc::new(ArmSupervisor::new(cfg));
         sup.inner().write().await.motion_frame_timeout = Duration::from_secs(5);
         let handle = sup
             .start_executor_with_hooks(
                 ExecutorConfig::for_tests(Duration::from_millis(10)),
-                PersistTestHooks::default(),
+                hooks,
             )
             .await
             .expect("start RT executor");
@@ -1228,4 +1234,106 @@ async fn future_stop_precedes_every_servo_ingress_refusal_without_abort() {
     );
     assert_eq!(rej_route["jog"], json!({"armed": armed, "seq": 15}), "{rej_route}");
     assert_eq!(rig.sup.hub().jog_fence().current(), armed);
+}
+
+/// Test 7 (r5.3 — real WS end-to-end proof of r12 delta 5):
+/// When `jog_seq = 9` is pending in the RT mailbox and `jog_seq = 8` arrives over WS on the same
+/// `armed` and lease, the production WS path returns tagged `INVALID_JOG` for `seq 8`, posts a
+/// `SubmitRefused` abort without any manual helper, RT advances `jog_gen` (`SUBMIT_REFUSED`) and
+/// refuses pending `seq 9` with tagged `JOG_ENDED`, and neither frame installs (`jog_echo == None`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_mailbox_regressive_pending_jog_seq_refused_invalid_jog_and_aborts_gesture() {
+    let delay = Arc::new(Mutex::new(None));
+    let mut rig = WsJogRig::start_with_hooks(
+        dm_cfg(None),
+        PersistTestHooks {
+            release_delay_once: Some(Arc::clone(&delay)),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let s0 = rig.latest();
+    let (armed, sg0, q0) = (
+        s0.obs.jog_gen,
+        s0.obs.stop_generation,
+        s0.obs.commanded_positions[0],
+    );
+    let q_hi = rig.pose_offset(0.06);
+    let q_lo = rig.pose_offset(0.02);
+
+    // Hold RT inside the start of its next release so `seq 9` remains pending in the mailbox
+    // when `seq 8` arrives over the WS stream, and send both frames in one TCP flush to avoid
+    // loopback Nagle/delayed-ACK gaps.
+    *delay.lock().unwrap() = Some(Duration::from_millis(80));
+    let hold_deadline = Instant::now() + Duration::from_secs(1);
+    while delay.lock().unwrap().is_some() {
+        assert!(
+            Instant::now() < hold_deadline,
+            "RT release did not consume release_delay_once"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let msg9 = rig.build_jog(&q_hi, armed, 9, sg0, &rig.model_rev, None);
+    let msg8 = rig.build_jog(&q_lo, armed, 8, sg0, &rig.model_rev, None);
+    rig.ws.feed(Message::Text(msg9.to_string().into())).await.unwrap();
+    rig.ws.feed(Message::Text(msg8.to_string().into())).await.unwrap();
+    rig.ws.flush().await.unwrap();
+
+    let (mut rej8, mut rej9) = (None, None);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (rej8.is_none() || rej9.is_none()) && Instant::now() < deadline {
+        let Some(msg) = next_reply_within(&mut rig.ws, &["servo_reject"], Duration::from_secs(2)).await else {
+            let s = rig.latest();
+            panic!(
+                "timed out waiting for servo_reject replies: rej8={rej8:?} rej9={rej9:?} latest_jog=({}, {}, {:?}) q0={}",
+                s.obs.jog_gen,
+                s.obs.jog_cause.code.as_str(),
+                s.obs.jog_echo,
+                s.obs.commanded_positions[0],
+            );
+        };
+        match msg["jog"]["seq"].as_u64() {
+            Some(8) => rej8 = Some(msg),
+            Some(9) => rej9 = Some(msg),
+            other => panic!("unexpected servo_reject jog.seq={other:?}: {msg}"),
+        }
+    }
+
+    let r8 = rej8.expect("missing INVALID_JOG reply for seq 8");
+    assert_eq!(
+        (r8["type"].as_str(), r8["code"].as_str(), r8["reason"].as_str()),
+        (Some("servo_reject"), Some("INVALID_JOG"), Some("invalid_jog")),
+        "{r8}"
+    );
+    assert_eq!(r8["jog"], json!({"armed": armed, "seq": 8}), "{r8}");
+
+    let r9 = rej9.expect("missing JOG_ENDED reply for pending seq 9");
+    assert_eq!(
+        (r9["type"].as_str(), r9["code"].as_str(), r9["reason"].as_str()),
+        (Some("servo_reject"), Some("JOG_ENDED"), Some("jog_ended")),
+        "{r9}"
+    );
+    assert_eq!(r9["jog"], json!({"armed": armed, "seq": 9}), "{r9}");
+
+    let post = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.obs.jog_gen == armed + 1
+    })
+    .await;
+    assert_eq!(post.obs.jog_cause.code.as_str(), "SUBMIT_REFUSED");
+    assert!(post.obs.jog_echo.is_none(), "echo={:?}", post.obs.jog_echo);
+
+    let settled = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.meta.seq >= post.meta.seq + 2
+    })
+    .await;
+    assert_eq!(settled.obs.jog_gen, armed + 1);
+    assert!(settled.obs.jog_echo.is_none(), "driven_seq must never be 8 or 9");
+    assert!(
+        (settled.obs.commanded_positions[0] - q0).abs() < 1e-5,
+        "neither seq 8 nor seq 9 may move commanded_positions"
+    );
+
+    rig.shutdown().await;
 }
