@@ -318,15 +318,15 @@ async function caseA5(browser, prof) {
   const armd = await startArmd(PROFILES[prof]);
   const c = await openCockpit(browser, armd, prof);
   const P = c.page;
-  const restartNeedsEdge = async (label, recover) => {
+  const restartNeedsEdge = async (label, key, recover) => {
     // the key is still held: no frame from the WASM path
     const t0 = pnow(); await sleep(700);
     const held = (jogSent(c, t0)).length;
     check(held === 0, `A5 ${prof} ${label}: key held after the fence sends no jog frame (${held})`);
-    if (recover) await recover();
-    await P.keyboard.up('KeyW');
+    if (recover) await recover(key);
+    await P.keyboard.up(key);
     await waitArmable(P);
-    await holdUntilActive(P, 'KeyW');
+    await holdUntilActive(P, key);
     const t1 = pnow(); await sleep(300);
     const fresh = (jogSent(c, t1)).length;
     check(fresh > 0, `A5 ${prof} ${label}: a new press with the gate open moves again (${fresh} frames)`);
@@ -337,10 +337,10 @@ async function caseA5(browser, prof) {
     const events = [
       ['blur', async () => { await P.evaluate(() => window.dispatchEvent(new Event('blur'))); }, async () => { await P.evaluate(() => window.dispatchEvent(new Event('focus'))); }],
       ['hide', async () => { await P.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }); },
-        async () => { await P.evaluate(() => { Object.defineProperty(document, 'hidden', { value: false, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }); await sleep(500); if (await P.evaluate(() => S.leaseGeneration == null)) { await P.keyboard.up('KeyW'); await enable(P); await P.evaluate(() => setMode('cart')); await P.keyboard.down('KeyW'); } }],
+        async (key) => { await P.evaluate(() => { Object.defineProperty(document, 'hidden', { value: false, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }); await sleep(500); if (await P.evaluate(() => S.leaseGeneration == null)) { await P.keyboard.up(key); await enable(P); await P.evaluate(() => setMode('cart')); await P.keyboard.down(key); } }],
       ['mode change', async () => { await P.evaluate(() => setMode('joint')); }, async () => { await P.evaluate(() => setMode('cart')); }],
       ['epoch change (E-stop)', async () => { await P.evaluate(() => eStop()); await waitFor(() => P.evaluate(() => S.state === 'EStop'), 3000, 'EStop'); },
-        async () => { await P.evaluate(() => clearFault({ directLease: true })); await waitFor(() => P.evaluate(() => S.state !== 'EStop'), 5000, 'cleared'); await P.keyboard.up('KeyW'); await sleep(300); if (await P.evaluate(() => S.state !== 'Armed' || S.leaseGeneration == null)) await enable(P); await P.evaluate(() => setMode('cart')); await P.keyboard.down('KeyW'); }],
+        async (key) => { await P.evaluate(() => clearFault({ directLease: true })); await waitFor(() => P.evaluate(() => S.state !== 'EStop'), 5000, 'cleared'); await P.keyboard.up(key); await sleep(300); if (await P.evaluate(() => S.state !== 'Armed' || S.leaseGeneration == null)) await enable(P); await P.evaluate(() => setMode('cart')); await P.keyboard.down(key); }],
       ['model change', async () => { c.px.modelRev = 'changed-model-rev'; },
         async () => { c.px.modelRev = c.px.soStub ? SO_STUB_REV : null; await sleep(300); }],
       ['lease takeover', async () => {
@@ -349,26 +349,28 @@ async function caseA5(browser, prof) {
         ws.send(JSON.stringify({ type: 'acquire_lease', seq: 1, client_id: 'test-taker', force: true }));
         await waitFor(() => P.evaluate(() => S.leaseGeneration == null), 4000, 'lease lost');
         c.taker = ws;
-      }, async () => {
+      }, async (key) => {
         c.taker.close();
         await waitFor(() => P.evaluate(() => S.obs.lease_holder == null), 8000, 'taker lease gone');
-        await P.keyboard.up('KeyW');
+        await P.keyboard.up(key);
         await waitFor(() => P.evaluate(() => S.state === 'Idle' || S.state === 'Armed'), 8000, 'arm settled');
         if (await P.evaluate(() => S.state === 'Idle')) await enable(P); else await P.evaluate(() => acquireLeaseDirect());
         await waitFor(() => P.evaluate(() => S.leaseGeneration != null), 5000, 'lease back');
-        await P.evaluate(() => setMode('cart')); await P.keyboard.down('KeyW');
+        await P.evaluate(() => setMode('cart')); await P.keyboard.down(key);
       }],
     ];
-    for (const [label, fire, recover] of events) {
+    for (let idx = 0; idx < events.length; idx++) {
+      const [label, fire, recover] = events[idx];
+      const key = idx % 2 === 0 ? 'KeyW' : 'KeyS';
       await waitArmable(P);
-      await holdUntilActive(P, 'KeyW');
+      await holdUntilActive(P, key);
       await sleep(200);
       await fire();
       await waitFor(() => P.evaluate(() => WJ.state !== 'Active'), 2000, label + ' ends the gesture').catch(() => {});
       const st = await wj(P);
       check(st.state !== 'Active' && st.gate === 'Closed', `A5 ${prof} ${label}: gesture ended (${st.lastEnd && st.lastEnd.cause}), gate ${st.gate}`);
-      await restartNeedsEdge(label, recover);
-      await P.keyboard.up('KeyW'); await sleep(300);
+      await restartNeedsEdge(label, key, recover);
+      await P.keyboard.up(key); await sleep(300);
     }
     check(c.errors.length === 0, `A5 ${prof}: no page errors (${c.errors.join(' | ')})`);
     results.consoleErrors.push(...c.consoleErrors.map((e) => `a5_${prof}: ${e}`));
