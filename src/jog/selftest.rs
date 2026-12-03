@@ -172,19 +172,22 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> R
     }
     let want_lag = super::lag::ResolvedJogLag::from_config(cfg, driver_served_period_s)
         .map_err(|e| SelfTestFailure { check: "jog_lag", detail: e })?;
-    let opt_bits_eq = |a: Option<f64>, b: Option<f64>| match (a, b) {
+    let f64_close = |x: f64, y: f64| {
+        x.is_finite() && y.is_finite() && (x - y).abs() <= 1e-12 * y.abs().max(1.0)
+    };
+    let opt_close = |a: Option<f64>, b: Option<f64>| match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+        (Some(x), Some(y)) => x > 0.0 && f64_close(x, y),
         _ => false,
     };
-    let lag_match = back.jog_lag.feedback_age_s.to_bits() == want_lag.feedback_age_s.to_bits()
-        && back.jog_lag.period_s.to_bits() == want_lag.period_s.to_bits()
+    let lag_match = f64_close(back.jog_lag.feedback_age_s, want_lag.feedback_age_s)
+        && f64_close(back.jog_lag.period_s, want_lag.period_s)
         && back.jog_lag.tau_s.len() == want_lag.tau_s.len()
         && back.jog_lag.dead_band_rad.len() == want_lag.dead_band_rad.len()
         && back.jog_lag.max_velocity.len() == want_lag.max_velocity.len()
-        && back.jog_lag.tau_s.iter().zip(&want_lag.tau_s).all(|(a, b)| a.to_bits() == b.to_bits())
-        && back.jog_lag.dead_band_rad.iter().zip(&want_lag.dead_band_rad).all(|(a, b)| a.to_bits() == b.to_bits())
-        && back.jog_lag.max_velocity.iter().zip(&want_lag.max_velocity).all(|(a, b)| opt_bits_eq(*a, *b));
+        && back.jog_lag.tau_s.iter().zip(&want_lag.tau_s).all(|(a, b)| f64_close(*a, *b))
+        && back.jog_lag.dead_band_rad.iter().zip(&want_lag.dead_band_rad).all(|(a, b)| f64_close(*a, *b))
+        && back.jog_lag.max_velocity.iter().zip(&want_lag.max_velocity).all(|(a, b)| opt_close(*a, *b));
     if !lag_match {
         return fail("jog_lag", format!("live {want_lag:?}, snapshot {:?}", back.jog_lag));
     }

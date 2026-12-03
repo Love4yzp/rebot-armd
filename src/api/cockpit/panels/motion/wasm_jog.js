@@ -378,7 +378,7 @@ function wjActiveTick(inp, now) {
     g.tcpNext = Array.from(io.subarray(48, 54)); g.limited = io[55]; g.scale = io[56];
     g.wasmBound = wjWasmBound(g.limited);
     g.armdLead = !!(o && o.motion_limit && o.motion_limit.reason === 'lead');
-    g.armdLeadEchoSeq = g.armdLead && o.jog_echo ? o.jog_echo.seq : null;
+    g.armdLeadEchoSeq = g.armdLead && o.jog_echo && Number.isFinite(o.jog_echo.driven_seq) ? o.jog_echo.driven_seq : null;
     g.limitBound = wjLimitBound(g.limited, o);
   } catch (e) {
     wjNote('trap', { msg: String(e && e.message) });
