@@ -228,15 +228,14 @@ fn scale3(v: &Vec3, s: f64) -> Vec3 { [v[0] * s, v[1] * s, v[2] * s] }
 
 fn all_finite(v: &[f64]) -> bool { v.iter().all(|x| x.is_finite()) }
 
-/// Uniformly scale a proposed joint increment `dq` against per-joint velocity, speed-scaled
-/// `LAG_CAP`, unfiltered `LAG_HOLD`, `ECHO_HOLD`, and clamp to joint limits.
+/// Uniformly scale a proposed joint increment `dq` against per-joint velocity, `LAG_CAP`,
+/// unfiltered `LAG_HOLD`, `ECHO_HOLD`, and clamp to joint limits.
 fn clamp_joint_step(
     m: &JogModel,
     q_ref: &[f64; JOG_MAX_DOF],
     dq: &[f64; JOG_MAX_DOF],
     inp: &JogInput,
     dt: f64,
-    s_in: f64,
 ) -> ([f64; JOG_MAX_DOF], f64, u32) {
     let n = m.arm_dof;
     let mut scale = 1.0f64;
@@ -265,10 +264,10 @@ fn clamp_joint_step(
         // Lag-model cap restricts motion extending lag away from q_meas; when reversing back
         // toward q_meas, allow up to `servo_max_velocity` to unwind the opposite-sign lag
         // without overshooting past `q_meas` by more than one `v_lag_eff * dt` increment.
-        // `speed_scale` multiplies `v_lag` alongside the Cartesian caps so 30/60/100 % differ
-        // on lag-limited arms while staying strictly within `servo_max_lead_rad` / `LAG_HOLD`.
+        // `speed_scale` scales the twist / joint rates only; `LAG_CAP` is the servo's
+        // physical limit (not a user speed preference) while staying within `LAG_HOLD`.
         let lag_max = if m.v_lag[j].is_finite() {
-            let v_lag_eff = m.v_lag[j] * s_in;
+            let v_lag_eff = m.v_lag[j];
             if toward_meas {
                 lag.abs() + v_lag_eff * dt
             } else {
@@ -443,7 +442,7 @@ impl JogState {
                 self.q_cand = q_ref;
                 return self.output(m, &q_ref, status::OK, lim, 1.0, 0.0, &inp.q_meas);
             }
-            let (q_c, scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt, s_in);
+            let (q_c, scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
             if !all_finite(&q_c[..n]) {
                 return self.reject(m, status::BRANCH, lim | bound_lim, inp);
             }
