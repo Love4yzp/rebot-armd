@@ -16,6 +16,17 @@ pub struct CanObservation {
 }
 
 /// Cause of the most recent `jog_gen` advance (published alongside `jog_gen` in every observation).
+///
+/// Known `code` values include:
+/// - Initial state: `INIT`
+/// - `JogKey` transitions (in precedence order): `STOPPED`, `EPOCH_CHANGE`, `LEASE_CHANGE`,
+///   `OWNER_CHANGE`, `TORQUE_OFF` (confirmed torque-off falling edge: park, disable, watchdog
+///   park, thermal, fault)
+/// - Off-RT abort classes: `BACKLOG_FULL`, `INGRESS_REFUSED`, `SUBMIT_REFUSED`
+/// - RT release / refusal causes: `MOTION_TIMEOUT`, `MODEL_STALE`, `SUPERSEDED`, `DIRTY_JUMP`,
+///   `BLOCKED_HOLD`, `KEEPOUT_HOLD`, `STATIC_LOAD_HOLD`, `RELEASED`, `INVALID_JOG`,
+///   `CALIBRATION_BUSY`, and any RT target-consumption refusal code
+/// - Exhaustion sentinel: `JOG_GEN_EXHAUSTED`
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JogCause {
     pub gen: u64,

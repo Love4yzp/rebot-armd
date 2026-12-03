@@ -376,9 +376,10 @@ function wjTick() {
     WJ.endedAt = null; WJ.endedBoot = null; WJ.endedWs = null; WJ.stopResends = 0;
     if (WJ.reason === 'wj.e.stop_unconfirmed') wjReason('');
   }
-  // jog_gen above the ended gesture: armd ended it (Stop, lease / epoch change, frame timeout). The Stop is
-  // confirmed, so its 'not confirmed' reason no longer applies and the status shows the current guard. Idle or a
-  // torque-off without that advance confirms nothing: the old gesture's frames would still be valid (R15).
+  // jog_gen above the ended gesture: armd ended it (Stop, lease / epoch / owner change, confirmed torque-off
+  // TORQUE_OFF, or frame timeout). The Stop is confirmed, so its 'not confirmed' reason no longer applies and the
+  // status shows the current guard. Idle or a torque-off without that advance confirms nothing: the old gesture's
+  // frames would still be valid (R15).
   if (WJ.endedAt != null && o && Number.isSafeInteger(o.jog_gen) && o.jog_gen > WJ.endedAt && (WJ.stopResends || WJ.reason === 'wj.e.stop_unconfirmed')) {
     WJ.stopResends = 0; if (WJ.reason === 'wj.e.stop_unconfirmed') wjReason('');
     wjNote('stop_confirmed', { jog_gen: o.jog_gen });
