@@ -173,6 +173,7 @@ function connectWS() {
   ws.onmessage = (ev) => {
     let o; try { o = JSON.parse(ev.data); } catch (_) { return; }
     if (S.ws !== ws) return;
+    if (o && o.jog && typeof wjOnReply === 'function' && wjOnReply(o, ws)) return; // replies tagged jog {armed, seq} (?cart=wasm)
     if (o.type === 'command_ack' || o.type === 'command_reject') {
       const pending = pendingCommands.get(o.request_id);
       if (!pending || pending.ws !== ws) return;

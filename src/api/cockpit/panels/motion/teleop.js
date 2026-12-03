@@ -32,6 +32,9 @@ const IK_MSG = {
 // camera-view frame: only on the declared B601 client-IK family (index 4 = URDF joint5, index 5 = joint6).
 // Simple mode always uses it; the stored view/base choice applies to expert mode only.
 const viewActive = () => armUi.allows('view_frame') && (S.ui === 'simple' || C.frame === 'view');
+// Simple mode, every Cartesian family: the right wrist stick (#pad-srot). View frame (B601): J4 look up / down, J5 turn
+// (cartTickView); other families: J4 wrist pitch, J5 wrist roll / swing (cartTick). It replaces the Pose toggle.
+const wristStickOn = () => armUi.allows('cart_mode') && S.ui === 'simple';
 function cartSync(pos) {
   if (isSoArmProfile()) {
     const tcp = S.obs?.tcp;
@@ -159,11 +162,12 @@ const CART_CODES = {
   ArrowLeft: ['r', -1], ArrowRight: ['r', 1],
 };
 function cartVelocity() {
+  if (WJ.owns) return { x: 0, y: 0, z: 0, p: 0, r: 0 }; // ?cart=wasm: held Cartesian input belongs to the WASM path
   let vx = shape(C.axes.xy[1]);
   let vy = -shape(C.axes.xy[0]);
   let vz = shape(C.axes.z);
   let vp = -shape(C.axes.p);
-  let vr = 0;
+  let vr = shape(C.axes.r); // expert wrist pad, left / right: roll (B601 base: J5 swing, view: J5 turn; SO: J5 roll)
   if (S.ui === 'simple') {
     vx = shape(C.axes.sxy[1]);
     vy = -shape(C.axes.sxy[0]);
@@ -205,7 +209,7 @@ function gripStreamStalled(pos) {
   return Math.abs(pos[GRIP] - ref[1]) < GRIP_STALL_RAD;
 }
 function cartGripVel() {
-  if (!ARM.jaw) return 0;
+  if (!ARM.jaw || WJ.owns) return 0;
   const keyVel = (S.keys.has('KeyX') ? -1 : 0) + (S.keys.has('KeyZ') ? 1 : 0); // +1 = open, -1 = close
   return clamp(keyVel + (C.gripJog || 0), -1, 1);
 }
@@ -224,6 +228,7 @@ const SO_JOG_EDGE_CODES = new Set(['IK_UNREACHABLE', 'IK_BRANCH_FLIP', 'WORKSPAC
 function cartKick() { C.lastInput = performance.now(); C.tailUntil = C.lastInput + CFG.cart.tailMs; }
 function cartStep(ax, s) {
   if (!armUi.allows('cart_mode')) return; // declared Cartesian family only
+  if (WJ.owns && !wjLegacyMayMove()) return; // ?cart=wasm: only in WASM Idle with the gate Open
   if (leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   if (isSoArmProfile()) {
@@ -318,6 +323,8 @@ function sendServoFrame(positions, via = 'joint') {
 
 function cartTick() {
   C.sending = false;
+  // ?cart=wasm: the legacy branches play out tap steps only in WASM Idle with the gate Open
+  if (WJ.owns && !wjLegacyMayMove()) { if (S.obs && S.obs.positions.length >= 5) cartSync(S.obs.positions); C.tailUntil = 0; return; }
   if (gcOn()) {
     if (Object.values(cartVelocity()).some((x) => x !== 0)) gcSticksOff();
     if (S.obs && S.obs.positions.length >= 5) cartSync(S.obs.positions);
@@ -823,7 +830,7 @@ function setStep(i) {
 }
 new Pad($('pad-cxy'), { onChange: (v) => { C.axes.xy = v; }, onEnd: cartHoldStill });
 new Pad($('pad-cz'), { axes: 'y', onChange: (v) => { C.axes.z = v[1]; }, onEnd: cartHoldStill });
-new Pad($('pad-cp'), { axes: 'y', onChange: (v) => { C.axes.p = v[1]; }, onEnd: cartHoldStill });
+new Pad($('pad-cp'), { onChange: (v) => { C.axes.p = v[1]; C.axes.r = v[0]; }, onEnd: cartHoldStill }); // up / down pitch, left / right roll
 // Pose state machine: S.poseMode = S.poseLocked || S.shiftHeld.  A mode flip zeroes every simple-cockpit axis
 // and holds the left stick at zero until it is back near centre or re-touched, so the old stick
 // position never carries over into the new mapping.
@@ -860,14 +867,15 @@ new Pad($('pad-sgrip'), {
   }
 });
 
-// view frame look stick: up = look up (J4), right = turn right (J5); C.axes.sp / sr, same signs as the pose stick
+// right wrist stick (Simple mode): up / down = J4 (view frame: look up / down; else wrist pitch), right = J5 + (view frame:
+// turn right; else wrist roll); C.axes.sp / sr
 let rotPadRequiresNeutral = false;
 const padSrot = new Pad($('pad-srot'), { onChange: (v) => {
   if (rotPadRequiresNeutral) {
     if (Math.hypot(v[0], v[1]) >= CFG.deadzone) return;
     rotPadRequiresNeutral = false;
   }
-  if (!viewActive()) return;
+  if (!wristStickOn()) return;
   C.axes.sp = v[1]; C.axes.sr = v[0];
 }, onEnd: cartHoldStill });
 for (const ev of ['touchstart', 'mousedown']) {
@@ -877,6 +885,7 @@ for (const ev of ['touchstart', 'mousedown']) {
 function applyFrame() {
   const dof7 = armUi.allows('view_frame'), view = viewActive();
   document.body.classList.toggle('cart-view', view);
+  document.body.classList.toggle('wrist-stick', wristStickOn());
   $('frame-seg-e').hidden = !dof7;
   $('frame-row-e').hidden = !dof7;
   for (const b of $('frame-seg-e').children) {
@@ -896,7 +905,7 @@ function setFrame(f) {
 }
 // Effective frame changed (toggle, or a UI-mode switch with expert set to base): restart input mapping.
 function onFrameChange() {
-  C.axes.xy = [0, 0]; C.axes.z = 0; C.axes.p = 0; C.axes.sxy = [0, 0]; C.axes.sz = 0; C.axes.sp = 0; C.axes.sr = 0;
+  C.axes.xy = [0, 0]; C.axes.z = 0; C.axes.p = 0; C.axes.r = 0; C.axes.sxy = [0, 0]; C.axes.sz = 0; C.axes.sp = 0; C.axes.sr = 0;
   leftPadRequiresNeutral = true; rotPadRequiresNeutral = true;
   resetPoseMode();
   if (S.obs && S.obs.positions.length >= 5) cartSync(S.obs.positions);

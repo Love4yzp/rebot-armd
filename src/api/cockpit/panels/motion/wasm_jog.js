@@ -1,0 +1,423 @@
+/* =================================================================
+   Opt-in WASM Cartesian jog (`?cart=wasm`, wasm-jog-spec r10 §3).
+   Held Cartesian inputs drive armd's jog module (/assets/jog_wasm.js + /api/v1/kinematics/jog.wasm) on the
+   owner-committed model (/api/v1/kinematics/model) and stream full-DOF servo frames tagged with
+   `model_rev` and `jog {armed, stop_generation, seq}`. Without the flag nothing here runs and the legacy
+   families are untouched (WJ.owns stays false). `?cart=legacy` wins over `?cart=wasm`.
+   Parts: input gate (§3.3, raw device events), gesture state machine (Idle / Active / Stopping), loop and
+   echo (§3.2), fallback switch (A7). Legacy send sites ask wjLegacyMayMove() (cartStep, cartTick, the joint
+   interval), only while WJ.owns.
+   ================================================================= */
+const WJ = {
+  flag: QS.get('cart') === 'wasm',
+  owns: QS.get('cart') === 'wasm', // the WASM path owns Cartesian held input; false after the fallback switch
+  load: 'off',                     // off | loading | ready | failed
+  reason: '', reasonVars: null,    // why the WASM path is not used (fallback) or a guard refused
+  lib: null, mod: null, body: null, modelRev: null, period: 0, caps: null, armDof: 0, timer: null, loadAt: -Infinity,
+  state: 'Idle',                   // Idle | Active | Stopping
+  gate: 'Open', focusAt: -Infinity, inputs: new Map(),
+  g: null, endedAt: null, lastEnd: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
+  fallbackPending: false, needReseed: true, obsSeen: null, obsIntervalMs: 20, lastObsAt: 0,
+  stepNote: '', log: [],           // recent gesture events (tests, diagnostics)
+  trace: QS.has('wj_trace') ? [] : null, // ?wj_trace: per-frame {t, seq, st, limited, scale} (Playwright A4)
+};
+if (QS.get('cart') === 'legacy') { WJ.flag = false; WJ.owns = false; }
+const WJ_CART_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'KeyQ', 'KeyE', 'ArrowLeft', 'ArrowRight', 'KeyZ', 'KeyX']);
+const WJ_PADS = ['pad-cxy', 'pad-cz', 'pad-cp', 'pad-sxy', 'pad-sz', 'pad-srot', 'pad-sgrip'];
+const WJ_RING = 64;
+const wjNow = () => performance.now();
+function wjNote(ev, extra) { WJ.log.push({ t: wjNow(), ev, ...(extra || {}) }); if (WJ.log.length > 200) WJ.log.shift(); }
+function wjReason(key, vars = null) { WJ.reason = key; WJ.reasonVars = vars; }
+
+// Legacy send sites (cartStep, cartTick, joint interval) move only while the WASM state is Idle and the gate Open.
+function wjLegacyMayMove() { return !WJ.owns || (WJ.state === 'Idle' && WJ.gate === 'Open'); }
+
+/* ---------- input gate (§3.3) ---------- */
+function wjAnyDown() { return WJ.inputs.size > 0; }
+function wjPress(id, rec) {
+  if (WJ.inputs.has(id)) return; // a repeat never creates an edge
+  rec.at = wjNow(); rec.dead = WJ.gate !== 'Open';
+  WJ.inputs.set(id, rec);
+}
+// A release event that leaves the gated command at zero ends the gesture at once (no frame after the release).
+function wjReleased() { if (WJ.owns && WJ.state === 'Active' && !wjInput().any) wjEnd('release'); wjTryOpen(); }
+function wjRelease(id) { if (WJ.inputs.delete(id)) wjReleased(); }
+function wjReleasePointer(pid) { let hit = false; for (const [id, r] of WJ.inputs) if (r.pid === pid) { WJ.inputs.delete(id); hit = true; } if (hit) wjReleased(); }
+function wjTryOpen() {
+  if (WJ.gate === 'Closed' && !wjAnyDown() && wjNow() - WJ.focusAt >= 300) { WJ.gate = 'Open'; wjNote('gate_open'); }
+}
+// Re-arm tap: opens the gate; inputs still held stay dead until their release. Produces no motion.
+function wjRearm() { if (WJ.gate === 'Closed') { WJ.gate = 'Open'; wjNote('gate_rearm'); } }
+// fence(): gate Closed, held inputs dead, local targets reset explicitly (no cartSync).
+function wjFence(cause) {
+  WJ.gate = 'Closed';
+  for (const r of WJ.inputs.values()) r.dead = true;
+  C.wq = [0, 0];
+  if (C.cmd) C.goal = { ...C.cmd };
+  if (C.T) C.Tg = C.T;
+  if (WJ.g) WJ.g.ring = null;
+  WJ.needReseed = true; // the next gesture reseeds q_ref (q_cand = q_ref)
+  wjNote('fence', { cause });
+}
+const wjTyping = (e) => e.target && (e.target.tagName === 'TEXTAREA' || (e.target.tagName === 'INPUT' && ['text', 'password', 'number'].includes(e.target.type)));
+function wjInstallGate() {
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { wjEnd('stop'); return; }
+    if (e.repeat || !WJ_CART_KEYS.has(e.code) || wjTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+    wjPress('key:' + e.code, { kind: 'key', code: e.code });
+  }, true);
+  window.addEventListener('keyup', (e) => wjRelease('key:' + e.code), true);
+  document.addEventListener('pointerdown', (e) => {
+    const el = e.target && e.target.closest ? e.target : null;
+    if (!el) return;
+    if (isDeliberateStopTarget(el)) { wjEnd('stop'); return; }
+    const b = el.closest('.cbtn');
+    if (b) { wjPress(`btn:${b.dataset.ax}:${b.dataset.s}:${e.pointerId}`, { kind: 'btn', ax: b.dataset.ax, s: Number(b.dataset.s), pid: e.pointerId }); return; }
+    const pad = el.closest(WJ_PADS.map((p) => '#' + p).join(','));
+    if (pad) wjPress(`pad:${pad.id}:${e.pointerId}`, { kind: 'pad', pad: pad.id, pid: e.pointerId });
+  }, true);
+  for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, (e) => wjReleasePointer(e.pointerId), true);
+  // focus loss: fence synchronously and send Stop (wjEnd); the gate stays Closed until release + 300 ms after return
+  const lose = (cause) => { WJ.focusAt = Infinity; if (WJ.state === 'Active') wjEnd(cause); else wjFence(cause); };
+  const back = () => { if (WJ.focusAt === Infinity) WJ.focusAt = wjNow(); };
+  window.addEventListener('blur', (e) => { if (e.target === window) lose('blur'); });
+  window.addEventListener('pagehide', () => lose('pagehide'));
+  window.addEventListener('focus', (e) => { if (e.target === window) back(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) lose('hide'); else back(); }, true);
+}
+
+// The gated command: only inputs whose press edge happened with the gate Open contribute.
+function wjInput() {
+  const v = { x: 0, y: 0, z: 0, p: 0, r: 0 };
+  let gv = 0;
+  if (S.mode !== 'cart') return { v, gv, any: false };
+  const now = wjNow();
+  for (const r of WJ.inputs.values()) {
+    if (r.dead) continue;
+    if (r.kind === 'key') {
+      if (r.code === 'KeyZ') gv += 1; else if (r.code === 'KeyX') gv -= 1;
+      else { const m = CART_CODES[r.code]; if (m) v[m[0]] += m[1]; }
+    } else if (r.kind === 'btn') {
+      if (now - r.at >= CFG.cart.holdDelay) v[r.ax] += r.s; // a tap stays the legacy step (cartStep)
+    } else if (r.pad === 'pad-cxy') { v.x += shape(C.axes.xy[1]); v.y -= shape(C.axes.xy[0]); }
+    else if (r.pad === 'pad-cz') v.z += shape(C.axes.z);
+    else if (r.pad === 'pad-cp') { v.p -= shape(C.axes.p); v.r += shape(C.axes.r); }
+    else if (r.pad === 'pad-sxy') { if (S.poseMode) { v.p -= shape(C.axes.sp); v.r += shape(C.axes.sr); } else { v.x += shape(C.axes.sxy[1]); v.y -= shape(C.axes.sxy[0]); } }
+    else if (r.pad === 'pad-sz') v.z += shape(C.axes.sz);
+    else if (r.pad === 'pad-srot') { v.p -= shape(C.axes.sp); v.r += shape(C.axes.sr); }
+    else if (r.pad === 'pad-sgrip') gv += C.gripJog || 0;
+  }
+  for (const a in v) v[a] = clamp(v[a], -1, 1);
+  const n = Math.hypot(v.x, v.y, v.z);
+  if (n > 1) { v.x /= n; v.y /= n; v.z /= n; }
+  gv = ARM.jaw ? clamp(gv, -1, 1) : 0;
+  return { v, gv, any: !!(v.x || v.y || v.z || v.p || v.r || gv) };
+}
+
+/* ---------- twist ---------- */
+// UI command -> [vx, vy, vz, wx, wy, wz] (m/s, rad/s, before speed_scale) and the io frame (0 base, 2 camera).
+// Base frame: x forward, y left, z up; pitch down (+) about the horizontal axis across the arm plane; r = yaw
+// about base z on 6-DOF arms, roll about the tool x axis on 5-DOF arms (yaw is coupled there).
+// Camera frame (B601 view frame): forward = +z_cam, left = -x_cam, up = -y_cam, look down = -x rotation, look right = +y.
+function wjTwist(v, tcp) {
+  const L = WJ.caps.linear_mps, A = WJ.caps.angular_rps;
+  if (viewActive()) return { frame: 2, tw: [-v.y * L, -v.z * L, v.x * L, -v.p * A, v.r * A, 0] };
+  const pitch = tcp[4], yaw = tcp[5];
+  const w = [-Math.sin(yaw) * v.p * A, Math.cos(yaw) * v.p * A, 0];
+  if (WJ.armDof >= 6) w[2] += v.r * A;
+  else {
+    const tx = [Math.cos(yaw) * Math.cos(pitch), Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch)];
+    for (let i = 0; i < 3; i++) w[i] += tx[i] * v.r * A;
+  }
+  return { frame: 0, tw: [v.x * L, v.y * L, v.z * L, w[0], w[1], w[2]] };
+}
+
+/* ---------- load and activation (§3.1, A7) ---------- */
+function wjFail(key, vars) {
+  wjReason(key, vars); WJ.load = 'failed';
+  if (WJ.state === 'Active') wjEnd('trap'); else wjFence('load_failed');
+  WJ.fallbackPending = true; wjNote('fallback_pending', { key });
+}
+async function wjLoadLib() {
+  if (WJ.lib) return WJ.lib;
+  if (!globalThis.ArmdJogWasm) {
+    await new Promise((res, rej) => {
+      const s = document.createElement('script'); s.src = '/assets/jog_wasm.js';
+      s.onload = res; s.onerror = () => rej(Object.assign(new Error('jog_wasm.js'), { code: 'LOADER' }));
+      document.head.appendChild(s);
+    });
+  }
+  WJ.lib = globalThis.ArmdJogWasm;
+  if (!WJ.lib) throw Object.assign(new Error('ArmdJogWasm missing'), { code: 'LOADER' });
+  return WJ.lib;
+}
+async function wjLoad() {
+  if (!WJ.owns || WJ.load === 'loading') return;
+  WJ.load = 'loading'; WJ.loadAt = wjNow(); wjReason('wj.r.loading');
+  try {
+    const res = await fetch('/api/v1/kinematics/model', { cache: 'no-store' });
+    let body = null; try { body = await res.json(); } catch (_) {}
+    if (!res.ok) {
+      if (body && (body.code === 'OPERATOR_REQUIRED' || res.status === 401 || res.status === 403)) return wjFail('wj.r.operator');
+      return wjFail('wj.r.unavailable', { why: (body && body.wasm_jog && body.wasm_jog.reason) || (body && body.code) || res.status });
+    }
+    const cap = body.wasm_jog || {};
+    if (!cap.available) return wjFail('wj.r.unavailable', { why: cap.reason || '-' });
+    const lib = await wjLoadLib();
+    if (body.kin_abi !== lib.KIN_ABI || cap.kin_abi !== lib.KIN_ABI) return wjFail('wj.r.build', { a: 'kin_abi ' + body.kin_abi, b: lib.KIN_ABI });
+    if (!WJ.mod) {
+      const wr = await fetch('/api/v1/kinematics/jog.wasm', { cache: 'no-store' });
+      if (!wr.ok) return wjFail('wj.r.wasm404', { status: wr.status });
+      WJ.mod = await lib.JogWasm.load(await wr.arrayBuffer());
+    }
+    const init = WJ.mod.init(body);
+    if (!init.ok) return wjFail('wj.r.init', { msg: init.message || init.code });
+    if (init.build_id !== body.build_id || cap.build_id !== body.build_id) return wjFail('wj.r.build', { a: init.build_id, b: body.build_id });
+    const sn = body.snapshot;
+    WJ.body = body; WJ.modelRev = body.model_rev; WJ.caps = sn.caps; WJ.armDof = sn.arm_dof;
+    const period = Math.round(sn.served_period_s * 1000);
+    if (!(period >= 5 && period <= 200)) return wjFail('wj.r.init', { msg: 'served_period_s ' + sn.served_period_s });
+    if (period !== WJ.period) { WJ.period = period; clearInterval(WJ.timer); WJ.timer = setInterval(wjTick, period); }
+    WJ.needReseed = true; WJ.load = 'ready'; wjReason(''); wjNote('ready', { rev: WJ.modelRev, period });
+  } catch (e) {
+    wjFail(e && e.code === 'LOADER' ? 'wj.r.wasm404' : 'wj.r.init', { msg: (e && e.message) || String(e), status: '-' });
+  }
+}
+// Fallback switch: only Idle, gate Open, nothing held; the legacy model starts empty.
+function wjMaybeSwitch() {
+  if (!WJ.fallbackPending || WJ.state !== 'Idle' || WJ.gate !== 'Open' || wjAnyDown()) return;
+  WJ.fallbackPending = false;
+  wjOrigReleaseAll({ sendStop: false });
+  WJ.owns = false; clearInterval(WJ.timer); WJ.timer = null;
+  wjNote('fallback');
+}
+
+/* ---------- Stop ---------- */
+function wjSendStop(g) {
+  const rec = { ws: g.ws, leaseGen: g.leaseGen, at: wjNow(), done: false, acked: false };
+  WJ.stop = rec; WJ.lastStopAt = rec.at;
+  wjNote('stop_sent');
+  api('/api/v1/motion/stop', {}, { quiet: true })
+    .then((ack) => { rec.acked = S.ws === rec.ws && S.leaseGeneration === rec.leaseGen; rec.ack = ack; wjNote('stop_ack', { stop_generation: ack && ack.stop_generation }); })
+    .catch((e) => { wjNote('stop_err', { code: e && e.code }); })
+    .finally(() => { rec.done = true; });
+}
+const wjStopOutstanding = () => !!(WJ.stop && !WJ.stop.done);
+
+/* ---------- gesture ---------- */
+function wjEnd(cause, vars = null) {
+  if (!WJ.owns) return;
+  const g = WJ.g;
+  if (WJ.state !== 'Active' || !g) { if (cause !== 'release') wjFence(cause); return; }
+  wjFence(cause);
+  WJ.endedAt = g.armed; WJ.g = null; WJ.stopResends = 0;
+  WJ.lastEnd = { cause, vars, at: wjNow(), frames: g.seq, firstEchoMs: g.firstEchoMs };
+  wjNote('end', { cause, armed: g.armed, frames: g.seq, firstEchoMs: g.firstEchoMs });
+  if (S.ws === g.ws && S.leaseGeneration === g.leaseGen && g.ws && g.ws.readyState === 1) { wjSendStop(g); WJ.state = 'Stopping'; WJ.stoppingAt = wjNow(); }
+  else WJ.state = 'Idle';
+}
+function wjGuard(o) {
+  if (WJ.load !== 'ready') return WJ.load === 'loading' ? 'wj.g.model' : (WJ.reason || 'wj.r.init');
+  if (typeof CWZ !== 'undefined' && CWZ.running) return 'wj.g.wizard';
+  if (S.leaseGeneration == null || leaseModalOrPending()) return 'wj.g.lease';
+  if (S.epoch == null || !o || !isLive() || !obsFresh()) return 'wj.g.epoch';
+  if (!canMove() || gcOn() || S.presetRunning) return 'wj.g.arm';
+  if (o.model_rev !== WJ.modelRev) return 'wj.g.model';
+  if (wjStopOutstanding()) return 'wj.g.stop';
+  if (!Number.isSafeInteger(o.jog_gen) || !Number.isSafeInteger(o.stop_generation)) return 'wj.r.fields';
+  if (WJ.endedAt != null && !(o.jog_gen > WJ.endedAt)) return 'wj.g.gen';
+  if (!S.ws || S.ws.readyState !== 1) return 'wj.g.epoch';
+  return '';
+}
+function wjArm(o) {
+  const cmd = Array.isArray(o.commanded_positions) && o.commanded_positions.length >= S.dof && o.commanded_positions.slice(0, S.dof).every(Number.isFinite)
+    ? o.commanded_positions : o.positions;
+  const seed = cmd.slice(0, S.dof);
+  WJ.g = { ws: S.ws, leaseGen: S.leaseGeneration, epoch: S.epoch, armed: o.jog_gen, stopGen: o.stop_generation, modelRev: WJ.modelRev,
+    seq: 0, ring: new Array(WJ_RING), seed, echo: seed.slice(), echoSeq: 0, echoPos: null, staleEchoSince: 0,
+    firstSentAt: 0, firstEchoAt: 0, firstEchoMs: null, lastTickAt: wjNow() - WJ.period,
+    backlogSince: 0, divSince10: 0, divSince03: 0, tcp: o.tcp && Array.isArray(o.tcp.xyz_m) ? [...o.tcp.xyz_m, ...(o.tcp.rpy_rad || [0, 0, 0])] : [0, 0, 0, 0, 0, 0] };
+  const io = WJ.mod.io();
+  for (let i = 0; i < 8; i++) io[i] = i < seed.length ? seed[i] : 0;
+  io[33] = 1; WJ.needReseed = false;
+  WJ.state = 'Active'; WJ.stepNote = '';
+  wjReason('');
+  if (S.grip == null && o.positions.length > GRIP) S.grip = gripFrac(o.positions[GRIP]);
+  wjNote('arm', { armed: o.jog_gen, stop_generation: o.stop_generation });
+}
+// A new observation during a gesture: authority fields, echo (§3.2).
+function wjOnObs(o, now) {
+  const g = WJ.g;
+  if (o.jog_gen !== g.armed) return wjEnd('jog_gen', { code: (o.jog_cause && o.jog_cause.code) || '-' });
+  if (o.stop_generation !== g.stopGen) return wjEnd('stopped');
+  if (o.model_rev !== g.modelRev) return wjEnd('model');
+  const e = o.jog_echo;
+  if (!e || e.lease_generation !== g.leaseGen || e.armed !== g.armed || !(e.driven_seq >= 1)) return;
+  if (!Array.isArray(e.positions) || e.positions.length !== S.dof || !e.positions.every(Number.isFinite)) return;
+  if (e.driven_seq < g.echoSeq) return wjEnd('echo_ring');
+  const r = g.ring && g.ring[e.driven_seq % WJ_RING];
+  if (!r || r.seq !== e.driven_seq || e.driven_seq > g.seq) return wjEnd('echo_ring');
+  const pos = e.positions.slice();
+  const advanced = e.driven_seq > g.echoSeq || (g.echoPos !== null && pos.some((x, i) => x !== g.echoPos[i]));
+  if (!g.firstEchoAt) { g.firstEchoAt = now; g.firstEchoMs = now - g.firstSentAt; wjNote('first_echo', { ms: Math.round(g.firstEchoMs) }); }
+  if (advanced) { g.echoSeq = e.driven_seq; g.echoPos = pos; g.staleEchoSince = g.seq > g.echoSeq ? now : 0; }
+  g.echo = pos;
+  let d = 0;
+  for (let i = 0; i < WJ.armDof; i++) d = Math.max(d, Math.abs(pos[i] - r.q[i]));
+  g.divSince10 = d > 0.10 ? (g.divSince10 || now) : 0;
+  g.divSince03 = d > 0.03 ? (g.divSince03 || now) : 0;
+  if ((g.divSince10 && now - g.divSince10 >= 300) || (g.divSince03 && now - g.divSince03 >= 1500)) return wjEnd('diverge');
+}
+function wjStepNote(st) { return st === 1 ? 'wj.st.singular' : st === 2 ? 'wj.st.refused' : st === 3 ? 'wj.st.branch' : ''; }
+function wjActiveTick(inp, now) {
+  const g = WJ.g, o = S.obs;
+  if (S.ws !== g.ws || S.leaseGeneration !== g.leaseGen) return wjEnd(S.ws !== g.ws ? 'socket' : 'lease');
+  if (S.epoch !== g.epoch) return wjEnd('epoch');
+  if (S.mode !== 'cart' || !armUi.allows('cart_mode') || (typeof CWZ !== 'undefined' && CWZ.running)) return wjEnd('mode');
+  if (!canMove() || gcOn()) return wjEnd('stopped');
+  if (!inp.any) return wjEnd('release');
+  if (now - WJ.lastObsAt > 250) return wjEnd('no_obs');
+  const echoWait = Math.max(500, 3 * WJ.obsIntervalMs);
+  if (g.firstSentAt && !g.firstEchoAt && now - g.firstSentAt > echoWait) return wjEnd('no_echo');
+  if (g.staleEchoSince && now - g.staleEchoSince > echoWait) return wjEnd('no_echo');
+  if (g.ws.bufferedAmount > 0) {
+    g.backlogSince = g.backlogSince || now;
+    if (now - g.backlogSince > 200) return wjEnd('backlog');
+    g.lastTickAt = now; return; // skip without integrating
+  }
+  g.backlogSince = 0;
+  const dt = Math.max(0, (now - g.lastTickAt) / 1000); g.lastTickAt = now;
+  const scale = speedScale();
+  const pos = o.positions;
+  if (pos.length > GRIP && inp.gv) {
+    const cur = S.grip ?? gripFrac(pos[GRIP]);
+    S.grip = gripNoWindup(clamp(cur + inp.gv * CFG.gripRate * scale * dt, 0, 1), pos[GRIP]);
+    S.gripCmdAt = Date.now();
+  }
+  const { frame, tw } = wjTwist(inp.v, g.tcp);
+  let st, out;
+  try {
+    const io = WJ.mod.io();
+    if (GRIP < 8 && ARM.jaw) io[GRIP] = gripRad();
+    for (let i = 0; i < 8; i++) { io[8 + i] = i < pos.length ? pos[i] : 0; io[16 + i] = i < g.echo.length ? g.echo[i] : 0; }
+    for (let i = 0; i < 6; i++) io[24 + i] = tw[i];
+    io[30] = frame; io[31] = dt; io[32] = scale;
+    st = WJ.mod.step();
+    if (st >= 4) throw new Error(WJ.lib.STATUS[st] || 'status ' + st);
+    out = Array.from(io.subarray(40, 40 + S.dof));
+    if (ARM.jaw) out[GRIP] = gripRad();
+    g.tcpNext = Array.from(io.subarray(48, 54)); g.limited = io[55]; g.scale = io[56];
+  } catch (e) {
+    wjNote('trap', { msg: String(e && e.message) });
+    return wjFail('wj.r.trap', { msg: String(e && e.message) });
+  }
+  WJ.stepNote = wjStepNote(st);
+  const seq = g.seq + 1;
+  let sent = false;
+  try {
+    sent = armSendFrame({ type: 'servo', client_id: CLIENT_ID, generation: g.leaseGen, epoch_id: g.epoch, positions: out,
+      model_rev: g.modelRev, jog: { armed: g.armed, stop_generation: g.stopGen, seq } }, { via: ARM.family });
+  } catch (_) { sent = false; }
+  if (!sent) { if (!g.ws || g.ws.readyState !== 1) return wjEnd('socket'); return wjEnd('refused'); }
+  WJ.mod.commit();
+  g.seq = seq; g.ring[seq % WJ_RING] = { seq, q: out }; g.tcp = g.tcpNext;
+  if (!g.firstSentAt) g.firstSentAt = now;
+  if (g.firstEchoAt && g.seq > g.echoSeq && !g.staleEchoSince) g.staleEchoSince = now;
+  S.lastIntentAt = Date.now();
+  if (WJ.trace && WJ.trace.length < 5000) WJ.trace.push({ t: now, seq, armed: g.armed, st, limited: g.limited, scale: g.scale, tcp: g.tcp });
+}
+function wjTick() {
+  if (!WJ.owns) return;
+  const now = wjNow(), o = S.obs;
+  if (o && o !== WJ.obsSeen) {
+    if (WJ.lastObsAt) WJ.obsIntervalMs = 0.8 * WJ.obsIntervalMs + 0.2 * Math.min(1000, now - WJ.lastObsAt);
+    WJ.obsSeen = o; WJ.lastObsAt = now;
+    if (WJ.state === 'Active') { wjOnObs(o, now); if (WJ.state !== 'Active') return; }
+    // a published model change reloads the module in Idle (the gesture guard refuses until then)
+    if (WJ.state === 'Idle' && WJ.load === 'ready' && typeof o.model_rev === 'string' && o.model_rev !== WJ.modelRev && now - WJ.loadAt >= 1000) wjLoad();
+  }
+  if (WJ.state === 'Stopping') {
+    const st = WJ.stop;
+    if (!st || st.acked || now - WJ.stoppingAt >= 500 || S.ws !== st.ws || S.leaseGeneration !== st.leaseGen) WJ.state = 'Idle';
+    else return;
+  }
+  wjTryOpen();
+  const inp = wjInput();
+  if (WJ.state === 'Active') return wjActiveTick(inp, now);
+  // Idle
+  wjMaybeSwitch();
+  if (!WJ.owns) return;
+  if (WJ.endedAt != null && o && o.jog_gen === WJ.endedAt && !wjStopOutstanding() && now - WJ.lastStopAt >= 500 && canSendStop()) {
+    if (WJ.stopResends < 3) { WJ.stopResends++; wjSendStop({ ws: S.ws, leaseGen: S.leaseGeneration }); if (WJ.stopResends === 3) wjReason('wj.e.stop_unconfirmed'); }
+  }
+  if (!inp.any) return;
+  const why = wjGuard(o);
+  if (why === 'wj.r.fields') return wjFail('wj.r.fields');
+  if (why) { wjFence('guard'); wjReason(why, why === 'wj.g.arm' ? { why: lockReason() } : null); wjNote('guard', { why }); if (why === 'wj.g.lease' && S.leaseGeneration == null && !leaseModalOrPending()) promptTakeControl(); return; }
+  try { wjArm(o); } catch (e) { return wjFail('wj.r.trap', { msg: String(e && e.message) }); }
+  wjActiveTick(inp, now);
+}
+// A servo reply tagged with this gesture's `armed` ends it; another `armed` or no tag changes nothing (R13).
+function wjOnReply(o, ws) {
+  if (!WJ.owns || !o || !o.jog || typeof o.jog !== 'object') return false;
+  const g = WJ.g;
+  if (WJ.state === 'Active' && g && ws === g.ws && o.jog.armed === g.armed) {
+    wjEnd('reply', { msg: o.message || o.reason || o.code || '-' , code: o.code || o.reason || '' });
+  }
+  wjNote('reply', { armed: o.jog.armed, code: o.code || o.reason });
+  return o.type === 'servo_reject' && o.code === 'STOPPED'; // an in-flight frame refused after a stop is expected
+}
+
+/* ---------- status line (EN / ZH) ---------- */
+const WJ_END_KEYS = { no_echo: 'wj.e.no_echo', diverge: 'wj.e.diverge', jog_gen: 'wj.e.jog_gen', stopped: 'wj.e.stopped', no_obs: 'wj.e.no_obs',
+  backlog: 'wj.e.backlog', reply: 'wj.e.reply', blur: 'wj.e.focus', hide: 'wj.e.focus', pagehide: 'wj.e.focus', lease: 'wj.e.lease', epoch: 'wj.e.epoch',
+  model: 'wj.e.model', socket: 'wj.e.socket', refused: 'wj.e.refused', echo_ring: 'wj.e.no_echo', mode: '', release: '', stop: 'wj.e.stopped', trap: 'wj.r.trap' };
+function wjStatusText() {
+  if (!WJ.flag) return null;
+  if (!WJ.owns) return { cls: 'is-warn', badge: t('wj.badge.legacy'), msg: t(WJ.reason || 'wj.r.init', WJ.reasonVars || {}), rearm: false };
+  const sp = LANG === 'zh' ? '' : ' ';
+  if (WJ.fallbackPending) return { cls: 'is-warn', badge: t('wj.badge.wasm'), msg: t(WJ.reason, WJ.reasonVars || {}) + sp + t('wj.r.switch'), rearm: false };
+  const closed = WJ.gate === 'Closed';
+  let msg = '';
+  if (WJ.state === 'Active') msg = WJ.stepNote ? t(WJ.stepNote) : t('wj.st.active');
+  else if (WJ.state === 'Stopping') msg = t('wj.st.stopping');
+  else if (WJ.reason) msg = t(WJ.reason, WJ.reasonVars || {});
+  else if (WJ.lastEnd && WJ_END_KEYS[WJ.lastEnd.cause] && wjNow() - WJ.lastEnd.at < 8000) msg = t(WJ_END_KEYS[WJ.lastEnd.cause], WJ.lastEnd.vars || {});
+  if (closed && WJ.state !== 'Active') msg = (msg ? msg + sp : '') + t(wjAnyDown() ? 'wj.gate.closed' : 'wj.gate.wait');
+  const badge = WJ.state === 'Active' ? t('wj.badge.active') : WJ.load === 'ready' ? t('wj.badge.ready') : t('wj.badge.wasm');
+  return { cls: WJ.state === 'Active' ? 'is-info' : (WJ.reason || closed) ? 'is-warn' : 'is-ok', badge, msg, rearm: closed && wjAnyDown() };
+}
+function wjRender() {
+  const s = wjStatusText();
+  // the client-IK status line describes the legacy family; hidden while the WASM path owns Cartesian input
+  const ik = $('ik-badge') && $('ik-badge').parentElement;
+  if (ik) ik.hidden = !!(s && WJ.owns);
+  for (const line of document.querySelectorAll('.wj-line')) {
+    line.hidden = !s;
+    if (!s) continue;
+    const b = line.querySelector('.wj-badge'), m = line.querySelector('.wj-msg'), r = line.querySelector('.wj-rearm');
+    setText(b, s.badge); setCls(b, 'sc-status-badge wj-badge ' + s.cls); setText(m, s.msg);
+    r.hidden = !s.rearm; setText(r, t('wj.rearm'));
+  }
+}
+
+/* ---------- install (flag only) ---------- */
+let wjOrigReleaseAll = null;
+function wjInstall() {
+  if (!WJ.flag) return;
+  wjInstallGate();
+  // every legacy release / intent invalidation (Stop, E-stop, epoch change, lease loss, socket retire, descriptor
+  // change) also ends a WASM gesture; the originals run unchanged afterwards
+  wjOrigReleaseAll = releaseAll;
+  const origInvalidate = invalidateControlIntents;
+  releaseAll = function (opts) { if (WJ.owns && WJ.state === 'Active') wjEnd('release_all'); return wjOrigReleaseAll(opts); }; // eslint-disable-line no-func-assign
+  invalidateControlIntents = function (opts) { if (WJ.owns && WJ.state === 'Active') wjEnd('epoch'); return origInvalidate(opts); }; // eslint-disable-line no-func-assign
+  for (const r of document.querySelectorAll('.wj-rearm')) r.addEventListener('click', (e) => { e.preventDefault(); wjRearm(); });
+  setInterval(wjRender, 100);
+  i18nHooks.push(wjRender);
+  // first load once the schema and the socket are up; a failure before any gesture switches at once (Idle, nothing held)
+  const start = setInterval(() => { if (S.schemaLoaded && obsFresh()) { clearInterval(start); wjLoad(); } }, 100);
+  // the tick also runs before the model is ready, at 20 ms, so guards and the fallback switch are served
+  WJ.period = 0; WJ.timer = setInterval(wjTick, 20);
+}
+wjInstall();

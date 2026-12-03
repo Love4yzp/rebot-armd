@@ -1348,3 +1348,13 @@ async fn test_calib_wizard_module_served_as_javascript() {
     let body = res.text().await.unwrap();
     assert!(body.contains("export function solveAll"));
 }
+
+#[tokio::test]
+async fn test_jog_wasm_loader_served_as_javascript() {
+    let (addr, _) = spawn_test_server().await;
+    let res = reqwest::get(format!("http://{}/assets/jog_wasm.js", addr)).await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let ct = res.headers().get(reqwest::header::CONTENT_TYPE).unwrap().to_str().unwrap().to_string();
+    assert!(ct.starts_with("application/javascript"), "content-type: {ct}");
+    assert!(res.text().await.unwrap().contains("root.ArmdJogWasm = factory()"));
+}

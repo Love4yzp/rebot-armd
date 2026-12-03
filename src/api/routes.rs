@@ -368,6 +368,7 @@ static REST_ROUTES: &[RestRouteEntry] = &[
     rr!(GET_ALWAYS "/favicon.ico",              super::serve_favicon,       OwnerAgnostic, None, None, Allowed, Allowed),
     rr!(GET_ALWAYS "/assets/jmuxer.min.js",     super::serve_jmuxer,        OwnerAgnostic, None, None, Allowed, Allowed),
     rr!(GET_ALWAYS "/assets/calib_wizard.js",   super::serve_calib_wizard,  OwnerAgnostic, None, None, Allowed, Allowed),
+    rr!(GET_ALWAYS "/assets/jog_wasm.js",       super::serve_jog_wasm_js,   OwnerAgnostic, None, None, Allowed, Allowed),
     rr!(GET_ALWAYS "/assets/three-urdf.min.js", super::assets::serve_three, OwnerAgnostic, None, None, Allowed, Allowed),
     rr!(GET_ALWAYS "/assets/model/{*path}",     super::assets::serve_model, OwnerAgnostic, None, None, Allowed, Allowed),
     rr!(GET_ALWAYS "/assets/wasm/{*path}",      super::assets::serve_wasm,  OwnerAgnostic, None, None, Allowed, Allowed),
@@ -1470,7 +1471,7 @@ mod tests {
         assert_eq!(st_fail["owner_reason"], "startup_failed_detached_safe_hold");
         assert_eq!(st_fail["is_fallback"], true);
 
-        for asset in ["/", "/favicon.ico", "/assets/jmuxer.min.js", "/assets/calib_wizard.js"] {
+        for asset in ["/", "/favicon.ico", "/assets/jmuxer.min.js", "/assets/calib_wizard.js", "/assets/jog_wasm.js"] {
             let asset_resp = fail_router
                 .clone()
                 .oneshot(

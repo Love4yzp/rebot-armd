@@ -321,6 +321,7 @@
             <span class="ik-msg" id="ik-msg"></span>
             <span class="ik-us" id="ik-us"></span>
           </div>
+          <div class="wj-line" id="wj-line" role="status" aria-live="polite" hidden><span class="sc-status-badge wj-badge"></span><span class="wj-msg"></span><button class="btn btn-sm wj-rearm" type="button" hidden></button></div>
           <div class="cart-ctl">
             <div class="cart-steps">
               <div class="dpad" id="dpad-xy"><span class="hub" data-i18n="hub.xy">XY</span></div>
@@ -348,12 +349,14 @@
                 <div class="stick-cap"><span class="ttl" data-i18n="vl.height">高度</span>Z</div>
               </div>
               <div class="stick-wrap">
-                <div class="pad y" id="pad-cp">
+                <div class="pad xy" id="pad-cp" data-i18n-aria="pad.wrist" aria-label="手腕摇杆（↕ 俯仰 / ↔ 腕转）">
                   <span class="dir t" data-ax="p" data-s="-1" data-i18n="d.lift">抬</span>
                   <span class="dir b" data-ax="p" data-s="1" data-i18n="d.press">压</span>
+                  <span class="dir l" data-ax="r" data-s="-1" data-i18n="cb.rl">左旋</span>
+                  <span class="dir r" data-ax="r" data-s="1" data-i18n="cb.rr">右旋</span>
                   <i class="knob"></i>
                 </div>
-                <div class="stick-cap"><span class="ttl" data-i18n="vl.pitch">俯仰</span>Pitch</div>
+                <div class="stick-cap"><span class="ttl" data-i18n="part.wrist">手腕</span><b>↕</b> <span data-i18n="vl.pitch">俯仰</span> <b>↔</b> <span data-i18n="vl.roll">腕转</span></div>
               </div>
             </div>
             <div class="cart-side">
@@ -673,6 +676,7 @@
           </div>
         </div>
         <div class="move-hint" id="s-hint"></div>
+        <div class="wj-line" id="s-wj-line" role="status" aria-live="polite" hidden><span class="sc-status-badge wj-badge"></span><span class="wj-msg"></span><button class="btn btn-sm wj-rearm" type="button" hidden></button></div>
       </div>
 
       <!-- expert: telemetry -->
@@ -1139,6 +1143,7 @@
 <!-- @include cockpit/panels/calibration/handeye.js -->
 <!-- @include cockpit/panels/calibration/wizard.js -->
 <!-- @include cockpit/panels/calibration/verify.js -->
+<!-- @include cockpit/panels/motion/wasm_jog.js -->
 <!-- @include cockpit/panels/motion/input.js -->
 <!-- @include cockpit/panels/motion/teleop.js -->
 <!-- @include cockpit/panels/motion/safety.js -->
