@@ -1060,12 +1060,10 @@ async fn persisted_legacy_setup_with_contradictory_task_loads_and_refuses_only_t
             "grasp_height_m": 0.025,
             "tasks": {
                 "bad_legacy": {
-                    "planner": "adaptive",
                     "models": {"depth": null},
                     "requires": {"depth": "metric"}
                 },
-                "ok_ad": {
-                    "planner": "adaptive",
+                "ok_legacy": {
                     "requires": {"model_kind": "segment"}
                 }
             }
@@ -1076,16 +1074,16 @@ async fn persisted_legacy_setup_with_contradictory_task_loads_and_refuses_only_t
 
     for owner in Owner::BOTH {
         let (cfg, base_setup) = mounted_dm();
-        let (loaded, outcome) = grasp::load_setup(&path, &base_setup);
+        let (loaded, outcome) = grasp::load_setup_for_tool(&path, &base_setup, &cfg.active_tool);
         assert_eq!(outcome, grasp::LoadOutcome::Loaded, "{owner:?}: file must not be discarded");
         assert!((loaded.table_z_m - 0.015).abs() < 1e-9);
         assert!((loaded.grasp_height_m - 0.025).abs() < 1e-9);
         let invalid = loaded.invalid_tasks();
         assert_eq!(invalid.len(), 1, "{invalid:?}");
         assert!(invalid.contains_key("bad_legacy"));
-        assert!(!invalid.contains_key("ok_ad"));
+        assert!(!invalid.contains_key("ok_legacy"));
 
-        let q6 = solve_camera_down(&cfg, &loaded, [0.42, 0.0, 0.26]);
+        let q6 = solve_camera_down(&cfg, &loaded, [0.30, 0.0, 0.26]);
         let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q6[i] as f32 } else { 0.0 }).collect();
         let sc = Scene::start(owner, cfg, loaded, q7).await;
 
@@ -1105,9 +1103,9 @@ async fn persisted_legacy_setup_with_contradictory_task_loads_and_refuses_only_t
         srv.abort();
         assert!((resp["setup"]["table_z_m"].as_f64().unwrap() - 0.015).abs() < 1e-9, "{resp}");
         assert!(resp["invalid_tasks"]["bad_legacy"].as_str().is_some_and(|s| s.contains("models.depth")), "{resp}");
-        assert!(resp["invalid_tasks"].get("ok_ad").is_none(), "{resp}");
+        assert!(resp["invalid_tasks"].get("ok_legacy").is_none(), "{resp}");
 
-        let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
+        let poly = banana([0.30, 0.0], 0.12, 30.0, 0.034, 90.0);
         let src = RecordingSource::ok(mode_with_models(Some("seg"), "segment", true));
 
         // Contradictory task refuses TASK_UNSUPPORTED in both dry-run and live (0 provider calls).
@@ -1128,7 +1126,7 @@ async fn persisted_legacy_setup_with_contradictory_task_loads_and_refuses_only_t
 
         // Valid sibling task works in both dry-run and live preflight.
         let mut ok_req = sc.request(&poly, 0.035);
-        ok_req["task"] = json!("ok_ad");
+        ok_req["task"] = json!("ok_legacy");
         let mut ok_dry = ok_req.clone();
         ok_dry["dry_run"] = json!(true);
         let dry_ok = grasp::dry_run_task(&sc.sup, &src, &ok_dry).await.fields();
@@ -1293,5 +1291,104 @@ async fn top_down_task_with_requirements_offline_provider_returns_detection_unav
         assert_eq!(dry["code"], json!("DETECTION_UNAVAILABLE"), "{owner:?}: {dry:?}");
         assert_eq!(dry["task_supported"], json!(false), "{owner:?}: {dry:?}");
         sc.stop();
+    }
+}
+
+/// M1: dry-run and live both validate declared catalogue slot kind for every named `models` slot
+/// even when `requires` is completely absent (zero provider switches).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_slot_catalogue_kind_mismatch_without_requires_refused_both_owners() {
+    for owner in Owner::BOTH {
+        let sc = Scene::start_dm(
+            owner,
+            json!({
+                "bad_depth_slot": {"planner": "adaptive", "models": {"depth": "seg"}},
+                "bad_det_slot": {"planner": "adaptive", "models": {"detector": "zd"}}
+            }),
+            vec![],
+            [0.42, 0.0, 0.26],
+        )
+        .await;
+        let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
+        for task in ["bad_depth_slot", "bad_det_slot"] {
+            let src = RecordingSource::ok(mode_with_models(Some("det"), "detect", false));
+            let mut req = sc.request(&poly, 0.035);
+            req["task"] = json!(task);
+            let mut dry_req = req.clone();
+            dry_req["dry_run"] = json!(true);
+            let dry = grasp::dry_run_task(&sc.sup, &src, &dry_req).await.fields();
+            assert_eq!(dry["reachable"], json!(false), "{owner:?}/{task}: {dry:?}");
+            assert_eq!(dry["code"], json!(TASK_UNSUPPORTED), "{owner:?}/{task}: {dry:?}");
+            assert_eq!(dry["task_supported"], json!(false), "{owner:?}/{task}: {dry:?}");
+            let pending = sc.prepare_live(&req).await.unwrap();
+            let mut planned = grasp::plan(pending).unwrap();
+            let err = grasp::preflight(&src, &mut planned).await.expect_err("live refuses slot mismatch");
+            assert_eq!(armd::api::rest::ApiError::from(err).code.as_deref(), Some(TASK_UNSUPPORTED));
+            assert_eq!(src.set_models_calls.load(Ordering::SeqCst), 0, "{owner:?}/{task}: 0 switches");
+        }
+        sc.stop();
+    }
+}
+
+/// M4: task-free dry-run preserves 1.6.3 validation order (`strategy` checked first) and
+/// Legacy error payload shape (no `[request]` / `[snapshot]` prefix on task-free prep errors).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_free_dry_run_preserves_163_errors_and_validation_order_both_owners() {
+    for owner in Owner::BOTH {
+        let sc = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
+        let src = RecordingSource::unreachable();
+        // 1. Invalid strategy + missing label -> strategy error reported first on both owners.
+        let bad_strat = grasp::dry_run_task(
+            &sc.sup,
+            &src,
+            &json!({"strategy": "bogus", "dry_run": true}),
+        )
+        .await
+        .fields();
+        assert_eq!(bad_strat["reachable"], json!(false), "{owner:?}: {bad_strat:?}");
+        assert_eq!(bad_strat["code"], json!("INVALID_COMMAND"));
+        assert!(
+            bad_strat["message"].as_str().is_some_and(|m| m.contains("strategy")),
+            "{owner:?}: strategy must be validated before label: {bad_strat:?}"
+        );
+        assert!(!bad_strat.contains_key("planner"));
+        sc.stop();
+
+        // 2. Task-free adaptive missing label on Legacy keeps raw message (no `[request]` prefix).
+        if owner == Owner::Legacy {
+            let sc_l = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
+            let miss_lbl = grasp::dry_run_task(
+                &sc_l.sup,
+                &src,
+                &json!({"strategy": "adaptive", "dry_run": true}),
+            )
+            .await
+            .fields();
+            assert_eq!(miss_lbl["reachable"], json!(false), "{miss_lbl:?}");
+            assert_eq!(miss_lbl["code"], json!("INVALID_COMMAND"));
+            assert_eq!(miss_lbl["failing_phase"], json!("request"));
+            assert!(
+                !miss_lbl["message"].as_str().unwrap().starts_with('['),
+                "1.6.3 legacy task-free dry-run keeps raw message without prefix: {miss_lbl:?}"
+            );
+            sc_l.stop();
+
+            // 3. Task-free adaptive on 5-DOF on Legacy keeps raw message (no `[snapshot]` prefix).
+            let sc5 = Scene::start_so101(owner, json!({})).await;
+            let five = grasp::dry_run_task(
+                &sc5.sup,
+                &src,
+                &json!({"label": "cup", "box_norm": [0.45, 0.45, 0.55, 0.55], "strategy": "adaptive", "dry_run": true}),
+            )
+            .await
+            .fields();
+            assert_eq!(five["reachable"], json!(false), "{five:?}");
+            assert_eq!(five["failing_phase"], json!("request"));
+            assert!(
+                !five["message"].as_str().unwrap().starts_with('['),
+                "1.6.3 legacy task-free 5-DOF dry-run keeps raw message: {five:?}"
+            );
+            sc5.stop();
+        }
     }
 }
