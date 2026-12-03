@@ -546,3 +546,7 @@ impl JogState {
         self.output(m, &q_c, st, lim, scale, residual, &inp.q_meas)
     }
 }
+
+#[cfg(test)]
+#[path = "step_tests.rs"]
+mod tests;
