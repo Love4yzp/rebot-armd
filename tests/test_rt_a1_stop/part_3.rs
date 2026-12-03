@@ -1023,7 +1023,7 @@ async fn per_connection_bounded_terminal_fifo_delivers_all_in_order_and_refuses_
             next_rid += 1;
             let ack = rpc_collecting_terminals(&mut ws, rid, gen, ep, "/api/v1/motion/jog", json!({
                 "target_positions": [0.05 * (k + 1) as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                "duration_secs": 2.0
+                "duration_secs": 60.0
             }), &mut terms).await;
             assert_eq!(ack["type"], "command_ack", "action {k}: {ack}");
             ids.push(ack["action_id"].as_u64().unwrap());
@@ -1033,7 +1033,7 @@ async fn per_connection_bounded_terminal_fifo_delivers_all_in_order_and_refuses_
         // 5th start while FIFO has 3 + 1 running == 4 (full): MUST refuse with TERMINALS_BUSY (503)!
         let busy1 = rpc_collecting_terminals(&mut ws, next_rid, gen, ep, "/api/v1/motion/jog", json!({
             "target_positions": [0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            "duration_secs": 2.0
+            "duration_secs": 60.0
         }), &mut terms).await;
         next_rid += 1;
         assert_eq!((busy1["type"].as_str(), busy1["status"].as_u64(), busy1["code"].as_str()),
