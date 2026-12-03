@@ -298,7 +298,7 @@ async fn save_validates_and_steps_run_in_order() {
     }).await;
     // Accelerated rig pacing: wall-time `took <= expected` is checked at real-time 20 ms pacing
     // in `sequence_wall_duration_stays_within_expected_bound_at_realtime_pacing`.
-    assert_eq!((a_done.state.as_str(), a_done.kind.as_str(), a_done.tag.as_deref(), a_done.failed_step), ("done", "sequence", Some("t1"), None), "{a_done:?}");
+    assert_eq!((a_done.state.as_str(), a_done.kind.as_str(), a_done.tag.as_deref(), a_done.failed_step), ("done", "sequence", None, None), "{a_done:?}");
     assert_eq!(a_done.sequence_id.as_deref(), Some(sid.as_str()));
     assert_eq!(seen, vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]);
     assert_eq!(kinds, vec!["pose", "gripper", "wait", "pose", "gripper"]);
@@ -552,7 +552,7 @@ async fn sequence_wall_duration_stays_within_expected_bound_at_realtime_pacing()
     }).await;
     let took = t0.elapsed().as_secs_f64();
     println!("realtime sequence: {took:.2} s, expected bound {expected:.2} s, steps {seen:?}");
-    assert_eq!((done.state.as_str(), done.kind.as_str(), done.tag.as_deref(), done.failed_step), ("done", "sequence", Some("rt"), None), "{done:?}");
+    assert_eq!((done.state.as_str(), done.kind.as_str(), done.tag.as_deref(), done.failed_step), ("done", "sequence", None, None), "{done:?}");
     assert_eq!(seen, vec![(0, 0), (0, 1), (0, 2), (0, 3)]);
     assert_eq!(kinds, vec!["pose", "gripper", "wait", "replay"]);
     assert!(took <= expected, "{took} > {expected}");

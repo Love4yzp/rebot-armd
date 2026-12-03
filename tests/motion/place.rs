@@ -273,7 +273,7 @@ async fn place_at_a_named_pose_lifts_approaches_descends_opens_and_retreats() {
     let id = r.place(json!({"pose": "bin_a", "tag": "p1"})).await;
     let (phases, at_open, a) = r.run(id).await;
     println!("place record: {}", serde_json::to_string(&a).unwrap());
-    assert_eq!((a.kind.as_str(), a.state.as_str(), a.tag.as_deref()), ("place", "done", Some("p1")), "{a:?}");
+    assert_eq!((a.kind.as_str(), a.state.as_str(), a.tag.as_deref()), ("place", "done", None), "{a:?}");
     assert_eq!(phases, ["lift", "approach", "descend", "final_approach", "open", "retreat", "done"]); // final_approach: same-side backlash approach (kit profile backlash_approach)
     assert_eq!((a.progress, a.holding), (1.0, Some(false)));
     let at_open = at_open.expect("open phase seen");

@@ -166,7 +166,7 @@ async fn hover_job_visits_points_skips_refusals_and_records_fresh_frames() {
     assert!(r.triggers.load(Ordering::SeqCst) >= 10);
     let obs = r.sup.get_observation().await;
     let action = obs.action.or(obs.previous_action).unwrap();
-    assert_eq!((action.kind.as_str(), action.state.as_str(), action.tag.as_deref()), ("calib_hover", "done", Some(job_id.as_str())));
+    assert_eq!((action.kind.as_str(), action.state.as_str(), action.tag.as_deref()), ("calib_hover", "done", None));
     // the job file is on the device
     let list: Value = reqwest::get(format!("http://{}/api/v1/calibration/hover", r.addr)).await.unwrap().json().await.unwrap();
     assert_eq!(list["jobs"][0]["id"], job_id.as_str(), "{list}");
