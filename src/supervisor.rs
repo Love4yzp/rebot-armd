@@ -51,6 +51,7 @@ mod j7_output;
 mod hardware_poll;
 mod tick_io;
 mod tick;
+pub mod mock_servo;
 /// Broker side of the servo, teleop and policy latest-target path (track D).
 pub use streams::targets;
 pub use driver_transitions::{
@@ -634,12 +635,11 @@ pub struct SupervisorInner {
     pub last_zero_check_offset: Option<f32>,
     /// Mock follower stall offset (rad); None = stall at closed_rad.
     pub mock_gripper_stall_offset: Option<f32>,
-    /// The mock follower set torques[6] for a simulated stall (cleared when the stall ends).
     pub mock_gripper_stall_torque: bool,
-    /// Simulation only (no driver): an object in the jaw at this J7 position, blocking every
-    /// reference (not only gripper moves); `true` once touched. It falls out when the jaw
-    /// opens 0.5 rad past it after contact.
+    /// Simulation only (no driver): jaw object `(pos, touched)`; clears 0.5 rad past open.
     pub mock_gripper_object: Option<(f32, bool)>,
+    /// Optional mock follower servo dynamics (`ARMD_MOCK_SERVO_MODEL`); None on hardware drivers.
+    pub mock_servo: Option<Box<mock_servo::MockServoModel>>,
     /// Active driver limit configuration error; prevents clearing faults and enabling torque until resolved.
     pub driver_config_error: Option<String>,
     pub(crate) startup_fault_status: Option<Arc<crate::rt_core::safe_hold::SafeHoldControl>>,

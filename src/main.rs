@@ -504,6 +504,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if follower == "mock" && cli.follower_port.is_some() {
         return Err("--follower-port requires a hardware follower".into());
     }
+    if let Ok(raw) = std::env::var(armd::supervisor::mock_servo::MOCK_SERVO_ENV) {
+        if !raw.trim().is_empty() {
+            if follower == "mock" {
+                let active = armd::supervisor::mock_servo::MockServoModel::parse(
+                    &raw,
+                    config.arm_dof(),
+                    &config.home_positions,
+                )
+                .map_err(|e| format!("Invalid {}: {e}", armd::supervisor::mock_servo::MOCK_SERVO_ENV))?;
+                if active.is_some() {
+                    info!("Mock follower servo model enabled ({}={})", armd::supervisor::mock_servo::MOCK_SERVO_ENV, raw.trim());
+                }
+            } else {
+                warn!("{} is ignored for non-mock follower '--follower {follower}'", armd::supervisor::mock_servo::MOCK_SERVO_ENV);
+            }
+        }
+    }
     let period = Duration::from_secs_f64(1.0 / f64::from(config.control_frequency_hz));
     let port = match cli.port {
         Some(port) => port,

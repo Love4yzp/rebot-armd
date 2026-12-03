@@ -242,10 +242,21 @@ impl SupervisorInner {
             }
         }
 
-        // If in simulation (no hardware driver attached), mirror commanded into measured
+        // If in simulation (no hardware driver attached), advance mock servo model or mirror commanded into measured
         if self.driver.is_none() {
-            copy_into(&mut self.measured_positions, &self.commanded_positions);
-            copy_into(&mut self.measured_velocities, &self.commanded_velocities);
+            if let Some(model) = self.mock_servo.as_mut() {
+                model.step(
+                    &self.commanded_positions,
+                    &self.commanded_velocities,
+                    servo_dt,
+                    self.is_torqued,
+                    &mut self.measured_positions,
+                    &mut self.measured_velocities,
+                );
+            } else {
+                copy_into(&mut self.measured_positions, &self.commanded_positions);
+                copy_into(&mut self.measured_velocities, &self.commanded_velocities);
+            }
             if let Some(g_idx) = self.config.gripper_index() {
                 let gripper_moving = matches!(&self.active_trajectory, Some(ActiveTrajectory { reference: Reference::Gripper(_), .. }));
                 // the stall torque lasts only while the jaw pushes on the stop; a stale value would

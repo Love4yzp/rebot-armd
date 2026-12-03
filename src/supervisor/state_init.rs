@@ -71,6 +71,13 @@ impl SupervisorInner {
         let profile_floor_z_m = config.workspace.as_ref().map(|w| w.floor_z_m);
         let profile_grasp = config.grasp.clone();
         let mock_gripper_stall_offset = std::env::var("ARMD_MOCK_GRIPPER_STALL_OFFSET").ok().and_then(|s| s.parse::<f32>().ok());
+        let mock_servo = match mock_servo::MockServoModel::from_env(config.arm_dof(), &positions) {
+            Ok(m) => m.map(Box::new),
+            Err(e) => {
+                tracing::error!("Ignoring invalid {}: {e}", mock_servo::MOCK_SERVO_ENV);
+                None
+            }
+        };
         let unload_settle_cap = ((UNLOAD_SETTLE_HOLD.as_secs_f64() * f64::from(config.control_frequency_hz.max(1)))
             .ceil() as usize
             + 16)
@@ -373,6 +380,7 @@ impl SupervisorInner {
             mock_gripper_stall_offset,
             mock_gripper_stall_torque: false,
             mock_gripper_object: None,
+            mock_servo,
             driver_config_error: None,
             startup_fault_status: None,
             retired_driver_config_error: None,

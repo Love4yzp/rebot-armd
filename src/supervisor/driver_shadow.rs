@@ -350,6 +350,8 @@ impl SupervisorInner {
     /// interlock `last_poll_*` fields before the first poll), capture the owner driver snapshot,
     /// and initialize owner torque intent to `On` (R10 hold-by-default).
     pub(crate) fn install_driver(&mut self, mut driver: Box<dyn ArmDriver>) {
+        // Non-mock drivers never use the mock servo model.
+        self.mock_servo = None;
         driver.set_estop_gate(self.estop_gate());
         driver.pos_force_mut().set_external_pos_force_emitter(true);
         driver.set_stopped_disable_gate(self.stopped_disable_gate());

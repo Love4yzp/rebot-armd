@@ -461,7 +461,8 @@ impl SupervisorInner {
                         }
                     }
                     let lead = self.config.servo_max_lead_rad;
-                    let lead_gate = self.driver.is_some() && self.is_torqued
+                    let lead_gate = (self.driver.is_some() || self.mock_servo.is_some())
+                        && self.is_torqued
                         && self.hardware_feedback_fresh(Duration::from_millis(100));
                     let mut lead_capped = std::mem::take(&mut self.scratch.lead_capped);
                     fill_n(&mut lead_capped, false, self.config.dof);

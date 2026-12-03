@@ -605,6 +605,14 @@ impl ArmSupervisor {
         }
     }
 
+    pub async fn set_mock_servo_spec(&self, spec: Option<&str>) -> Result<(), String> {
+        let mut inner = self.inner.write().await;
+        if self.check_legacy_under_guard(&inner).is_ok() {
+            inner.set_mock_servo_spec(spec)?;
+        }
+        Ok(())
+    }
+
     pub async fn gripper_calibration_response(&self) -> crate::gripper_calib::GripperCalibrationResponse {
         self.inner.read().await.gripper_calibration_response()
     }
