@@ -1,4 +1,4 @@
-//! Types, request schema, quality codes, and expiring proposal store for servo identification.
+//! Types, request schema, quality codes, and expiring proposal/latch store for servo identification.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -26,7 +26,8 @@ pub const PROPOSAL_TTL_S: u64 = 600;
 pub const MAX_STORED_PROPOSALS: usize = 8;
 pub const MAX_FIT_DELAY_TICKS: usize = 16;
 pub const REPEATABILITY_TAU_MAX_SPREAD: f64 = 0.25;
-pub const OFF_AXIS_MOTION_LIMIT_RAD: f64 = 0.02;
+pub const OFF_AXIS_MOTION_LIMIT_RAD: f64 = 0.01;
+pub const RAMP_SUSTAINED_MIN_SAMPLES: usize = 5;
 
 pub const CODE_INSUFFICIENT_EXCITATION: &str = "INSUFFICIENT_EXCITATION";
 pub const CODE_UNIDENTIFIABLE_DELAY: &str = "UNIDENTIFIABLE_DELAY";
@@ -38,27 +39,33 @@ pub const CODE_FEEDBACK_CAPTURE_INCOMPLETE: &str = "FEEDBACK_CAPTURE_INCOMPLETE"
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct IdentifyServoRequest {
-    /// Optional 0-based arm joint indices to identify (defaults to all arm joints; gripper excluded).
+    /// Optional 0-based arm joint indices to identify (defaults to profile qualified axes; gripper excluded).
     #[serde(default)]
     pub joints: Option<Vec<usize>>,
-    /// Signed step amplitude in radians (default 0.02; up to 0.05 when profile allows).
+    /// Signed step amplitude in radians (default 0.02; bounded by profile `servo_identification.max_amplitude_rad`).
     #[serde(default)]
     pub step_amplitude_rad: Option<f64>,
-    /// Bidirectional ramp half-amplitude in radians (defaults to `step_amplitude_rad`, <= 0.05).
+    /// Bidirectional ramp half-amplitude in radians (defaults to `step_amplitude_rad`).
     #[serde(default)]
     pub ramp_amplitude_rad: Option<f64>,
     /// Number of signed (+A / -A) step pairs per joint (default 2, range 1..=5).
     #[serde(default)]
     pub step_repeats: Option<u32>,
-    /// Joint speed scale cap (<= 0.3; Damiao follower defaults to 0.1).
+    /// Joint speed scale cap (bounded by profile `servo_identification.max_speed_scale`, <= 0.3).
     #[serde(default)]
     pub speed_scale: Option<f64>,
     /// Post-step settle wait in seconds (default 1.5, range 0.2..=5.0).
     #[serde(default)]
     pub settle_s: Option<f64>,
-    /// Optional pose name restriction (`"rest"` or `"inspect"`; default accepts either).
+    /// Optional pose name restriction (`"rest"` or `"inspect"`; profile-owned poses only).
     #[serde(default)]
     pub allow_pose_name: Option<String>,
+    /// Required `true` on real followers confirming operator presence at the power cutoff.
+    #[serde(default)]
+    pub operator_present: bool,
+    /// Required `true` to clear a latched safety-abort inspection gate (`SERVO_ID_INSPECT_REQUIRED`).
+    #[serde(default)]
+    pub inspected: bool,
     /// Optional caller action tag.
     #[serde(default)]
     pub tag: Option<String>,
@@ -164,6 +171,8 @@ pub struct ServoIdentificationProposal {
     pub tick_period_s: f64,
     pub rounding_notes: String,
     pub partial_axes: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_axes: Vec<usize>,
 }
 
 /// Complete report published on `ActionStatus::measurement` when `identify_servo` ends.
@@ -173,6 +182,8 @@ pub struct ServoIdentificationReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<String>,
     pub capture_complete: bool,
+    #[serde(default)]
+    pub sequence_unverified: bool,
     pub dropped_samples: u64,
     pub coalesced_axes: Vec<usize>,
     pub tick_period_s: f64,
@@ -189,17 +200,19 @@ struct StoredProposal {
     expires_at: Instant,
 }
 
-/// Off-RT bounded store of expiring servo-identification preview proposals.
-/// Never touched by `armd-control`.
+/// Off-RT bounded store of expiring servo-identification preview proposals and the post-safety-abort
+/// operator inspection latch. Never touched by `armd-control`.
 #[derive(Debug, Default)]
 pub struct ServoIdProposalStore {
     entries: Mutex<VecDeque<StoredProposal>>,
+    safety_abort_reason: Mutex<Option<String>>,
 }
 
 impl ServoIdProposalStore {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(VecDeque::with_capacity(MAX_STORED_PROPOSALS)),
+            safety_abort_reason: Mutex::new(None),
         }
     }
 
@@ -230,6 +243,26 @@ impl ServoIdProposalStore {
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|e| e.expires_at > now);
         g.back().map(|e| e.proposal.clone())
+    }
+
+    /// Latch operator inspection requirement after a safety abort (tracking/off-axis/stale/fault/collision).
+    pub fn latch_safety_abort(&self, reason: impl Into<String>) {
+        let mut g = self.safety_abort_reason.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(reason.into());
+    }
+
+    /// Current latched safety-abort reason, if operator inspection is still required.
+    pub fn safety_abort_latched(&self) -> Option<String> {
+        self.safety_abort_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Clear the safety-abort latch after operator explicitly supplies `inspected: true`.
+    pub fn clear_safety_abort(&self) {
+        let mut g = self.safety_abort_reason.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
     }
 }
 

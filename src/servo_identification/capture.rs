@@ -1,4 +1,4 @@
-//! Capture audit and per-axis feedback freshness / coalescing checks for servo identification.
+//! Capture audit and per-axis feedback freshness / coalescing / sequence checks for servo identification.
 
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::recorder::RecorderSample;
@@ -21,6 +21,8 @@ pub struct AxisCaptureStats {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptureAudit {
     pub capture_complete: bool,
+    /// True when any sample came from a driver that does not declare genuine per-frame sequences.
+    pub sequence_unverified: bool,
     pub dropped_samples: u64,
     pub release_gaps: usize,
     pub coalesced_axes: Vec<usize>,
@@ -43,13 +45,16 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
 }
 
 /// Audit a captured stream of control-release samples for drops, release-sequence gaps,
-/// per-axis coalesced feedback (`seq` jump > 1), and feedback refresh intervals.
+/// unverified per-frame sequence counters, per-axis coalesced feedback (`seq` jump > 1),
+/// and actual reply-receive feedback refresh intervals.
 pub fn audit_capture(
     samples: &[RecorderSample],
     dropped_samples: u64,
     axes: &[usize],
     tick_period_s: f64,
 ) -> CaptureAudit {
+    let sequence_unverified = samples.is_empty() || samples.iter().any(|s| !s.sequence_verified);
+
     let mut release_gaps = 0usize;
     for pair in samples.windows(2) {
         let a = pair[0].release_seq;
@@ -156,7 +161,8 @@ pub fn audit_capture(
         });
     }
 
-    let capture_complete = dropped_samples == 0
+    let capture_complete = !sequence_unverified
+        && dropped_samples == 0
         && release_gaps == 0
         && coalesced_axes.is_empty()
         && !any_non_monotonic
@@ -164,6 +170,7 @@ pub fn audit_capture(
 
     CaptureAudit {
         capture_complete,
+        sequence_unverified,
         dropped_samples,
         release_gaps,
         coalesced_axes,

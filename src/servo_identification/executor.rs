@@ -1,432 +1,65 @@
 //! Executor-owned WS macro action `/api/v1/action/identify_servo`.
 //!
-//! Reuses the gripper calibration route's operator authorization, lease requirement, fault fence,
-//! macro admission barrier, deadline, and connection-scoped result. Executes one joint at a time
-//! through `MacroCtx::install_joint_child`, captures full-rate per-axis samples via the bounded
-//! `RtRecorder` session, fits off-thread, validates the proposed `jog_lag` block, and publishes
-//! the report on `ActionStatus::measurement`.
+//! Runs one arm joint at a time through `MacroCtx::install_joint_child`, captures full-rate
+//! raw samples via `RtRecorder` (tagged with `RAW_SAMPLE_OP_ID_BIT`), enforces live safety
+//! supervision (aborting motion immediately via `ctx.finish` before waiting stationary and
+//! stopping the recorder, never fitting on abort), fits off-thread on clean completion, and
+//! publishes the report on `ActionStatus::measurement`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::macro_action::{fail, MacroCtx, Stop, POLL};
+use crate::macro_action::{fail, MacroCtx, Stop};
 use crate::model::{ArmConfig, JointLimit};
-use crate::motion::MotionError;
 use crate::rt_core::executor::{OwnerError, RtExecutorHandle};
 use crate::rt_core::recorder::{
-    RecorderStartError, RecorderStopError, RecorderStopFence, RECORDER_DISPATCH_DRAIN_BOUND,
+    RecorderAssembly, RecorderStartError, RecorderStopError, RecorderStopFence,
+    RAW_SAMPLE_OP_ID_BIT, RECORDER_DISPATCH_DRAIN_BOUND,
 };
 use crate::rt_core::reply_router::{AckCommitGuard, ExternalDestinationPolicy, WsWireAckTracker};
-use crate::rt_core::requests::actions::{
-    self as req, ActionSnapshot, BeginMacroSpec, FinishState, HeldUpdate, MacroKind,
-};
+use crate::rt_core::requests::actions::{ActionSnapshot, BeginMacroSpec, FinishState, HeldUpdate, MacroKind};
 use crate::rt_core::session::SessionId;
 use crate::supervisor::{ArmError, ArmSupervisor};
 
+use super::admission::{prepare_from_snapshot, IdentifyPlan};
 use super::capture::audit_capture;
 use super::fit::{fit_joint, JointFitInput};
-use super::preview::{build_report_and_preview, ProposalIdentity};
+use super::preview::build_report_and_preview;
 use super::types::{
-    IdentifyServoRequest, JointIdStatus, SegmentKind, ServoIdentificationReport, TrialSegment,
-    CODE_FEEDBACK_CAPTURE_INCOMPLETE, DAMIAO_DEFAULT_SPEED_SCALE, DEFAULT_SETTLE_S,
-    DEFAULT_STEP_AMPLITUDE_RAD, DEFAULT_STEP_REPEATS, MAX_SPEED_SCALE, MAX_STEP_AMPLITUDE_RAD,
-    MAX_STEP_REPEATS, MIN_SETTLE_S, MIN_SPEED_SCALE, MIN_STEP_AMPLITUDE_RAD,
-    OFF_AXIS_MOTION_LIMIT_RAD, PROPOSAL_TTL_S,
+    JointIdStatus, SegmentKind, ServoIdentificationReport, TrialSegment,
+    CODE_FEEDBACK_CAPTURE_INCOMPLETE, MIN_SETTLE_S, PROPOSAL_TTL_S,
 };
 
 const SERVO_ID_TIMEOUT: &str = "SERVO_ID_TIMEOUT";
-const DEFAULT_MAX_FEEDBACK_AGE_MS: u64 = 250;
+const SAFETY_POLL: Duration = Duration::from_millis(4);
+const ABORT_STATIONARY_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_STATIONARY_VEL_RAD_S: f32 = 0.05;
-const RAMP_SPEED_FACTOR: f64 = 0.30;
 
 static NEXT_RECORDER_OP_ID: AtomicU64 = AtomicU64::new(0x5349_0000_0000_0001);
 
-fn next_op_id() -> u64 {
-    NEXT_RECORDER_OP_ID.fetch_add(1, Ordering::Relaxed)
+fn next_raw_op_id() -> u64 {
+    NEXT_RECORDER_OP_ID.fetch_add(1, Ordering::Relaxed) | RAW_SAMPLE_OP_ID_BIT
 }
 
-fn invalid(msg: impl Into<String>) -> ArmError {
-    ArmError::detailed(400, "INVALID_COMMAND", msg.into(), Value::Null)
-}
-
-fn conflict(code: &'static str, msg: impl Into<String>) -> ArmError {
-    ArmError::detailed(409, code, msg.into(), Value::Null)
-}
-
-/// Validated, preflighted execution plan for one `identify_servo` run.
-#[derive(Debug, Clone)]
-pub struct IdentifyPlan {
-    pub joints: Vec<usize>,
-    pub step_amplitude_rad: f64,
-    pub ramp_amplitude_rad: f64,
-    pub step_repeats: u32,
-    pub speed_scale: f64,
-    pub settle_s: f64,
-    pub baseline: Vec<f32>,
-    pub step_limits: Vec<JointLimit>,
-    pub ramp_limits: Vec<JointLimit>,
-    pub max_feedback_age: Duration,
-    pub max_tracking_error_rad: f32,
-    pub off_axis_tol_rad: f32,
-    pub expected_duration_s: f64,
-    pub deadline_s: f64,
-    pub config: ArmConfig,
-    pub identity: ProposalIdentity,
-    pub is_damiao: bool,
-    pub tag: Option<String>,
-}
-
-fn is_damiao_config(config: &ArmConfig) -> bool {
-    config.damiao_ranges.is_some()
-}
-
-fn scale_limits(base: &[JointLimit], factor: f64, gripper_idx: Option<usize>) -> Vec<JointLimit> {
-    base.iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let mut lim = l.clone();
-            if Some(i) != gripper_idx {
-                lim.max_velocity = (lim.max_velocity * factor as f32).max(0.02);
-            }
-            lim
-        })
-        .collect()
-}
-
-fn within_rest_pose(config: &ArmConfig, measured: &[f32]) -> Result<(), String> {
-    let arm_joints = config.arm_joint_indices();
-    let rest = config.resting_positions();
-    if rest.len() < config.dof || measured.len() < config.dof {
-        return Err("profile resting pose or measured joint length mismatch".into());
-    }
-    let mut total_dev = 0.0f32;
-    for (k, &j) in arm_joints.iter().enumerate() {
-        let tol = config
-            .resting_pose
-            .as_ref()
-            .and_then(|rp| rp.position_tolerances.get(k).copied())
-            .unwrap_or(config.rest_pose_tolerance_rad);
-        let dev = (measured[j] - rest[j]).abs();
-        if !dev.is_finite() || dev > tol {
-            return Err(format!(
-                "joint {} ({}) is {:.4} rad from resting pose (tolerance {:.4} rad)",
-                j + 1,
-                config.joint_names.get(j).map_or("?", String::as_str),
-                dev,
-                tol
-            ));
-        }
-        total_dev += dev;
-    }
-    if let Some(rp) = config.resting_pose.as_ref() {
-        if total_dev > rp.max_total_deviation {
-            return Err(format!(
-                "total resting-pose deviation {:.4} rad exceeds {:.4} rad",
-                total_dev, rp.max_total_deviation
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn within_inspect_pose(snap: &ActionSnapshot, measured: &[f32]) -> Result<(), String> {
-    let config = &snap.env.config;
-    let arm_joints = config.arm_joint_indices();
-    let Some(pose) = snap
-        .env
-        .poses
-        .poses
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case("inspect") && p.stale.is_none())
-    else {
-        return Err("no non-stale saved 'inspect' pose in profile".into());
-    };
-    if pose.positions.len() < config.dof || measured.len() < config.dof {
-        return Err("saved 'inspect' pose DOF mismatch".into());
-    }
-    let tol = config.rest_pose_tolerance_rad;
-    for &j in &arm_joints {
-        let dev = (measured[j] - pose.positions[j]).abs();
-        if !dev.is_finite() || dev > tol {
-            return Err(format!(
-                "joint {} is {:.4} rad from 'inspect' pose (tolerance {:.4} rad)",
-                j + 1,
-                dev,
-                tol
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Parse request, verify safety prerequisites, and preflight both directions + return against
-/// joint limits, workspace, and keep-outs before admitting the macro.
-pub fn prepare_from_snapshot(
-    sup: &ArmSupervisor,
-    snap: &ActionSnapshot,
-    body: &Value,
-) -> Result<IdentifyPlan, ArmError> {
-    let req: IdentifyServoRequest = if body.is_null() {
-        IdentifyServoRequest::default()
-    } else {
-        serde_json::from_value(body.clone())
-            .map_err(|e| invalid(format!("invalid identify_servo request: {e}")))?
-    };
-
-    let config = &snap.env.config;
-    let arm_joints = config.arm_joint_indices();
-    if arm_joints.is_empty() {
-        return Err(MotionError::Unsupported("profile has no arm joints".into()).into());
-    }
-
-    let joints = match req.joints {
-        Some(list) => {
-            if list.is_empty() {
-                return Err(invalid("joints must not be empty"));
-            }
-            let mut dedup = Vec::with_capacity(list.len());
-            for j in list {
-                if !arm_joints.contains(&j) {
-                    return Err(invalid(format!(
-                        "joint index {j} is not an arm joint (gripper is excluded; valid arm indices: {arm_joints:?})"
-                    )));
-                }
-                if !dedup.contains(&j) {
-                    dedup.push(j);
-                }
-            }
-            dedup
-        }
-        None => arm_joints.clone(),
-    };
-
-    let step_amp = req.step_amplitude_rad.unwrap_or(DEFAULT_STEP_AMPLITUDE_RAD);
-    if !step_amp.is_finite()
-        || !(MIN_STEP_AMPLITUDE_RAD..=MAX_STEP_AMPLITUDE_RAD).contains(&step_amp)
-    {
-        return Err(invalid(format!(
-            "step_amplitude_rad must be in [{MIN_STEP_AMPLITUDE_RAD}, {MAX_STEP_AMPLITUDE_RAD}] (got {step_amp})"
-        )));
-    }
-    let ramp_amp = req.ramp_amplitude_rad.unwrap_or(step_amp);
-    if !ramp_amp.is_finite()
-        || !(MIN_STEP_AMPLITUDE_RAD..=MAX_STEP_AMPLITUDE_RAD).contains(&ramp_amp)
-    {
-        return Err(invalid(format!(
-            "ramp_amplitude_rad must be in [{MIN_STEP_AMPLITUDE_RAD}, {MAX_STEP_AMPLITUDE_RAD}] (got {ramp_amp})"
-        )));
-    }
-    let step_repeats = req.step_repeats.unwrap_or(DEFAULT_STEP_REPEATS);
-    if step_repeats == 0 || step_repeats > MAX_STEP_REPEATS {
-        return Err(invalid(format!(
-            "step_repeats must be in 1..={MAX_STEP_REPEATS} (got {step_repeats})"
-        )));
-    }
-
-    let is_damiao = is_damiao_config(config);
-    let default_speed = if is_damiao {
-        DAMIAO_DEFAULT_SPEED_SCALE
-    } else {
-        MAX_SPEED_SCALE
-    };
-    let speed_scale = req.speed_scale.unwrap_or(default_speed);
-    if !speed_scale.is_finite() || !(MIN_SPEED_SCALE..=MAX_SPEED_SCALE).contains(&speed_scale) {
-        return Err(invalid(format!(
-            "speed_scale must be in [{MIN_SPEED_SCALE}, {MAX_SPEED_SCALE}] (got {speed_scale})"
-        )));
-    }
-
-    let settle_s = req.settle_s.unwrap_or(DEFAULT_SETTLE_S);
-    if !settle_s.is_finite() || !(MIN_SETTLE_S..=super::types::MAX_SETTLE_S).contains(&settle_s) {
-        return Err(invalid(format!(
-            "settle_s must be in [{MIN_SETTLE_S}, {}] (got {settle_s})",
-            super::types::MAX_SETTLE_S
-        )));
-    }
-
-    // 1. Empty gripper check.
-    if snap.owner.held.is_some() {
-        return Err(conflict(
-            "GRIPPER_NOT_EMPTY",
-            "servo identification requires an empty gripper",
-        ));
-    }
-
-    // 2. Active torque and safety checks.
-    if !snap.owner.is_torqued {
-        return Err(conflict(
-            "TORQUE_OFF",
-            "servo identification requires torque enabled",
-        ));
-    }
-    if snap.owner.collision_hold {
-        return Err(conflict(
-            "COLLISION_HOLD",
-            "collision hold active; clear before starting servo identification",
-        ));
-    }
-
-    // 3. Damiao hardware requires an enabled collision guard.
-    if is_damiao && snap.env.driver_present && snap.env.has_torque_feedback {
-        let collision_enabled = sup
-            .hub()
-            .latest()
-            .and_then(|s| s.obs.collision.as_ref().map(|c| c.enabled))
-            .unwrap_or(false);
-        if !collision_enabled {
-            return Err(conflict(
-                "COLLISION_GUARD_REQUIRED",
-                "Damiao servo identification requires an enabled collision guard",
-            ));
-        }
-    }
-
-    // 4. Fresh stationary feedback check.
-    if !snap.owner.feedback_valid {
-        return Err(conflict(
-            "FEEDBACK_STALE",
-            "servo identification requires fresh valid feedback",
-        ));
-    }
-    let max_fb_age_ms = config
-        .resting_pose
-        .as_ref()
-        .map_or(DEFAULT_MAX_FEEDBACK_AGE_MS, |rp| {
-            rp.feedback_max_age_ms.max(100)
-        });
-    let max_feedback_age = Duration::from_millis(max_fb_age_ms);
-    let now = Instant::now();
-    for &j in &arm_joints {
-        let Some(rx) = snap.feedback_instants.get(j).copied().flatten() else {
-            return Err(conflict(
-                "FEEDBACK_STALE",
-                format!("joint {} has no feedback timestamp", j + 1),
-            ));
-        };
-        if now.saturating_duration_since(rx) > max_feedback_age {
-            return Err(conflict(
-                "FEEDBACK_STALE",
-                format!(
-                    "joint {} feedback age exceeds {} ms",
-                    j + 1,
-                    max_feedback_age.as_millis()
-                ),
-            ));
-        }
-        let vel = snap.measured_velocities.get(j).copied().unwrap_or(0.0);
-        let max_v = config
-            .resting_pose
-            .as_ref()
-            .map_or(DEFAULT_STATIONARY_VEL_RAD_S, |rp| rp.max_velocity_of(j));
-        if !vel.is_finite() || vel.abs() > max_v {
-            return Err(conflict(
-                "ARM_NOT_STATIONARY",
-                format!(
-                    "joint {} velocity {:.4} rad/s exceeds stationary bound {:.4} rad/s",
-                    j + 1,
-                    vel,
-                    max_v
-                ),
-            ));
-        }
-    }
-
-    // 5. Start-pose check: qualified rest or inspect pose within tolerance.
-    match req.allow_pose_name.as_deref() {
-        Some("rest") => within_rest_pose(config, &snap.measured_positions)
-            .map_err(|m| conflict("START_POSE_OUT_OF_TOLERANCE", m))?,
-        Some("inspect") => within_inspect_pose(snap, &snap.measured_positions)
-            .map_err(|m| conflict("START_POSE_OUT_OF_TOLERANCE", m))?,
-        Some(other) => {
-            return Err(invalid(format!(
-                "allow_pose_name must be 'rest' or 'inspect' (got '{other}')"
-            )));
-        }
-        None => {
-            if let Err(rest_err) = within_rest_pose(config, &snap.measured_positions) {
-                if within_inspect_pose(snap, &snap.measured_positions).is_err() {
-                    return Err(conflict(
-                        "START_POSE_OUT_OF_TOLERANCE",
-                        format!("arm is not within qualified rest or inspect pose tolerance: {rest_err}"),
-                    ));
-                }
-            }
-        }
-    }
-
-    // 6. Preflight both directions (+amp, -amp) and return against limits, workspace, and keep-outs.
-    let baseline = snap.commanded_positions.clone();
-    let step_limits = snap.env.planning_limits(Some(speed_scale));
-    let ramp_limits = scale_limits(&step_limits, RAMP_SPEED_FACTOR, config.gripper_index());
-    let max_amp = step_amp.max(ramp_amp) as f32;
-
-    for &j in &joints {
-        let lim = &config.limits[j];
-        for sign in [1.0f32, -1.0f32] {
-            let mut tgt = baseline.clone();
-            tgt[j] += sign * max_amp;
-            if tgt[j] < lim.min_position || tgt[j] > lim.max_position {
-                return Err(conflict(
-                    "JOINT_LIMIT_VIOLATION",
-                    format!(
-                        "joint {} ({}) excitation target {:.4} rad exceeds limits [{:.4}, {:.4}]",
-                        j + 1,
-                        lim.name,
-                        tgt[j],
-                        lim.min_position,
-                        lim.max_position
-                    ),
-                ));
-            }
-            req::build_prepared_quintic_off_lock(snap, &tgt, &step_limits, None)?;
-        }
-    }
-
-    let per_joint_s = f64::from(step_repeats) * 4.0 * (settle_s + 0.8) + 3.0 * (settle_s + 1.2);
-    let expected_duration_s = (joints.len() as f64 * per_joint_s).max(5.0);
-    let deadline_s = (expected_duration_s * 2.5 + 30.0).clamp(60.0, 600.0);
-
-    let max_tracking_error_rad = config.following_error.max_error_rad.max(0.05);
-    let identity = ProposalIdentity {
-        boot_id: snap.owner.boot.0,
-        profile_id: config.profile_id.clone(),
-        follower: snap
-            .env
-            .follower
-            .clone()
-            .unwrap_or_else(|| "mock".to_string()),
-        calibration_revision: snap.env.calibration_revision,
-        profile_revision: snap.env.workspace_revision,
-    };
-
-    let tag = match req.tag {
-        Some(t) => crate::motion::tag(&json!({ "tag": t })).map_err(ArmError::from)?,
-        None => None,
-    };
-
-    Ok(IdentifyPlan {
-        joints,
-        step_amplitude_rad: step_amp,
-        ramp_amplitude_rad: ramp_amp,
-        step_repeats,
-        speed_scale,
-        settle_s,
-        baseline,
-        step_limits,
-        ramp_limits,
-        max_feedback_age,
-        max_tracking_error_rad,
-        off_axis_tol_rad: OFF_AXIS_MOTION_LIMIT_RAD as f32,
-        expected_duration_s,
-        deadline_s,
-        config: config.clone(),
-        identity,
-        is_damiao,
-        tag,
-    })
+fn is_safety_abort(stop: &Stop) -> bool {
+    matches!(
+        stop,
+        Stop::Fail(code, _)
+            if matches!(
+                code.as_str(),
+                "TRACKING_ERROR"
+                    | "OFF_AXIS_MOTION"
+                    | "FEEDBACK_STALE"
+                    | "SAFETY_STOPPED"
+                    | "COLLISION_HOLD"
+                    | "INTERNAL_FAULT"
+                    | "HARDWARE_FAULT"
+                    | "SERVO_ID_TIMEOUT"
+            )
+    )
 }
 
 /// Start executor-owned `/api/v1/action/identify_servo` using the connection's command ACK barrier.
@@ -461,6 +94,11 @@ pub async fn begin_identify_executor_ws(
         Some(wire_tracker),
     )
     .await?;
+
+    // Clear any latched safety-abort inspection requirement only after a valid run is admitted.
+    if plan.inspected {
+        sup.servo_id_proposals().clear_safety_abort();
+    }
 
     let expected = plan.expected_duration_s;
     let ctx = Arc::new(MacroCtx {
@@ -507,11 +145,25 @@ fn spawn_worker(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: IdentifyPlan
     });
 }
 
+fn current_measured_positions(sup: &ArmSupervisor, fallback: &[f32]) -> Vec<f32> {
+    sup.hub()
+        .latest()
+        .map(|s| s.rt.positions.clone())
+        .filter(|p| p.len() >= fallback.len())
+        .unwrap_or_else(|| fallback.to_vec())
+}
+
+fn current_release_seq(sup: &ArmSupervisor) -> u64 {
+    sup.hub()
+        .latest()
+        .map_or(0, |s| s.rt.owner.control_release_seq)
+}
+
 fn check_live_safety(
     sup: &ArmSupervisor,
     active_joint: usize,
     arm_joints: &[usize],
-    baseline: &[f32],
+    trial_measured_start: &[f32],
     max_fb_age: Duration,
     max_track_err: f32,
     off_axis_tol: f32,
@@ -521,13 +173,22 @@ fn check_live_safety(
     };
     let owner = &snap.rt.owner;
     if snap.obs.safety_state.is_stopped() || !owner.is_torqued {
-        return Err(fail("SAFETY_STOPPED", "arm stopped or disarmed during identification"));
+        return Err(fail(
+            "SAFETY_STOPPED",
+            "arm stopped or disarmed during identification",
+        ));
     }
     if owner.collision_hold {
-        return Err(fail("COLLISION_HOLD", "collision guard tripped during identification"));
+        return Err(fail(
+            "COLLISION_HOLD",
+            "collision guard tripped during identification",
+        ));
     }
     if !owner.feedback_valid {
-        return Err(fail("FEEDBACK_STALE", "feedback became invalid during identification"));
+        return Err(fail(
+            "FEEDBACK_STALE",
+            "feedback became invalid during identification",
+        ));
     }
     let now = Instant::now();
     for &j in arm_joints {
@@ -564,34 +225,39 @@ fn check_live_safety(
                     ),
                 ));
             }
-        } else if (meas - baseline[j]).abs() > off_axis_tol {
-            return Err(fail(
-                "OFF_AXIS_MOTION",
-                format!(
-                    "inactive joint {} moved {:.4} rad (limit {:.4} rad) while exciting joint {}",
-                    j + 1,
-                    (meas - baseline[j]).abs(),
-                    off_axis_tol,
-                    active_joint + 1
-                ),
-            ));
+        } else {
+            // Compare each idle axis's measured position against its measured position at trial start.
+            let ref_meas = trial_measured_start.get(j).copied().unwrap_or(meas);
+            if (meas - ref_meas).abs() > off_axis_tol {
+                return Err(fail(
+                    "OFF_AXIS_MOTION",
+                    format!(
+                        "inactive joint {} moved {:.4} rad from trial start (limit {:.4} rad) while exciting joint {}",
+                        j + 1,
+                        (meas - ref_meas).abs(),
+                        off_axis_tol,
+                        active_joint + 1
+                    ),
+                ));
+            }
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn monitor_safety_loop(
     ctx: &MacroCtx,
     active_joint: usize,
     arm_joints: &[usize],
-    baseline: &[f32],
+    trial_measured_start: &[f32],
     max_fb_age: Duration,
     max_track_err: f32,
     off_axis_tol: f32,
-    assembly: &crate::rt_core::recorder::RecorderAssembly,
+    assembly: &RecorderAssembly,
 ) -> Stop {
     loop {
-        tokio::time::sleep(POLL).await;
+        tokio::time::sleep(SAFETY_POLL).await;
         let _ = assembly.try_drain_bounded(RECORDER_DISPATCH_DRAIN_BOUND);
         if !ctx.alive().await {
             return Stop::Cancelled;
@@ -603,7 +269,7 @@ async fn monitor_safety_loop(
             &ctx.sup,
             active_joint,
             arm_joints,
-            baseline,
+            trial_measured_start,
             max_fb_age,
             max_track_err,
             off_axis_tol,
@@ -613,16 +279,17 @@ async fn monitor_safety_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn settle_monitored(
     ctx: &MacroCtx,
     duration_s: f64,
     active_joint: usize,
     arm_joints: &[usize],
-    baseline: &[f32],
+    trial_measured_start: &[f32],
     max_fb_age: Duration,
     max_track_err: f32,
     off_axis_tol: f32,
-    assembly: &crate::rt_core::recorder::RecorderAssembly,
+    assembly: &RecorderAssembly,
 ) -> Result<(), Stop> {
     let until = Instant::now() + Duration::from_secs_f64(duration_s.max(0.0));
     while Instant::now() < until {
@@ -637,12 +304,12 @@ async fn settle_monitored(
             &ctx.sup,
             active_joint,
             arm_joints,
-            baseline,
+            trial_measured_start,
             max_fb_age,
             max_track_err,
             off_axis_tol,
         )?;
-        tokio::time::sleep(POLL).await;
+        tokio::time::sleep(SAFETY_POLL).await;
     }
     Ok(())
 }
@@ -657,11 +324,11 @@ async fn run_monitored_joint_child(
     calibration_rev: u64,
     active_joint: usize,
     arm_joints: &[usize],
-    baseline: &[f32],
+    trial_measured_start: &[f32],
     max_fb_age: Duration,
     max_track_err: f32,
     off_axis_tol: f32,
-    assembly: &crate::rt_core::recorder::RecorderAssembly,
+    assembly: &RecorderAssembly,
 ) -> Result<(), Stop> {
     tokio::select! {
         res = ctx.install_joint_child(
@@ -678,7 +345,7 @@ async fn run_monitored_joint_child(
             ctx,
             active_joint,
             arm_joints,
-            baseline,
+            trial_measured_start,
             max_fb_age,
             max_track_err,
             off_axis_tol,
@@ -689,10 +356,30 @@ async fn run_monitored_joint_child(
     }
 }
 
-fn current_release_seq(sup: &ArmSupervisor) -> u64 {
-    sup.hub()
-        .latest()
-        .map_or(0, |s| s.rt.owner.control_release_seq)
+async fn wait_until_stationary(
+    sup: &ArmSupervisor,
+    arm_joints: &[usize],
+    config: &ArmConfig,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(snap) = sup.hub().latest() {
+            let no_motion = !snap.rt.owner.motion_active;
+            let all_still = arm_joints.iter().all(|&j| {
+                let vel = snap.rt.velocities.get(j).copied().unwrap_or(0.0);
+                let bound = config
+                    .resting_pose
+                    .as_ref()
+                    .map_or(DEFAULT_STATIONARY_VEL_RAD_S, |rp| rp.max_velocity_of(j));
+                vel.is_finite() && vel.abs() <= bound
+            });
+            if no_motion && all_still {
+                return;
+            }
+        }
+        tokio::time::sleep(SAFETY_POLL).await;
+    }
 }
 
 async fn stop_recorder_and_collect(
@@ -721,12 +408,71 @@ async fn stop_recorder_and_collect(
     }
 }
 
+async fn run_segment_with_settle(
+    ctx: &MacroCtx,
+    plan: &IdentifyPlan,
+    arm_joints: &[usize],
+    assembly: &RecorderAssembly,
+    joint: usize,
+    kind: SegmentKind,
+    repeat: u32,
+    phase: &str,
+    target: Vec<f32>,
+    limits: Vec<JointLimit>,
+    settle_s: f64,
+    baseline_rad: f64,
+    target_rad: f64,
+    trial_measured_start: &[f32],
+    segments: &mut Vec<TrialSegment>,
+) -> Result<(), Stop> {
+    let start_seq = current_release_seq(&ctx.sup);
+    run_monitored_joint_child(
+        ctx,
+        phase,
+        target,
+        limits,
+        plan.identity.profile_revision,
+        plan.identity.calibration_revision,
+        joint,
+        arm_joints,
+        trial_measured_start,
+        plan.max_feedback_age,
+        plan.max_tracking_error_rad,
+        plan.off_axis_tol_rad,
+        assembly,
+    )
+    .await?;
+    settle_monitored(
+        ctx,
+        settle_s,
+        joint,
+        arm_joints,
+        trial_measured_start,
+        plan.max_feedback_age,
+        plan.max_tracking_error_rad,
+        plan.off_axis_tol_rad,
+        assembly,
+    )
+    .await?;
+    let end_seq = current_release_seq(&ctx.sup);
+    segments.push(TrialSegment {
+        joint,
+        kind,
+        repeat,
+        baseline_rad,
+        target_rad,
+        start_release_seq: start_seq,
+        end_release_seq: end_seq,
+    });
+    Ok(())
+}
+
 async fn run_identify(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: IdentifyPlan) {
     let arm_joints = plan.config.arm_joint_indices();
     let hz = plan.config.control_frequency_hz.max(1);
     let tick_period_s = 1.0 / f64::from(hz);
     let max_frames = ((plan.deadline_s + 10.0) * f64::from(hz)).ceil() as usize + 64;
-    let op_id = next_op_id();
+    let op_id = next_raw_op_id();
     let assembly = handle.recorder_assembly();
 
     let session_id = match handle.start_recorder_session(op_id, max_frames, ctx.id).await {
@@ -795,10 +541,14 @@ async fn run_identify(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: Identi
         }
 
         let baseline_q = f64::from(plan.baseline[joint]);
+        let trial_measured_start = current_measured_positions(&ctx.sup, &plan.baseline);
 
         // Signed step trials (+amp, return, -amp, return) x step_repeats.
         for rep in 0..plan.step_repeats {
-            for (kind, sign) in [(SegmentKind::StepPos, 1.0f64), (SegmentKind::StepNeg, -1.0f64)] {
+            for (kind, sign) in [
+                (SegmentKind::StepPos, 1.0f64),
+                (SegmentKind::StepNeg, -1.0f64),
+            ] {
                 let mut target = plan.baseline.clone();
                 let target_q = baseline_q + sign * plan.step_amplitude_rad;
                 target[joint] = target_q as f32;
@@ -809,280 +559,193 @@ async fn run_identify(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: Identi
                     if sign > 0.0 { "pos" } else { "neg" },
                     rep + 1
                 );
-                let start_seq = current_release_seq(&ctx.sup);
-                if let Err(stop) = run_monitored_joint_child(
+                if let Err(stop) = run_segment_with_settle(
                     &ctx,
+                    &plan,
+                    &arm_joints,
+                    &assembly,
+                    joint,
+                    kind,
+                    rep,
                     &phase_name,
                     target,
                     plan.step_limits.clone(),
-                    plan.identity.profile_revision,
-                    plan.identity.calibration_revision,
-                    joint,
-                    &arm_joints,
-                    &plan.baseline,
-                    plan.max_feedback_age,
-                    plan.max_tracking_error_rad,
-                    plan.off_axis_tol_rad,
-                    &assembly,
-                )
-                .await
-                {
-                    exec_outcome = Err(stop);
-                    break 'outer;
-                }
-                if let Err(stop) = settle_monitored(
-                    &ctx,
                     plan.settle_s,
-                    joint,
-                    &arm_joints,
-                    &plan.baseline,
-                    plan.max_feedback_age,
-                    plan.max_tracking_error_rad,
-                    plan.off_axis_tol_rad,
-                    &assembly,
+                    baseline_q,
+                    target_q,
+                    &trial_measured_start,
+                    &mut segments,
                 )
                 .await
                 {
                     exec_outcome = Err(stop);
                     break 'outer;
                 }
-                let end_seq = current_release_seq(&ctx.sup);
-                segments.push(TrialSegment {
-                    joint,
-                    kind,
-                    repeat: rep,
-                    baseline_rad: baseline_q,
-                    target_rad: target_q,
-                    start_release_seq: start_seq,
-                    end_release_seq: end_seq,
-                });
 
                 // Healthy-path return to baseline between trials.
-                let ret_start = current_release_seq(&ctx.sup);
                 let ret_phase = format!("j{}_ret_{}", joint + 1, rep + 1);
-                if let Err(stop) = run_monitored_joint_child(
+                if let Err(stop) = run_segment_with_settle(
                     &ctx,
+                    &plan,
+                    &arm_joints,
+                    &assembly,
+                    joint,
+                    SegmentKind::Return,
+                    rep,
                     &ret_phase,
                     plan.baseline.clone(),
                     plan.step_limits.clone(),
-                    plan.identity.profile_revision,
-                    plan.identity.calibration_revision,
-                    joint,
-                    &arm_joints,
-                    &plan.baseline,
-                    plan.max_feedback_age,
-                    plan.max_tracking_error_rad,
-                    plan.off_axis_tol_rad,
-                    &assembly,
-                )
-                .await
-                {
-                    exec_outcome = Err(stop);
-                    break 'outer;
-                }
-                if let Err(stop) = settle_monitored(
-                    &ctx,
                     (plan.settle_s * 0.5).max(MIN_SETTLE_S),
-                    joint,
-                    &arm_joints,
-                    &plan.baseline,
-                    plan.max_feedback_age,
-                    plan.max_tracking_error_rad,
-                    plan.off_axis_tol_rad,
-                    &assembly,
+                    target_q,
+                    baseline_q,
+                    &trial_measured_start,
+                    &mut segments,
                 )
                 .await
                 {
                     exec_outcome = Err(stop);
                     break 'outer;
                 }
-                let ret_end = current_release_seq(&ctx.sup);
-                segments.push(TrialSegment {
-                    joint,
-                    kind: SegmentKind::Return,
-                    repeat: rep,
-                    baseline_rad: target_q,
-                    target_rad: baseline_q,
-                    start_release_seq: ret_start,
-                    end_release_seq: ret_end,
-                });
             }
         }
 
         // Short bidirectional ramp (+ramp_amp -> -ramp_amp -> baseline) within the same envelope.
         let mut ramp_pos_target = plan.baseline.clone();
         ramp_pos_target[joint] = (baseline_q + plan.ramp_amplitude_rad) as f32;
-        let rp_start = current_release_seq(&ctx.sup);
-        if let Err(stop) = run_monitored_joint_child(
+        if let Err(stop) = run_segment_with_settle(
             &ctx,
+            &plan,
+            &arm_joints,
+            &assembly,
+            joint,
+            SegmentKind::RampPos,
+            0,
             &format!("j{}_ramp_pos", joint + 1),
             ramp_pos_target,
             plan.ramp_limits.clone(),
-            plan.identity.profile_revision,
-            plan.identity.calibration_revision,
-            joint,
-            &arm_joints,
-            &plan.baseline,
-            plan.max_feedback_age,
-            plan.max_tracking_error_rad,
-            plan.off_axis_tol_rad,
-            &assembly,
-        )
-        .await
-        {
-            exec_outcome = Err(stop);
-            break 'outer;
-        }
-        if let Err(stop) = settle_monitored(
-            &ctx,
             MIN_SETTLE_S,
-            joint,
-            &arm_joints,
-            &plan.baseline,
-            plan.max_feedback_age,
-            plan.max_tracking_error_rad,
-            plan.off_axis_tol_rad,
-            &assembly,
+            baseline_q,
+            baseline_q + plan.ramp_amplitude_rad,
+            &trial_measured_start,
+            &mut segments,
         )
         .await
         {
             exec_outcome = Err(stop);
             break 'outer;
         }
-        let rp_end = current_release_seq(&ctx.sup);
-        segments.push(TrialSegment {
-            joint,
-            kind: SegmentKind::RampPos,
-            repeat: 0,
-            baseline_rad: baseline_q,
-            target_rad: baseline_q + plan.ramp_amplitude_rad,
-            start_release_seq: rp_start,
-            end_release_seq: rp_end,
-        });
 
         let mut ramp_neg_target = plan.baseline.clone();
         ramp_neg_target[joint] = (baseline_q - plan.ramp_amplitude_rad) as f32;
-        let rn_start = current_release_seq(&ctx.sup);
-        if let Err(stop) = run_monitored_joint_child(
+        if let Err(stop) = run_segment_with_settle(
             &ctx,
+            &plan,
+            &arm_joints,
+            &assembly,
+            joint,
+            SegmentKind::RampNeg,
+            0,
             &format!("j{}_ramp_neg", joint + 1),
             ramp_neg_target,
             plan.ramp_limits.clone(),
-            plan.identity.profile_revision,
-            plan.identity.calibration_revision,
-            joint,
-            &arm_joints,
-            &plan.baseline,
-            plan.max_feedback_age,
-            plan.max_tracking_error_rad,
-            plan.off_axis_tol_rad,
-            &assembly,
-        )
-        .await
-        {
-            exec_outcome = Err(stop);
-            break 'outer;
-        }
-        if let Err(stop) = settle_monitored(
-            &ctx,
             MIN_SETTLE_S,
-            joint,
-            &arm_joints,
-            &plan.baseline,
-            plan.max_feedback_age,
-            plan.max_tracking_error_rad,
-            plan.off_axis_tol_rad,
-            &assembly,
+            baseline_q + plan.ramp_amplitude_rad,
+            baseline_q - plan.ramp_amplitude_rad,
+            &trial_measured_start,
+            &mut segments,
         )
         .await
         {
             exec_outcome = Err(stop);
             break 'outer;
         }
-        let rn_end = current_release_seq(&ctx.sup);
-        segments.push(TrialSegment {
-            joint,
-            kind: SegmentKind::RampNeg,
-            repeat: 0,
-            baseline_rad: baseline_q + plan.ramp_amplitude_rad,
-            target_rad: baseline_q - plan.ramp_amplitude_rad,
-            start_release_seq: rn_start,
-            end_release_seq: rn_end,
-        });
 
-        // Return to baseline on healthy path after bidirectional ramp.
-        let rret_start = current_release_seq(&ctx.sup);
-        if let Err(stop) = run_monitored_joint_child(
+        if let Err(stop) = run_segment_with_settle(
             &ctx,
+            &plan,
+            &arm_joints,
+            &assembly,
+            joint,
+            SegmentKind::Return,
+            plan.step_repeats,
             &format!("j{}_ramp_ret", joint + 1),
             plan.baseline.clone(),
             plan.step_limits.clone(),
-            plan.identity.profile_revision,
-            plan.identity.calibration_revision,
-            joint,
-            &arm_joints,
-            &plan.baseline,
-            plan.max_feedback_age,
-            plan.max_tracking_error_rad,
-            plan.off_axis_tol_rad,
-            &assembly,
-        )
-        .await
-        {
-            exec_outcome = Err(stop);
-            break 'outer;
-        }
-        if let Err(stop) = settle_monitored(
-            &ctx,
             MIN_SETTLE_S,
-            joint,
-            &arm_joints,
-            &plan.baseline,
-            plan.max_feedback_age,
-            plan.max_tracking_error_rad,
-            plan.off_axis_tol_rad,
-            &assembly,
+            baseline_q - plan.ramp_amplitude_rad,
+            baseline_q,
+            &trial_measured_start,
+            &mut segments,
         )
         .await
         {
             exec_outcome = Err(stop);
             break 'outer;
         }
-        let rret_end = current_release_seq(&ctx.sup);
-        segments.push(TrialSegment {
-            joint,
-            kind: SegmentKind::Return,
-            repeat: plan.step_repeats,
-            baseline_rad: baseline_q - plan.ramp_amplitude_rad,
-            target_rad: baseline_q,
-            start_release_seq: rret_start,
-            end_release_seq: rret_end,
-        });
     }
 
-    let complete = exec_outcome.is_ok();
-    let abort_reason = match &exec_outcome {
-        Ok(()) => None,
-        Err(Stop::Cancelled) => Some("CANCELLED".to_string()),
-        Err(Stop::Fail(code, msg)) => Some(format!("{code}: {msg}")),
-    };
+    // Finding 1: On abort or cancellation, stop/hold the running child IMMEDIATELY (same owner
+    // transition as stop via `ctx.finish` -> `quiesce_macro_children_rt`), wait until stationary,
+    // then stop/discard the recorder. Do NOT run any fit or generate any proposal.
+    if let Err(stop) = exec_outcome {
+        let abort_reason = match &stop {
+            Stop::Cancelled => "CANCELLED".to_string(),
+            Stop::Fail(code, msg) => format!("{code}: {msg}"),
+        };
+        if is_safety_abort(&stop) {
+            ctx.sup
+                .servo_id_proposals()
+                .latch_safety_abort(abort_reason.clone());
+        }
+        let diag_report = ServoIdentificationReport {
+            complete: false,
+            abort_reason: Some(abort_reason),
+            capture_complete: false,
+            sequence_unverified: false,
+            dropped_samples: 0,
+            coalesced_axes: Vec::new(),
+            tick_period_s,
+            joints: Vec::new(),
+            lag_validation_error: None,
+            proposal: None,
+        };
+        if let Ok(val) = serde_json::to_value(&diag_report) {
+            ctx.sup.record_action_measurement(ctx.id, val).await;
+        }
+        match stop {
+            Stop::Cancelled => {
+                ctx.finish(
+                    FinishState::Cancelled,
+                    None,
+                    None,
+                    None,
+                    None,
+                    HeldUpdate::Unchanged,
+                )
+                .await;
+            }
+            Stop::Fail(code, msg) => {
+                ctx.finish(
+                    FinishState::Failed,
+                    Some(&code),
+                    Some(msg),
+                    None,
+                    None,
+                    HeldUpdate::Unchanged,
+                )
+                .await;
+            }
+        }
+        wait_until_stationary(&ctx.sup, &arm_joints, &plan.config, ABORT_STATIONARY_TIMEOUT).await;
+        let _ = stop_recorder_and_collect(&handle, op_id, session_id, "identify_abort", 0).await;
+        return;
+    }
 
-    let (samples, dropped) = stop_recorder_and_collect(
-        &handle,
-        op_id,
-        session_id,
-        if complete {
-            "identify_done"
-        } else {
-            "identify_abort"
-        },
-        0,
-    )
-    .await;
+    // Healthy completion: stop recorder, collect raw samples, audit + fit off-thread.
+    let (samples, dropped) =
+        stop_recorder_and_collect(&handle, op_id, session_id, "identify_done", 0).await;
 
-    // Fit and build preview strictly off-thread.
     let plan_for_fit = plan.clone();
-    let abort_for_fit = abort_reason.clone();
     let report: ServoIdentificationReport = tokio::task::spawn_blocking(move || {
         let audit = audit_capture(&samples, dropped, &plan_for_fit.joints, tick_period_s);
         let fe_budget = f64::from(
@@ -1118,8 +781,8 @@ async fn run_identify(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: Identi
             tick_period_s,
             &audit,
             joint_results,
-            complete,
-            abort_for_fit,
+            true,
+            None,
         )
     })
     .await
@@ -1127,6 +790,7 @@ async fn run_identify(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: Identi
         complete: false,
         abort_reason: Some(format!("INTERNAL: fit worker panicked: {e}")),
         capture_complete: false,
+        sequence_unverified: true,
         dropped_samples: dropped,
         coalesced_axes: Vec::new(),
         tick_period_s,
@@ -1145,68 +809,43 @@ async fn run_identify(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: Identi
         ctx.sup.record_action_measurement(ctx.id, val).await;
     }
 
-    match exec_outcome {
-        Ok(()) if report.proposal.is_some() => {
-            ctx.finish(
-                FinishState::Done,
-                None,
-                None,
-                None,
-                None,
-                HeldUpdate::Unchanged,
-            )
-            .await;
-        }
-        Ok(()) => {
-            let primary_code = if !report.capture_complete {
-                CODE_FEEDBACK_CAPTURE_INCOMPLETE.to_string()
-            } else if let Some(code) = report
-                .joints
-                .iter()
-                .filter(|j| j.status != JointIdStatus::Identified)
-                .flat_map(|j| j.quality_codes.iter())
-                .next()
-            {
-                code.clone()
-            } else if report.lag_validation_error.is_some() {
-                "LAG_VALIDATION_FAILED".to_string()
-            } else {
-                "SERVO_ID_REFUSED".to_string()
-            };
-            let msg = report.lag_validation_error.clone().unwrap_or_else(|| {
-                format!("servo identification refused ({primary_code}); inspect diagnostics")
-            });
-            ctx.finish(
-                FinishState::Failed,
-                Some(&primary_code),
-                Some(msg),
-                None,
-                None,
-                HeldUpdate::Unchanged,
-            )
-            .await;
-        }
-        Err(Stop::Cancelled) => {
-            ctx.finish(
-                FinishState::Cancelled,
-                None,
-                None,
-                None,
-                None,
-                HeldUpdate::Unchanged,
-            )
-            .await;
-        }
-        Err(Stop::Fail(code, msg)) => {
-            ctx.finish(
-                FinishState::Failed,
-                Some(&code),
-                Some(msg),
-                None,
-                None,
-                HeldUpdate::Unchanged,
-            )
-            .await;
-        }
+    if report.proposal.is_some() {
+        ctx.finish(
+            FinishState::Done,
+            None,
+            None,
+            None,
+            None,
+            HeldUpdate::Unchanged,
+        )
+        .await;
+    } else {
+        let primary_code = if !report.capture_complete {
+            CODE_FEEDBACK_CAPTURE_INCOMPLETE.to_string()
+        } else if let Some(code) = report
+            .joints
+            .iter()
+            .filter(|j| j.status != JointIdStatus::Identified)
+            .flat_map(|j| j.quality_codes.iter())
+            .next()
+        {
+            code.clone()
+        } else if report.lag_validation_error.is_some() {
+            "LAG_VALIDATION_FAILED".to_string()
+        } else {
+            "SERVO_ID_REFUSED".to_string()
+        };
+        let msg = report.lag_validation_error.clone().unwrap_or_else(|| {
+            format!("servo identification refused ({primary_code}); inspect diagnostics")
+        });
+        ctx.finish(
+            FinishState::Failed,
+            Some(&primary_code),
+            Some(msg),
+            None,
+            None,
+            HeldUpdate::Unchanged,
+        )
+        .await;
     }
 }

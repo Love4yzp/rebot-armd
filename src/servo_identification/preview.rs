@@ -1,9 +1,7 @@
 //! Preview projection: proposed `jog_lag` block, lag validation, derived caps, and
 //! `ARMD_MOCK_SERVO_MODEL` export bound to boot/profile/calibration revisions.
 
-use crate::jog::lag::{
-    JogLagPolicy, ResolvedJogLag, DEFAULT_FEEDBACK_SCHEDULING_AGE_S, FEETECH_SERVED_PERIOD_S,
-};
+use crate::jog::lag::{JogLagPolicy, ResolvedJogLag, FEETECH_SERVED_PERIOD_S};
 use crate::model::ArmConfig;
 use crate::supervisor::mock_servo::{MockServoModel, MAX_DELAY_TICKS};
 
@@ -31,9 +29,9 @@ fn round_6(v: f64) -> f64 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
-/// Build the full identification report and, when healthy and validated, an expiring preview
-/// proposal containing both `jog_lag` (validated through the existing lag validator) and the
-/// exact `ARMD_MOCK_SERVO_MODEL` JSON export.
+/// Build the full identification report and, when the run completed with intact capture and at
+/// least one identified axis, an expiring preview proposal. Untested and refused axes preserve
+/// their existing resolved values; `feedback_age_s` is never lowered below existing.
 pub fn build_report_and_preview(
     config: &ArmConfig,
     identity: &ProposalIdentity,
@@ -47,6 +45,7 @@ pub fn build_report_and_preview(
         complete,
         abort_reason,
         capture_complete: audit.capture_complete,
+        sequence_unverified: audit.sequence_unverified,
         dropped_samples: audit.dropped_samples,
         coalesced_axes: audit.coalesced_axes.clone(),
         tick_period_s,
@@ -55,20 +54,22 @@ pub fn build_report_and_preview(
         proposal: None,
     };
 
-    // An aborted, incomplete, or refused run produces diagnostics only.
-    if !report.complete
-        || !report.capture_complete
-        || report.joints.is_empty()
-        || report
-            .joints
-            .iter()
-            .any(|j| j.status != JointIdStatus::Identified)
-    {
+    // An aborted run or incomplete/unverified capture produces diagnostics only.
+    if !report.complete || !report.capture_complete || report.joints.is_empty() {
         return report;
     }
 
     let arm_dof = config.arm_dof();
     if arm_dof == 0 {
+        return report;
+    }
+
+    let identified_count = report
+        .joints
+        .iter()
+        .filter(|j| j.status == JointIdStatus::Identified && j.joint_index < arm_dof)
+        .count();
+    if identified_count == 0 {
         return report;
     }
 
@@ -79,7 +80,7 @@ pub fn build_report_and_preview(
         tick_period_s
     };
 
-    // Start from existing resolved lag policy for any untested axes in a partial-axis run.
+    // Start from existing resolved lag policy so untested and refused axes retain current values.
     let existing = ResolvedJogLag::from_config(config, served_period_s).ok();
     let mut tau_s = vec![0.0; arm_dof];
     let mut dead_band_rad = vec![0.0; arm_dof];
@@ -87,7 +88,8 @@ pub fn build_report_and_preview(
     let mut delay_ticks = vec![0usize; arm_dof];
     let mut feedback_hold_ticks = vec![1u32; arm_dof];
     let mut quant_rad = vec![0.0; arm_dof];
-    let mut tested_mask = vec![false; arm_dof];
+    let mut identified_mask = vec![false; arm_dof];
+    let mut refused_axes = Vec::new();
 
     if let Some(ex) = &existing {
         for j in 0..arm_dof {
@@ -97,15 +99,18 @@ pub fn build_report_and_preview(
         }
     }
 
-    let mut worst_delay_s: f64 = 0.0;
-    let mut worst_fb_period_s: f64 = served_period_s;
+    let mut worst_measured_age_s: f64 = 0.0;
 
     for jr in &report.joints {
         let j = jr.joint_index;
         if j >= arm_dof {
             continue;
         }
-        tested_mask[j] = true;
+        if jr.status != JointIdStatus::Identified {
+            refused_axes.push(j);
+            continue;
+        }
+        identified_mask[j] = true;
         let tau = round_4(jr.tau_s.unwrap_or(0.0).max(0.0));
         let db = round_6(jr.dead_band_rad.unwrap_or(0.0).max(0.0));
         let st = round_6(jr.break_away_rad.unwrap_or(db).max(db));
@@ -121,19 +126,16 @@ pub fn build_report_and_preview(
         quant_rad[j] = quant;
 
         let d_s = jr.delay_s.unwrap_or(0.0).max(0.0);
-        let fb_p95 = jr.feedback_period_p95_s.unwrap_or(served_period_s);
-        worst_delay_s = worst_delay_s.max(d_s);
-        worst_fb_period_s = worst_fb_period_s.max(fb_p95);
+        let unc_s = jr.delay_uncertainty_s.unwrap_or(0.0).max(0.0);
+        let axis_age = d_s + unc_s + served_period_s;
+        worst_measured_age_s = worst_measured_age_s.max(axis_age);
     }
 
-    let partial_axes = tested_mask.iter().any(|&t| !t);
-
-    // Conservative scalar feedback_age_s counting the served period ONCE:
-    // `derive_joint_lag_cap_noalloc` adds `+ period_s` in the denominator, so only excess
-    // feedback period above `served_period_s` plus worst-axis command delay and scheduling age
-    // goes into `feedback_age_s`.
-    let extra_fb_period_s = (worst_fb_period_s - served_period_s).max(0.0);
-    let feedback_age_s = round_4(worst_delay_s + extra_fb_period_s + DEFAULT_FEEDBACK_SCHEDULING_AGE_S);
+    let partial_axes = identified_mask.iter().any(|&id| !id);
+    let existing_age_s = existing.as_ref().map_or(0.0, |e| e.feedback_age_s);
+    // Conservative feedback_age_s = max(existing, measured delay + uncertainty + served period);
+    // never lowered by a partial run.
+    let feedback_age_s = round_4(existing_age_s.max(worst_measured_age_s));
 
     let proposed_lag = JogLagPolicy {
         tau_s: tau_s.clone(),
@@ -174,12 +176,14 @@ pub fn build_report_and_preview(
     match serde_json::to_string(&mock_export) {
         Ok(raw) => {
             if let Err(err) = MockServoModel::parse(&raw, arm_dof, &zeros) {
-                report.lag_validation_error = Some(format!("mock_servo_model export invalid: {err}"));
+                report.lag_validation_error =
+                    Some(format!("mock_servo_model export invalid: {err}"));
                 return report;
             }
         }
         Err(err) => {
-            report.lag_validation_error = Some(format!("mock_servo_model serialize failed: {err}"));
+            report.lag_validation_error =
+                Some(format!("mock_servo_model serialize failed: {err}"));
             return report;
         }
     }
@@ -209,6 +213,7 @@ pub fn build_report_and_preview(
         tick_period_s,
         rounding_notes,
         partial_axes,
+        refused_axes,
     });
     report
 }
