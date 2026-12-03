@@ -4,6 +4,7 @@
 //   grip: a gesture end resamples S.grip, so a later translation-only gesture holds the measured jaw
 //   session: a new armd boot / socket with a lower jog_gen clears the ended-gesture watermark
 //   confirm: jog_gen above the ended gesture clears wj.e.stop_unconfirmed (the 3-resend rule is unchanged)
+//   torque_off: TORQUE_OFF and unknown jog_cause codes end active moves cleanly and clear stop_unconfirmed
 // WJ_SRC=<file> runs the cases against another wasm_jog.js (fail-before evidence); CASES=fence,... selects.
 'use strict';
 const fs = require('node:fs');
@@ -73,7 +74,7 @@ ${constSource('CART_CODES')}
 ${fnSource('sendServoFrame')}
 ${wasmJogSrc}
 this.setArm = (d) => { ARM = d; };
-this.WJ = WJ; this.wjTick = wjTick; this.wjGuard = wjGuard;
+this.WJ = WJ; this.wjTick = wjTick; this.wjGuard = wjGuard; this.wjStatusText = wjStatusText;
 this.callReleaseAll = (o) => releaseAll(o);
 this.callInvalidate = (o) => invalidateControlIntents(o);
 `, ctx);
@@ -116,7 +117,7 @@ function obsWith(over, prev) {
   };
 }
 
-const CASES = new Set((process.env.CASES || 'fence,lostptr,grip,session,confirm').split(','));
+const CASES = new Set((process.env.CASES || 'fence,lostptr,grip,session,confirm,torque_off').split(','));
 const results = [];
 async function run(name, fn) {
   if (!CASES.has(name)) return;
@@ -240,6 +241,33 @@ async function run(name, fn) {
     assert.equal(P.stops.length, 4, 'no further Stop');
     P.key('keydown', 'KeyW'); const t0 = P.now; P.run(200);
     assert.ok(P.jogFrames(t0).length > 0, 'a new press arms');
+  });
+
+  await run('torque_off', async () => {
+    for (const code of ['TORQUE_OFF', 'FUTURE_NEW_CAUSE']) {
+      const P = makePage(), WJ = P.ctx.WJ;
+      P.key('keydown', 'KeyW'); P.run(100);
+      assert.equal(WJ.state, 'Active', `${code}: armed`);
+      P.run(PERIOD, (o) => ({ jog_gen: o.jog_gen + 1, jog_cause: { gen: o.jog_gen + 1, code } }));
+      assert.notEqual(WJ.state, 'Active', `${code}: jog_gen advance ends active gesture`);
+      assert.equal(WJ.lastEnd && WJ.lastEnd.cause, 'jog_gen', `${code}: end cause is jog_gen`);
+      assert.equal(WJ.lastEnd && WJ.lastEnd.vars && WJ.lastEnd.vars.code, code, `${code}: preserves cause code`);
+      P.key('keyup', 'KeyW'); await P.flush(); P.run(PERIOD);
+      assert.equal(WJ.state, 'Idle', `${code}: reaches Idle after stop ack`);
+      assert.equal(P.ctx.wjStatusText().msg, 'wj.e.jog_gen', `${code}: status line renders cleanly`);
+    }
+    // Idle after watchdog park torque-off: jog_gen advances with TORQUE_OFF while stop_generation stays unchanged.
+    const P = makePage(), WJ = P.ctx.WJ;
+    P.key('keydown', 'KeyW'); P.run(200); P.key('keyup', 'KeyW'); P.run(PERIOD);
+    for (let i = 0; i < 8; i++) { await P.flush(); P.run(520); }
+    assert.equal(WJ.reason, 'wj.e.stop_unconfirmed');
+    P.ctx.canMove = () => false;
+    P.run(60, (o) => ({ jog_gen: 12, stop_generation: o.stop_generation, jog_cause: { gen: 12, code: 'TORQUE_OFF' } }));
+    assert.equal(WJ.reason, '', 'TORQUE_OFF jog_gen advance clears stop_unconfirmed without stop_generation change');
+    P.ctx.canMove = () => true;
+    P.key('keydown', 'KeyW'); const t0 = P.now; P.run(200);
+    assert.ok(P.jogFrames(t0).length > 0, 'new press arms immediately after re-enable without manual Stop');
+    assert.ok(P.jogFrames(t0).every((x) => x.m.jog.armed === 12));
   });
 
   for (const r of results) console.log(r);
