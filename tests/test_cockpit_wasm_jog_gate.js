@@ -102,7 +102,7 @@ this.callInvalidate = (o) => invalidateControlIntents(o);
       ctx.wjTick();
     }
   };
-  P.jogFrames = (from = 0) => frames.filter((f) => f.t >= from && f.m.jog);
+  P.jogFrames = (from = 0) => frames.filter((f) => f.t > from && f.m.jog);
   P.flush = () => new Promise((r) => setImmediate(r));
   return P;
 }
@@ -116,7 +116,7 @@ function obsWith(over, prev) {
   };
 }
 
-const CASES = new Set((process.env.CASES || 'fence').split(','));
+const CASES = new Set((process.env.CASES || 'fence,lostptr').split(','));
 const results = [];
 async function run(name, fn) {
   if (!CASES.has(name)) return;
@@ -151,7 +151,8 @@ async function run(name, fn) {
   });
 
   await run('lostptr', async () => {
-    for (const how of ['lostpointercapture', 'blur', 'hide']) {
+    const errs = [];
+    for (const how of ['lostpointercapture', 'blur', 'hide']) try {
       const P = makePage(), WJ = P.ctx.WJ;
       P.ptr('pointerdown', 5);
       P.run(260);
@@ -168,13 +169,14 @@ async function run(name, fn) {
       assert.equal([...WJ.inputs.keys()].filter((k) => k.startsWith('btn:')).length, 0, `${how}: button input released (inputs ${[...WJ.inputs.keys()]})`);
       // focus back, pointer still physically down but the hold is over: no motion until a fresh pointerdown
       if (how !== 'lostpointercapture') { P.doc.hidden = false; P.fire('window', 'focus', { target: P.win }); P.fire('document', 'visibilitychange', {}); }
-      P.run(600, (o) => ({ jog_gen: o.jog_gen + 1 }));
+      await P.flush(); P.run(600, (o) => ({ jog_gen: o.jog_gen + 1 })); await P.flush();
       const t1 = P.now; P.run(400);
       assert.equal(P.jogFrames(t1).length, 0, `${how}: no motion without a new press`);
       P.ptr('pointerup', 5);
       P.ptr('pointerdown', 6); const t2 = P.now; P.run(300);
       assert.ok(P.jogFrames(t2).length > 0, `${how}: a fresh press moves again (state ${WJ.state}, gate ${WJ.gate}, guard ${P.ctx.wjGuard(P.ctx.S.obs)})`);
-    }
+    } catch (e) { errs.push(e.message.split('\n')[0]); }
+    if (errs.length) throw new Error(errs.join(' | '));
   });
 
   await run('grip', async () => {

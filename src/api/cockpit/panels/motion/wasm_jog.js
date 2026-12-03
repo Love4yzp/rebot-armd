@@ -77,9 +77,15 @@ function wjInstallGate() {
     const pad = el.closest(WJ_PADS.map((p) => '#' + p).join(','));
     if (pad) wjPress(`pad:${pad.id}:${e.pointerId}`, { kind: 'pad', pad: pad.id, pid: e.pointerId });
   }, true);
-  for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, (e) => wjReleasePointer(e.pointerId), true);
-  // focus loss: fence synchronously and send Stop (wjEnd); the gate stays Closed until release + 300 ms after return
-  const lose = (cause) => { WJ.focusAt = Infinity; if (WJ.state === 'Active') wjEnd(cause); else wjFence(cause); };
+  // a pointer input ends where the Cartesian button's own hold ends (teleop.js cartButton): pointerup, pointercancel,
+  // lostpointercapture (bubbles to window)
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) window.addEventListener(ev, (e) => wjReleasePointer(e.pointerId), true);
+  // focus loss: fence synchronously and send Stop (wjEnd); the gate stays Closed until release + 300 ms after return.
+  // Pointer inputs are released as the buttons' holds are (releaseAll on blur / hide), so a pointerup lost while the
+  // page was away cannot keep the gate Closed; the still-pressed pointer moves nothing until a new pointerdown.
+  // Keys stay down and dead until their keyup.
+  const dropPointers = () => { for (const [id, r] of WJ.inputs) if (r.kind !== 'key') WJ.inputs.delete(id); };
+  const lose = (cause) => { WJ.focusAt = Infinity; if (WJ.state === 'Active') wjEnd(cause); else wjFence(cause); dropPointers(); };
   const back = () => { if (WJ.focusAt === Infinity) WJ.focusAt = wjNow(); };
   window.addEventListener('blur', (e) => { if (e.target === window) lose('blur'); });
   window.addEventListener('pagehide', () => lose('pagehide'));
