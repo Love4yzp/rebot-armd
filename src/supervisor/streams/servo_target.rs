@@ -183,9 +183,6 @@ impl SupervisorInner {
         if frame.jog_armed == 0 {
             return Ok(());
         }
-        if self.config.feetech.is_some() {
-            return Err(crate::rt_core::mailbox::Refusal::code("JOG_UNSUPPORTED"));
-        }
         let cur = self.jog_gen_now_at(ctx.now);
         if self.jog_rt.exhausted || frame.jog_armed != cur {
             return Err(crate::rt_core::mailbox::Refusal::code("JOG_ENDED"));

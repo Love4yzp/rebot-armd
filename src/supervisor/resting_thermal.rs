@@ -497,14 +497,6 @@ impl SupervisorInner {
     }
 
     pub(crate) fn recompute_active_kin_hash(&mut self) {
-        if self.config.feetech.is_some() {
-            self.active_kin_hash = 0;
-            self.core.hub().kin_model().set_feetech_unsupported();
-            if self.rt_executor_owned {
-                self.core.hub().kin_model().publish_active_kin_hash(0);
-            }
-            return;
-        }
         self.active_kin_hash = if self.jog_rt.exhausted {
             0
         } else {
@@ -532,7 +524,7 @@ impl SupervisorInner {
 
     #[cfg(test)]
     pub(crate) fn assert_active_kin_hash(&self) {
-        if self.config.feetech.is_some() || self.jog_rt.exhausted {
+        if self.jog_rt.exhausted {
             assert_eq!(self.active_kin_hash, 0);
         } else {
             assert_eq!(self.active_kin_hash, self.kin_content_hash());

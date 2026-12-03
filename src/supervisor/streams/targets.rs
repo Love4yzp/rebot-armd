@@ -131,15 +131,6 @@ pub fn servo_outcome_reply(refusal: &Refusal, ctx: &ReplyCtx) -> Option<Value> {
             v["reason"] = json!("invalid_jog");
             v
         }
-        "JOG_UNSUPPORTED" => {
-            let mut v = servo_reject(
-                "JOG_UNSUPPORTED",
-                "WASM jog is not supported on Feetech profiles",
-                ctx.epoch_id,
-            );
-            v["reason"] = json!("jog_unsupported");
-            v
-        }
         "MODEL_STALE" => {
             let mut v = servo_reject("MODEL_STALE", "Kinematic model revision is stale", ctx.epoch_id);
             v["reason"] = json!("model_stale");
@@ -657,9 +648,6 @@ impl SupervisorInner {
         if self.core.motion_inhibited_by_config() { return Err(Refusal::code("CONFIG_BUSY")); }
         #[cfg(not(target_arch = "wasm32"))]
         if self.sessions.blocks_ordinary_output(None) { return Err(Refusal::code("MOTION_BUSY")); }
-        if frame.jog_armed != 0 && self.config.feetech.is_some() {
-            return Err(Refusal::code("JOG_UNSUPPORTED"));
-        }
         if self.stale_jog_hash(frame.kin_hash, frame.jog_armed) {
             return Err(Refusal::code("MODEL_STALE"));
         }
