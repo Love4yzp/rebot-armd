@@ -891,3 +891,71 @@ async fn ws_synchronous_plan_refusal_and_post_plan_async_refusals_match_reduced_
         }
     }
 }
+
+/// Real lease-free WS `dry_run: true` frame on BOTH owners: verifies `command_ack` carries
+/// `grasp_selection` and the single selection-time INFO log carries wire `request_id`,
+/// non-null `admission_request_id`, `connection_id`, and a payload identical to the ACK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_lease_free_dry_run_emits_grasp_selection_and_correlated_info_log() {
+    let capture = global_event_capture();
+
+    for owner in Owner::BOTH {
+        let sc = TelemetryScene::start(owner, [0.42, 0.0, 0.26], vec![], true).await;
+        let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
+        let mut req = sc.adaptive_request(&poly, 0.035, json!({"max_tool_tilt_deg": 0.0}));
+        req["dry_run"] = json!(true);
+        let src = Arc::new(AlwaysStaleSource::new());
+        let tmp = tempfile::tempdir().unwrap();
+        let router = build_router(sc.sup.clone(), src, &tmp);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+        let ep = sc.sup.estop_epoch();
+        let wire_req_id: u64 = if owner == Owner::Legacy { 9501 } else { 9502 };
+
+        // Lease-free: do NOT send `acquire_lease` before issuing `dry_run: true`.
+        ws.send(WsMsg::Text(json!({
+            "type": "command",
+            "request_id": wire_req_id,
+            "epoch_id": ep,
+            "path": "/api/v1/action/grasp",
+            "body": req
+        }).to_string().into())).await.unwrap();
+
+        let ack = ws_next_of_type(&mut ws, &["command_ack"]).await;
+        assert_eq!(ack["request_id"], json!(wire_req_id), "{owner:?}: {ack}");
+        assert_eq!(ack["reachable"], json!(true), "{owner:?}: {ack}");
+        assert_summary_shape(&ack["grasp_selection"], Some("chord"), "selected");
+
+        let evs: Vec<_> = capture
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.get("request_id").and_then(Value::as_str) == Some(&wire_req_id.to_string()))
+            .cloned()
+            .collect();
+        assert_eq!(evs.len(), 1, "{owner:?}: expected 1 INFO log for WS dry-run: {evs:?}");
+        assert_eq!(evs[0]["level"], json!("INFO"));
+        assert_eq!(evs[0]["dry_run"], json!(true));
+        assert!(
+            evs[0].get("admission_request_id").and_then(Value::as_u64).is_some_and(|v| v > 0),
+            "{owner:?}: WS dry-run log must carry non-null admission_request_id: {:?}",
+            evs[0]
+        );
+        assert!(
+            evs[0].get("connection_id").and_then(Value::as_u64).is_some(),
+            "{owner:?}: WS dry-run log must carry connection_id: {:?}",
+            evs[0]
+        );
+        let logged_payload: Value =
+            serde_json::from_str(evs[0]["grasp_selection"].as_str().unwrap()).unwrap();
+        assert_eq!(logged_payload, ack["grasp_selection"], "{owner:?}: WS dry-run log must equal ACK summary");
+
+        srv.abort();
+        sc.stop();
+    }
+}
