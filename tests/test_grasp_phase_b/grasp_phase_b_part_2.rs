@@ -489,7 +489,8 @@ async fn phase_b_revalidation_and_revision_fencing_both_owners() {
                 ArmError::Motion(armd::motion::MotionError::PlanStale(_))
             ) || matches!(
                 err,
-                ArmError::Rejected { ref code, .. } if code == "PLAN_STALE"
+                ArmError::Rejected { ref code, .. } | ArmError::Detailed { ref code, .. }
+                    if code == "PLAN_STALE"
             );
             assert!(is_plan_stale, "{owner:?}: expected PLAN_STALE, got {err:?}");
             rig.shutdown();
