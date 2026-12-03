@@ -29,7 +29,7 @@ pub mod limited {
     pub const LAG_CAP: u32 = 1 << 11;
     pub const ECHO_HOLD: u32 = 1 << 12;
     pub const POSITION_LIMIT: u32 = 1 << 13;
-    /// Unfiltered measured-lag hard hold at `0.9 * servo_max_lead_rad` bound the step.
+    /// Unfiltered measured-lag hard hold at `servo_max_lead_rad` bound the step.
     pub const LAG_HOLD: u32 = 1 << 14;
 }
 
@@ -397,7 +397,7 @@ impl JogState {
                 apply_bound(step_max / dq[j].abs(), j, flag, &mut scale, &mut scale_lim);
             }
         }
-        // 7. directional bounds: unfiltered measured-lag hard hold at 0.9 * L (preserving recovery
+        // 7. directional bounds: unfiltered measured-lag hard hold at L (preserving recovery
         // toward q_meas from outside the envelope while bounding crossover on the far side),
         // and hold against echo.
         let hold_rad = super::lag::LAG_HOLD_FRAC * m.lead;

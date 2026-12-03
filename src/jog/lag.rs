@@ -1,7 +1,8 @@
 //! Lag-model per-joint speed cap for the WASM Cartesian jog (1.6.5 A2).
 //!
-//! Computes `v_lag_j = (0.9 * L - 0.01 - b_j) / (tau_j + feedback_age + T_served)` from the
-//! profile's optional `jog_lag` block (or actuator-family defaults), where `L = servo_max_lead_rad`.
+//! Computes `v_lag_j = (L - b_j - eps) / (tau_j + feedback_age + T_served)` from the
+//! profile's optional `jog_lag` block (or actuator-family defaults), where `L = servo_max_lead_rad`
+//! and `eps = LAG_MARGIN_RAD` (`0.005 rad` quantization margin).
 //! Stack-only resolution (`resolve_inline` + `derive_joint_lag_cap_noalloc`) guarantees zero heap
 //! allocations on RT hashing (`kin_content_hash`) on both valid and error paths.
 
@@ -11,10 +12,10 @@ use super::snapshot::JOG_MAX_DOF;
 use crate::model::ArmConfig;
 use crate::motor_mode::ControlMode;
 
-/// Hard-hold fraction of `servo_max_lead_rad` (`H = 0.90 * L`).
-pub const LAG_HOLD_FRAC: f64 = 0.90;
-/// Headroom margin subtracted from `H` when deriving the continuous lag-model speed cap (rad).
-pub const LAG_MARGIN_RAD: f64 = 0.01;
+/// Hard-hold fraction of `servo_max_lead_rad` (`H = 1.0 * L`, matching armd's lead limit).
+pub const LAG_HOLD_FRAC: f64 = 1.0;
+/// Quantization margin subtracted from `H` when deriving the continuous lag-model speed cap (rad).
+pub const LAG_MARGIN_RAD: f64 = 0.005;
 /// Default browser/WS scheduling + observation age added to the served period (s).
 pub const DEFAULT_FEEDBACK_SCHEDULING_AGE_S: f64 = 0.03;
 /// Default Damiao POS_VEL time constants (s): J1–J3 (`0.70 s`), J4–J6 (`0.185 s`).
@@ -49,7 +50,7 @@ impl LagCapError {
     pub const fn message(self) -> &'static str {
         match self {
             Self::InvalidInput => "non-finite or out-of-range jog_lag input",
-            Self::NonPositiveHeadroom => "jog_lag headroom (0.9 * L - 0.01 - dead_band) must be positive",
+            Self::NonPositiveHeadroom => "jog_lag headroom (L - dead_band - 0.005) must be positive",
             Self::NonPositiveDenominator => "jog_lag denominator (tau + feedback_age + period) must be positive",
             Self::Overflow => "derived jog_lag velocity overflowed or underflowed to non-positive/non-finite",
         }
