@@ -363,7 +363,6 @@ impl GraspSetup {
                 check(task.description.as_ref().is_none_or(|d| d.len() <= 200), &format!("grasp task {name}: description must be at most 200 bytes"))?;
                 check(!task.overrides.contains_key("tasks"), &format!("grasp task {name}: overrides cannot contain tasks"))?;
                 if let Some(m) = &task.models { m.validate().map_err(|e| format!("grasp task {name}: {e}"))?; }
-                task.validate_static_requirements(name)?;
                 base.apply_fields(&task.overrides).and_then(|s| s.validate()).map_err(|e| format!("grasp task {name}: {e}"))?;
             }
         }
@@ -398,27 +397,39 @@ impl GraspSetup {
         Ok(out)
     }
 
-    /// Like [`Self::patched`], mapping a statically unsatisfiable task whose `models` unloads a
-    /// slot its `requires` needs to `422 TASK_UNSUPPORTED`, and other validation errors to
+    /// Loaded tasks whose `models` statically contradict `requires` (for example from an older
+    /// persisted `grasp_setup.json`). Reported in `GET /api/v1/grasp/setup` and refused at use
+    /// with `TASK_UNSUPPORTED` without discarding the rest of the setup on load.
+    pub fn invalid_tasks(&self) -> std::collections::BTreeMap<String, String> {
+        self.tasks
+            .iter()
+            .filter_map(|(name, task)| {
+                task.validate_static_requirements(name)
+                    .err()
+                    .map(|why| (name.clone(), why))
+            })
+            .collect()
+    }
+
+    /// Like [`Self::patched`], enforcing static `models`/`requires` contradiction checks when
+    /// saving `tasks` (`422 TASK_UNSUPPORTED`), and mapping other validation errors to
     /// `INVALID_COMMAND`.
     pub fn patched_arm(&self, patch: &Value) -> Result<Self, ArmError> {
         let Some(obj) = patch.as_object() else {
             return Err(MotionError::InvalidCommand("grasp setup must be a JSON object".into()).into());
         };
         let out = self.apply_fields(obj).map_err(MotionError::InvalidCommand)?;
-        if let Err(err) = out.validate() {
+        out.validate().map_err(MotionError::InvalidCommand)?;
+        if obj.contains_key("tasks") {
             for (name, task) in &out.tasks {
                 if let Err(why) = task.validate_static_requirements(name) {
-                    if why == err {
-                        return Err(ArmError::Rejected {
-                            status: 422,
-                            code: super::TASK_UNSUPPORTED.to_string(),
-                            message: why,
-                        });
-                    }
+                    return Err(ArmError::Rejected {
+                        status: 422,
+                        code: super::TASK_UNSUPPORTED.to_string(),
+                        message: why,
+                    });
                 }
             }
-            return Err(MotionError::InvalidCommand(err).into());
         }
         Ok(out)
     }
@@ -522,6 +533,9 @@ pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
     match &outcome {
         LoadOutcome::Loaded => {
             tracing::info!("Grasp setup loaded from {}", path.display());
+            for (name, why) in setup.invalid_tasks() {
+                tracing::warn!("Grasp task {name:?} has conflicting models/requires and will be refused at use: {why}");
+            }
             log_grasp_width_check(&inner, setup.max_grasp_width_m);
         }
         LoadOutcome::Missing => {

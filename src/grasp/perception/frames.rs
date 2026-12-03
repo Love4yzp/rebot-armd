@@ -271,6 +271,8 @@ pub struct ProviderModels {
     pub catalogue: BTreeMap<String, Option<f64>>,
     /// Catalogue name -> `kind` (`detect`, `segment`, `obb`, `depth`), when reported.
     pub catalogue_kinds: BTreeMap<String, String>,
+    /// Catalogue name -> `metric` bool for depth entries, when declared by the provider.
+    pub catalogue_metric: BTreeMap<String, bool>,
     /// `ion` (`base_mb`, `total_mb`, `reserve_mb`), when reported.
     pub ion: Option<[f64; 3]>,
 }
@@ -288,6 +290,9 @@ impl ProviderModels {
         let catalogue_kinds = entries.map(|a| a.iter().filter_map(|e| {
             Some((e.get("name")?.as_str()?.to_string(), e.get("kind")?.as_str()?.to_string()))
         }).collect()).unwrap_or_default();
+        let catalogue_metric = entries.map(|a| a.iter().filter_map(|e| {
+            Some((e.get("name")?.as_str()?.to_string(), e.get("metric")?.as_bool()?))
+        }).collect()).unwrap_or_default();
         let ion = v.get("ion").and_then(|i| Some([f(i, &["base_mb"])?, f(i, &["total_mb"])?, f(i, &["reserve_mb"])?]));
         Some(Self {
             generation: m.get("generation").and_then(Value::as_u64)?,
@@ -296,6 +301,7 @@ impl ProviderModels {
             swap_error: name(swap.and_then(|s| s.get("error"))),
             catalogue,
             catalogue_kinds,
+            catalogue_metric,
             ion,
         })
     }

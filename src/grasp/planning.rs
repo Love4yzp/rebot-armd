@@ -9,9 +9,10 @@ use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
 
 use super::backend::{body_requests_adaptive, check_availability};
 use super::{
-    box_centre, camera_down_mode, camera_down_pose, look_down, refuse_calibrated_request,
-    run_preflight, CamModel, DetectionSource, GraspSetup, HeightProbeMode, ModeInfo, Planner,
-    PlannerSource, PreflightMode, PreflightSpec, TaskModels, TaskRequires,
+    box_centre, camera_down_mode, camera_down_pose, check_static_task_requirements, look_down,
+    refuse_calibrated_request, run_preflight, CamModel, DetectionSource, GraspSetup,
+    HeightProbeMode, ModeInfo, Planner, PlannerSource, PreflightMode, PreflightSpec, TaskModels,
+    TaskRequires,
 };
 
 // ---- request ----
@@ -257,6 +258,7 @@ fn prepare_any(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Pend
     let adaptive = request.planner == Planner::Adaptive;
     let source = request.planner_source;
     check_availability(&request, &inner.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
+    check_static_task_requirements(&request)?;
     let input = inner.plan_input().map_err(|e| if adaptive { adaptive_planner_err("request", source, e) } else { e })?;
     Ok(PendingGrasp {
         input,
@@ -368,6 +370,7 @@ fn prepare_from_env_parts(
     let adaptive = request.planner == Planner::Adaptive;
     let source = request.planner_source;
     check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
+    check_static_task_requirements(&request)?;
     let input = plan_input().map_err(|e| if adaptive { adaptive_planner_err("request", source, e) } else { e })?;
     let mut pending = PendingGrasp {
         input,
@@ -634,6 +637,9 @@ pub struct DryRun {
     pub task: Option<(bool, Option<String>)>,
     /// True when the task's `models` would switch the provider's resident set (dry-run never switches).
     pub needs_model_switch: bool,
+    /// Set when a required property of a switched model is not declared by the provider catalogue
+    /// (e.g. `"depth_metric"`).
+    pub requirement_unverified: Option<&'static str>,
     /// Adaptive planner: the selection reply ([`crate::grasp_select::Selection::to_json`])
     /// plus `legacy` (the legacy verdict on the same request).
     pub adaptive: Option<Value>,
@@ -659,6 +665,9 @@ impl DryRun {
         }
         if self.needs_model_switch {
             m.insert("needs_model_switch".into(), serde_json::json!(true));
+        }
+        if let Some(unverified) = self.requirement_unverified {
+            m.insert("requirement_unverified".into(), serde_json::json!(unverified));
         }
         if let Some(Value::Object(a)) = &self.adaptive {
             for (k, v) in a { m.insert(k.clone(), v.clone()); }
@@ -705,6 +714,7 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
             planner,
             task,
             needs_model_switch: false,
+            requirement_unverified: None,
             adaptive,
             admission,
         };
@@ -712,10 +722,12 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
 
     let mut task = None;
     let mut needs_model_switch = false;
+    let mut requirement_unverified = None;
     if let Some(spec) = preflight_spec {
         if let Ok(outcome) = run_preflight(source, &spec, selected_chord, PreflightMode::DryRun).await {
             task = outcome.task;
             needs_model_switch = outcome.needs_model_switch;
+            requirement_unverified = outcome.requirement_unverified;
             if let Some(refusal) = outcome.refusal {
                 if let Some(Value::Object(ref mut obj)) = adaptive {
                     let br = crate::grasp_select::BestRefusal {
@@ -732,11 +744,25 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
                     obj.insert("outcome".into(), serde_json::json!("infeasible"));
                     obj.insert("failing_phase".into(), serde_json::json!(refusal.phase));
                     obj.insert("best_refusal".into(), br.to_json());
+                } else if refusal.code == "DETECTION_UNAVAILABLE" {
+                    reachable = false;
+                    code = Some(refusal.code.to_string());
+                    message = Some(refusal.message);
                 }
             }
         }
     }
-    DryRun { reachable, code, message, planner, task, needs_model_switch, adaptive, admission }
+    DryRun {
+        reachable,
+        code,
+        message,
+        planner,
+        task,
+        needs_model_switch,
+        requirement_unverified,
+        adaptive,
+        admission,
+    }
 }
 
 /// Dry-run planning verdict before provider mode/requirement evaluation.

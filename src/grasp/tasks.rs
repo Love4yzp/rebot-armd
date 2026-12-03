@@ -31,21 +31,65 @@ pub struct GraspTask {
 impl GraspTask {
     /// Reject a task whose `models` explicitly unloads (`null`) a slot demanded by `requires`.
     pub(super) fn validate_static_requirements(&self, name: &str) -> Result<(), String> {
-        let Some(models) = &self.models else { return Ok(()); };
-        if let (Some(None), Some(kind)) = (&models.detector, self.requires.model_kind) {
-            return Err(format!(
-                "grasp task {name}: models.detector unloads the detector required by requires.model_kind {}",
-                kind.name()
-            ));
-        }
-        if let (Some(None), Some(depth)) = (&models.depth, self.requires.depth) {
-            let want = match depth { DepthReq::Any => "any", DepthReq::Metric => "metric" };
-            return Err(format!(
-                "grasp task {name}: models.depth unloads the depth pipeline required by requires.depth {want}"
-            ));
-        }
-        Ok(())
+        validate_static_slot_conflict(name, &self.requires, self.models.as_ref())
     }
+}
+
+pub(super) fn validate_static_slot_conflict(
+    name: &str,
+    requires: &TaskRequires,
+    models: Option<&TaskModels>,
+) -> Result<(), String> {
+    let Some(models) = models else { return Ok(()); };
+    if let (Some(None), Some(kind)) = (&models.detector, requires.model_kind) {
+        return Err(format!(
+            "grasp task {name}: models.detector unloads the detector required by requires.model_kind {}",
+            kind.name()
+        ));
+    }
+    if let (Some(None), Some(depth)) = (&models.depth, requires.depth) {
+        let want = match depth { DepthReq::Any => "any", DepthReq::Metric => "metric" };
+        return Err(format!(
+            "grasp task {name}: models.depth unloads the depth pipeline required by requires.depth {want}"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a loaded task whose `models` statically contradicts its `requires` at request
+/// preparation (both dry-run and live, independent of provider availability).
+pub(super) fn check_static_task_requirements(request: &GraspRequest) -> Result<(), ArmError> {
+    let Some(name) = request.task.as_deref() else { return Ok(()); };
+    let Err(why) = validate_static_slot_conflict(name, &request.requires, request.models.as_ref()) else {
+        return Ok(());
+    };
+    let adaptive = request.planner == Planner::Adaptive;
+    let mut details = serde_json::Map::new();
+    details.insert("failing_phase".into(), serde_json::json!("task"));
+    details.insert("outcome".into(), serde_json::json!("infeasible"));
+    details.insert("task_supported".into(), serde_json::json!(false));
+    details.insert("task_reason".into(), serde_json::json!(why));
+    if adaptive {
+        details.insert("adaptive_planner".into(), serde_json::json!(true));
+        if request.planner_source == super::PlannerSource::Task {
+            details.insert("planner".into(), serde_json::json!(Planner::Adaptive.name()));
+        }
+    }
+    let br = crate::grasp_select::BestRefusal {
+        candidate_id: None,
+        phase: "task".into(),
+        code: TASK_UNSUPPORTED.into(),
+        message: why.clone(),
+        value: None,
+        bound: None,
+    };
+    details.insert("best_refusal".into(), br.to_json());
+    Err(ArmError::Detailed {
+        status: 422,
+        code: TASK_UNSUPPORTED.to_string(),
+        message: if adaptive { format!("[task] {why}") } else { why },
+        details: Box::new(Value::Object(details)),
+    })
 }
 
 /// Perception requirements of a grasp task, compared with the provider's `GET /api/mode`.
@@ -244,27 +288,31 @@ pub(super) struct PreflightOutcome {
     pub mode: Option<Result<ModeInfo, String>>,
     pub task: Option<(bool, Option<String>)>,
     pub needs_model_switch: bool,
+    /// Set in dry-run when a task requires a switched model property not declared by the
+    /// provider catalogue (e.g. `"depth_metric"`).
+    pub requirement_unverified: Option<&'static str>,
     pub refusal: Option<PreflightRefusal>,
 }
 
 /// Check `requires` against the model set the provider WILL have after `models` is applied.
 ///
-/// Unloaded slots (`models.<slot>: null`) count as absent; catalogued detector kinds are checked
-/// before any switch; unchanged slots are checked against the current `mode`. When `check_budget`
-/// is true (dry-run), the catalogue ION budget is checked without issuing a swap.
+/// Unloaded slots (`models.<slot>: null`) count as absent; catalogued detector kinds and depth
+/// `metric` flags are checked before any switch; unchanged or explicitly retained resident slots
+/// are checked against the current `mode`. When `check_budget` is true (dry-run), the catalogue
+/// ION budget is checked without issuing a swap.
 ///
-/// Returns `Ok(switch_body)` when compatible (`Some(body)` if a switch is needed, `None` if the
-/// resident set already matches), or `Err((reason, needs_model_switch))` when refused.
+/// Returns `Ok((switch_body, requirement_unverified))` when compatible, or
+/// `Err((reason, needs_model_switch))` when refused.
 fn evaluate_post_switch_requirements(
     task: &str,
     requires: &TaskRequires,
     models: Option<&TaskModels>,
     mode: &ModeInfo,
     check_budget: bool,
-) -> Result<Option<Value>, (String, bool)> {
+) -> Result<(Option<Value>, Option<&'static str>), (String, bool)> {
     let Some((want, body)) = models.and_then(|w| w.switch_body(mode).map(|b| (w, b))) else {
         return match requires.check(task, mode) {
-            Ok(()) => Ok(None),
+            Ok(()) => Ok((None, None)),
             Err(why) => Err((why, false)),
         };
     };
@@ -296,10 +344,21 @@ fn evaluate_post_switch_requirements(
                             true,
                         ));
                     }
+                } else if mode
+                    .models
+                    .as_ref()
+                    .and_then(|pm| pm.resident.detector.as_deref())
+                    == Some(det_name.as_str())
+                {
+                    let det_only = TaskRequires { model_kind: Some(req_kind), depth: None };
+                    if let Err(why) = det_only.check(task, mode) {
+                        return Err((why, true));
+                    }
                 }
             }
         }
     }
+    let mut requirement_unverified: Option<&'static str> = None;
     if let Some(req_depth) = requires.depth {
         let want_depth = match req_depth { DepthReq::Any => "any", DepthReq::Metric => "metric" };
         match &want.depth {
@@ -324,17 +383,46 @@ fn evaluate_post_switch_requirements(
                         ));
                     }
                 }
+                if req_depth == DepthReq::Metric {
+                    match mode.models.as_ref().and_then(|pm| pm.catalogue_metric.get(depth_name).copied()) {
+                        Some(true) => {}
+                        Some(false) => {
+                            return Err((
+                                format!("task {task} needs depth metric, provider depth model is not metric"),
+                                true,
+                            ));
+                        }
+                        None => {
+                            let retained_resident = mode
+                                .models
+                                .as_ref()
+                                .and_then(|pm| pm.resident.depth.as_deref())
+                                == Some(depth_name.as_str());
+                            if retained_resident && mode.reported {
+                                let depth_only = TaskRequires { model_kind: None, depth: Some(DepthReq::Metric) };
+                                if let Err(why) = depth_only.check(task, mode) {
+                                    return Err((why, true));
+                                }
+                            } else {
+                                requirement_unverified = Some("depth_metric");
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    Ok(Some(body))
+    Ok((Some(body), requirement_unverified))
 }
 
 /// Shared post-plan ordered preflight for both live grasps ([`preflight`]) and dry-run
 /// ([`super::dry_run_task`]).
 ///
-/// Order: provider reachability → projected post-switch requirement check (and catalogue budget in
-/// dry-run) → live model switch (live only) → post-switch requirement check (live only).
+/// Dry-run contract: predicts refusals following from the stored task, setup, arm, target
+/// geometry, and provider capability reported by `mode_info()` and `models.catalogue` at the time
+/// of the call. Does not predict transient conditions (provider outages after the call, live
+/// model-swap admission `VISION_BUSY`, or undeclared catalogue model properties). Task-free
+/// `strategy` dry-runs do not probe the vision provider (1.6.3 behavior).
 pub(super) async fn run_preflight(
     source: &dyn DetectionSource,
     spec: &PreflightSpec,
@@ -355,6 +443,7 @@ pub(super) async fn run_preflight(
         mode: None,
         task: spec.task.as_ref().map(|_| (true, None)),
         needs_model_switch: false,
+        requirement_unverified: None,
         refusal: None,
     })
 }
@@ -378,12 +467,13 @@ async fn preflight_task_reqs(
     };
     let m = match source.mode_info().await {
         Ok(m) => m,
-        Err(e) if is_adaptive => {
+        Err(e) if is_adaptive || preflight_mode == PreflightMode::DryRun => {
             let msg = format!("vision provider unreachable: {e}");
             return Ok(PreflightOutcome {
                 mode: Some(Err(e)),
                 task: Some((false, Some(msg.clone()))),
                 needs_model_switch: false,
+                requirement_unverified: None,
                 refusal: Some(PreflightRefusal {
                     status: 503,
                     code: "DETECTION_UNAVAILABLE",
@@ -397,24 +487,26 @@ async fn preflight_task_reqs(
                 mode: Some(Err(e)),
                 task: Some((true, None)),
                 needs_model_switch: false,
+                requirement_unverified: None,
                 refusal: None,
             });
         }
     };
     let check_budget = preflight_mode == PreflightMode::DryRun;
-    let switch_body = match evaluate_post_switch_requirements(
+    let (switch_body, requirement_unverified) = match evaluate_post_switch_requirements(
         task,
         &spec.requires,
         spec.models.as_ref(),
         &m,
         check_budget,
     ) {
-        Ok(body) => body,
+        Ok(ok) => ok,
         Err((why, needs_switch)) => {
             return Ok(PreflightOutcome {
                 mode: Some(Ok(m)),
                 task: Some((false, Some(why.clone()))),
                 needs_model_switch: needs_switch,
+                requirement_unverified: None,
                 refusal: Some(PreflightRefusal {
                     status: 422,
                     code: TASK_UNSUPPORTED,
@@ -429,6 +521,7 @@ async fn preflight_task_reqs(
             mode: Some(Ok(m)),
             task: Some((true, None)),
             needs_model_switch: false,
+            requirement_unverified: None,
             refusal: None,
         });
     };
@@ -437,6 +530,7 @@ async fn preflight_task_reqs(
             mode: Some(Ok(m)),
             task: Some((true, Some("needs model switch".into()))),
             needs_model_switch: true,
+            requirement_unverified,
             refusal: None,
         });
     }
@@ -447,6 +541,7 @@ async fn preflight_task_reqs(
                 mode: Some(Ok(m)),
                 task: Some((false, Some(why.clone()))),
                 needs_model_switch: true,
+                requirement_unverified: None,
                 refusal: Some(PreflightRefusal {
                     status: 422,
                     code: TASK_UNSUPPORTED,
@@ -479,6 +574,7 @@ async fn preflight_task_reqs(
         mode: Some(post_mode),
         task: task_verdict,
         needs_model_switch: true,
+        requirement_unverified: None,
         refusal,
     })
 }
@@ -488,6 +584,16 @@ async fn preflight_chord(
     spec: &PreflightSpec,
     preflight_mode: PreflightMode,
 ) -> Result<PreflightOutcome, ArmError> {
+    // Task-free `strategy` dry-runs keep 1.6.3 behavior (no provider probe).
+    if preflight_mode == PreflightMode::DryRun && spec.task.is_none() {
+        return Ok(PreflightOutcome {
+            mode: None,
+            task: None,
+            needs_model_switch: false,
+            requirement_unverified: None,
+            refusal: None,
+        });
+    }
     if preflight_mode == PreflightMode::Live {
         crate::vision_detector::reconcile_pending_swap(source).await?;
     }
@@ -498,6 +604,7 @@ async fn preflight_chord(
             mode: Some(Err(e)),
             task: spec.task.as_ref().map(|_| (false, Some(msg.clone()))),
             needs_model_switch: false,
+            requirement_unverified: None,
             refusal: Some(PreflightRefusal {
                 status: 503,
                 code: "DETECTION_UNAVAILABLE",
@@ -510,6 +617,7 @@ async fn preflight_chord(
         mode: Some(mode),
         task: spec.task.as_ref().map(|_| (true, None)),
         needs_model_switch: false,
+        requirement_unverified: None,
         refusal: None,
     })
 }
@@ -590,8 +698,8 @@ async fn switch_models(source: &dyn DetectionSource, body: &Value, task: &str) -
 #[cfg(test)]
 fn task_verdict(task: &str, requires: &TaskRequires, models: Option<&TaskModels>, mode: &ModeInfo) -> (bool, Option<String>) {
     match evaluate_post_switch_requirements(task, requires, models, mode, true) {
-        Ok(Some(_)) => (true, Some("needs model switch".into())),
-        Ok(None) => (true, None),
+        Ok((Some(_), _)) => (true, Some("needs model switch".into())),
+        Ok((None, _)) => (true, None),
         Err((why, _)) => (false, Some(why)),
     }
 }
