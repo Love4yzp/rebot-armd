@@ -1,15 +1,24 @@
-// Loader of the armd jog WASM module (kin_abi 1, wasm-jog-spec 1.3). No DOM access: the same
-// file runs in the cockpit and in Node (scripts/jog_wasm_parity.mjs). CommonJS or a global
-// `ArmdJogWasm`.
+// Loader of the armd jog WASM module (kin_abi 2, wasm-jog-spec 1.3 / 1.6.5 A2). No DOM access:
+// the same file runs in the cockpit and in Node (scripts/jog_wasm_parity.mjs). CommonJS or a
+// global `ArmdJogWasm`.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.ArmdJogWasm = factory();
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
-  const KIN_ABI = 1;
+  const KIN_ABI = 2;
   const IO = {
     Q_RESEED: 0, Q_MEAS: 8, ECHO: 16, TWIST: 24, FRAME: 30, DT: 31, SPEED_SCALE: 32, FLAGS: 33,
     Q_TARGET: 40, TCP: 48, STATUS: 54, LIMITED: 55, SCALE: 56, LAG: 57, RESIDUAL: 58, LEN: 64,
+  };
+  const LIMITED = {
+    LINEAR_CAP: 1 << 8,
+    ANGULAR_CAP: 1 << 9,
+    VELOCITY: 1 << 10,
+    LAG_CAP: 1 << 11,
+    ECHO_HOLD: 1 << 12,
+    POSITION_LIMIT: 1 << 13,
+    LAG_HOLD: 1 << 14,
   };
   const STATUS = ['OK', 'SINGULAR', 'REFUSED', 'BRANCH', 'INVALID_INPUT', 'INVALID_HANDLE'];
   const enc = new TextEncoder();
@@ -84,5 +93,5 @@
     free() { const s = this.x.armd_jog_free(this.handle); this.handle = 0; this._io = null; return s; }
   }
 
-  return { JogWasm, IO, STATUS, KIN_ABI };
+  return { JogWasm, IO, LIMITED, STATUS, KIN_ABI };
 });

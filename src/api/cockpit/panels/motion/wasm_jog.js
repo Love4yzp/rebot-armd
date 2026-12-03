@@ -15,7 +15,7 @@ const WJ = {
   owns: WJ_CART.includes('wasm'), // the WASM path owns Cartesian held input; false after the fallback switch
   load: 'off',                     // off | loading | ready | failed
   reason: '', reasonVars: null,    // why the WASM path is not used (fallback) or a guard refused
-  lib: null, mod: null, body: null, modelRev: null, period: 0, caps: null, armDof: 0, lead: 0, timer: null, loadAt: -Infinity,
+  lib: null, mod: null, body: null, modelRev: null, period: 0, caps: null, armDof: 0, timer: null, loadAt: -Infinity,
   state: 'Idle',                   // Idle | Active | Stopping
   gate: 'Open', focusAt: -Infinity, inputs: new Map(),
   g: null, endedAt: null, endedBoot: null, endedWs: null, lastEnd: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
@@ -27,8 +27,18 @@ if (WJ_CART.includes('legacy')) { WJ.flag = false; WJ.owns = false; }
 const WJ_CART_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'KeyQ', 'KeyE', 'ArrowLeft', 'ArrowRight', 'KeyZ', 'KeyX']);
 const WJ_PADS = ['pad-cxy', 'pad-cz', 'pad-cp', 'pad-sxy', 'pad-sz', 'pad-srot', 'pad-sgrip'];
 const WJ_RING = 64;
-const WJ_TAPER_START = 0.60;       // mirrors src/jog/step.rs TAPER_START
-const WJ_OFFSET_CLAMP_FRAC = 0.60; // clamp arming offset to ±0.6 × taper start threshold
+const WJ_LIM = { LINEAR_CAP: 1 << 8, ANGULAR_CAP: 1 << 9, VELOCITY: 1 << 10, LAG_CAP: 1 << 11, ECHO_HOLD: 1 << 12, POSITION_LIMIT: 1 << 13, LAG_HOLD: 1 << 14 };
+function wjLimitBound(lim, obs) {
+  if (lim & WJ_LIM.LAG_HOLD) return 'lag_hold';
+  if (obs && obs.motion_limit && obs.motion_limit.reason === 'lead') return 'armd_lead';
+  if (lim & WJ_LIM.ECHO_HOLD) return 'echo_hold';
+  if (lim & WJ_LIM.POSITION_LIMIT) return 'position_limit';
+  if (lim & WJ_LIM.LAG_CAP) return 'lag_cap';
+  if (lim & WJ_LIM.VELOCITY) return 'velocity';
+  if (lim & WJ_LIM.LINEAR_CAP) return 'linear_cap';
+  if (lim & WJ_LIM.ANGULAR_CAP) return 'angular_cap';
+  return '';
+}
 const wjNow = () => performance.now();
 function wjNote(ev, extra) { WJ.log.push({ t: wjNow(), ev, ...(extra || {}) }); if (WJ.log.length > 200) WJ.log.shift(); }
 function wjReason(key, vars = null) { WJ.reason = key; WJ.reasonVars = vars; }
@@ -187,7 +197,7 @@ async function wjLoad() {
     if (!init.ok) return wjFail('wj.r.init', { msg: init.message || init.code });
     if (init.build_id !== body.build_id || cap.build_id !== body.build_id) return wjFail('wj.r.build', { a: init.build_id, b: body.build_id });
     const sn = body.snapshot;
-    WJ.body = body; WJ.modelRev = body.model_rev; WJ.caps = sn.caps; WJ.armDof = sn.arm_dof; WJ.lead = sn.servo_max_lead_rad;
+    WJ.body = body; WJ.modelRev = body.model_rev; WJ.caps = sn.caps; WJ.armDof = sn.arm_dof;
     const period = Math.round(sn.served_period_s * 1000);
     if (!(period >= 5 && period <= 200)) return wjFail('wj.r.init', { msg: 'served_period_s ' + sn.served_period_s });
     if (period !== WJ.period || !WJ.timer) { WJ.period = period; clearInterval(WJ.timer); WJ.timer = setInterval(wjTick, period); }
@@ -284,21 +294,9 @@ function wjArm(o) {
   const cmd = Array.isArray(o.commanded_positions) && o.commanded_positions.length >= S.dof && o.commanded_positions.slice(0, S.dof).every(Number.isFinite)
     ? o.commanded_positions : o.positions;
   const seed = cmd.slice(0, S.dof);
-  const lead = Number.isFinite(WJ.lead) && WJ.lead > 0
-    ? WJ.lead
-    : (WJ.body && WJ.body.snapshot && Number.isFinite(WJ.body.snapshot.servo_max_lead_rad) && WJ.body.snapshot.servo_max_lead_rad > 0
-      ? WJ.body.snapshot.servo_max_lead_rad : 0);
-  const maxOff = WJ_OFFSET_CLAMP_FRAC * WJ_TAPER_START * lead;
-  const pos = Array.isArray(o.positions) ? o.positions : [];
-  const measOffset = new Array(S.dof).fill(0);
-  for (let i = 0; i < S.dof; i++) {
-    if (i < WJ.armDof && i < pos.length && Number.isFinite(seed[i]) && Number.isFinite(pos[i])) {
-      measOffset[i] = clamp(seed[i] - pos[i], -maxOff, maxOff);
-    }
-  }
   WJ.g = { ws: S.ws, leaseGen: S.leaseGeneration, epoch: S.epoch, armed: o.jog_gen, stopGen: o.stop_generation, modelRev: WJ.modelRev,
-    seq: 0, ring: new Array(WJ_RING), seed, measOffset, echo: seed.slice(), echoSeq: 0, echoPos: null, staleEchoSince: 0,
-    firstSentAt: 0, firstEchoAt: 0, firstEchoMs: null, lastTickAt: wjNow() - WJ.period,
+    seq: 0, ring: new Array(WJ_RING), seed, echo: seed.slice(), echoSeq: 0, echoPos: null, staleEchoSince: 0,
+    firstSentAt: 0, firstEchoAt: 0, firstEchoMs: null, lastTickAt: wjNow() - WJ.period, limitBound: '',
     backlogSince: 0, divSince10: 0, divSince03: 0, tcp: o.tcp && Array.isArray(o.tcp.xyz_m) ? [...o.tcp.xyz_m, ...(o.tcp.rpy_rad || [0, 0, 0])] : [0, 0, 0, 0, 0, 0] };
   const io = WJ.mod.io();
   for (let i = 0; i < 8; i++) io[i] = i < seed.length ? seed[i] : 0;
@@ -363,7 +361,7 @@ function wjActiveTick(inp, now) {
     const io = WJ.mod.io();
     if (GRIP < 8 && ARM.jaw) io[GRIP] = gripRad();
     for (let i = 0; i < 8; i++) {
-      io[8 + i] = i < pos.length ? pos[i] + (i < g.measOffset.length ? g.measOffset[i] : 0) : 0;
+      io[8 + i] = i < pos.length ? pos[i] : 0;
       io[16 + i] = i < g.echo.length ? g.echo[i] : 0;
     }
     for (let i = 0; i < 6; i++) io[24 + i] = tw[i];
@@ -372,7 +370,7 @@ function wjActiveTick(inp, now) {
     if (st >= 4) throw new Error(WJ.lib.STATUS[st] || 'status ' + st);
     out = Array.from(io.subarray(40, 40 + S.dof));
     if (ARM.jaw) out[GRIP] = gripRad();
-    g.tcpNext = Array.from(io.subarray(48, 54)); g.limited = io[55]; g.scale = io[56];
+    g.tcpNext = Array.from(io.subarray(48, 54)); g.limited = io[55]; g.scale = io[56]; g.limitBound = wjLimitBound(g.limited, o);
   } catch (e) {
     wjNote('trap', { msg: String(e && e.message) });
     return wjFail('wj.r.trap', { msg: String(e && e.message) });
@@ -390,7 +388,7 @@ function wjActiveTick(inp, now) {
   if (!g.firstSentAt) g.firstSentAt = now;
   if (g.firstEchoAt && g.seq > g.echoSeq && !g.staleEchoSince) g.staleEchoSince = now;
   S.lastIntentAt = Date.now();
-  if (WJ.trace && WJ.trace.length < 5000) WJ.trace.push({ t: now, seq, armed: g.armed, st, limited: g.limited, scale: g.scale, tcp: g.tcp });
+  if (WJ.trace && WJ.trace.length < 5000) WJ.trace.push({ t: now, seq, armed: g.armed, st, limited: g.limited, limit_bound: g.limitBound, scale: g.scale, tcp: g.tcp });
 }
 function wjTick() {
   if (!WJ.owns) { wjMaybeReclaim(); return; }
