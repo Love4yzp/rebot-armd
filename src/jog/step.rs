@@ -25,9 +25,12 @@ pub mod limited {
     pub const LINEAR_CAP: u32 = 1 << 8;
     pub const ANGULAR_CAP: u32 = 1 << 9;
     pub const VELOCITY: u32 = 1 << 10;
-    pub const LAG_TAPER: u32 = 1 << 11;
+    /// Per-joint lag-model speed cap (`v_lag_j`) bound the step (replaces 1.6.4 `LAG_TAPER`).
+    pub const LAG_CAP: u32 = 1 << 11;
     pub const ECHO_HOLD: u32 = 1 << 12;
     pub const POSITION_LIMIT: u32 = 1 << 13;
+    /// Unfiltered measured-lag hard hold at `0.9 * servo_max_lead_rad` bound the step.
+    pub const LAG_HOLD: u32 = 1 << 14;
 }
 
 /// Jog frames of the twist (`io[30]`).
@@ -40,13 +43,6 @@ pub const BRANCH_RAD: f64 = 0.3;
 /// Largest distance of a joint target from the last echoed target while moving away (rad);
 /// below armd's 0.35 rad jump limit (reference.rs:391).
 pub const ECHO_HOLD_RAD: f64 = 0.30;
-/// Lag taper: full speed below this fraction of `servo_max_lead_rad`, zero above [`TAPER_END`].
-pub const TAPER_START: f64 = 0.60;
-pub const TAPER_END: f64 = 0.90;
-/// First-order low-pass time constant for the per-joint lag fed into the lag taper (s).
-pub const TAPER_LAG_TAU_S: f64 = 0.10;
-/// Maximum upward recovery rate of the lag taper scale (1/s; +0.05 per 20 ms, +0.10 per 40 ms).
-pub const TAPER_RISE_RATE_PER_S: f64 = 2.5;
 /// Solver iterations per step.
 pub const MAX_ITERS: usize = 2;
 
@@ -86,38 +82,12 @@ pub struct JogOutput {
     pub residual: f64,
 }
 
-/// Committed (`q_ref`) and pending (`q_cand`) joint targets, plus lag-taper smoothing state.
-#[derive(Debug, Clone, Copy)]
+/// Committed (`q_ref`) and pending (`q_cand`) joint targets.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct JogState {
     q_ref: [f64; JOG_MAX_DOF],
     q_cand: [f64; JOG_MAX_DOF],
     seeded: bool,
-    lag_lpf: [f64; JOG_MAX_DOF],
-    lag_lpf_cand: [f64; JOG_MAX_DOF],
-    lag_lpf_valid: bool,
-    lag_lpf_cand_valid: bool,
-    taper_scale: f64,
-    taper_scale_cand: f64,
-    taper_joints: u32,
-    taper_joints_cand: u32,
-}
-
-impl Default for JogState {
-    fn default() -> Self {
-        Self {
-            q_ref: [0.0; JOG_MAX_DOF],
-            q_cand: [0.0; JOG_MAX_DOF],
-            seeded: false,
-            lag_lpf: [0.0; JOG_MAX_DOF],
-            lag_lpf_cand: [0.0; JOG_MAX_DOF],
-            lag_lpf_valid: false,
-            lag_lpf_cand_valid: false,
-            taper_scale: 1.0,
-            taper_scale_cand: 1.0,
-            taper_joints: 0,
-            taper_joints_cand: 0,
-        }
-    }
 }
 
 /// Goal orientation handling of 5-DOF arms (chain.rs `solve_dls_ex`): yaw constrained at
@@ -228,17 +198,6 @@ impl JogState {
     pub fn q_cand(&self) -> &[f64; JOG_MAX_DOF] { &self.q_cand }
     pub fn seeded(&self) -> bool { self.seeded }
 
-    fn reset_taper(&mut self) {
-        self.lag_lpf = [0.0; JOG_MAX_DOF];
-        self.lag_lpf_cand = [0.0; JOG_MAX_DOF];
-        self.lag_lpf_valid = false;
-        self.lag_lpf_cand_valid = false;
-        self.taper_scale = 1.0;
-        self.taper_scale_cand = 1.0;
-        self.taper_joints = 0;
-        self.taper_joints_cand = 0;
-    }
-
     /// Seed both targets with `q`. A non-finite or out-of-range joint (`dof` joints, beyond
     /// the widened limits by more than 0.5 rad) is not stored: the state stays as it was and is
     /// left unseeded. Entries past `dof` are stored as 0.
@@ -247,7 +206,6 @@ impl JogState {
         if !ok {
             self.q_cand = self.q_ref;
             self.seeded = false;
-            self.reset_taper();
             return false;
         }
         let mut s = [0.0; JOG_MAX_DOF];
@@ -255,24 +213,18 @@ impl JogState {
         self.q_ref = s;
         self.q_cand = s;
         self.seeded = true;
-        self.reset_taper();
         true
     }
 
-    /// `q_ref = q_cand` (and commit pending lag-taper filter/hysteresis state).
+    /// `q_ref = q_cand`.
     pub fn commit(&mut self) {
         self.q_ref = self.q_cand;
-        self.lag_lpf = self.lag_lpf_cand;
-        self.lag_lpf_valid = self.lag_lpf_cand_valid;
-        self.taper_scale = self.taper_scale_cand;
-        self.taper_joints = self.taper_joints_cand;
     }
 
     /// Drop the pending target (`q_cand = q_ref`) and require a reseed.
     pub fn fence(&mut self) {
         self.q_cand = self.q_ref;
         self.seeded = false;
-        self.reset_taper();
     }
 
     fn output(&self, m: &JogModel, q: &[f64; JOG_MAX_DOF], status: u32, limited: u32, scale: f64, residual: f64, q_meas: &[f64; JOG_MAX_DOF]) -> JogOutput {
@@ -293,68 +245,11 @@ impl JogState {
 
     fn reject(&mut self, m: &JogModel, status: u32, limited: u32, inp: &JogInput) -> JogOutput {
         self.q_cand = self.q_ref;
-        self.lag_lpf_cand = self.lag_lpf;
-        self.lag_lpf_cand_valid = self.lag_lpf_valid;
-        self.taper_scale_cand = self.taper_scale;
-        self.taper_joints_cand = self.taper_joints;
         let q = self.q_ref;
         if !self.seeded {
             return JogOutput { q_target: q, tcp: [0.0; 6], status, limited, scale: 0.0, lag: 0.0, residual: 0.0 };
         }
         self.output(m, &q, status, limited, 0.0, 0.0, &inp.q_meas)
-    }
-
-    /// First-order low-pass filter on per-joint lag plus asymmetric taper hysteresis:
-    /// scale falls immediately (fail-safe) and rises at most `TAPER_RISE_RATE_PER_S * dt`.
-    fn smooth_lag_taper(
-        &self,
-        n: usize,
-        q_ref: &[f64; JOG_MAX_DOF],
-        q_meas: &[f64; JOG_MAX_DOF],
-        dq: &[f64; JOG_MAX_DOF],
-        lead: f64,
-        dt: f64,
-    ) -> ([f64; JOG_MAX_DOF], f64, u32) {
-        let alpha = dt / (TAPER_LAG_TAU_S + dt);
-        let mut lag_f = [0.0f64; JOG_MAX_DOF];
-        for j in 0..n {
-            let raw = q_ref[j] - q_meas[j];
-            lag_f[j] = if self.lag_lpf_valid {
-                self.lag_lpf[j] + alpha * (raw - self.lag_lpf[j])
-            } else {
-                raw
-            };
-        }
-        let mut raw_taper = 1.0f64;
-        let mut joints = 0u32;
-        for j in 0..n {
-            if dq[j] == 0.0 {
-                continue;
-            }
-            let lag = lag_f[j];
-            if lag == 0.0 || lag.signum() == dq[j].signum() {
-                let frac = lag.abs() / lead;
-                let f = ((TAPER_END - frac) / (TAPER_END - TAPER_START)).clamp(0.0, 1.0);
-                if f < 1.0 {
-                    joints |= 1 << j;
-                    if f < raw_taper {
-                        raw_taper = f;
-                    }
-                }
-            }
-        }
-        let max_rise = TAPER_RISE_RATE_PER_S * dt;
-        let taper_scale = if raw_taper < self.taper_scale {
-            raw_taper
-        } else {
-            raw_taper.min(self.taper_scale + max_rise)
-        };
-        let active_joints = if taper_scale < 1.0 {
-            if joints != 0 { joints } else { self.taper_joints }
-        } else {
-            0
-        };
-        (lag_f, taper_scale, active_joints)
     }
 
     /// One step from `q_ref`; leaves the result in `q_cand` (not committed).
@@ -400,13 +295,7 @@ impl JogState {
             w_b[2] = 0.0;
         }
         if k::norm(&v_b) == 0.0 && k::norm(&w_b) == 0.0 {
-            let zero_dq = [0.0f64; JOG_MAX_DOF];
-            let (lag_f, taper_scale, taper_joints) = self.smooth_lag_taper(n, &q_ref, &inp.q_meas, &zero_dq, m.lead, dt);
             self.q_cand = q_ref;
-            self.lag_lpf_cand = lag_f;
-            self.lag_lpf_cand_valid = true;
-            self.taper_scale_cand = taper_scale;
-            self.taper_joints_cand = taper_joints;
             return self.output(m, &q_ref, status::OK, lim, 1.0, 0.0, &inp.q_meas);
         }
         // 3. goal
@@ -471,18 +360,47 @@ impl JogState {
             }
         };
         for j in 0..n {
-            let step_max = m.vmax[j] * dt;
+            if dq[j] == 0.0 {
+                continue;
+            }
+            let vel_max = m.vmax[j] * dt;
+            let lag = q_ref[j] - inp.q_meas[j];
+            let toward_meas = lag != 0.0 && lag.signum() != dq[j].signum();
+            // Lag-model cap restricts motion extending lag away from q_meas; when reversing back
+            // toward q_meas, allow up to `servo_max_velocity` to unwind the opposite-sign lag
+            // without overshooting past `q_meas` by more than one `v_lag * dt` increment.
+            let lag_max = if m.v_lag[j].is_finite() {
+                if toward_meas {
+                    lag.abs() + m.v_lag[j] * dt
+                } else {
+                    m.v_lag[j] * dt
+                }
+            } else {
+                f64::INFINITY
+            };
+            let step_max = vel_max.min(lag_max);
             if dq[j].abs() > step_max {
-                bound(step_max / dq[j].abs(), j, limited::VELOCITY, &mut scale, &mut lim);
+                let flag = if lag_max < vel_max {
+                    limited::LAG_CAP
+                } else {
+                    limited::VELOCITY
+                };
+                bound(step_max / dq[j].abs(), j, flag, &mut scale, &mut lim);
             }
         }
-        // 7. directional bounds: smoothed lag taper against q_meas, hold against the echo
-        let (lag_f, taper_scale, taper_joints) = self.smooth_lag_taper(n, &q_ref, &inp.q_meas, &dq, m.lead, dt);
-        if taper_scale < 1.0 {
-            if taper_scale < scale {
-                scale = taper_scale;
+        // 7. directional bounds: unfiltered measured-lag hard hold at 0.9 * L, hold against echo
+        let hold_rad = super::lag::LAG_HOLD_FRAC * m.lead;
+        for j in 0..n {
+            if dq[j] == 0.0 {
+                continue;
             }
-            lim |= limited::LAG_TAPER | taper_joints;
+            let lag = q_ref[j] - inp.q_meas[j];
+            if lag == 0.0 || lag.signum() == dq[j].signum() {
+                let room = hold_rad - lag.abs();
+                if room <= 0.0 || room < dq[j].abs() * scale {
+                    bound(room / dq[j].abs(), j, limited::LAG_HOLD, &mut scale, &mut lim);
+                }
+            }
         }
         for j in 0..n {
             if dq[j] == 0.0 {
@@ -491,7 +409,7 @@ impl JogState {
             let gap = q_ref[j] - inp.echo[j];
             if gap == 0.0 || gap.signum() == dq[j].signum() {
                 let room = ECHO_HOLD_RAD - gap.abs();
-                if room < dq[j].abs() * scale {
+                if room <= 0.0 || room < dq[j].abs() * scale {
                     bound(room / dq[j].abs(), j, limited::ECHO_HOLD, &mut scale, &mut lim);
                 }
             }
@@ -538,10 +456,6 @@ impl JogState {
             return self.reject(m, status::REFUSED, lim, inp);
         }
         self.q_cand = q_c;
-        self.lag_lpf_cand = lag_f;
-        self.lag_lpf_cand_valid = true;
-        self.taper_scale_cand = taper_scale;
-        self.taper_joints_cand = taper_joints;
         let st = if singular { status::SINGULAR } else { status::OK };
         self.output(m, &q_c, st, lim, scale, residual, &inp.q_meas)
     }
