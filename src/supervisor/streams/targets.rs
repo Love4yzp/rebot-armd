@@ -394,7 +394,16 @@ impl TargetPort {
                 Some(servo_reject("MOTION_BUSY", msg, epoch))
             }
             Submitted::StreamsFull => Some(servo_reject("STREAMS_FULL", "too many open target streams", epoch)),
-            Submitted::OutOfOrder => Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"})),
+            Submitted::OutOfOrder => {
+                if msg.jog_armed != 0 {
+                    let mut v = servo_reject("INVALID_JOG", "Invalid jog frame", epoch);
+                    v["reason"] = json!("invalid_jog");
+                    v["jog"] = json!({"armed": msg.jog_armed, "seq": msg.jog_seq});
+                    Some(v)
+                } else {
+                    Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"}))
+                }
+            }
         }
     }
 

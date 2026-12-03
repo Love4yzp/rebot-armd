@@ -374,6 +374,13 @@ impl TargetWriter {
                     self.last_busy_was_jog = true;
                     return Submitted::Busy;
                 }
+                if frame.jog_armed != 0
+                    && frame.stream == last.stream
+                    && frame.jog_armed == last.jog_armed
+                    && frame.jog_seq <= last.jog_seq
+                {
+                    return Submitted::OutOfOrder;
+                }
             }
         }
         let slot = self.producer.back_mut();
