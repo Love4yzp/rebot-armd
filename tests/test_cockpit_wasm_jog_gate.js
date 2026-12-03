@@ -102,6 +102,7 @@ ${fnSource('sendServoFrame')}
 ${wasmJogSrc}
 this.setArm = (d) => { ARM = d; };
 this.WJ = WJ; this.wjTick = wjTick; this.wjGuard = wjGuard; this.wjStatusText = wjStatusText;
+this.wjRearm = wjRearm; this.wjOnReply = wjOnReply;
 this.wjObserveAcceptedObs = wjObserveAcceptedObs;
 this.callApi = (p, b, o) => api(p, b, o);
 this.callReleaseAll = (o) => releaseAll(o);
@@ -1112,6 +1113,8 @@ async function run(name, fn) {
       ['collision_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'BLOCKED_HOLD' }, collision: { active: true } }, false],
       ['limit_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' }, motion_limit: { reason: 'joint_limit', joint: 0 } }, false],
       ['gripper_force_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' }, motion_limit: { reason: 'gripper_force', joint: 6 } }, false],
+      ['empty_limit_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' }, motion_limit: {} }, false],
+      ['power_null_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' }, motion_limit: { reason: 'power' }, power: null }, false],
     ]) {
       const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
       P.deferStop = true;
@@ -1300,6 +1303,57 @@ async function run(name, fn) {
       assert.equal(WJ.state, 'Idle', `${label} before no_obs must not auto-restart`);
       assert.equal(P.jogFrames(t0).length, 0);
       P.ptr('pointerup', 124);
+    }
+
+    // (f) Manual Re-arm while recovery waits clears pending restart so the fenced key stays dead
+    {
+      const P = makePage(), WJ = P.ctx.WJ;
+      P.key('keydown', 'KeyW');
+      P.run(80);
+      assert.equal(WJ.state, 'Active');
+      tickWithoutObs(P, 300);
+      assert.equal(WJ.lastEnd.cause, 'no_obs');
+      await P.flush();
+      P.ctx.wjRearm(); // manual Re-arm opens gate; held KeyW must stay dead
+      const t0 = P.now;
+      P.run(200, () => ({ jog_gen: 12, stop_generation: P.stopGen, jog_cause: { gen: 12, code: 'STOPPED' } }));
+      assert.equal(WJ.state, 'Idle', 'manual Re-arm must not revive fenced held press');
+      assert.equal(P.jogFrames(t0).length, 0);
+      assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0);
+      P.key('keyup', 'KeyW');
+    }
+
+    // (g) Late JOG_ENDED reply after accepted MOTION_TIMEOUT obs preserves timeout restart; JOG_ENDED alone does not
+    {
+      const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+      C.axes.xy = [1, 0];
+      P.ptr('pointerdown', 129, pad);
+      P.run(80);
+      assert.equal(WJ.state, 'Active');
+      // Accepted MOTION_TIMEOUT obs arrives before next tick, then late JOG_ENDED reply arrives immediately
+      P.acceptObs({ jog_gen: 12, stop_generation: 3, jog_cause: { gen: 12, code: 'MOTION_TIMEOUT' } });
+      P.ctx.wjOnReply({ type: 'servo_reject', code: 'JOG_ENDED', jog: { armed: 11 } }, P.ctx.S.ws);
+      assert.equal(WJ.lastEnd.cause, 'jog_gen', 'accepted MOTION_TIMEOUT obs takes authority over late JOG_ENDED reply');
+      await P.flush();
+      const t0 = P.now;
+      P.run(100, () => ({ jog_gen: 13, stop_generation: P.stopGen, jog_cause: { gen: 13, code: 'STOPPED' } }));
+      assert.equal(WJ.state, 'Active', 'restarts cleanly after MOTION_TIMEOUT + late JOG_ENDED reply');
+      assert.ok(P.jogFrames(t0).length >= 3);
+      P.ptr('pointerup', 129);
+    }
+    {
+      const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+      C.axes.xy = [1, 0];
+      P.ptr('pointerdown', 130, pad);
+      P.run(80);
+      P.ctx.wjOnReply({ type: 'servo_reject', code: 'JOG_ENDED', jog: { armed: 11 } }, P.ctx.S.ws);
+      assert.equal(WJ.lastEnd.cause, 'reply', 'JOG_ENDED alone stays reply');
+      await P.flush();
+      const t0 = P.now;
+      P.run(160, () => ({ jog_gen: 12, stop_generation: P.stopGen, jog_cause: { gen: 12, code: 'STOPPED' } }));
+      assert.equal(WJ.state, 'Idle', 'JOG_ENDED alone without accepted MOTION_TIMEOUT obs does not restart');
+      assert.equal(P.jogFrames(t0).length, 0);
+      P.ptr('pointerup', 130);
     }
   });
 
