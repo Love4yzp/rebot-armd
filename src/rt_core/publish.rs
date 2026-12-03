@@ -1285,11 +1285,10 @@ pub struct StateHub {
     /// Off-RT arm identity and joint-zero metadata paired with RT `PublishedOwnerMeta` by
     /// `(arm, boot, tool_digest_hash, calibration_revision)`. Never locked on `armd-control`.
     service_identity: super::rt_gate::RtGuardedRwLock<Option<Arc<ServiceIdentity>>>,
-    /// Bounded off-RT sidecar store of action measurement payloads (`measure_multiview`, adaptive
-    /// `grasp_selection`) keyed by action ID or pre-admission `admission_request_id` (never touched
-    /// on `armd-control`; bounded to `TERMINAL_FIFO_CAPACITY`). Attached in [`Self::refresh`] and
-    /// `TerminalCaptureChannel::drain_into` before any snapshot or terminal is delivered.
-    action_measurements: super::rt_gate::RtGuardedMutex<ActionMeasurementStore>,
+    /// Bounded off-RT sidecar store of `measure_multiview` measurement payloads keyed by action
+    /// ID (never touched on `armd-control`; bounded to 16 entries). Attached in [`Self::refresh`]
+    /// to `obs.action` and `obs.previous_action` before any snapshot or terminal is delivered.
+    action_measurements: super::rt_gate::RtGuardedMutex<std::collections::HashMap<u64, serde_json::Value>>,
     /// Pre-publication policy diagnostic seal watermark shared with `SupervisorInner` (never
     /// locked on `armd-control`).
     #[cfg(feature = "policy-runtime")]
@@ -1362,7 +1361,7 @@ pub fn state_channel(dof: usize) -> (StatePublisher, Arc<StateHub>) {
         schema_cache: super::rt_gate::RtGuardedMutex::new("StateHub::schema_cache", None),
         prep_env: super::rt_gate::RtGuardedMutex::new("StateHub::prep_env", None),
         service_identity: super::rt_gate::RtGuardedRwLock::new("StateHub::service_identity", None),
-        action_measurements: super::rt_gate::RtGuardedMutex::new("StateHub::action_measurements", ActionMeasurementStore::default()),
+        action_measurements: super::rt_gate::RtGuardedMutex::new("StateHub::action_measurements", std::collections::HashMap::new()),
         #[cfg(feature = "policy-runtime")]
         policy_diag_sealed: OnceLock::new(),
         #[cfg(feature = "policy-runtime")]
@@ -2229,61 +2228,6 @@ impl StateHub {
         }))
     }
 
-    /// Stage an off-RT measurement keyed by `admission_request_id` BEFORE submitting `BeginMacro`
-    /// to the RT executor so even an immediate running observation or early Stop/E-stop terminal
-    /// attaches the measurement before the worker receives the `Ack`. Never called on `armd-control`.
-    pub fn stage_request_measurement(&self, admission_request_id: u64, value: serde_json::Value) -> PendingActionMeasurement<'_> {
-        if admission_request_id != 0 {
-            let mut store = self
-                .action_measurements
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            store.by_request.insert(admission_request_id, value);
-            while store.by_request.len() > crate::supervisor::TERMINAL_FIFO_CAPACITY {
-                if let Some(&oldest) = store.by_request.keys().min() {
-                    store.by_request.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-        }
-        PendingActionMeasurement {
-            hub: self,
-            admission_request_id,
-            active: admission_request_id != 0,
-        }
-    }
-
-    fn commit_request_measurement(&self, admission_request_id: u64, action_id: u64) {
-        let moved = {
-            let mut store = self
-                .action_measurements
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(val) = store.by_request.remove(&admission_request_id) else {
-                return;
-            };
-            store.by_action.insert(action_id, val.clone());
-            while store.by_action.len() > crate::supervisor::TERMINAL_FIFO_CAPACITY {
-                if let Some(&oldest) = store.by_action.keys().min() {
-                    store.by_action.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-            val
-        };
-        self.patch_latest_action_measurement(action_id, moved);
-    }
-
-    fn clear_request_measurement(&self, admission_request_id: u64) {
-        let mut store = self
-            .action_measurements
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        store.by_request.remove(&admission_request_id);
-    }
-
     /// Records an off-RT measurement payload for action `id` (bounded to `TERMINAL_FIFO_CAPACITY`
     /// entries so sidecars survive across the full terminal reservation window) and patches
     /// the cached latest snapshot if it already carries `id` without a measurement. Never called
@@ -2291,23 +2235,19 @@ impl StateHub {
     /// reverse).
     pub fn record_action_measurement(&self, id: u64, value: serde_json::Value) {
         {
-            let mut store = self
+            let mut map = self
                 .action_measurements
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            store.by_action.insert(id, value.clone());
-            while store.by_action.len() > crate::supervisor::TERMINAL_FIFO_CAPACITY {
-                if let Some(&oldest) = store.by_action.keys().min() {
-                    store.by_action.remove(&oldest);
+            map.insert(id, value.clone());
+            while map.len() > crate::supervisor::TERMINAL_FIFO_CAPACITY {
+                if let Some(&oldest) = map.keys().min() {
+                    map.remove(&oldest);
                 } else {
                     break;
                 }
             }
         }
-        self.patch_latest_action_measurement(id, value);
-    }
-
-    fn patch_latest_action_measurement(&self, id: u64, value: serde_json::Value) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(latest) = st.latest.as_ref() {
             let needs_patch = latest
@@ -2348,7 +2288,6 @@ impl StateHub {
         self.action_measurements
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .by_action
             .get(&id)
             .cloned()
     }
@@ -2358,11 +2297,11 @@ impl StateHub {
         if action.measurement.is_some() {
             return;
         }
-        let store = self
+        let map = self
             .action_measurements
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(v) = store.lookup(action) {
+        if let Some(v) = map.get(&action.id) {
             action.measurement = Some(v.clone());
         }
     }
@@ -2378,15 +2317,15 @@ impl StateHub {
         if !need_cur && !need_prev {
             return;
         }
-        let store = self
+        let map = self
             .action_measurements
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if store.is_empty() {
+        if map.is_empty() {
             return;
         }
         if let Some(a) = obs.action.as_mut().filter(|a| a.measurement.is_none()) {
-            if let Some(v) = store.lookup(a) {
+            if let Some(v) = map.get(&a.id) {
                 a.measurement = Some(v.clone());
             }
         }
@@ -2395,56 +2334,9 @@ impl StateHub {
             .as_mut()
             .filter(|a| a.measurement.is_none())
         {
-            if let Some(v) = store.lookup(a) {
+            if let Some(v) = map.get(&a.id) {
                 a.measurement = Some(v.clone());
             }
-        }
-    }
-}
-
-#[derive(Default)]
-struct ActionMeasurementStore {
-    by_action: std::collections::HashMap<u64, serde_json::Value>,
-    by_request: std::collections::HashMap<u64, serde_json::Value>,
-}
-
-impl ActionMeasurementStore {
-    fn is_empty(&self) -> bool {
-        self.by_action.is_empty() && self.by_request.is_empty()
-    }
-
-    fn lookup(&self, action: &crate::motion::ActionStatus) -> Option<&serde_json::Value> {
-        self.by_action.get(&action.id).or_else(|| {
-            let req = action.rt_macro_metadata.admission_request_id;
-            (req != 0).then(|| self.by_request.get(&req)).flatten()
-        })
-    }
-}
-
-/// RAII guard for a pre-admission executor measurement staged in [`StateHub`].
-/// Call [`Self::commit`] with the admitted `action_id` to atomically promote it; dropping
-/// without committing clears the staged entry on refusal or cancellation.
-pub struct PendingActionMeasurement<'a> {
-    hub: &'a StateHub,
-    admission_request_id: u64,
-    active: bool,
-}
-
-impl PendingActionMeasurement<'_> {
-    pub fn commit(mut self, action_id: u64) {
-        if self.active {
-            self.active = false;
-            self.hub
-                .commit_request_measurement(self.admission_request_id, action_id);
-        }
-    }
-}
-
-impl Drop for PendingActionMeasurement<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            self.hub
-                .clear_request_measurement(self.admission_request_id);
         }
     }
 }

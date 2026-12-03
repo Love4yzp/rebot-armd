@@ -339,11 +339,6 @@ async fn begin_executor_inner(
             Err(e) => return Err(finish_refusal(&mut planned, e)),
         }
     };
-    let pending_meas = planned
-        .selection_telemetry
-        .as_mut()
-        .and_then(crate::grasp::SelectionTelemetry::take_prebuilt_measurement)
-        .map(|val| supervisor.hub().stage_request_measurement(spec.admission_request_id, val));
     let (id, _req_id, ack_guard) = match crate::macro_action::begin_macro_executor_with_barrier(
         supervisor,
         &action_stamp,
@@ -356,18 +351,13 @@ async fn begin_executor_inner(
     .await
     {
         Ok(res) => res,
-        Err(e) => {
-            drop(pending_meas);
-            return Err(finish_refusal(&mut planned, e));
-        }
+        Err(e) => return Err(finish_refusal(&mut planned, e)),
     };
-    #[cfg(any(test, feature = "testing"))]
-    maybe_pause_after_executor_admit(spec.admission_request_id).await;
-    if let Some(pm) = pending_meas {
-        pm.commit(id);
-    }
     if let Some(mut st) = planned.selection_telemetry.take() {
         st.log_once(Some(id));
+        if let Some(val) = st.take_prebuilt_measurement() {
+            supervisor.hub().record_action_measurement(id, val);
+        }
     }
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
@@ -425,37 +415,4 @@ fn spawn_with_deadline_guarded(
         }
         run(supervisor, source, id, planned, stamp, deadline).await;
     });
-}
-
-#[cfg(any(test, feature = "testing"))]
-static EXECUTOR_ADMIT_PAUSE: std::sync::Mutex<
-    Option<(u64, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
-> = std::sync::Mutex::new(None);
-
-/// Test hook: pause `begin_executor_inner` right after RT `BeginMacro` ACK and before committing
-/// the staged measurement sidecar, to deterministically exercise early Stop/E-stop terminal capture.
-#[cfg(any(test, feature = "testing"))]
-pub fn set_executor_admit_pause(
-    admission_request_id: u64,
-    entered: Arc<tokio::sync::Notify>,
-    resume: Arc<tokio::sync::Notify>,
-) {
-    *EXECUTOR_ADMIT_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((admission_request_id, entered, resume));
-}
-
-#[cfg(any(test, feature = "testing"))]
-async fn maybe_pause_after_executor_admit(admission_request_id: u64) {
-    let hook = {
-        let mut g = EXECUTOR_ADMIT_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_some_and(|(id, _, _)| *id == admission_request_id) {
-            g.take().map(|(_, entered, resume)| (entered, resume))
-        } else {
-            None
-        }
-    };
-    if let Some((entered, resume)) = hook {
-        entered.notify_one();
-        resume.notified().await;
-    }
 }

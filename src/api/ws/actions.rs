@@ -439,25 +439,9 @@ impl PlannedMacro {
             Self::Place(planned) => crate::place::begin_with_stamp(inner, stamp, supervisor, planned),
         }
     }
-    pub(super) fn take_grasp_telemetry(&mut self) -> Option<crate::grasp::SelectionTelemetry> {
-        match self {
-            Self::Grasp(g) => g.selection_telemetry.take(),
-            Self::Place(_) => None,
-        }
-    }
 }
-pub(super) enum CompletedSelection {
-    Handle(crate::grasp::SelectionTelemetryHandle),
-    LoggedSummary(Value),
-}
-impl CompletedSelection {
-    pub(super) fn finish_refusal_json(self) -> Value {
-        match self {
-            Self::Handle(h) => { h.log_once(None); h.summary_json() }
-            Self::LoggedSummary(v) => v,
-        }
-    }
-}
+
+/// Aborts a tracked child task handle when dropped.
 pub(super) struct AbortOnDrop(pub(super) tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
@@ -476,14 +460,7 @@ pub(super) struct MacroCheck {
     /// True when admitted on `OWNER_EXECUTOR` (0 `SupervisorLock`, commits via `begin_executor`).
     pub(super) executor: bool,
     pub(super) abort: AbortOnDrop,
-    pub(super) completed_selection: Arc<std::sync::Mutex<Option<CompletedSelection>>>,
     pub(super) rx: tokio::sync::oneshot::Receiver<Result<PlannedMacro, ArmError>>,
-}
-
-impl MacroCheck {
-    pub(super) fn take_completed_grasp_selection(&self) -> Option<CompletedSelection> {
-        self.completed_selection.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
 }
 
 /// Dispatch result for Executor-owner `/api/v1/action/*`, `calib_hover`, and `measure_multiview` WS commands.
@@ -1750,70 +1727,123 @@ pub(super) async fn complete_macro_check(
     Option<CommandReplyGateGuard>,
     Option<crate::rt_core::reply_router::AckCommitGuard>,
 )> {
-    if worker_closing.load(Ordering::SeqCst) { return None; }
-    let mut joined = joined;
-    enum DeferredSel { Telemetry(crate::grasp::SelectionTelemetry), Logged(Value) }
-    impl DeferredSel {
-        fn into_json_logged(self) -> Value {
-            match self {
-                Self::Telemetry(mut st) => { st.log_once(None); st.summary_json() }
-                Self::Logged(v) => v,
-            }
-        }
+    if worker_closing.load(Ordering::SeqCst) {
+        return None;
     }
-    let take_joined_sel = |j: &mut Result<Result<PlannedMacro, ArmError>, tokio::sync::oneshot::error::RecvError>| -> Option<DeferredSel> {
-        match j {
-            Ok(Ok(p)) => p.take_grasp_telemetry().map(DeferredSel::Telemetry),
-            Ok(Err(e)) => crate::grasp::take_selection_summary_from_error(e).map(DeferredSel::Logged),
-            Err(_) => None,
-        }
-    };
     if executor {
-        let epoch = recv_supervisor.hub().latest().map_or_else(|| recv_supervisor.estop_epoch(), |s| s.obs.epoch_id);
+        let epoch = recv_supervisor
+            .hub()
+            .latest()
+            .map_or_else(|| recv_supervisor.estop_epoch(), |s| s.obs.epoch_id);
         if recv_supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR {
-            let mut r = off_lock_action_reject(&request_id, epoch, ArmError::Rejected { status: 503, code: "EXECUTOR_UNAVAILABLE".into(), message: "RT executor is no longer active".into() }.into());
-            crate::grasp::attach_selection_to_reject_json(&mut r, take_joined_sel(&mut joined).map(DeferredSel::into_json_logged));
-            return Some((r, None, None));
+            return Some((
+                off_lock_action_reject(
+                    &request_id,
+                    epoch,
+                    ArmError::Rejected {
+                        status: 503,
+                        code: "EXECUTOR_UNAVAILABLE".into(),
+                        message: "RT executor is no longer active".into(),
+                    }
+                    .into(),
+                ),
+                None,
+                None,
+            ));
         }
         if recv_generation.load(Ordering::SeqCst) != generation {
-            let mut r = json!({"type":"command_reject", "request_id":request_id, "status":409, "code":"LEASE_LOST", "message":"This connection lost the lease while planning", "error":"LEASE_LOST", "epoch_id":epoch});
-            crate::grasp::attach_selection_to_reject_json(&mut r, take_joined_sel(&mut joined).map(DeferredSel::into_json_logged));
-            return Some((r, None, None));
+            return Some((
+                json!({
+                    "type": "command_reject",
+                    "request_id": request_id,
+                    "status": 409,
+                    "code": "LEASE_LOST",
+                    "message": "This connection lost the lease while planning",
+                    "error": "LEASE_LOST",
+                    "epoch_id": epoch
+                }),
+                None,
+                None,
+            ));
         }
         let planned = match joined {
-            Err(e) => return Some((off_lock_action_reject(&request_id, epoch, ArmError::Internal(format!("planner task failed: {e}")).into()), None, None)),
-            Ok(Err(error)) => return Some((off_lock_action_reject(&request_id, epoch, error.into()), None, None)),
+            Err(e) => {
+                return Some((
+                    off_lock_action_reject(
+                        &request_id,
+                        epoch,
+                        ArmError::Internal(format!("planner task failed: {e}")).into(),
+                    ),
+                    None,
+                    None,
+                ));
+            }
+            Ok(Err(error)) => {
+                return Some((off_lock_action_reject(&request_id, epoch, error.into()), None, None));
+            }
             Ok(Ok(p)) => p,
         };
-        let gate = CommandReplyGateGuard::enter_with_tracker(command_reply_pending, recv_supervisor.hub(), wire_ack_tracker);
+        let gate = CommandReplyGateGuard::enter_with_tracker(
+            command_reply_pending,
+            recv_supervisor.hub(),
+            wire_ack_tracker,
+        );
         let begin_res = match planned {
-            PlannedMacro::Grasp(g) => crate::grasp::begin_executor_ws(recv_supervisor, stamp, recv_deps.source.clone(), g, Arc::clone(wire_ack_tracker)).await,
-            PlannedMacro::Place(p) => crate::place::begin_executor_ws(recv_supervisor, stamp, p, Arc::clone(wire_ack_tracker)).await,
+            PlannedMacro::Grasp(g) => {
+                crate::grasp::begin_executor_ws(
+                    recv_supervisor,
+                    stamp,
+                    recv_deps.source.clone(),
+                    g,
+                    Arc::clone(wire_ack_tracker),
+                )
+                .await
+            }
+            PlannedMacro::Place(p) => {
+                crate::place::begin_executor_ws(
+                    recv_supervisor,
+                    stamp,
+                    p,
+                    Arc::clone(wire_ack_tracker),
+                )
+                .await
+            }
         };
         match begin_res {
-            Ok((started, ack_guard)) => return Some((off_lock_action_ack(recv_supervisor, &request_id, Some(started), epoch), Some(gate), Some(ack_guard))),
+            Ok((started, ack_guard)) => {
+                let reply = off_lock_action_ack(recv_supervisor, &request_id, Some(started), epoch);
+                return Some((reply, Some(gate), Some(ack_guard)));
+            }
             Err(error) => {
                 drop(gate);
-                let cur_epoch = recv_supervisor.hub().latest().map_or(epoch, |s| s.obs.epoch_id);
-                return Some((off_lock_action_reject(&request_id, cur_epoch, error.into()), None, None));
+                let cur_epoch = recv_supervisor
+                    .hub()
+                    .latest()
+                    .map_or(epoch, |s| s.obs.epoch_id);
+                return Some((
+                    off_lock_action_reject(&request_id, cur_epoch, error.into()),
+                    None,
+                    None,
+                ));
             }
         }
     }
-    let owner_transferred = |sel: Option<DeferredSel>| {
+    let owner_transferred = || {
         let mut r = json!({"type":"command_reject", "request_id":request_id, "status":503, "code":"OWNER_TRANSFERRED", "error":"OWNER_TRANSFERRED", "message":"Ownership transferred to RT executor while planning macro"});
-        if let Some(s) = recv_supervisor.hub().latest() { r["epoch_id"] = json!(s.obs.epoch_id); }
-        crate::grasp::attach_selection_to_reject_json(&mut r, sel.map(DeferredSel::into_json_logged));
+        if let Some(s) = recv_supervisor.hub().latest() {
+            r["epoch_id"] = json!(s.obs.epoch_id);
+        }
         r
     };
     if recv_supervisor.owner_mode() != crate::supervisor::OWNER_LEGACY {
-        return Some((owner_transferred(take_joined_sel(&mut joined)), None, None));
+        return Some((owner_transferred(), None, None));
     }
     enum MacroFinishOutcome {
         Closed,
-        Detached(Option<DeferredSel>),
-        LeaseLost { epoch: u64, sel: Option<DeferredSel> },
+        Detached,
+        LeaseLost { epoch: u64 },
         Ack { snap: AckSnapshot, started: Started },
-        Reject { epoch: u64, error: ArmError, sel: Option<DeferredSel> },
+        Reject { epoch: u64, error: ApiError },
     }
     let gate = CommandReplyGateGuard::enter(command_reply_pending, recv_supervisor.hub());
     let outcome = {
@@ -1822,44 +1852,68 @@ pub(super) async fn complete_macro_check(
         if worker_closing.load(Ordering::SeqCst) {
             MacroFinishOutcome::Closed
         } else if inner.detached {
-            MacroFinishOutcome::Detached(take_joined_sel(&mut joined))
+            MacroFinishOutcome::Detached
         } else if let Err(err) = inner.preflight_admission(stamp) {
-            MacroFinishOutcome::Reject { epoch: inner.safety.epoch_id(), error: ArmError::from(err), sel: take_joined_sel(&mut joined) }
+            MacroFinishOutcome::Reject {
+                epoch: inner.safety.epoch_id(),
+                error: ArmError::from(err).into(),
+            }
         } else {
             match joined {
-                Err(e) => MacroFinishOutcome::Reject { epoch: inner.safety.epoch_id(), error: ArmError::Internal(format!("planner task failed: {e}")), sel: None },
-                Ok(Err(error)) => MacroFinishOutcome::Reject { epoch: inner.safety.epoch_id(), error, sel: None },
-                Ok(Ok(mut planned)) => {
-                    if recv_generation.load(Ordering::SeqCst) != generation || !inner.validate_servo_lease(recv_connection, generation) {
-                        MacroFinishOutcome::LeaseLost { epoch: inner.safety.epoch_id(), sel: planned.take_grasp_telemetry().map(DeferredSel::Telemetry) }
+                Err(e) => MacroFinishOutcome::Reject {
+                    epoch: inner.safety.epoch_id(),
+                    error: ArmError::Internal(format!("planner task failed: {e}")).into(),
+                },
+                Ok(Err(error)) => MacroFinishOutcome::Reject {
+                    epoch: inner.safety.epoch_id(),
+                    error: error.into(),
+                },
+                Ok(Ok(planned)) => {
+                    if recv_generation.load(Ordering::SeqCst) != generation
+                        || !inner.validate_servo_lease(recv_connection, generation)
+                    {
+                        MacroFinishOutcome::LeaseLost {
+                            epoch: inner.safety.epoch_id(),
+                        }
                     } else {
                         match planned.start(&mut inner, stamp, recv_supervisor, recv_deps) {
-                            Ok(started) => { inner.set_action_id(started.0); MacroFinishOutcome::Ack { snap: AckSnapshot::from_inner(&inner), started: Some(started) } }
-                            Err(error) => MacroFinishOutcome::Reject { epoch: inner.safety.epoch_id(), error, sel: None },
+                            Ok(started) => {
+                                inner.set_action_id(started.0);
+                                MacroFinishOutcome::Ack {
+                                    snap: AckSnapshot::from_inner(&inner),
+                                    started: Some(started),
+                                }
+                            }
+                            Err(error) => MacroFinishOutcome::Reject {
+                                epoch: inner.safety.epoch_id(),
+                                error: error.into(),
+                            },
                         }
                     }
                 }
             }
         }
     };
-    // Write guard is now released; convert errors, log telemetry, and build JSON strictly off-lock
-    // while keeping `gate` active for ACKs so action terminals cannot overtake the ACK on the wire.
+    // Write guard is now released; build every JSON reply strictly off-lock while keeping `gate`
+    // active for ACKs so action terminals cannot overtake the ACK on the wire.
     match outcome {
         MacroFinishOutcome::Closed => None,
-        MacroFinishOutcome::Detached(sel) => { drop(gate); Some((owner_transferred(sel), None, None)) }
-        MacroFinishOutcome::LeaseLost { epoch, sel } => {
+        MacroFinishOutcome::Detached => {
             drop(gate);
-            let mut reply = json!({"type":"command_reject", "request_id":request_id, "status":409, "code":"LEASE_LOST", "message":"This connection lost the lease while planning", "error":"LEASE_LOST", "epoch_id":epoch});
-            crate::grasp::attach_selection_to_reject_json(&mut reply, sel.map(DeferredSel::into_json_logged));
+            Some((owner_transferred(), None, None))
+        }
+        MacroFinishOutcome::LeaseLost { epoch } => {
+            drop(gate);
+            let reply = json!({"type":"command_reject", "request_id":request_id, "status":409, "code":"LEASE_LOST", "message":"This connection lost the lease while planning", "error":"LEASE_LOST", "epoch_id":epoch});
             Some((reply, None, None))
         }
-        MacroFinishOutcome::Reject { epoch, error, sel } => {
+        MacroFinishOutcome::Reject { epoch, error } => {
             drop(gate);
-            let mut reply = command_reject_at(epoch, &request_id, error.into());
-            crate::grasp::attach_selection_to_reject_json(&mut reply, sel.map(DeferredSel::into_json_logged));
-            Some((reply, None, None))
+            Some((command_reject_at(epoch, &request_id, error), None, None))
         }
-        MacroFinishOutcome::Ack { snap, started } => Some((command_ack_from_snap(&snap, &request_id, started), Some(gate), None)),
+        MacroFinishOutcome::Ack { snap, started } => {
+            Some((command_ack_from_snap(&snap, &request_id, started), Some(gate), None))
+        }
     }
 }
 
@@ -2118,8 +2172,6 @@ pub(super) fn spawn_macro_check(
     #[cfg(any(test, feature = "testing"))]
     let plan_conn = recv_connection.to_string();
     let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-    let completed_selection: Arc<std::sync::Mutex<Option<CompletedSelection>>> = Arc::new(std::sync::Mutex::new(None));
-    let completed_slot = Arc::clone(&completed_selection);
     let wire_request_id = request_id.clone();
     let abort = worker_tasks.spawn_abortable(async move {
         let planned_res = async {
@@ -2128,7 +2180,7 @@ pub(super) fn spawn_macro_check(
             if let PendingMacro::Grasp(g) = &mut pending {
                 g.set_ws_request_context(cancel_blk.clone(), &wire_request_id, stamp.request_id, stamp.connection_id);
             }
-            let plan_out = tokio::task::spawn_blocking(move || {
+            let mut planned = tokio::task::spawn_blocking(move || {
                 #[cfg(any(test, feature = "testing"))]
                 maybe_pause_blocking_plan(&plan_conn);
                 if cancel_blk.load(Ordering::Acquire) {
@@ -2141,27 +2193,7 @@ pub(super) fn spawn_macro_check(
                 Ok(out)
             })
             .await
-            .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))?;
-            let mut planned = match plan_out {
-                Ok(p) => {
-                    if let PlannedMacro::Grasp(ref g) = p {
-                        if let Some(st) = g.selection_telemetry.as_ref() {
-                            *completed_slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(CompletedSelection::Handle(st.cancel_handle()));
-                        }
-                    }
-                    p
-                }
-                Err(e) => {
-                    let cs = crate::grasp::take_selection_handle_from_error(&e)
-                        .map(CompletedSelection::Handle)
-                        .or_else(|| crate::grasp::take_selection_summary_from_error(&e).map(CompletedSelection::LoggedSummary));
-                    if cs.is_some() {
-                        *completed_slot.lock().unwrap_or_else(|e| e.into_inner()) = cs;
-                    }
-                    return Err(e);
-                }
-            };
+            .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))??;
             if cancel.load(Ordering::Acquire) {
                 return Err(ArmError::Safety(SafetyError::Stopped));
             }
@@ -2186,7 +2218,6 @@ pub(super) fn spawn_macro_check(
         stamp,
         executor: false,
         abort: AbortOnDrop(abort),
-        completed_selection,
         rx: res_rx,
     }
 }

@@ -45,8 +45,6 @@ pub use backend::{
 pub use admission::{
     begin, begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,
 };
-#[cfg(any(test, feature = "testing"))]
-pub use admission::set_executor_admit_pause;
 pub(crate) use admission::begin_executor_ws;
 
 pub use depth::{
