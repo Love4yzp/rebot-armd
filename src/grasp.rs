@@ -28,6 +28,7 @@ use std::pin::Pin;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 mod admission;
+pub mod backend;
 mod depth;
 mod geometry;
 mod orchestrator;
@@ -35,6 +36,11 @@ mod perception;
 mod planning;
 mod setup;
 mod tasks;
+
+pub use backend::{
+    backend_capabilities, check_availability, parse_explicit_strategy, Planner, PlannerSource,
+    ResolvedPlanner,
+};
 
 pub use admission::{
     begin, begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,
@@ -97,4 +103,4 @@ use setup::refuse_calibrated_request;
 pub use tasks::{
     preflight, DepthReq, GraspTask, ModelKind, TaskModels, TaskRequires, TASK_UNSUPPORTED,
 };
-use tasks::{task_verdict, valid_task_name};
+use tasks::{check_static_task_requirements, run_preflight, valid_task_name, PreflightMode, PreflightSpec};

@@ -777,6 +777,7 @@ impl DetectionSource for PhaseBVision {
                     swap_error: None,
                     catalogue: Default::default(),
                     catalogue_kinds: Default::default(),
+                    catalogue_metric: Default::default(),
                     ion: None,
                 }),
             })

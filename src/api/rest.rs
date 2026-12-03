@@ -1190,6 +1190,10 @@ pub async fn get_grasp_setup(
         Some(s) => {
             let mut v = serde_json::json!({"supported": true, "setup": s, "path": path, "revision": revision,
                 "width_check": width_check});
+            let invalid_tasks = s.invalid_tasks();
+            if !invalid_tasks.is_empty() {
+                v["invalid_tasks"] = serde_json::json!(invalid_tasks);
+            }
             match camera_down {
                 Some(Ok(b)) => { v["camera_down"] = serde_json::json!(b); }
                 Some(Err(e)) => { v["camera_down"] = serde_json::Value::Null; v["camera_down_error"] = serde_json::json!(e); }

@@ -7,10 +7,12 @@ use crate::kinematics::{self, Mat3, Pose, Vec3};
 use crate::motion::{self, GoalFrame, MotionError, PlanInput};
 use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
 
+use super::backend::{body_requests_adaptive, check_availability, parse_explicit_strategy};
 use super::{
-    box_centre, camera_down_mode, camera_down_pose, look_down, refuse_calibrated_request,
-    task_verdict, CamModel, DetectionSource, GraspSetup, HeightProbeMode, ModeInfo, TaskModels,
-    TaskRequires, TASK_UNSUPPORTED,
+    box_centre, camera_down_mode, camera_down_pose, check_static_task_requirements, look_down,
+    refuse_calibrated_request, run_preflight, CamModel, DetectionSource, GraspSetup,
+    HeightProbeMode, ModeInfo, Planner, PlannerSource, PreflightMode, PreflightSpec, TaskModels,
+    TaskRequires,
 };
 
 // ---- request ----
@@ -29,6 +31,10 @@ pub struct GraspRequest {
     pub requires: TaskRequires,
     /// The task's model switch (None without a task or when it names no models).
     pub models: Option<TaskModels>,
+    /// Resolved grasp planner backend (`top_down` or `adaptive`).
+    pub planner: Planner,
+    /// Where [`Self::planner`] came from (default, request `strategy` alias, or task `planner`).
+    pub planner_source: PlannerSource,
     /// Request field `approach` for the final descent (src/backlash.rs, `grasp_final`).
     pub approach: crate::backlash::Request,
 }
@@ -59,13 +65,16 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
     let mut setup = base.without_tasks();
     let mut requires = TaskRequires::default();
     let mut models = None;
+    let mut task_planner = None;
     if let Some(name) = &task {
         let t = base.tasks.get(name).ok_or_else(|| bad(&format!("unknown grasp task: {name}")))?;
         setup = setup.patched_request(&Value::Object(t.overrides.clone()))
             .map_err(|e| MotionError::InvalidCommand(format!("grasp task {name}: {e}")))?;
         requires = t.requires;
         models = t.models.clone();
+        task_planner = t.planner;
     }
+    let resolved = Planner::resolve(body, task.as_deref(), task_planner)?;
     match body.get("overrides") {
         None | Some(Value::Null) => {}
         Some(o) => setup = setup.patched_request(o).map_err(MotionError::InvalidCommand)?,
@@ -76,7 +85,19 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         _ => return Err(bad("tag must be a string of at most 64 bytes")),
     };
     let approach = crate::backlash::parse_request(body)?;
-    Ok(GraspRequest { label, box_norm, frame_id, setup, tag, task, requires, models, approach })
+    Ok(GraspRequest {
+        label,
+        box_norm,
+        frame_id,
+        setup,
+        tag,
+        task,
+        requires,
+        models,
+        planner: resolved.planner,
+        planner_source: resolved.source,
+        approach,
+    })
 }
 
 /// Adaptive grasp preparation state captured under the owner snapshot (`strategy: "adaptive"`).
@@ -179,32 +200,69 @@ fn adaptive_prep_err(phase: &'static str, err: ArmError) -> ArmError {
     }
 }
 
-/// Under the lock: parse and check preconditions for both `strategy: "legacy"` (default) and
-/// `strategy: "adaptive"` (phase B live execution).
+/// [`adaptive_prep_err`] for failures after the request parsed with `planner == Adaptive`:
+/// tags `details.adaptive_planner = true` (and `details.planner = "adaptive"` only when
+/// task-sourced) so dry-run preserves adaptive error formatting without altering 1.6.3 replies
+/// for requests without an explicit task planner.
+fn adaptive_planner_err(phase: &'static str, source: PlannerSource, err: ArmError) -> ArmError {
+    let mut wrapped = adaptive_prep_err(phase, err);
+    if let ArmError::Detailed { details, .. } = &mut wrapped {
+        if let Some(obj) = details.as_object_mut() {
+            obj.insert("adaptive_planner".to_string(), serde_json::json!(true));
+            if source == PlannerSource::Task {
+                obj.entry("planner".to_string())
+                    .or_insert_with(|| serde_json::json!(Planner::Adaptive.name()));
+            }
+        }
+    }
+    wrapped
+}
+
+/// Under the lock: parse and check preconditions for both `top_down` (default / `strategy: "legacy"`)
+/// and `adaptive` (task `planner: "adaptive"` or `strategy: "adaptive"`, phase B live execution).
 pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
-    let strategy = if body.is_object() {
-        crate::grasp_select::parse_strategy(body)?
-    } else {
-        crate::grasp_select::Strategy::Legacy
-    };
+    if body.is_object() {
+        let _ = parse_explicit_strategy(body)?;
+    }
+    let req_adaptive = body_requests_adaptive(body);
     let mut pending = match prepare_any(inner, body, epoch) {
         Ok(p) => p,
-        Err(e) if strategy == crate::grasp_select::Strategy::Adaptive => {
+        Err(e) if req_adaptive => {
             return Err(adaptive_prep_err("request", e));
         }
         Err(e) => return Err(e),
     };
-    let adaptive = strategy == crate::grasp_select::Strategy::Adaptive;
+    let adaptive = pending.request.planner == Planner::Adaptive;
+    let source = pending.request.planner_source;
     let state = shared_inner(inner, &pending, body, adaptive);
     if adaptive {
-        pending.adaptive = Some(state.map_err(|e| adaptive_prep_err("snapshot", e))?);
+        pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", source, e))?);
     } else {
         pending.shared = Some(state?);
     }
     Ok(pending)
 }
 
-/// [`prepare`] for any strategy (used by legacy and dry-run paths).
+/// Legacy dry-run preparation preserving 1.6.3 task-free error payloads (no `[request]` /
+/// `[snapshot]` prefix on task-free `strategy: "adaptive"` prep errors).
+fn prepare_dry_run_legacy(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
+    let mut pending = prepare_any(inner, body, epoch)?;
+    let adaptive = pending.request.planner == Planner::Adaptive;
+    let source = pending.request.planner_source;
+    let state = shared_inner(inner, &pending, body, adaptive);
+    if adaptive {
+        pending.adaptive = Some(if source == PlannerSource::Task {
+            state.map_err(|e| adaptive_planner_err("snapshot", source, e))?
+        } else {
+            state?
+        });
+    } else {
+        pending.shared = Some(state?);
+    }
+    Ok(pending)
+}
+
+/// [`prepare`] for any planner (used by live and dry-run paths).
 fn prepare_any(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
     if !body.is_object() { return Err(MotionError::InvalidCommand("Command body must be an object".into()).into()); }
     inner.check_commissioning_for_ordinary_motion("grasp")?;
@@ -219,7 +277,11 @@ fn prepare_any(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Pend
     if epoch != inner.safety.epoch_id() {
         return Err(crate::safety::SafetyError::EpochMismatch { expected: inner.safety.epoch_id(), received: epoch }.into());
     }
-    let input = inner.plan_input()?;
+    let wrap_task_adaptive = request.planner == Planner::Adaptive && request.planner_source == PlannerSource::Task;
+    let source = request.planner_source;
+    check_availability(&request, &inner.config).map_err(|e| if wrap_task_adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
+    check_static_task_requirements(&request)?;
+    let input = inner.plan_input().map_err(|e| if wrap_task_adaptive { adaptive_planner_err("request", source, e) } else { e })?;
     Ok(PendingGrasp {
         input,
         request: Box::new(request),
@@ -290,10 +352,10 @@ fn prepare_from_env_parts(
     commanded_positions: &[f32],
     plan_input: impl FnOnce() -> Result<PlanInput, ArmError>,
     body: &Value,
-    strategy: crate::grasp_select::Strategy,
 ) -> Result<PendingGrasp, ArmError> {
+    let req_adaptive = body_requests_adaptive(body);
     let wrap = |phase: &'static str, e: ArmError| {
-        if strategy == crate::grasp_select::Strategy::Adaptive {
+        if req_adaptive {
             adaptive_prep_err(phase, e)
         } else {
             e
@@ -327,18 +389,22 @@ fn prepare_from_env_parts(
         return Err(wrap("snapshot", MotionError::Unsupported("Grasp needs a gripper policy".into()).into()));
     };
     let request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
+    let adaptive = request.planner == Planner::Adaptive;
+    let source = request.planner_source;
+    check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
+    check_static_task_requirements(&request)?;
+    let input = plan_input().map_err(|e| if adaptive { adaptive_planner_err("request", source, e) } else { e })?;
     let mut pending = PendingGrasp {
-        input: plan_input()?,
+        input,
         request: Box::new(request),
         open_rad: policy.open_rad,
         physical_contact_end_m: env.config.effective_physical_contact_end_m(),
         adaptive: None,
         shared: None,
     };
-    let adaptive = strategy == crate::grasp_select::Strategy::Adaptive;
     let state = shared_env(env, commanded_positions, &pending, body, adaptive);
     if adaptive {
-        pending.adaptive = Some(state.map_err(|e| adaptive_prep_err("snapshot", e))?);
+        pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", source, e))?);
     } else {
         pending.shared = Some(state?);
     }
@@ -346,7 +412,7 @@ fn prepare_from_env_parts(
 }
 
 /// Prepare a `grasp` action from a published [`ActionSnapshot`] (0 `SupervisorLock` on
-/// `OWNER_EXECUTOR`) for both `strategy: "legacy"` and `strategy: "adaptive"`.
+/// `OWNER_EXECUTOR`) for both `top_down` and `adaptive` planners.
 pub fn prepare_from_snapshot(
     snap: &crate::rt_core::requests::actions::ActionSnapshot,
     body: &Value,
@@ -355,7 +421,7 @@ pub fn prepare_from_snapshot(
     if !body.is_object() {
         return Err(MotionError::InvalidCommand("Command body must be an object".into()).into());
     }
-    let strategy = crate::grasp_select::parse_strategy(body)?;
+    let _ = parse_explicit_strategy(body)?;
     if epoch != snap.owner.authority.epoch {
         return Err(crate::safety::SafetyError::EpochMismatch {
             expected: snap.owner.authority.epoch,
@@ -363,8 +429,12 @@ pub fn prepare_from_snapshot(
         }
         .into());
     }
-    let input = snap.plan_input_in(GoalFrame::EndLink)?;
-    prepare_from_env_parts(&snap.env, &snap.commanded_positions, || Ok(input), body, strategy)
+    prepare_from_env_parts(
+        &snap.env,
+        &snap.commanded_positions,
+        || snap.plan_input_in(GoalFrame::EndLink),
+        body,
+    )
 }
 
 /// Lease-free read-only preparation from a [`crate::rt_core::requests::actions::ReadOnlySnapshot`]
@@ -372,14 +442,12 @@ pub fn prepare_from_snapshot(
 fn prepare_from_read_only(
     ro: &crate::rt_core::requests::actions::ReadOnlySnapshot,
     body: &Value,
-    strategy: crate::grasp_select::Strategy,
 ) -> Result<PendingGrasp, ArmError> {
     prepare_from_env_parts(
         &ro.env,
         &ro.commanded_positions,
         || ro.plan_input_in(GoalFrame::EndLink),
         body,
-        strategy,
     )
 }
 
@@ -584,29 +652,46 @@ pub struct DryRun {
     pub reachable: bool,
     pub code: Option<String>,
     pub message: Option<String>,
-    /// Requests with a task: whether the provider serves its requirements (true when it has
-    /// none or the provider cannot be read) and why not (`needs model switch`, supported, when
-    /// the task's models differ from the resident ones).
+    /// Resolved planner backend (`"top_down"` or `"adaptive"`), when the request parsed.
+    pub planner: Option<Planner>,
+    /// Requests with a task: whether the arm and provider serve it (true when it has no
+    /// unmet requirements, false with `DETECTION_UNAVAILABLE` when requirements or models cannot
+    /// be verified against an unreachable provider) and why not (`needs model switch`, supported,
+    /// when the task's models differ from the resident ones).
     pub task: Option<(bool, Option<String>)>,
-    /// `strategy: "adaptive"`: the selection reply ([`crate::grasp_select::Selection::to_json`])
+    /// True when the task's `models` would switch the provider's resident set (dry-run never switches).
+    pub needs_model_switch: bool,
+    /// Set when a required property of a switched model is not declared by the provider catalogue
+    /// (e.g. `"depth_metric"`).
+    pub requirement_unverified: Option<&'static str>,
+    /// Adaptive planner: the selection reply ([`crate::grasp_select::Selection::to_json`])
     /// plus `legacy` (the legacy verdict on the same request).
     pub adaptive: Option<Value>,
-    /// Legacy requests: the shared admission evidence merged into the reply (`jaw` on a pass;
+    /// Top-down requests: the shared admission evidence merged into the reply (`jaw` on a pass;
     /// `best_refusal`, `failing_phase` and `error_margin` on an admission refusal).
     pub admission: Option<serde_json::Map<String, Value>>,
 }
 
 impl DryRun {
-    /// The reply fields: `reachable`, `code`, `message`, and with a task `task_supported`,
-    /// `task_reason`.
+    /// The reply fields: `reachable`, `code`, `message`, resolved `planner`, and with a task
+    /// `task_supported`, `task_reason` (plus `needs_model_switch: true` when a switch is needed).
     pub fn fields(&self) -> serde_json::Map<String, Value> {
         let mut m = serde_json::Map::new();
         m.insert("reachable".into(), serde_json::json!(self.reachable));
         m.insert("code".into(), serde_json::json!(self.code));
         m.insert("message".into(), serde_json::json!(self.message));
+        if let Some(planner) = self.planner {
+            m.insert("planner".into(), serde_json::json!(planner.name()));
+        }
         if let Some((supported, reason)) = &self.task {
             m.insert("task_supported".into(), serde_json::json!(supported));
             m.insert("task_reason".into(), serde_json::json!(reason));
+        }
+        if self.needs_model_switch {
+            m.insert("needs_model_switch".into(), serde_json::json!(true));
+        }
+        if let Some(unverified) = self.requirement_unverified {
+            m.insert("requirement_unverified".into(), serde_json::json!(unverified));
         }
         if let Some(Value::Object(a)) = &self.adaptive {
             for (k, v) in a { m.insert(k.clone(), v.clone()); }
@@ -622,62 +707,109 @@ impl DryRun {
 /// Returns (reachable, code, message). The task requirements are not checked (see
 /// [`dry_run_task`]).
 pub async fn dry_run(supervisor: &Arc<ArmSupervisor>, body: &Value) -> (bool, Option<String>, Option<String>) {
-    let (reachable, code, message, _, _, _) = dry_run_plan(supervisor, body).await;
-    (reachable, code, message)
+    let res = dry_run_plan(supervisor, body).await;
+    (res.reachable, res.code, res.message)
 }
 
-/// [`dry_run`] plus the task check ([`task_verdict`]): one `/api/mode` reading when the
-/// request's task has requirements or models, none otherwise; never a model switch. The task
-/// result does not change `reachable`.
+/// [`dry_run`] plus the shared ordered preflight ([`run_preflight`] in [`PreflightMode::DryRun`]):
+/// when prepare/plan already refused (`!reachable`), returns that first refusal unchanged without
+/// probing the provider; when reachable, runs the exact same preflight sequence as live
+/// [`super::preflight`] without switching models (reporting `needs_model_switch: true` when the
+/// task's `models` would change the loaded set).
 pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn DetectionSource, body: &Value) -> DryRun {
-    let (mut reachable, mut code, mut message, request, mut adaptive, admission) = dry_run_plan(supervisor, body).await;
-    let is_adaptive = adaptive.is_some();
-    let task = match request {
-        Some((Some(name), requires, models)) => Some(if requires.is_empty() && models.is_none() {
-            (true, None)
-        } else {
-            match source.mode_info().await {
-                Ok(m) => task_verdict(&name, &requires, models.as_ref(), &m),
-                Err(e) if is_adaptive => (false, Some(format!("vision provider unreachable: {e}"))),
-                Err(_) => (true, None),
-            }
-        }),
-        _ => None,
-    };
-    if is_adaptive {
-        if let Some((false, ref reason)) = task {
-            let is_unreach = reason.as_deref().is_some_and(|r| r.starts_with("vision provider unreachable:"));
-            let err_code = if is_unreach { "DETECTION_UNAVAILABLE" } else { TASK_UNSUPPORTED };
-            let phase = if is_unreach { "vision_preflight" } else { "task" };
-            reachable = false;
-            code = Some(err_code.to_string());
-            message = reason.clone();
-            if let Some(Value::Object(ref mut obj)) = adaptive {
-                let br = crate::grasp_select::BestRefusal {
-                    candidate_id: None,
-                    phase: phase.to_string(),
-                    code: err_code.to_string(),
-                    message: reason.clone().unwrap_or_default(),
-                    value: None,
-                    bound: None,
-                };
-                obj.insert("outcome".into(), serde_json::json!("infeasible"));
-                obj.insert("failing_phase".into(), serde_json::json!(phase));
-                obj.insert("best_refusal".into(), br.to_json());
+    let DryRunPlanResult {
+        mut reachable,
+        mut code,
+        mut message,
+        planner,
+        selected_chord,
+        task_refusal,
+        preflight_spec,
+        mut adaptive,
+        admission,
+    } = dry_run_plan(supervisor, body).await;
+
+    if !reachable {
+        let task = task_refusal.map(|reason| (false, Some(reason)));
+        return DryRun {
+            reachable,
+            code,
+            message,
+            planner,
+            task,
+            needs_model_switch: false,
+            requirement_unverified: None,
+            adaptive,
+            admission,
+        };
+    }
+
+    let mut task = None;
+    let mut needs_model_switch = false;
+    let mut requirement_unverified = None;
+    if let Some(spec) = preflight_spec {
+        if let Ok(outcome) = run_preflight(source, &spec, selected_chord, PreflightMode::DryRun).await {
+            task = outcome.task;
+            needs_model_switch = outcome.needs_model_switch;
+            requirement_unverified = outcome.requirement_unverified;
+            if let Some(refusal) = outcome.refusal {
+                if let Some(Value::Object(ref mut obj)) = adaptive {
+                    let br = crate::grasp_select::BestRefusal {
+                        candidate_id: None,
+                        phase: refusal.phase.to_string(),
+                        code: refusal.code.to_string(),
+                        message: refusal.message.clone(),
+                        value: None,
+                        bound: None,
+                    };
+                    reachable = false;
+                    code = Some(refusal.code.to_string());
+                    message = Some(refusal.message);
+                    obj.insert("outcome".into(), serde_json::json!("infeasible"));
+                    obj.insert("failing_phase".into(), serde_json::json!(refusal.phase));
+                    obj.insert("best_refusal".into(), br.to_json());
+                } else if refusal.code == "DETECTION_UNAVAILABLE" {
+                    reachable = false;
+                    code = Some(refusal.code.to_string());
+                    message = Some(refusal.message);
+                }
             }
         }
     }
-    DryRun { reachable, code, message, task, adaptive, admission }
+    DryRun {
+        reachable,
+        code,
+        message,
+        planner,
+        task,
+        needs_model_switch,
+        requirement_unverified,
+        adaptive,
+        admission,
+    }
 }
 
-/// Dry-run verdict: (reachable, code, message, (task, requires, models) when the request parsed,
-/// the adaptive selection reply when `strategy` is `"adaptive"`).
+/// Dry-run planning verdict before provider mode/requirement evaluation.
 ///
 /// Read-only planning/selection path (acquires only a read lock on `SupervisorInner` on Legacy,
 /// or a lock-free [`crate::rt_core::requests::actions::ReadOnlySnapshot`] on `OWNER_EXECUTOR`,
 /// and runs off-lock in `spawn_blocking`): never starts motion or actuator output, so no
 /// `Admitted` token is required.
-type DryRunPlan = (bool, Option<String>, Option<String>, Option<(Option<String>, TaskRequires, Option<TaskModels>)>, Option<Value>, Option<serde_json::Map<String, Value>>);
+struct DryRunPlanResult {
+    reachable: bool,
+    code: Option<String>,
+    message: Option<String>,
+    /// Populated only when a task explicitly selected `planner` (omitted otherwise to keep
+    /// 1.6.3 default / `strategy` dry-run replies byte-identical).
+    planner: Option<Planner>,
+    /// True when the adaptive selector chose a chord route (`SelectedRoute::Chord`), matching
+    /// `planned.adaptive.is_some()` in live `preflight`.
+    selected_chord: bool,
+    task_refusal: Option<String>,
+    preflight_spec: Option<PreflightSpec>,
+    adaptive: Option<Value>,
+    admission: Option<serde_json::Map<String, Value>>,
+}
 
 /// The admission evidence of a legacy plan result: `jaw` on a pass, the structured refusal
 /// fields of an admission refusal ([`ArmError::Detailed`] details), nothing otherwise.
@@ -700,37 +832,44 @@ fn admission_fields(r: &Result<PlannedGrasp, ArmError>) -> Option<serde_json::Ma
     (!m.is_empty()).then_some(m)
 }
 
-async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPlan {
+async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPlanResult {
     let rejected = |e: ArmError| {
         let api = ApiError::from(e);
         (false, api.code.or(Some(api.error)), Some(api.message))
     };
-    let strategy = match crate::grasp_select::parse_strategy(body) {
-        Ok(s) => s,
-        Err(e) => { let (r, c, m) = rejected(e.into()); return (r, c, m, None, None, None); }
-    };
+    // Preserve 1.6.3 validation order: validate `strategy` before body/snapshot checks.
+    if body.is_object() {
+        if let Err(e) = parse_explicit_strategy(body) {
+            let (reachable, code, message) = rejected(e.into());
+            return DryRunPlanResult {
+                reachable,
+                code,
+                message,
+                planner: None,
+                selected_chord: false,
+                task_refusal: None,
+                preflight_spec: None,
+                adaptive: None,
+                admission: None,
+            };
+        }
+    }
     // Adaptive requests carry `legacy` directly from `select_adaptive_route`'s single shared
-    // `plan_legacy_top_down` call; legacy requests run `plan(pending)` once.
+    // `plan_legacy_top_down` call; top_down requests run `plan(pending)` once.
     let pending_res: Result<PendingGrasp, ArmError> =
         if supervisor.owner_mode() == crate::supervisor::OWNER_EXECUTOR {
             match crate::rt_core::requests::actions::ReadOnlySnapshot::capture(supervisor).await {
-                Ok(ro) => prepare_from_read_only(&ro, body, strategy),
+                Ok(ro) => prepare_from_read_only(&ro, body),
                 Err(e) => Err(e),
             }
         } else {
             let inner = supervisor.inner().read().await;
-            prepare_any(&inner, body, inner.safety.epoch_id()).and_then(|mut p| {
-                if strategy == crate::grasp_select::Strategy::Adaptive {
-                    p.adaptive = Some(shared_inner(&inner, &p, body, true)?);
-                } else {
-                    p.shared = Some(shared_inner(&inner, &p, body, false)?);
-                }
-                Ok(p)
-            })
+            prepare_dry_run_legacy(&inner, body, inner.safety.epoch_id())
         };
     match pending_res {
         Ok(mut pending) => {
-            let task = Some((pending.request.task.clone(), pending.request.requires, pending.request.models.clone()));
+            let planner = (pending.request.planner_source == PlannerSource::Task).then_some(pending.request.planner);
+            let preflight_spec = Some(PreflightSpec::from_request(&pending.request));
             let pa = pending.adaptive.take();
             let joined = tokio::task::spawn_blocking(move || {
                 match pa {
@@ -754,33 +893,64 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                 Ok((Some(legacy), None)) => {
                     let admission = admission_fields(&legacy);
                     let (reachable, code, message) = match legacy { Ok(_) => (true, None, None), Err(e) => rejected(e) };
-                    (reachable, code, message, task, None, admission)
+                    DryRunPlanResult {
+                        reachable, code, message, planner, selected_chord: false,
+                        task_refusal: None, preflight_spec, adaptive: None, admission,
+                    }
                 }
                 Ok((None, Some((snap, sel)))) => {
+                    let selected_chord = matches!(sel.route, Some(crate::grasp_select::SelectedRoute::Chord(_)));
                     let v = sel.to_json(&snap);
                     let reachable = sel.reachable();
                     let code = sel.selection.code;
                     let message = sel.selection.message;
-                    (reachable, code, message, task, Some(v), None)
+                    DryRunPlanResult {
+                        reachable, code, message, planner, selected_chord,
+                        task_refusal: None, preflight_spec, adaptive: Some(v), admission: None,
+                    }
                 }
-                Ok(_) => (false, Some("INTERNAL".into()), Some("planner returned unexpected variant".into()), task, None, None),
-                Err(e) => (false, Some("INTERNAL".into()), Some(format!("planner task failed: {e}")), task, None, None),
+                Ok(_) => DryRunPlanResult {
+                    reachable: false,
+                    code: Some("INTERNAL".into()),
+                    message: Some("planner returned unexpected variant".into()),
+                    planner,
+                    selected_chord: false,
+                    task_refusal: None,
+                    preflight_spec,
+                    adaptive: None,
+                    admission: None,
+                },
+                Err(e) => DryRunPlanResult {
+                    reachable: false,
+                    code: Some("INTERNAL".into()),
+                    message: Some(format!("planner task failed: {e}")),
+                    planner,
+                    selected_chord: false,
+                    task_refusal: None,
+                    preflight_spec,
+                    adaptive: None,
+                    admission: None,
+                },
             }
         }
         Err(e) => {
-            let failing_phase = match &e {
-                ArmError::Detailed { details, .. } => details
-                    .get("failing_phase")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                _ => None,
+            let (failing_phase, existing_refusal, err_planner, adaptive_tag, task_refusal) = match &e {
+                ArmError::Detailed { details, .. } => {
+                    let phase = details.get("failing_phase").and_then(Value::as_str).map(str::to_string);
+                    let br = details.get("best_refusal").cloned();
+                    let pl = details.get("planner").and_then(Value::as_str).and_then(Planner::from_name);
+                    let tag = details.get("adaptive_planner").and_then(Value::as_bool) == Some(true);
+                    let tr = (details.get("task_supported").and_then(Value::as_bool) == Some(false))
+                        .then(|| details.get("task_reason").and_then(Value::as_str).map(str::to_string))
+                        .flatten();
+                    (phase, br, pl, tag, tr)
+                }
+                _ => (None, None, None, false, None),
             };
-            let existing_refusal = match &e {
-                ArmError::Detailed { details, .. } => details.get("best_refusal").cloned(),
-                _ => None,
-            };
+            let adaptive_err =
+                adaptive_tag || err_planner == Some(Planner::Adaptive) || body_requests_adaptive(body);
             let (reachable, code, message) = rejected(e);
-            let adaptive = (strategy == crate::grasp_select::Strategy::Adaptive).then(|| {
+            let adaptive = adaptive_err.then(|| {
                 let phase = failing_phase.as_deref().unwrap_or("request");
                 let br = existing_refusal.unwrap_or_else(|| {
                     crate::grasp_select::BestRefusal {
@@ -800,7 +970,17 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     "best_refusal": br,
                 })
             });
-            (reachable, code, message, None, adaptive, None)
+            DryRunPlanResult {
+                reachable,
+                code,
+                message,
+                planner: err_planner,
+                selected_chord: false,
+                task_refusal,
+                preflight_spec: None,
+                adaptive,
+                admission: None,
+            }
         }
     }
 }

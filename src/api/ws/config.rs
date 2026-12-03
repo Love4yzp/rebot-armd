@@ -948,9 +948,7 @@ async fn prepare_config_write_off_thread(
                 crate::grasp::refuse_calibrated_fields(&base, &patch, "")?;
             }
             let width_patched = patch.contains_key("max_grasp_width_m");
-            let setup = base
-                .patched(&Value::Object(patch))
-                .map_err(MotionError::InvalidCommand)?;
+            let setup = base.patched_arm(&Value::Object(patch))?;
             match pub_cfg.grasp_width_check(setup.max_grasp_width_m) {
                 Some(crate::model::GraspWidthCheck::Clamped { curve_max_m }) if width_patched => {
                     return Err(MotionError::InvalidCommand(format!(
