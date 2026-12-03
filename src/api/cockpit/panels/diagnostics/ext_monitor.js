@@ -13,7 +13,18 @@ const TK = {
   k: null, key: '', listKey: '', envKey: '',
   filterExt: store('rebot.task.f') === 'ext', tab: 'act', opener: null,
   timer: 0, inflight: false, env: null, envAt: 0,
+  ptr: new Set(), bannerDue: false,        // pointers held on the page; a banner change waiting for their release
 };
+// While a pointer is held (a jog stick drag), #ext-banner keeps its size: showing, hiding or refilling it would move
+// the controls below it under the finger. The change is applied when the last pointer is released.
+function tkPtrUp(ev) {
+  if (ev.type === 'blur') TK.ptr.clear(); else TK.ptr.delete(ev.pointerId);
+  if (!TK.ptr.size && TK.bannerDue) { TK.bannerDue = false; tkRenderBanner(TK.k); }
+}
+addEventListener('pointerdown', (ev) => TK.ptr.add(ev.pointerId), true);
+addEventListener('pointerup', tkPtrUp, true);
+addEventListener('pointercancel', tkPtrUp, true);
+addEventListener('blur', tkPtrUp);
 function tkWhoShort(h) {
   if (h == null) return t('whos.other');
   if (h === CLIENT_ID) return t('who.self');
@@ -135,7 +146,7 @@ function tkOnObs(o) {
   const key = [k.show, k.mode, TK.ver, other, running, recent, sticky, k.ml, k.pill, LANG].join('|');
   if (key !== TK.key) {
     TK.key = key;
-    tkRenderBanner(k);
+    if (TK.ptr.size) TK.bannerDue = true; else tkRenderBanner(k);
     renderActionChip(k);
     const b = $('btn-task'), live = running || other != null;
     b.classList.toggle('is-live', live || sticky);
