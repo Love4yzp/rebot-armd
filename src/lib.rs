@@ -47,6 +47,7 @@ pub mod rt_core;
 pub mod safety;
 #[cfg(not(target_arch = "wasm32"))] pub mod safety_describe;
 #[cfg(not(target_arch = "wasm32"))] pub mod sequences;
+#[cfg(not(target_arch = "wasm32"))] pub mod servo_identification;
 #[cfg(not(target_arch = "wasm32"))] pub mod sim_driver;
 #[cfg(not(target_arch = "wasm32"))] pub mod supervisor;
 #[cfg(not(target_arch = "wasm32"))] pub mod supervisor_lock;

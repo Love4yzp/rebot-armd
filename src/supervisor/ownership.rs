@@ -430,6 +430,8 @@ impl ArmSupervisor {
             executor_hover_jobs: std::sync::Mutex::new(Vec::new()),
             #[cfg(not(target_arch = "wasm32"))]
             executor_recorder: Arc::new(crate::teach::ExecutorRecorder::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            servo_id_proposals: Arc::new(crate::servo_identification::ServoIdProposalStore::new()),
             legacy_torque_deadline_override_ms: AtomicU64::new(0),
             legacy_torque_notify: Arc::new(tokio::sync::Notify::new()),
             headless_detached_drain_active: Arc::new(AtomicBool::new(false)),
