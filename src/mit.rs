@@ -4499,7 +4499,7 @@ impl crate::supervisor::SupervisorInner {
             self.commissioning
                 .set_error(CommissioningOpState::Cancelled, status, code, reason);
             if self.commissioning.hw_mutated || self.commissioning.disk_mutated {
-                let active_rev = crate::rt_core::config_iface::ConfigAuthority::revision(
+                let active_rev = crate::supervisor::SupervisorInner::revision(
                     self,
                     crate::rt_core::config_iface::ConfigDomain::Calibration,
                 );
@@ -4542,7 +4542,7 @@ impl crate::supervisor::SupervisorInner {
         let must_reconcile = force_reconcile
             || (!clean_complete && (self.commissioning.hw_mutated || self.commissioning.disk_mutated));
         if must_reconcile {
-            let active_rev = crate::rt_core::config_iface::ConfigAuthority::revision(
+            let active_rev = crate::supervisor::SupervisorInner::revision(
                 self,
                 crate::rt_core::config_iface::ConfigDomain::Calibration,
             );
@@ -5099,7 +5099,7 @@ impl crate::supervisor::SupervisorInner {
         self.commissioning.error_code = code;
         self.commissioning.error_msg = msg;
         if self.commissioning.hw_mutated || self.commissioning.disk_mutated {
-            let active_rev = crate::rt_core::config_iface::ConfigAuthority::revision(
+            let active_rev = crate::supervisor::SupervisorInner::revision(
                 self,
                 crate::rt_core::config_iface::ConfigDomain::Calibration,
             );

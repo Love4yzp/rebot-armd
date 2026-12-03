@@ -47,7 +47,7 @@ use crate::poses::{NamedPose, PoseList, PoseStore, PoseTcp};
 use crate::recording::store::EpisodeStore;
 use crate::rt_core::broker::{Authority, BootId, ClientId, RequestId, Stamp};
 use crate::rt_core::config_iface::{
-    Activated, CandidateId, ConfigAuthority, ConfigDomain, ConfigProposal, Durability,
+    Activated, CandidateId, ConfigDomain, ConfigProposal, Durability,
     GrantId, Released, Reservation, Reserved,
 };
 use crate::rt_core::ids::ArmId;

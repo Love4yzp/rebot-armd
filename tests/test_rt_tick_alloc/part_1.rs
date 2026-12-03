@@ -754,7 +754,7 @@ fn commit_boundaries_for_path_replay_jog_and_config_do_not_allocate_or_free() {
     use armd::rt_core::broker::{
         Authority, BootId, Capacities, ClientId, CommandKind, Descriptor, RequestId, Stamp, Submit,
     };
-    use armd::rt_core::config_iface::{ConfigAuthority, ConfigDomain, Reserved};
+    use armd::rt_core::config_iface::{ConfigDomain, Reserved};
     use armd::rt_core::ids::ArmId;
     use armd::rt_core::mailbox::MAX_DOF;
     use armd::rt_core::ops::{

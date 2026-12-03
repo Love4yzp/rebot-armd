@@ -1946,8 +1946,8 @@ impl SupervisorInner {
     /// configuration reservation inhibiting motion (`CONFIG_BUSY`) and valid feedback
     /// (`FEEDBACK_STALE`). None: the install's own checks decide. Changes nothing.
     pub fn motion_commit_blocker(&self, admitted: &crate::rt_core::broker::Authority) -> Option<&'static str> {
-        use crate::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
-        if ConfigAuthority::revision(self, ConfigDomain::Workspace) != admitted.config_revision { return Some("PLAN_STALE"); }
+        use crate::rt_core::config_iface::ConfigDomain;
+        if crate::supervisor::SupervisorInner::revision(self, ConfigDomain::Workspace) != admitted.config_revision { return Some("PLAN_STALE"); }
         if self.core.motion_inhibited_by_config() { return Some("CONFIG_BUSY"); }
         if !self.commit_feedback_valid() { return Some("FEEDBACK_STALE"); }
         None

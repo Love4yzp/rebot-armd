@@ -512,7 +512,7 @@ fn a_deadline_expiring_after_the_release_started_is_refused_at_the_commit() {
 #[test]
 fn a_config_reservation_needs_current_authority_and_inhibits_motion_until_it_ends() {
     use armd::rt_core::broker::{RequestId, Stamp};
-    use armd::rt_core::config_iface::{Activated, CandidateId, ConfigAuthority, ConfigDomain, ConfigProposal, Released, Reserved};
+    use armd::rt_core::config_iface::{Activated, CandidateId, ConfigDomain, ConfigProposal, Released, Reserved};
     let (mut fx, mut b, _tw, stop) = fixture(Capacities { commands: 4, plans: 2, replies: 16 });
     let a = auth(&fx);
     let revision = fx.core.revision(ConfigDomain::Keepout);
@@ -810,7 +810,7 @@ fn invalid_feedback_refuses_the_commit_and_leaves_the_motion() {
 #[test]
 fn a_worker_refuses_a_joint_move_at_admission_while_a_config_hold_inhibits_motion() {
     use armd::rt_core::broker::{RequestId, Stamp};
-    use armd::rt_core::config_iface::{CandidateId, ConfigAuthority, ConfigDomain, ConfigProposal, Reserved};
+    use armd::rt_core::config_iface::{CandidateId, ConfigDomain, ConfigProposal, Reserved};
     let (mut fx, mut b, _tw, _stop) = fixture(Capacities { commands: 4, plans: 2, replies: 16 });
     let ctx = fx.ctx(fx.now());
     let snap = fx.core.planning_snapshot(&ctx);

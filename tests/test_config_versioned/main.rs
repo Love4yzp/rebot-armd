@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use armd::model::KeepoutBox;
 use armd::rt_core::broker::{BootId, Capacities, ClientId, Submit};
-use armd::rt_core::config_iface::{Activated, ConfigAuthority, ConfigDomain, Durability, HoldState, Released, Reserved};
+use armd::rt_core::config_iface::{Activated, ConfigDomain, Durability, HoldState, Released, Reserved};
 use armd::rt_core::ops::{CoreOps, PlanSlot, ReleaseFixture};
 use armd::supervisor::ArmError;
 use armd::{ArmConfig, ArmSupervisor, SupervisorInner};

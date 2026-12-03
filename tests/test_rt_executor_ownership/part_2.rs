@@ -963,7 +963,7 @@ async fn two_phase_persistence_b1_race_persistence5_and_saturation() {
     inner.set_mock_gripper_stall_offset(Some(0.05));
     inner.defer_zero_check_persist = true;
     inner.persist_capacity_available = false;
-    let rev_before = ConfigAuthority::revision(&inner, ConfigDomain::GripperCalibration);
+    let rev_before = armd::supervisor::SupervisorInner::revision(&inner, ConfigDomain::GripperCalibration);
     let ep = inner.safety.epoch_id();
     let (sat_id, _) = { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).map_err(armd::ArmError::from).and_then(|__a| armd::SupervisorInner::start_gripper_zero_check(__a, &json!({"threshold_rad": 0.10, "store_offset": true}), ep)) } }
         .unwrap();
@@ -978,7 +978,7 @@ async fn two_phase_persistence_b1_race_persistence5_and_saturation() {
     assert_eq!(sat_a.code.as_deref(), Some("PERSIST_FAILED"));
     assert!(inner.zero_check_persisting.is_none());
     assert!(inner.pending_zero_check_persist.is_none());
-    assert_eq!(ConfigAuthority::revision(&inner, ConfigDomain::GripperCalibration), rev_before);
+    assert_eq!(armd::supervisor::SupervisorInner::revision(&inner, ConfigDomain::GripperCalibration), rev_before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

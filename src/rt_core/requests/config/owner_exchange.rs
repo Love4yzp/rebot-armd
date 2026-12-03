@@ -44,14 +44,14 @@ pub fn handle_config_exchange(
         }
         ConfigRequest::Release(r) => {
             let domain = r.reservation.domain();
-            let released = ConfigAuthority::release(core, r.reservation);
+            let released = crate::supervisor::SupervisorInner::release(core, r.reservation);
             if domain == ConfigDomain::Sequences && released == Released::Cleared {
                 ex.retired.reserved_sequence_pins = core.sequences.reserved_pins.take();
             }
             ConfigReply::Released(released)
         }
         ConfigRequest::ForceReconcile(domain) => {
-            let active_rev = ConfigAuthority::revision(core, domain);
+            let active_rev = crate::supervisor::SupervisorInner::revision(core, domain);
             core.core.config_mut().force_reconcile(domain, active_rev);
             ConfigReply::ReconcilingForced
         }
@@ -250,7 +250,7 @@ pub fn handle_config_exchange(
                 if check_config_authority(core, ctx, &recheck_proposal, &auth, false).is_err() {
                     return Err(ConfigError::Reconciling("AUTHORITY_REVOKED"));
                 }
-                let current_rev = ConfigAuthority::revision(core, domain);
+                let current_rev = crate::supervisor::SupervisorInner::revision(core, domain);
                 if current_rev != reservation.from() {
                     return Err(ConfigError::Reconciling("REVISION_MISMATCH"));
                 }
@@ -277,7 +277,7 @@ pub fn handle_config_exchange(
                 {
                     ex.retired.string_a = digest_slot;
                 }
-                let active_rev = ConfigAuthority::revision(core, ConfigDomain::Calibration);
+                let active_rev = crate::supervisor::SupervisorInner::revision(core, ConfigDomain::Calibration);
                 core.core
                     .config_mut()
                     .force_reconcile(ConfigDomain::Calibration, active_rev);
@@ -936,7 +936,7 @@ fn install_end_calibration_txn(
 ) -> Option<crate::model::MotorSettingsRestoreWatermark> {
     if core.calibration_txn_id == Some(txn_id) {
         if force_reconcile {
-            let active_rev = ConfigAuthority::revision(core, ConfigDomain::Calibration);
+            let active_rev = crate::supervisor::SupervisorInner::revision(core, ConfigDomain::Calibration);
             core.core
                 .config_mut()
                 .force_reconcile(ConfigDomain::Calibration, active_rev);

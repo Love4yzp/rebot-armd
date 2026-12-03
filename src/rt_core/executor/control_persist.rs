@@ -235,7 +235,7 @@ impl ControlState {
                         core.zero_check_persisting_grant = None;
                     }
                 }
-                let active_rev = ConfigAuthority::revision(core, ConfigDomain::GripperCalibration);
+                let active_rev = crate::supervisor::SupervisorInner::revision(core, ConfigDomain::GripperCalibration);
                 core.core
                     .config_mut()
                     .force_reconcile(ConfigDomain::GripperCalibration, active_rev);
@@ -278,7 +278,7 @@ impl ControlState {
                         .config_mut()
                         .clear_orphaned_staged_hold(ConfigDomain::GripperCalibration);
                 } else {
-                    let active_rev = ConfigAuthority::revision(core, domain);
+                    let active_rev = crate::supervisor::SupervisorInner::revision(core, domain);
                     core.core.config_mut().force_reconcile(domain, active_rev);
                 }
                 if core.zero_check_persisting == Some(action_id) {
@@ -737,7 +737,7 @@ impl ControlState {
             PersistCmd::Abort { action_id, reservation, code, message, unused_policy, unused_jaw } => {
                 self.persist_granted = None;
                 self.persist_official_untouched.store(false, Ordering::Release);
-                let _ = ConfigAuthority::release(core, reservation);
+                let _ = crate::supervisor::SupervisorInner::release(core, reservation);
                 if core.zero_check_persisting == Some(action_id) {
                     core.zero_check_persisting = None;
                 }

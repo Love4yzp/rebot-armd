@@ -56,62 +56,62 @@ struct NoopPublishedConfigHooks;
 impl PublishedConfigHooks for NoopPublishedConfigHooks {}
 
 #[cfg(any(test, feature = "testing"))]
-struct AfterCaptureOnlyHook<F> {
-    after_capture: F,
-}
+mod test_hooks {
+    use super::PublishedConfigHooks;
+    use std::future::Future;
 
-#[cfg(any(test, feature = "testing"))]
-impl<F, Fut> PublishedConfigHooks for AfterCaptureOnlyHook<F>
-where
-    F: FnMut(u64) -> Fut,
-    Fut: Future<Output = ()> + Send,
-{
-    fn after_capture(&mut self, gen: u64) -> impl Future<Output = ()> + Send {
-        (self.after_capture)(gen)
-    }
-}
-
-#[cfg(any(test, feature = "testing"))]
-struct DriverBusyClosureHooks<F1, F2> {
-    on_before_driver_borrow: F1,
-    on_driver_busy: F2,
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl<F1, F2> PublishedConfigHooks for DriverBusyClosureHooks<F1, F2>
-where
-    F1: FnMut(),
-    F2: FnMut(),
-{
-    fn on_before_driver_borrow(&mut self) {
-        (self.on_before_driver_borrow)();
+    pub(super) struct AfterCaptureOnlyHook<F> {
+        pub(super) after_capture: F,
     }
 
-    fn on_driver_busy(&mut self) {
-        (self.on_driver_busy)();
-    }
-}
-
-#[cfg(any(test, feature = "testing"))]
-struct CacheCheckClosureHooks<F1, F2> {
-    on_before_cache_check: F1,
-    on_after_cache_read: F2,
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl<F1, Fut1, F2, Fut2> PublishedConfigHooks for CacheCheckClosureHooks<F1, F2>
-where
-    F1: FnMut() -> Fut1,
-    Fut1: Future<Output = ()> + Send,
-    F2: FnMut() -> Fut2,
-    Fut2: Future<Output = ()> + Send,
-{
-    fn on_before_cache_check(&mut self) -> impl Future<Output = ()> + Send {
-        (self.on_before_cache_check)()
+    impl<F, Fut> PublishedConfigHooks for AfterCaptureOnlyHook<F>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: Future<Output = ()> + Send,
+    {
+        fn after_capture(&mut self, gen: u64) -> impl Future<Output = ()> + Send {
+            (self.after_capture)(gen)
+        }
     }
 
-    fn on_after_cache_read(&mut self) -> impl Future<Output = ()> + Send {
-        (self.on_after_cache_read)()
+    pub(super) struct DriverBusyClosureHooks<F1, F2> {
+        pub(super) on_before_driver_borrow: F1,
+        pub(super) on_driver_busy: F2,
+    }
+
+    impl<F1, F2> PublishedConfigHooks for DriverBusyClosureHooks<F1, F2>
+    where
+        F1: FnMut(),
+        F2: FnMut(),
+    {
+        fn on_before_driver_borrow(&mut self) {
+            (self.on_before_driver_borrow)();
+        }
+
+        fn on_driver_busy(&mut self) {
+            (self.on_driver_busy)();
+        }
+    }
+
+    pub(super) struct CacheCheckClosureHooks<F1, F2> {
+        pub(super) on_before_cache_check: F1,
+        pub(super) on_after_cache_read: F2,
+    }
+
+    impl<F1, Fut1, F2, Fut2> PublishedConfigHooks for CacheCheckClosureHooks<F1, F2>
+    where
+        F1: FnMut() -> Fut1,
+        Fut1: Future<Output = ()> + Send,
+        F2: FnMut() -> Fut2,
+        Fut2: Future<Output = ()> + Send,
+    {
+        fn on_before_cache_check(&mut self) -> impl Future<Output = ()> + Send {
+            (self.on_before_cache_check)()
+        }
+
+        fn on_after_cache_read(&mut self) -> impl Future<Output = ()> + Send {
+            (self.on_after_cache_read)()
+        }
     }
 }
 
@@ -616,7 +616,7 @@ impl ArmSupervisor {
         F: FnMut(u64) -> Fut,
         Fut: Future<Output = ()> + Send,
     {
-        self.published_config_with_hooks(AfterCaptureOnlyHook { after_capture })
+        self.published_config_with_hooks(test_hooks::AfterCaptureOnlyHook { after_capture })
             .await
     }
 
@@ -634,7 +634,7 @@ impl ArmSupervisor {
         F1: FnMut(),
         F2: FnMut(),
     {
-        self.published_config_with_hooks(DriverBusyClosureHooks {
+        self.published_config_with_hooks(test_hooks::DriverBusyClosureHooks {
             on_before_driver_borrow,
             on_driver_busy,
         })
@@ -656,7 +656,7 @@ impl ArmSupervisor {
         F2: FnMut() -> Fut2,
         Fut2: Future<Output = ()> + Send,
     {
-        self.published_config_with_hooks(CacheCheckClosureHooks {
+        self.published_config_with_hooks(test_hooks::CacheCheckClosureHooks {
             on_before_cache_check,
             on_after_cache_read,
         })

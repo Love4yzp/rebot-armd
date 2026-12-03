@@ -29,7 +29,7 @@ use crate::rt_core::broker::{
     ActionId, Authority, BootId, Broker, ClientId, CommandRefusalDetail, DeliveryDecision, Descriptor, PlanHandle,
     PlanSlotRef, Reply, RequestId, Stamp,
 };
-use crate::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
+use crate::rt_core::config_iface::ConfigDomain;
 use crate::rt_core::ids::ArmId;
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::ops::{
@@ -889,7 +889,7 @@ fn check_action_authority_ex(
         epoch: inner.safety.epoch_id(),
         stop_generation: ctx.stop_generation,
         config_revision: if check_workspace_rev {
-            ConfigAuthority::revision(inner, ConfigDomain::Workspace)
+            crate::supervisor::SupervisorInner::revision(inner, ConfigDomain::Workspace)
         } else {
             stamp.config_revision
         },

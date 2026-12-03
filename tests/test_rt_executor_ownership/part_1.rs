@@ -28,7 +28,7 @@ use armd::rt_core::broker::{
     Authority, BootId, Capacities, ClientId, ImmediateOp, Outcome, Reply, RequestId, Submit,
     TransitionOp,
 };
-use armd::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
+use armd::rt_core::config_iface::ConfigDomain;
 use armd::rt_core::executor::{
     assert_not_in_rt_release, in_rt_release, ExecutorClock, ExecutorConfig, MaintenanceOp,
     OwnerError, PanicPolicy, PersistTestHooks, ReleaseGuard, RtExecutorHandle,

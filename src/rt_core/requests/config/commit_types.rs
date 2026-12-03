@@ -180,7 +180,7 @@ impl LegacyZeroReservationGuard {
         let seq = NEXT_CONFIG_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         let proposal = ConfigProposal {
             domain: ConfigDomain::Calibration,
-            expected_revision: ConfigAuthority::revision(&*inner, ConfigDomain::Calibration),
+            expected_revision: crate::supervisor::SupervisorInner::revision(&inner, ConfigDomain::Calibration),
             candidate: CandidateId(seq),
             stamp: Stamp {
                 arm: ctx.arm,
@@ -192,7 +192,7 @@ impl LegacyZeroReservationGuard {
                 deadline: ctx.now + std::time::Duration::from_secs(600),
             },
         };
-        match ConfigAuthority::reserve(&mut *inner, &proposal, &ctx) {
+        match crate::supervisor::SupervisorInner::reserve(&mut inner, &proposal, &ctx) {
             Reserved::Granted(reservation) => Ok(Self {
                 sup: Some(Arc::clone(sup)),
                 reservation: Some(reservation),
@@ -216,7 +216,7 @@ impl LegacyZeroReservationGuard {
         if let (Some(sup), Some(reservation)) = (self.sup.take(), self.reservation.take()) {
             let mut inner = sup.inner().write().await;
             if !inner.detached {
-                let _ = ConfigAuthority::release(&mut *inner, reservation);
+                let _ = crate::supervisor::SupervisorInner::release(&mut inner, reservation);
             }
         }
     }
@@ -229,7 +229,7 @@ impl Drop for LegacyZeroReservationGuard {
         };
         if let Ok(mut inner) = sup.inner().try_write() {
             if !inner.detached {
-                let _ = ConfigAuthority::release(&mut *inner, reservation);
+                let _ = crate::supervisor::SupervisorInner::release(&mut inner, reservation);
             }
             return;
         }
@@ -238,14 +238,14 @@ impl Drop for LegacyZeroReservationGuard {
                 h.spawn(async move {
                     let mut inner = sup.inner().write().await;
                     if !inner.detached {
-                        let _ = ConfigAuthority::release(&mut *inner, reservation);
+                        let _ = crate::supervisor::SupervisorInner::release(&mut inner, reservation);
                     }
                 });
             }
             Err(_) => {
                 let mut inner = sup.inner().blocking_write();
                 if !inner.detached {
-                    let _ = ConfigAuthority::release(&mut *inner, reservation);
+                    let _ = crate::supervisor::SupervisorInner::release(&mut inner, reservation);
                 }
             }
         }
