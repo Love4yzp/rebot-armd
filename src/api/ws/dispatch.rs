@@ -305,7 +305,6 @@ pub(super) struct OwnerDispatchCtx<'a> {
     pub(super) cached_motion_cfg: Option<&'a Arc<crate::rt_core::requests::motion::MotionConfigSnapshot>>,
     pub(super) preparsed_motion: &'a mut Option<motion::PreparsedMotion>,
     pub(super) pending_config_write: &'a mut Option<config::PendingConfigJob>,
-    pub(super) pending_calibration: &'a mut Option<(Value, calibration::CalibJob, u64, u64, bool)>,
 }
 
 /// Lightweight WS reply payload captured under `SupervisorLock` and formatted into JSON
@@ -338,8 +337,6 @@ pub(super) enum OwnerReply {
         epoch: u64,
         error: ApiError,
     },
-    FieldsAck(Value),
-    CalibReject(crate::calibration::CalibError),
     LeaseLost {
         epoch: u64,
         local_generation: u64,
@@ -400,8 +397,6 @@ impl OwnerReply {
                 }
                 r
             }
-            Self::FieldsAck(reply) => super::fields_ack(&value["request_id"], reply),
-            Self::CalibReject(e) => calibration::calibration_reject(&value["request_id"], &e),
             Self::LeaseLost {
                 epoch,
                 local_generation,

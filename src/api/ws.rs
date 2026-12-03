@@ -2167,7 +2167,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             };
             let mut pending_motion: Option<motion::PendingMotion> = None;
             let mut pending_config_write: Option<config::PendingConfigJob> = None;
-            let mut pending_calibration: Option<(Value, CalibJob, u64, u64, bool)> = None;
             #[cfg(any(test, feature = "testing"))]
             maybe_pause_worker_before_lock(&recv_connection).await;
             let command_label: &'static str = entry
@@ -2229,7 +2228,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             cached_motion_cfg: cached_motion_cfg.as_ref(),
                             preparsed_motion: &mut preparsed_motion,
                             pending_config_write: &mut pending_config_write,
-                            pending_calibration: &mut pending_calibration,
                         };
                         ($handler)(&mut ctx)
                     }};
@@ -2440,26 +2438,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 if let Some((request_id, body)) = action_pending.dry_run_grasp.take() {
                     response = Some(actions::complete_dry_run_grasp(request_id, body, &recv_supervisor, &recv_deps).await);
                 }
-                // Calibration apply / restore: its own tracked task (HTTP to rebot-vision, file writes);
-                // this loop goes on (heartbeats, stop) and the reply comes back through ack_tx.
-                if let Some((request_id, job, generation, epoch, busy)) = pending_calibration.take() {
-                    calibration::spawn_calibration_job(
-                        request_id,
-                        job,
-                        generation,
-                        epoch,
-                        busy,
-                        stamp,
-                        recv_conn_id,
-                        &recv_supervisor,
-                        &recv_calib,
-                        &recv_connection,
-                        &recv_generation,
-                        &ack_tx,
-                        &ws_auth,
-                        &worker_tasks,
-                    );
-                }
                 // Atomic two-phase persist-before-commit config writes (PR C / A8, off-lock prepare + requests::config).
                 if let Some(job) = pending_config_write.take() {
                     response = config::complete_or_spawn_config_write(
@@ -2481,7 +2459,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     || action_pending.replay.is_some()
                     || action_pending.dry_run_grasp.is_some()
                     || pending_motion.is_some()
-                    || pending_calibration.is_some()
                     || pending_config_write.is_some();
                 debug_assert!(
                     !unexpected_deferred,

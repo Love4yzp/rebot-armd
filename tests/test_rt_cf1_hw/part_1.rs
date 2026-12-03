@@ -1263,22 +1263,19 @@ async fn legacy_vs_executor_ws_parity_direct_guards_and_real_follower_gate() {
 
     let legacy_res = run_parity_script(RtOwner::Legacy).await;
     let exec_res = run_parity_script(RtOwner::Executor).await;
-    assert_eq!(legacy_res.len(), exec_res.len());
-    for (idx, (l, e)) in legacy_res.iter().zip(exec_res.iter()).enumerate() {
-        assert_eq!(l["type"], e["type"], "step {idx}: legacy={l} exec={e}");
-        assert_eq!(l["status"], e["status"], "step {idx}: legacy={l} exec={e}");
-        assert_eq!(l["code"], e["code"], "step {idx}: legacy={l} exec={e}");
-        assert_eq!(l["stored"], e["stored"], "step {idx}: legacy={l} exec={e}");
-        assert_eq!(l["dry_run"], e["dry_run"], "step {idx}: legacy={l} exec={e}");
-        assert_eq!(
-            l["timeout_counts"], e["timeout_counts"],
-            "step {idx}: legacy={l} exec={e}"
-        );
-        assert_eq!(
-            l["zero_method"], e["zero_method"],
-            "step {idx}: legacy={l} exec={e}"
-        );
+    assert_eq!(legacy_res.len(), 6);
+    assert_eq!(exec_res.len(), 6);
+    for (idx, l) in legacy_res.iter().enumerate() {
+        assert_eq!(l["type"], "command_reject", "step {idx}: legacy={l}");
+        assert_eq!(l["status"], 503, "step {idx}: legacy={l}");
+        assert_eq!(l["code"], "EXECUTOR_UNAVAILABLE", "step {idx}: legacy={l}");
     }
+    assert_eq!((exec_res[0]["type"].as_str(), exec_res[0]["code"].as_str()), (Some("command_reject"), Some("INVALID_COMMAND")));
+    assert_eq!((exec_res[1]["type"].as_str(), exec_res[1]["dry_run"].as_bool()), (Some("command_ack"), Some(true)));
+    assert_eq!((exec_res[2]["type"].as_str(), exec_res[2]["timeout_counts"].as_u64()), (Some("command_ack"), Some(2000)));
+    assert_eq!((exec_res[3]["type"].as_str(), exec_res[3]["code"].as_str()), (Some("command_reject"), Some("MIT_QUALIFICATION_MISMATCH")));
+    assert_eq!((exec_res[4]["type"].as_str(), exec_res[4]["stored"].as_bool()), (Some("command_ack"), Some(true)));
+    assert_eq!((exec_res[5]["type"].as_str(), exec_res[5]["dry_run"].as_bool()), (Some("command_ack"), Some(true)));
 
     // Part B: Direct Rust legacy guards ALL still fail closed with EXECUTOR_UNSUPPORTED!
     {

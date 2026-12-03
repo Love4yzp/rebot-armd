@@ -7,7 +7,7 @@
 use super::*;
 use super::dispatch::{
     AdmissionClass, AuthRequirement, DispatchEntry, DispatchHandler, DispatchKey, ExecutorWsRoute,
-    LeaseRequirement, OwnerDispatchCtx, OwnerReply, ReplyPolicy,
+    LeaseRequirement, ReplyPolicy,
 };
 use crate::api::routes::{FaultAvailability, RouteOwnership};
 
@@ -15,8 +15,8 @@ macro_rules! calib_entry {
     ($path:expr) => {
         DispatchEntry {
             key: DispatchKey::command($path),
-            handler: DispatchHandler::Owner(dispatch_calibration_entry),
-            handler_name: "ws::calibration::dispatch_calibration_entry",
+            handler: DispatchHandler::ExecutorOnly,
+            handler_name: "ws::calibration::handle_executor_calibration_ws",
             admission: AdmissionClass::Ordinary,
             lease: LeaseRequirement::Required,
             auth: AuthRequirement::Operator(None),
@@ -536,34 +536,6 @@ pub(super) async fn handle_executor_calibration_ws(
     None
 }
 
-fn dispatch_calibration_entry(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {
-    dispatch_calibration_command(
-        ctx.inner,
-        ctx.path,
-        ctx.value,
-        ctx.local_generation,
-        ctx.epoch,
-        ctx.pending_calibration,
-    )
-}
-
-/// A calibration command checked under the lock.
-pub(super) enum CalibJob {
-    Apply(Box<crate::calibration::ApplyRequest>),
-    Restore(Value),
-    MotorZero(crate::motor_zero::MotorZeroRequest),
-    JointZeroRestore(String),
-    MitTimeout {
-        cmd: crate::mit::TimeoutCommand,
-        txn_id: Option<u64>,
-    },
-    MitQualification(Box<crate::calibration::CalibrationFile>),
-}
-
-/// What a checked calibration command does: a task (job, busy flag set) or a reply under the
-/// lock (motor zero dry run).
-pub(super) enum CalibStart { Job(CalibJob, bool), Reply(Value) }
-
 /// Paths refused while a calibration transaction runs: motion (MOTION_BUSY) and configuration
 /// writes (CONFIG_BUSY). Stop, torque, clear_fault and everything else go through.
 pub(super) fn calibration_busy_code(inner: &SupervisorInner, path: &str) -> Option<&'static str> {
@@ -576,216 +548,8 @@ pub(super) fn calibration_busy_code(inner: &SupervisorInner, path: &str) -> Opti
     None
 }
 
-/// Under the lock: parse and check a calibration command; a real apply / restore marks the
-/// transaction running (`calibration_busy`, cleared by its task). Returns (job, busy set).
-pub(super) fn calibration_job(inner: &mut SupervisorInner, path: &str, body: &Value) -> Result<CalibStart, crate::calibration::CalibError> {
-    if path == crate::motor_zero::PATH {
-        let (req, dry) = crate::motor_zero::check(inner, body)?;
-        if let Some(reply) = dry { return Ok(CalibStart::Reply(reply)); }
-        inner.calibration_busy = true;
-        inner.motor_zero_busy = true;
-        return Ok(CalibStart::Job(CalibJob::MotorZero(req), true));
-    }
-    if path == crate::mit::TIMEOUT_PATH {
-        // Off-lock C-F1 ticked commissioning transaction: zero CAN/disk I/O under SupervisorLock.
-        let (cmd, txn_id) = crate::mit::check_mit_timeout_legacy_preflight(inner, body)?;
-        return Ok(CalibStart::Job(CalibJob::MitTimeout { cmd, txn_id }, false));
-    }
-    if path == crate::mit::QUALIFICATION_PATH {
-        let file = inner.mit_qualification_check(body)?;
-        inner.calibration_busy = true;
-        return Ok(CalibStart::Job(CalibJob::MitQualification(Box::new(file)), true));
-    }
-    if path == crate::motor_zero::RESTORE_PATH {
-        let name = crate::motor_zero::check_restore(inner, body)?;
-        inner.calibration_busy = true;
-        inner.motor_zero_busy = true;
-        return Ok(CalibStart::Job(CalibJob::JointZeroRestore(name), true));
-    }
-    crate::calibration::begin_checks(inner)?;
-    let job = if path == "/api/v1/calibration/apply" {
-        let req = crate::calibration::parse_apply(body)?;
-        if !req.dry_run && req.kinematics.is_some() { crate::calibration::kinematics_armed(inner)?; }
-        CalibJob::Apply(Box::new(req))
-    } else {
-        if !body.is_object() { return Err(crate::calibration::CalibError::new(400, "INVALID_COMMAND", "Command body must be an object")); }
-        CalibJob::Restore(body.clone())
-    };
-    let busy = !matches!(&job, CalibJob::Apply(r) if r.dry_run);
-    if busy { inner.calibration_busy = true; }
-    Ok(CalibStart::Job(job, busy))
-}
-
 pub(super) fn calibration_reject(request_id: &Value, e: &crate::calibration::CalibError) -> Value {
     let mut reply = json!({"type":"command_reject", "request_id":request_id});
     for (k, v) in e.reply_fields() { reply[k] = v; }
     reply
-}
-
-/// Dispatch a calibration command under the supervisor write lock.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn dispatch_calibration_command(
-    inner: &mut SupervisorInner,
-    path: &str,
-    value: &Value,
-    local_generation: u64,
-    epoch: u64,
-    pending_calibration: &mut Option<(Value, CalibJob, u64, u64, bool)>,
-) -> Option<OwnerReply> {
-    match calibration_job(inner, path, &value["body"]) {
-        Ok(CalibStart::Job(job, busy)) => {
-            *pending_calibration = Some((value["request_id"].clone(), job, local_generation, epoch, busy));
-            None
-        }
-        Ok(CalibStart::Reply(reply)) => Some(OwnerReply::FieldsAck(reply)),
-        Err(e) => Some(OwnerReply::CalibReject(e)),
-    }
-}
-
-/// Spawn a tracked calibration job with owner-phase lease/auth/epoch checks and completion reply.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_calibration_job(
-    request_id: Value,
-    job: CalibJob,
-    generation: u64,
-    epoch: u64,
-    busy: bool,
-    mut stamp: crate::supervisor::AdmissionStamp,
-    conn_id: u64,
-    recv_supervisor: &Arc<ArmSupervisor>,
-    recv_calib: &crate::calibration::CalibrationDeps,
-    recv_connection: &str,
-    recv_generation: &Arc<AtomicU64>,
-    ack_tx: &mpsc::Sender<Value>,
-    ws_auth: &WsAuth,
-    worker_tasks: &ConnectionTasks,
-) {
-    if let CalibJob::MitTimeout { cmd, txn_id } = job {
-        stamp.connection_id = conn_id;
-        stamp.lease_gen = generation;
-        stamp.estop_epoch = epoch;
-        let ws_auth_c = ws_auth.clone();
-        let gen_now_c = recv_generation.clone();
-        let auth_check: Arc<
-            dyn Fn() -> Result<(), (&'static str, crate::supervisor::ArmError)> + Send + Sync,
-        > = Arc::new(move || {
-            if !ws_auth_c.is_operator() {
-                return Err((
-                    "OPERATOR_REQUIRED",
-                    crate::supervisor::ArmError::Rejected {
-                        status: 403,
-                        code: "OPERATOR_REQUIRED".into(),
-                        message: "Operator session expired or locked during calibration".into(),
-                    },
-                ));
-            }
-            if gen_now_c.load(Ordering::SeqCst) != generation {
-                return Err((
-                    "LEASE_LOST",
-                    crate::supervisor::ArmError::Rejected {
-                        status: 409,
-                        code: "LEASE_LOST".into(),
-                        message: "This connection lost the lease during the calibration".into(),
-                    },
-                ));
-            }
-            Ok(())
-        });
-        let pre_guard =
-            txn_id.map(|id| crate::calibration::ExecutorTxnGuard::new(recv_supervisor.clone(), id));
-        let auth = crate::calibration::ExecutorCalibAuth {
-            admission: stamp,
-            lease_holder: Some((crate::model::HolderLabel::new(recv_connection), generation)),
-            operator_grant: ws_auth.operator_grant(),
-            auth_check,
-            txn_id,
-        };
-        let (sup, calib, tx) = (recv_supervisor.clone(), recv_calib.clone(), ack_tx.clone());
-        let req_id_job = request_id.clone();
-        let handle = tokio::spawn(async move {
-            match crate::mit::run_mit_timeout_executor_with_guard(
-                &sup,
-                &calib,
-                cmd,
-                auth,
-                pre_guard,
-            )
-            .await
-            {
-                Ok(v) => fields_ack(&req_id_job, v),
-                Err(e) => calibration_reject(&req_id_job, &e),
-            }
-        });
-        forward_deferred_calib_job(worker_tasks, handle, request_id, tx);
-        return;
-    }
-    let (sup, calib, conn, gen_now, tx) = (
-        recv_supervisor.clone(),
-        recv_calib.clone(),
-        recv_connection.to_string(),
-        recv_generation.clone(),
-        ack_tx.clone(),
-    );
-    let ws_auth_c = ws_auth.clone();
-    let tasks_c = worker_tasks.clone();
-    worker_tasks.spawn(async move {
-        let check: crate::calibration::LeaseCheck = Box::new(move |inner: &mut SupervisorInner| {
-            if !ws_auth_c.is_operator() {
-                return Err(crate::calibration::CalibError::new(
-                    403,
-                    "OPERATOR_REQUIRED",
-                    "Operator session expired or locked during calibration",
-                ));
-            }
-            if gen_now.load(Ordering::SeqCst) != generation
-                || !inner.validate_servo_lease(&conn, generation)
-            {
-                return Err(crate::calibration::CalibError::new(
-                    409,
-                    "LEASE_LOST",
-                    "This connection lost the lease during the calibration",
-                ));
-            }
-            if inner.safety.epoch_id() != epoch {
-                return Err(crate::calibration::CalibError::new(
-                    409,
-                    "EPOCH_MISMATCH",
-                    "The epoch changed during the calibration (stop or e-stop)",
-                ));
-            }
-            Ok(())
-        });
-        // the busy flag is released by the guard, also when the job panics
-        let guard = busy.then(|| crate::calibration::BusyGuard::new(sup.clone()));
-        let job_sup = sup.clone();
-        let (job_tx, job_rx) = tokio::sync::oneshot::channel();
-        let job_abort = tasks_c.spawn_abortable(async move {
-            let res = match job {
-                CalibJob::Apply(req) => crate::calibration::apply(&job_sup, &calib, *req, &check).await,
-                CalibJob::Restore(body) => crate::calibration::restore(&job_sup, &calib, &body, &check).await,
-                CalibJob::MotorZero(req) => crate::motor_zero::run(&job_sup, &calib, req, &check).await,
-                CalibJob::JointZeroRestore(name) => crate::motor_zero::restore(&job_sup, &calib, name, &check).await,
-                CalibJob::MitQualification(file) => crate::mit::store_qualification(&job_sup, &calib, *file, &check).await,
-                CalibJob::MitTimeout { .. } => unreachable!("handled above"),
-            };
-            let _ = job_tx.send(res);
-        });
-        let _abort_inner = actions::AbortOnDrop(job_abort);
-        let result = job_rx.await.unwrap_or_else(|e| {
-            tracing::error!("calibration task failed: {e}");
-            Err(crate::calibration::CalibError::new(
-                500,
-                "INTERNAL",
-                format!("calibration task failed: {e}; check GET /api/v1/calibration and the backups"),
-            ))
-        });
-        if let Some(g) = guard {
-            g.release().await;
-        }
-        let reply = match result {
-            Ok(v) => fields_ack(&request_id, v),
-            Err(e) => calibration_reject(&request_id, &e),
-        };
-        let _ = tx.send(reply).await;
-    });
 }

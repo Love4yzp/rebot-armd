@@ -1302,28 +1302,11 @@ async fn run_legacy_ws_ordinary_owner_handlers_lock_hold_audit() {
     measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/grasp/setup", "/api/v1/grasp/setup", json!({"table_z_m": 0.015}), true, &mut measurements).await;
     measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/tool/commissioning/confirm", "/api/v1/tool/commissioning/confirm", json!({"operator_confirmed": true}), false, &mut measurements).await;
 
-    // --- 6. Torque off + Calibration / MotorZero / MIT family (all 6 DispatchHandler::Owner entries) ---
+    // --- 6. Torque off (calibration WS commands are now ExecutorOnly) ---
     arm.set_residual(2, 7.62);
     reset_test_arm_state(&arm, &sup, [0.0; 7]).await;
     measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/torque(off)", "/api/v1/torque", json!({"enable": false}), true, &mut measurements).await;
     arm.clear();
-    let calib_cases: Vec<(&'static str, &'static str, serde_json::Value)> = vec![
-        ("/api/v1/calibration/apply", "/api/v1/calibration/apply", json!({
-            "intrinsics": {"fx": 831.5, "fy": 829.0, "cx": 318.2, "cy": 183.4, "k1": 0.05, "k2": -0.1, "p1": 0.0, "p2": 0.0, "k3": 0.0, "width": 640, "height": 360, "marker_size": 0.0495},
-            "camera_mount": {"offset_m": [-0.0728, 0.0012, 0.0655], "q_end_cam": [0.0, 0.0, 0.0, 1.0]},
-            "table_z_m": 0.012,
-            "rms": {"intrinsics_px": 0.21, "hand_eye_mm": 1.4, "hand_eye_deg": 0.3},
-            "dry_run": true
-        })),
-        ("/api/v1/calibration/restore", "/api/v1/calibration/restore", json!({"backup": "none"})),
-        (armd::motor_zero::PATH, armd::motor_zero::PATH, json!({"joints": [1, 2, 3], "dry_run": true})),
-        (armd::motor_zero::RESTORE_PATH, armd::motor_zero::RESTORE_PATH, json!({"backup": "2026-01-01T00-00-00Z"})),
-        (armd::mit::TIMEOUT_PATH, armd::mit::TIMEOUT_PATH, json!({})),
-        (armd::mit::QUALIFICATION_PATH, armd::mit::QUALIFICATION_PATH, json!({"joints": [1]})),
-    ];
-    for (label, path, body) in calib_cases {
-        measure_ws_rpc(&mut ws, gen, &sup, label, path, body, false, &mut measurements).await;
-    }
 
     // --- 7. SessionAsync & CommandAsync ordinary worker handlers ---
     measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/arm", "/api/v1/arm", json!({"enable": true}), true, &mut measurements).await;

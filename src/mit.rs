@@ -6643,68 +6643,6 @@ fn timeout_unit_json() -> Value {
     })
 }
 
-/// Synchronous under-lock preflight for legacy WS `/api/v1/calibration/mit_timeout`.
-/// Performs zero CAN or disk I/O: validates the request body, checks driver/torque-off/busy
-/// preconditions, and reserves a `calibration_txn_id` for non-dry-run RAM writes so the actual
-/// register I/O runs off `SupervisorLock` through the ticked C-F1 commissioning engine.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_mit_timeout_legacy_preflight(
-    inner: &mut crate::supervisor::SupervisorInner,
-    body: &Value,
-) -> Result<(TimeoutCommand, Option<u64>), CalibError> {
-    let cmd = parse_timeout_command(&inner.config, body)?;
-    if inner.driver.is_none() {
-        return Err(CalibError::new(400, "UNSUPPORTED", "no motor driver"));
-    }
-    if inner.commissioning.is_occupied() {
-        return Err(CalibError::new(
-            409,
-            "CONFIG_BUSY",
-            "a hardware commissioning operation is already running",
-        ));
-    }
-    if cmd.dry_run {
-        return Ok((cmd, None));
-    }
-    if inner.calibration_busy || inner.core.config().held().is_some() {
-        return Err(CalibError::new(
-            409,
-            "CONFIG_BUSY",
-            "a calibration apply, restore or motor zero is running",
-        ));
-    }
-    if inner.estop_pending() || inner.safety.state().is_stopped() {
-        return Err(CalibError::new(
-            409,
-            "MIT_TIMEOUT_ARMED",
-            "the arm is stopped or faulted; clear the fault first",
-        ));
-    }
-    if inner.is_torqued
-        || inner.disable_pending
-        || inner.torque_transition.is_some()
-        || inner.handover_settling_since.is_some()
-    {
-        return Err(CalibError::new(
-            409,
-            "MIT_TIMEOUT_ARMED",
-            "torque must be off (load mechanically supported) for the TIMEOUT commissioning",
-        ));
-    }
-    if inner.active_trajectory.is_some()
-        || inner.servo_target.is_some()
-        || inner.gravity_comp.is_some()
-        || inner.last_action.as_ref().is_some_and(|a| a.is_running())
-        || inner.macro_run.is_some()
-    {
-        return Err(CalibError::new(409, "MIT_TIMEOUT_ARMED", "a motion is running"));
-    }
-    let txn_id = crate::rt_core::requests::config::next_calibration_txn_id();
-    inner.calibration_busy = true;
-    inner.calibration_txn_id = Some(txn_id);
-    Ok((cmd, Some(txn_id)))
-}
-
 /// Synchronous preflight for executor-mode WS `/api/v1/calibration/mit_timeout`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn check_mit_timeout_executor(
