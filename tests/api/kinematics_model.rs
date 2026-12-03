@@ -450,6 +450,8 @@ async fn so_arm101_mock_executor_publishes_kinematics_model() {
     assert_eq!(cc.as_deref(), Some("no-store"));
     assert_eq!(body["model_rev"].as_str(), Some(model_rev.as_str()), "{body}");
     assert_eq!(body["self_test"]["ok"], true, "{body}");
+    assert!((body["snapshot"]["caps"]["linear_mps"].as_f64().unwrap() - 0.09).abs() < 1e-12, "{body}");
+    assert!((body["snapshot"]["caps"]["angular_rps"].as_f64().unwrap() - 0.3).abs() < 1e-12, "{body}");
     assert_ne!(body["wasm_jog"]["reason"], "feetech_unsupported", "{body}");
     assert_eq!(body["wasm_jog"]["model_rev"].as_str(), Some(model_rev.as_str()), "{body}");
     if body["wasm_jog"]["available"] == false {

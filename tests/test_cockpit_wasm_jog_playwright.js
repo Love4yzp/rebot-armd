@@ -209,6 +209,9 @@ async function caseA4(browser, prof) {
     const period = await c.page.evaluate(() => WJ.period);
     const caps = await c.page.evaluate(() => WJ.caps);
     const scale = await c.page.evaluate(() => speedScale());
+    const wantCaps = prof === 'so' ? { linear_mps: 0.09, angular_rps: 0.3 } : { linear_mps: 0.3, angular_rps: 1.0 };
+    check(Math.abs(caps.linear_mps - wantCaps.linear_mps) < 1e-6 && Math.abs(caps.angular_rps - wantCaps.angular_rps) < 1e-6,
+      `A4 ${prof}: published jog caps (${caps.linear_mps} m/s, ${caps.angular_rps} rad/s), want (${wantCaps.linear_mps}, ${wantCaps.angular_rps})`);
     // translation x+ for 3 s
     await waitArmable(c.page);
     const o0 = c.px.obs.length, f0 = c.px.frames.length;
@@ -237,7 +240,7 @@ async function caseA4(browser, prof) {
     const stop = (await c.page.evaluate(() => WJ.log.filter((e) => e.ev === 'stop_sent'))).find((e) => e.t >= rel);
     check(!!stop && stop.t - rel <= 50, `A4 ${prof}: Stop request ${stop ? (stop.t - rel).toFixed(1) : '-'} ms after the release (<= 50 ms)`);
     const ends = (await c.page.evaluate(() => WJ.log.filter((e) => e.ev === 'first_echo').map((e) => e.ms)));
-    results.metrics[`a4_${prof}`] = { period_ms: period, speed_mm_s: +(v * 1000).toFixed(2), want_mm_s: +(vWant * 1000).toFixed(2), frames: trace.length, max_gap_ms: +maxGap.toFixed(1), stop_after_release_ms: stop ? +(stop.t - rel).toFixed(1) : null, first_echo_ms: ends, echo_source: 'armd' };
+    results.metrics[`a4_${prof}`] = { period_ms: period, caps, speed_mm_s: +(v * 1000).toFixed(2), want_mm_s: +(vWant * 1000).toFixed(2), frames: trace.length, max_gap_ms: +maxGap.toFixed(1), stop_after_release_ms: stop ? +(stop.t - rel).toFixed(1) : null, first_echo_ms: ends, echo_source: 'armd' };
     check(ends.length > 0, `A4 ${prof}: first frame -> first matching echo ${ends.map((x) => x + ' ms').join(', ')} (armd jog_echo)`);
     // pitch-only hold (Q = pitch down) for 3 s, from the start pose
     await toStart(c, prof);

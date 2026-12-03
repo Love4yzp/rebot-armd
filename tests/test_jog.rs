@@ -62,6 +62,60 @@ fn input(q: &[f64; 8], twist: [f64; 6], frame: u8) -> JogInput {
 }
 
 #[test]
+fn jog_caps_honour_speed_cap_and_jog_speed_scale_max() {
+    use armd::model::SpeedCap;
+
+    // SO-ARM101 profile: jog_speed_scale_max = 0.3 -> 0.09 m/s, 0.3 rad/s.
+    let so_snap = snapshot(&so101());
+    assert!((so_snap.caps.linear_mps - 0.09).abs() < 1e-12, "{:?}", so_snap.caps);
+    assert!((so_snap.caps.angular_rps - 0.3).abs() < 1e-12, "{:?}", so_snap.caps);
+
+    // B601-DM built-in and kit profile: unchanged defaults 0.30 m/s, 1.0 rad/s.
+    let dm_builtin = snapshot(&b601());
+    assert!((dm_builtin.caps.linear_mps - 0.30).abs() < 1e-12, "{:?}", dm_builtin.caps);
+    assert!((dm_builtin.caps.angular_rps - 1.0).abs() < 1e-12, "{:?}", dm_builtin.caps);
+    let dm_file = ArmConfig::from_profile_file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/kits/recamera-b601dm/profile/rebot-b601dm.json"
+    ))
+    .unwrap();
+    let dm_file_snap = snapshot(&dm_file);
+    assert!((dm_file_snap.caps.linear_mps - 0.30).abs() < 1e-12, "{:?}", dm_file_snap.caps);
+    assert!((dm_file_snap.caps.angular_rps - 1.0).abs() < 1e-12, "{:?}", dm_file_snap.caps);
+
+    // speed_cap below default combines with jog_speed_scale_max via min(default, speed_cap) * scale.
+    let mut cfg = b601();
+    cfg.speed_cap = Some(SpeedCap { linear_mps: Some(0.20), angular_rps: Some(0.60), joint_velocity_scale: None });
+    let s1 = snapshot(&cfg);
+    assert!((s1.caps.linear_mps - f64::from(0.20f32)).abs() < 1e-12, "{:?}", s1.caps);
+    assert!((s1.caps.angular_rps - f64::from(0.60f32)).abs() < 1e-12, "{:?}", s1.caps);
+    cfg.jog_speed_scale_max = Some(0.5);
+    let s2 = snapshot(&cfg);
+    assert!((s2.caps.linear_mps - f64::from(0.20f32) * 0.5).abs() < 1e-12, "{:?}", s2.caps);
+    assert!((s2.caps.angular_rps - f64::from(0.60f32) * 0.5).abs() < 1e-12, "{:?}", s2.caps);
+
+    // speed_cap above default does not raise jog caps above the defaults.
+    let mut high = b601();
+    high.speed_cap = Some(SpeedCap { linear_mps: Some(0.50), angular_rps: Some(2.0), joint_velocity_scale: None });
+    high.jog_speed_scale_max = Some(0.5);
+    let s3 = snapshot(&high);
+    assert!((s3.caps.linear_mps - 0.15).abs() < 1e-12, "{:?}", s3.caps);
+    assert!((s3.caps.angular_rps - 0.50).abs() < 1e-12, "{:?}", s3.caps);
+
+    // Invalid jog_speed_scale_max or non-finite/non-positive speed_cap fails closed in from_config.
+    for bad in [0.0, -0.2, 1.5, f64::NAN, f64::INFINITY] {
+        let mut c = b601();
+        c.jog_speed_scale_max = Some(bad);
+        assert!(KinSnapshot::from_config(&c, Vec::new(), served_period_s(&c), Vec::new()).is_err(), "scale={bad:?}");
+    }
+    for bad in [0.0f32, -0.1, f32::NAN, f32::INFINITY] {
+        let mut c = b601();
+        c.speed_cap = Some(SpeedCap { linear_mps: Some(bad), ..Default::default() });
+        assert!(KinSnapshot::from_config(&c, Vec::new(), served_period_s(&c), Vec::new()).is_err(), "linear={bad:?}");
+    }
+}
+
+#[test]
 fn self_test_passes_on_both_profiles_with_modifications() {
     for cfg in [b601(), so101(), b601_modified(), so101_modified()] {
         let s = snapshot(&cfg);
@@ -94,6 +148,7 @@ fn self_test_rejects_each_altered_row() {
         ("servo_velocity_limits", |s| s.servo_max_velocity[0] *= 0.5, 0),
         ("servo_max_lead_rad", |s| s.servo_max_lead_rad *= 1.5, 0),
         ("served_period", |s| s.served_period_s = 0.025, 0),
+        ("caps", |s| s.caps.linear_mps *= 0.5, 0),
         ("servo_velocity_limits", |s| s.servo_max_velocity[1] = f32::from_bits(s.servo_max_velocity[1].to_bits() + 1), 0),
     ];
     for cfg in [b601_modified(), so101_modified()] {
@@ -276,7 +331,11 @@ fn joint_limit_clamp_is_refused_by_the_residual() {
 
 #[test]
 fn so_arm101_extended_pose_pitch_refuses_on_rot_only_drift_while_regular_poses_pass() {
-    let m = model(&so101());
+    // Exercise the rot-only drift guard at ±0.5 / ±1.0 rad/s without the SO profile's
+    // jog_speed_scale_max (0.3) clamping those inputs to 0.3 rad/s.
+    let mut uncapped = so101();
+    uncapped.jog_speed_scale_max = None;
+    let m = model(&uncapped);
     let q_ext = [0.0, 0.809, -0.937, 0.921, 0.0, 0.0, 0.0, 0.0];
     let reach = k::norm(&m.tcp_pose(&q_ext).p);
     assert!(reach > 0.40, "expected reach > 0.40 m, got {reach}");
@@ -305,17 +364,30 @@ fn so_arm101_extended_pose_pitch_refuses_on_rot_only_drift_while_regular_poses_p
         }
     }
 
+    // With the stock SO profile cap (0.3 rad/s), 40 ms steps at full angular cap still refuse on drift.
+    let m_capped = model(&so101());
+    for wy in [-0.3, 0.3] {
+        assert!(st.reseed(&m_capped, &q_ext));
+        let inp = JogInput {
+            dt_s: 0.04,
+            ..input(&q_ext, [0.0, 0.0, 0.0, 0.0, wy, 0.0], FRAME_BASE)
+        };
+        let out = st.step(&m_capped, &inp);
+        assert_eq!(out.status, status::REFUSED, "capped dt=0.04 wy={wy}: {out:?}");
+        assert_eq!(st.q_cand(), st.q_ref());
+    }
+
     let home = [0.0, -0.2, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
     let inspect = [0.0, -0.45, 0.45, 0.95, 0.0, 0.0, 0.0, 0.0];
     for (name, q) in [("home", home), ("inspect", inspect)] {
         for dt_s in [0.02, 0.04] {
-            for wy in [-0.1, 0.1, -0.5, 0.5, -1.0, 1.0] {
-                assert!(st.reseed(&m, &q));
+            for wy in [-0.1, 0.1, -0.3, 0.3] {
+                assert!(st.reseed(&m_capped, &q));
                 let inp = JogInput {
                     dt_s,
                     ..input(&q, [0.0, 0.0, 0.0, 0.0, wy, 0.0], FRAME_BASE)
                 };
-                let out = st.step(&m, &inp);
+                let out = st.step(&m_capped, &inp);
                 assert_eq!(out.status, status::OK, "{name} dt={dt_s} wy={wy}: {out:?}");
                 assert!(out.residual < 1e-4, "{name} dt={dt_s} wy={wy}: residual={}", out.residual);
             }

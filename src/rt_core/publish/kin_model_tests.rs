@@ -230,6 +230,8 @@ fn so_arm101_mock_publishes_live_20ms_and_scheduled_40ms_models() {
     let mock_model = rig.assert_model(mock_hash);
     assert_eq!(mock_model.self_test, Ok(()));
     assert_eq!(mock_model.snapshot.served_period_s, 0.02);
+    assert!((mock_model.snapshot.caps.linear_mps - 0.09).abs() < 1e-12);
+    assert!((mock_model.snapshot.caps.angular_rps - 0.3).abs() < 1e-12);
     assert!(rig.kin.observation_rev().is_some());
 
     let sched_hash = rig.activate(&pub_cfg, 0.04);

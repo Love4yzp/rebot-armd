@@ -196,6 +196,9 @@ fn snapshot_field_mutations_change_the_kin_content_hash() {
             ..SpeedCap::default()
         })
     });
+    m.check("jog speed scale max", |x| {
+        x.cfg.jog_speed_scale_max = Some(0.5);
+    });
 
     let mut correction = Correction::default();
     correction[0].offset_rad = 0.01;
