@@ -18,8 +18,8 @@ use crate::api::routes::{FaultAvailability, RouteOwnership};
 use crate::supervisor::{AdmissionStamp, ArmSupervisor, SupervisorInner};
 
 use super::{
-    actions, calibration, config, lease, motion, policy, servo, CancelSignal, ConnectionTasks,
-    InFlightStopState, OrdinaryQueue, WsAuth, WsWriterHandle,
+    actions, calibration, config, lease, motion, policy, servo, tool_io, CancelSignal,
+    ConnectionTasks, InFlightStopState, OrdinaryQueue, WsAuth, WsWriterHandle,
 };
 
 /// Normalized inbound WebSocket frame kind, preserving exact alias precedence.
@@ -675,6 +675,7 @@ fn all_family_slices() -> &'static [&'static [DispatchEntry]] {
         servo::ENTRIES,
         policy::ENTRIES,
         calibration::ENTRIES,
+        tool_io::ENTRIES,
     ]
 }
 
