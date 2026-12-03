@@ -147,10 +147,31 @@ function wjInput() {
 // UI command -> [vx, vy, vz, wx, wy, wz] (m/s, rad/s, before speed_scale) and the io frame (0 base, 2 camera).
 // Base frame: x forward, y left, z up; pitch down (+) about the horizontal axis across the arm plane; r = yaw
 // about base -z on 6-DOF arms (right turns right), roll about the tool x axis on 5-DOF arms (yaw is coupled there).
-// Camera frame (B601 view frame): forward = +z_cam, left = -x_cam, up = -y_cam, look down = -x rotation, look right = +y.
+// View frame (B601): forward = +z_cam, left = -x_cam, look down = -x_cam rotation, look right = +y_cam; lift = base +z
+// (world up, as the legacy view jog). Sent in the base frame, built from R_cam = R(tcp rpy) · r_end_cam; without
+// r_end_cam in the snapshot the camera frame is sent and lift is image up (-y_cam).
+function wjRpyR(r, p, y) { // URDF fixed-axis rpy: Rz(y) Ry(p) Rx(r), as kinematics::rpy_to_r
+  const cr = Math.cos(r), sr = Math.sin(r), cp = Math.cos(p), sp = Math.sin(p), cy = Math.cos(y), sy = Math.sin(y);
+  return [[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr], [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr], [-sp, cp * sr, cp * cr]];
+}
+function wjCamR(tcp) {
+  const rec = WJ.body && WJ.body.snapshot && WJ.body.snapshot.r_end_cam;
+  if (!Array.isArray(rec) || rec.length !== 3 || !rec.every((row) => Array.isArray(row) && row.length === 3 && row.every(Number.isFinite))) return null;
+  if (!tcp || !tcp.slice(3, 6).every(Number.isFinite)) return null;
+  const R = wjRpyR(tcp[3], tcp[4], tcp[5]);
+  return R.map((row) => [0, 1, 2].map((j) => row[0] * rec[0][j] + row[1] * rec[1][j] + row[2] * rec[2][j]));
+}
 function wjTwist(v, tcp) {
   const L = WJ.caps.linear_mps, A = WJ.caps.angular_rps;
-  if (viewActive()) return { frame: 2, tw: [-v.y * L, -v.z * L, v.x * L, -v.p * A, v.r * A, 0] };
+  if (viewActive()) {
+    const Rc = wjCamR(tcp);
+    if (!Rc) return { frame: 2, tw: [-v.y * L, -v.z * L, v.x * L, -v.p * A, v.r * A, 0] };
+    const c = [-v.y * L, 0, v.x * L], wc = [-v.p * A, v.r * A, 0];
+    const lin = [0, 1, 2].map((i) => Rc[i][0] * c[0] + Rc[i][2] * c[2]);
+    lin[2] += v.z * L;
+    const ang = [0, 1, 2].map((i) => Rc[i][0] * wc[0] + Rc[i][1] * wc[1]);
+    return { frame: 0, tw: [lin[0], lin[1], lin[2], ang[0], ang[1], ang[2]] };
+  }
   const pitch = tcp[4], yaw = tcp[5];
   const w = [-Math.sin(yaw) * v.p * A, Math.cos(yaw) * v.p * A, 0];
   if (WJ.armDof >= 6) w[2] -= v.r * A; // r right (+) turns the tool to -y, as the legacy J5+ swing
