@@ -38,7 +38,8 @@ mod setup;
 mod tasks;
 
 pub use backend::{
-    check_availability, parse_explicit_strategy, Planner, PlannerSource, ResolvedPlanner,
+    backend_capabilities, check_availability, parse_explicit_strategy, Planner, PlannerSource,
+    ResolvedPlanner,
 };
 
 pub use admission::{

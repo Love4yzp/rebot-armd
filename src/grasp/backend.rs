@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::grasp_select::{BestRefusal, Strategy};
-use crate::model::ArmConfig;
+use crate::model::{ArmConfig, GraspBackendCapability};
 use crate::motion::MotionError;
 use crate::supervisor::ArmError;
 
@@ -160,6 +160,25 @@ pub fn parse_explicit_strategy(body: &Value) -> Result<Option<Strategy>, MotionE
 /// Used only to preserve `[request]` error wrapping for failures before `parse_grasp` runs.
 pub(super) fn body_requests_adaptive(body: &Value) -> bool {
     body.get("strategy").and_then(Value::as_str) == Some("adaptive")
+}
+
+/// Compiled-in grasp backend capabilities for `config` (`capabilities.grasp_backends`).
+pub fn backend_capabilities(config: &ArmConfig) -> Vec<GraspBackendCapability> {
+    Planner::ALL
+        .into_iter()
+        .map(|p| match p.availability(config) {
+            Ok(()) => GraspBackendCapability {
+                name: p.name().to_string(),
+                available: true,
+                reason: None,
+            },
+            Err(why) => GraspBackendCapability {
+                name: p.name().to_string(),
+                available: false,
+                reason: Some(why),
+            },
+        })
+        .collect()
 }
 
 /// Verify that `request.planner` is supported on `config`, mapping a task-sourced unavailability
