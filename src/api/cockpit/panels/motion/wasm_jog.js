@@ -8,9 +8,11 @@
    echo (§3.2), fallback switch (A7). Legacy send sites ask wjLegacyMayMove() (cartStep, cartTick, the joint
    interval), only while WJ.owns.
    ================================================================= */
+// `?cart=legacy` wins over `?cart=wasm` in any order (QS.get would read only the first value)
+const WJ_CART = QS.getAll('cart');
 const WJ = {
-  flag: QS.get('cart') === 'wasm',
-  owns: QS.get('cart') === 'wasm', // the WASM path owns Cartesian held input; false after the fallback switch
+  flag: WJ_CART.includes('wasm'),
+  owns: WJ_CART.includes('wasm'), // the WASM path owns Cartesian held input; false after the fallback switch
   load: 'off',                     // off | loading | ready | failed
   reason: '', reasonVars: null,    // why the WASM path is not used (fallback) or a guard refused
   lib: null, mod: null, body: null, modelRev: null, period: 0, caps: null, armDof: 0, timer: null, loadAt: -Infinity,
@@ -21,7 +23,7 @@ const WJ = {
   stepNote: '', log: [],           // recent gesture events (tests, diagnostics)
   trace: QS.has('wj_trace') ? [] : null, // ?wj_trace: per-frame {t, seq, st, limited, scale} (Playwright A4)
 };
-if (QS.get('cart') === 'legacy') { WJ.flag = false; WJ.owns = false; }
+if (WJ_CART.includes('legacy')) { WJ.flag = false; WJ.owns = false; }
 const WJ_CART_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'KeyQ', 'KeyE', 'ArrowLeft', 'ArrowRight', 'KeyZ', 'KeyX']);
 const WJ_PADS = ['pad-cxy', 'pad-cz', 'pad-cp', 'pad-sxy', 'pad-sz', 'pad-srot', 'pad-sgrip'];
 const WJ_RING = 64;
