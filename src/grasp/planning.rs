@@ -120,111 +120,10 @@ pub struct PlannedAdaptive {
     pub expected_generation: Option<u64>,
 }
 
-/// Shared non-dropping handle to a completed adaptive selection summary (used by in-flight WS
-/// `MacroCheck` so urgent Stop/E-stop cancellation can still emit `details.grasp_selection` and
-/// shares the exact same `AtomicBool` log-once guard without double-logging).
-#[derive(Debug, Clone)]
-pub struct SelectionTelemetryHandle {
-    summary: Arc<crate::grasp_select::GraspSelectionSummary>,
-    summary_json: Arc<Value>,
-    log_ctx: crate::grasp_select::SelectionLogContext,
-    logged: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl SelectionTelemetryHandle {
-    pub fn log_once(&self, action_id: Option<u64>) {
-        if !self.logged.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            self.summary
-                .log_info_with_json(&self.summary_json, &self.log_ctx, action_id, false);
-        }
-    }
-
-    pub fn summary_json(&self) -> Value {
-        (*self.summary_json).clone()
-    }
-}
-
-/// Log-once carrier for an adaptive selection summary so every selection emits exactly one
-/// structured INFO log correlated by wire `request_id`, `admission_request_id`, `connection_id`,
-/// and `action_id` (whether admitted, refused, or dropped before admission). JSON payloads are
-/// pre-serialized off-lock when constructed so admission under `SupervisorInner` does zero
-/// serialization and zero synchronous logging.
-#[derive(Debug)]
-pub struct SelectionTelemetry {
-    pub summary: Arc<crate::grasp_select::GraspSelectionSummary>,
-    summary_json: Arc<Value>,
-    prebuilt_measurement: Option<Value>,
-    pub log_ctx: crate::grasp_select::SelectionLogContext,
-    logged: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl SelectionTelemetry {
-    pub fn new(
-        summary: crate::grasp_select::GraspSelectionSummary,
-        log_ctx: crate::grasp_select::SelectionLogContext,
-    ) -> Self {
-        let summary_json = summary.to_json();
-        let prebuilt_measurement = Some(serde_json::json!({ "grasp_selection": summary_json.clone() }));
-        Self {
-            summary: Arc::new(summary),
-            summary_json: Arc::new(summary_json),
-            prebuilt_measurement,
-            log_ctx,
-            logged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
-    }
-
-    pub fn log_once(&mut self, action_id: Option<u64>) {
-        if !self.logged.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            self.summary
-                .log_info_with_json(&self.summary_json, &self.log_ctx, action_id, false);
-        }
-    }
-
-    pub fn summary_json(&self) -> Value {
-        (*self.summary_json).clone()
-    }
-
-    /// Consume the pre-serialized `{"grasp_selection": ...}` measurement payload built off-lock.
-    pub fn take_prebuilt_measurement(&mut self) -> Option<Value> {
-        self.prebuilt_measurement.take()
-    }
-
-    /// Return a `{"grasp_selection": ...}` measurement payload (cloning from the prebuilt JSON).
-    pub fn measurement_value(&self) -> Value {
-        serde_json::json!({ "grasp_selection": (*self.summary_json).clone() })
-    }
-
-    /// Create a non-dropping handle sharing the same log-once guard and prebuilt JSON payload.
-    pub fn cancel_handle(&self) -> SelectionTelemetryHandle {
-        SelectionTelemetryHandle {
-            summary: Arc::clone(&self.summary),
-            summary_json: Arc::clone(&self.summary_json),
-            log_ctx: self.log_ctx.clone(),
-            logged: Arc::clone(&self.logged),
-        }
-    }
-
-    /// Unified refusal finalizer for post-selection errors (preflight, vision-action guard,
-    /// `begin_macro_spec`, owner admission / `PLAN_STALE` / `ESTOP_ACTIVE`): preserves the
-    /// original [`ArmError`] verbatim (including `safety_state`, workspace details, revisions,
-    /// retry metadata) without logging or serializing under any lock; [`ApiError::from`] logs
-    /// once off-lock and inserts nested `details.grasp_selection`.
-    pub fn attach_to_error(self, err: ArmError) -> ArmError {
-        if matches!(err, ArmError::WithGraspSelection { .. }) {
-            return err;
-        }
-        ArmError::WithGraspSelection {
-            source: Box::new(err),
-            telemetry: Box::new(self),
-        }
-    }
-}
-
-/// Insert `grasp_selection` nested under `details.grasp_selection` inside a flat JSON map
-/// (used by both `ApiError` — which REST `ApiErrorResponse` and WS `rejection()` flatten —
-/// and direct WS `command_reject` JSON payloads, yielding identical `details.grasp_selection`).
-pub fn insert_grasp_selection_detail(
+/// Insert `grasp_selection` nested under `details.grasp_selection` inside a synchronous planning
+/// refusal's `ArmError::Detailed` map (flattened identically by REST `ApiErrorResponse` and WS
+/// `rejection()`).
+fn insert_grasp_selection_detail(
     map: &mut serde_json::Map<String, Value>,
     summary_json: Value,
 ) {
@@ -235,42 +134,6 @@ pub fn insert_grasp_selection_detail(
         d.insert("grasp_selection".into(), summary_json);
     } else {
         *entry = serde_json::json!({ "grasp_selection": summary_json });
-    }
-}
-
-/// Extract a prebuilt `grasp_selection` summary JSON value from an [`ArmError`] without logging.
-pub fn take_selection_summary_from_error(err: &ArmError) -> Option<Value> {
-    match err {
-        ArmError::WithGraspSelection { telemetry, .. } => Some(telemetry.summary_json()),
-        ArmError::Detailed { details, .. } => details
-            .get("details")
-            .and_then(|d| d.get("grasp_selection"))
-            .or_else(|| details.get("grasp_selection"))
-            .cloned(),
-        _ => None,
-    }
-}
-
-/// Extract a non-dropping [`SelectionTelemetryHandle`] from an [`ArmError::WithGraspSelection`]
-/// (or a pre-logged summary value from [`ArmError::Detailed`]).
-pub fn take_selection_handle_from_error(err: &ArmError) -> Option<SelectionTelemetryHandle> {
-    match err {
-        ArmError::WithGraspSelection { telemetry, .. } => Some(telemetry.cancel_handle()),
-        _ => None,
-    }
-}
-
-/// Attach an optional `grasp_selection` summary onto a JSON `command_reject` payload at
-/// `details.grasp_selection`, leaving all existing fields unchanged.
-pub fn attach_selection_to_reject_json(reply: &mut Value, summary: Option<Value>) {
-    if let (Some(s), Some(obj)) = (summary, reply.as_object_mut()) {
-        insert_grasp_selection_detail(obj, s);
-    }
-}
-
-impl Drop for SelectionTelemetry {
-    fn drop(&mut self) {
-        self.log_once(None);
     }
 }
 
@@ -346,8 +209,10 @@ pub struct PlannedGrasp {
     pub adaptive: Option<Box<PlannedAdaptive>>,
     /// Legacy: the admitted jaw fit (re-checked on the live measured width).
     pub jaw: Option<crate::grasp_select::admission::JawAdmission>,
-    /// Adaptive route selection telemetry (carried for BOTH `TopDown` and `Chord` winners).
-    pub selection_telemetry: Option<SelectionTelemetry>,
+    /// Pre-serialized `{"grasp_selection": ...}` measurement payload built off-lock at selection
+    /// time for adaptive `TopDown` and `Chord` winners; moved into `ActionStatus.measurement` at
+    /// synchronous admission without building JSON under any lock.
+    pub selection_measurement: Option<Value>,
 }
 
 fn adaptive_prep_err(phase: &'static str, err: ArmError) -> ArmError {
@@ -666,7 +531,7 @@ pub fn planned_top_down(
         mode: None,
         adaptive: None,
         jaw: Some(tr.jaw),
-        selection_telemetry: None,
+        selection_measurement: None,
     }
 }
 
@@ -691,11 +556,13 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
             pa.has_gravity_model,
         );
         let summary = sel.summary();
+        let summary_json = summary.to_json();
+        summary.log_info_with_json(&summary_json, &log_ctx, None, false);
         if sel.selection.outcome == crate::grasp_select::Outcome::Selected {
             match sel.route {
                 Some(crate::grasp_select::SelectedRoute::TopDown(tr)) => {
                     let mut planned = planned_top_down(input, *request, tr);
-                    planned.selection_telemetry = Some(SelectionTelemetry::new(summary, log_ctx));
+                    planned.selection_measurement = Some(serde_json::json!({ "grasp_selection": summary_json }));
                     return Ok(planned);
                 }
                 Some(crate::grasp_select::SelectedRoute::Chord(route)) => {
@@ -717,14 +584,12 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
                             expected_generation: None,
                         })),
                         jaw: None,
-                        selection_telemetry: Some(SelectionTelemetry::new(summary, log_ctx)),
+                        selection_measurement: Some(serde_json::json!({ "grasp_selection": summary_json })),
                     });
                 }
                 None => {}
             }
         }
-        let summary_json = summary.to_json();
-        summary.log_info_with_json(&summary_json, &log_ctx, None, false);
         let code = sel.selection.code.unwrap_or_else(|| "NO_CANDIDATE".into());
         let phase = sel.failing_phase.unwrap_or("selection");
         let base_msg = sel.selection.message.unwrap_or_else(|| "adaptive grasp infeasible".into());

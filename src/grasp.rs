@@ -83,12 +83,10 @@ use perception::{f, median, refusal_message};
 
 pub(crate) use planning::tilted_pregrasp;
 pub use planning::{
-    attach_selection_to_reject_json, dry_run, dry_run_task, dry_run_task_with_context,
-    dry_run_task_with_request_id, expected_duration, insert_grasp_selection_detail,
-    legacy_expected_duration, parse_grasp, plan, planned_top_down, prepare, prepare_from_snapshot,
-    take_selection_handle_from_error, take_selection_summary_from_error, transition_estimate,
-    top_down_pose, DryRun, GraspRequest, PendingAdaptive, PendingGrasp, PlannedAdaptive,
-    PlannedGrasp, SelectionTelemetry, SelectionTelemetryHandle, TopDown,
+    dry_run, dry_run_task, dry_run_task_with_context, dry_run_task_with_request_id,
+    expected_duration, legacy_expected_duration, parse_grasp, plan, planned_top_down, prepare,
+    prepare_from_snapshot, transition_estimate, top_down_pose, DryRun, GraspRequest,
+    PendingAdaptive, PendingGrasp, PlannedAdaptive, PlannedGrasp, TopDown,
 };
 use planning::{approach_pose, grasp_plane};
 

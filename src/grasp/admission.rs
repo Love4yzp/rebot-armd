@@ -66,14 +66,6 @@ pub fn begin_macro_spec(
     Ok(spec)
 }
 
-/// Attach selection telemetry to a post-selection refusal error and emit its single INFO log.
-fn finish_refusal(planned: &mut PlannedGrasp, err: ArmError) -> ArmError {
-    match planned.selection_telemetry.take() {
-        Some(st) => st.attach_to_error(err),
-        None => err,
-    }
-}
-
 /// Begin a planned grasp under a short write lock through the single owner-side
 /// [`crate::rt_core::requests::actions::install_begin_macro`] function and spawn its orchestrator.
 /// Returns (action id, expected duration).
@@ -88,16 +80,13 @@ pub fn begin_with_stamp(
         ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
-    let spec = match begin_macro_spec(
+    let spec = begin_macro_spec(
         &planned,
         inner.boot_id,
         inner.config.dof,
         inner.config.gripper_index(),
         deadline,
-    ) {
-        Ok(s) => s,
-        Err(e) => return Err(finish_refusal(&mut planned, e)),
-    };
+    )?;
     let adaptive_rev = planned.adaptive.as_ref().map(|pa| pa.revisions);
     let action_stamp = ActionStamp {
         arm: inner.core.id(),
@@ -116,30 +105,19 @@ pub fn begin_with_stamp(
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
         crate::vision_detector::vision_action_in_flight()
     } else {
-        match crate::vision_detector::try_begin_vision_action() {
-            Ok(g) => g,
-            Err(e) => return Err(finish_refusal(&mut planned, e)),
-        }
+        crate::vision_detector::try_begin_vision_action()?
     };
     let owner_ctx = OwnerCheckCtx::for_legacy(inner);
-    let initial_meas = planned
-        .selection_telemetry
-        .as_mut()
-        .and_then(crate::grasp::SelectionTelemetry::take_prebuilt_measurement);
-    let id = match crate::rt_core::requests::actions::install_begin_macro_with_measurement(
+    let id = crate::rt_core::requests::actions::install_begin_macro_with_measurement(
         inner,
         &action_stamp,
         &owner_ctx,
         &spec,
         planned.request.tag.clone(),
         planned.request.task.clone(),
-        initial_meas,
+        planned.selection_measurement.take(),
     )
-    .map_err(|r| r.into_arm_error(inner))
-    {
-        Ok(id) => id,
-        Err(e) => return Err(finish_refusal(&mut planned, e)),
-    };
+    .map_err(|r| r.into_arm_error(inner))?;
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
     } else {
@@ -154,32 +132,23 @@ pub fn begin_with_stamp(
 /// orchestrator. Returns (action id, expected duration).
 pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupervisor>, source: Arc<dyn DetectionSource>, mut planned: PlannedGrasp) -> Result<(u64, f64), ArmError> {
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
-    let (inner, proof) = match admitted.consume() {
-        Ok(pair) => pair,
-        Err(e) => return Err(finish_refusal(&mut planned, e.into())),
-    };
+    let (inner, proof) = admitted.consume()?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
         crate::vision_detector::vision_action_in_flight()
     } else {
-        match crate::vision_detector::try_begin_vision_action() {
-            Ok(g) => g,
-            Err(e) => return Err(finish_refusal(&mut planned, e)),
-        }
+        crate::vision_detector::try_begin_vision_action()?
     };
     if planned.adaptive.is_some() {
         inner.j7_admitted_stamp = None;
     }
     let stamp = proof.stamp();
-    let spec = match begin_macro_spec(
+    let spec = begin_macro_spec(
         &planned,
         inner.boot_id,
         inner.config.dof,
         inner.config.gripper_index(),
         deadline,
-    ) {
-        Ok(s) => s,
-        Err(e) => return Err(finish_refusal(&mut planned, e)),
-    };
+    )?;
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
     } else {
@@ -189,22 +158,15 @@ pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupe
         .adaptive
         .as_ref()
         .map_or(planned.input.workspace_revision, |pa| pa.revisions.workspace_revision);
-    let initial_meas = planned
-        .selection_telemetry
-        .as_mut()
-        .and_then(crate::grasp::SelectionTelemetry::take_prebuilt_measurement);
-    let id = match crate::rt_core::requests::actions::install_begin_macro_with_proof_and_measurement(
+    let id = crate::rt_core::requests::actions::install_begin_macro_with_proof_and_measurement(
         inner,
         &proof,
         &spec,
         Some(ws_rev),
         planned.request.tag.clone(),
         planned.request.task.clone(),
-        initial_meas,
-    ) {
-        Ok(id) => id,
-        Err(e) => return Err(finish_refusal(&mut planned, e)),
-    };
+        planned.selection_measurement.take(),
+    )?;
     spawn_with_deadline_guarded(supervisor.clone(), source, id, planned, stamp, deadline, vision_guard);
     Ok((id, duration))
 }
@@ -223,11 +185,8 @@ pub async fn start(supervisor: &Arc<ArmSupervisor>, stamp: crate::supervisor::Ad
     let mut planned = tokio::task::spawn_blocking(move || plan(pending)).await
         .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))??;
     preflight(source.as_ref(), &mut planned).await?;
-    let res = {
-        let mut inner = supervisor.inner().write().await;
-        begin_with_stamp(&mut inner, stamp, supervisor, source, planned)
-    };
-    Ok(res?)
+    let mut inner = supervisor.inner().write().await;
+    Ok(begin_with_stamp(&mut inner, stamp, supervisor, source, planned)?)
 }
 
 /// Production broker-to-worker handoff for `grasp` on `OWNER_EXECUTOR` (A7 / P-F1):
@@ -285,19 +244,11 @@ async fn begin_executor_inner(
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::requests::actions::{ActionStamp, DEFAULT_ACTION_DEADLINE};
-    let handle = match supervisor.executor_handle() {
-        Some(h) => h,
-        None => {
-            return Err(finish_refusal(
-                &mut planned,
-                ArmError::Rejected {
-                    status: 503,
-                    code: "EXECUTOR_UNAVAILABLE".into(),
-                    message: "RT executor is not active".into(),
-                },
-            ));
-        }
-    };
+    let handle = supervisor.executor_handle().ok_or_else(|| ArmError::Rejected {
+        status: 503,
+        code: "EXECUTOR_UNAVAILABLE".into(),
+        message: "RT executor is not active".into(),
+    })?;
     let boot = handle.boot();
     let arm = supervisor
         .hub()
@@ -311,10 +262,7 @@ async fn begin_executor_inner(
         .map_or((planned.input.limits.len(), planned.input.limits.len().checked_sub(1)), |e| {
             (e.config.dof, e.config.gripper_index())
         });
-    let mut spec = match begin_macro_spec(&planned, boot, dof, gripper_idx, deadline) {
-        Ok(s) => s,
-        Err(e) => return Err(finish_refusal(&mut planned, e)),
-    };
+    let mut spec = begin_macro_spec(&planned, boot, dof, gripper_idx, deadline)?;
     spec.admission_request_id = stamp.request_id;
     let adaptive_rev = planned.adaptive.as_ref().map(|pa| pa.revisions);
     let action_stamp = ActionStamp {
@@ -334,12 +282,9 @@ async fn begin_executor_inner(
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
         crate::vision_detector::vision_action_in_flight()
     } else {
-        match crate::vision_detector::begin_vision_action(source.as_ref()).await {
-            Ok(g) => g,
-            Err(e) => return Err(finish_refusal(&mut planned, e)),
-        }
+        crate::vision_detector::begin_vision_action(source.as_ref()).await?
     };
-    let (id, _req_id, ack_guard) = match crate::macro_action::begin_macro_executor_with_barrier(
+    let (id, _req_id, ack_guard) = crate::macro_action::begin_macro_executor_with_barrier(
         supervisor,
         &action_stamp,
         spec,
@@ -348,16 +293,9 @@ async fn begin_executor_inner(
         require_ack_commit,
         wire_tracker,
     )
-    .await
-    {
-        Ok(res) => res,
-        Err(e) => return Err(finish_refusal(&mut planned, e)),
-    };
-    if let Some(mut st) = planned.selection_telemetry.take() {
-        st.log_once(Some(id));
-        if let Some(val) = st.take_prebuilt_measurement() {
-            supervisor.hub().record_action_measurement(id, val);
-        }
+    .await?;
+    if let Some(val) = planned.selection_measurement.take() {
+        supervisor.hub().record_action_measurement(id, val);
     }
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
@@ -400,19 +338,13 @@ fn spawn_with_deadline_guarded(
     supervisor: Arc<ArmSupervisor>,
     source: Arc<dyn DetectionSource>,
     id: u64,
-    mut planned: PlannedGrasp,
+    planned: PlannedGrasp,
     stamp: crate::supervisor::AdmissionStamp,
     deadline: Instant,
     vision_guard: crate::vision_detector::VisionActionGuard,
 ) {
     tokio::spawn(async move {
         let _vision_guard = vision_guard;
-        if let Some(mut st) = planned.selection_telemetry.take() {
-            st.log_once(Some(id));
-            if let Some(val) = st.take_prebuilt_measurement() {
-                supervisor.record_action_measurement(id, val).await;
-            }
-        }
         run(supervisor, source, id, planned, stamp, deadline).await;
     });
 }

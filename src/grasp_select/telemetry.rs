@@ -1,8 +1,9 @@
 //! Bounded adaptive grasp route telemetry and reply serialization.
 //!
 //! Builds one bounded [`GraspSelectionSummary`] directly from [`Selection`] (plus the chosen
-//! [`SelectedRoute`]) so dry-run replies, pre-admission refusal `details`, admitted action
-//! `measurement.grasp_selection`, and structured INFO logs all emit the exact same schema.
+//! [`SelectedRoute`]) so the authoritative selection-time INFO log, dry-run replies, synchronous
+//! planning refusal `details.grasp_selection`, and admitted action `measurement.grasp_selection`
+//! all emit the exact same schema.
 
 use std::collections::BTreeMap;
 
@@ -99,8 +100,9 @@ pub struct SelectionLogContext {
     pub connection_id: Option<u64>,
 }
 
-/// One bounded telemetry summary of an adaptive grasp selection, shared across dry-run replies,
-/// pre-admission refusal `details`, admitted action `measurement.grasp_selection`, and INFO logs.
+/// One bounded telemetry summary of an adaptive grasp selection, shared across the authoritative
+/// selection-time INFO log, dry-run replies, synchronous planning refusal `details.grasp_selection`,
+/// and admitted action `measurement.grasp_selection`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GraspSelectionSummary {
     pub snapshot_id: String,
@@ -362,8 +364,8 @@ impl Selection {
 }
 
 impl AdaptiveSelection {
-    /// One bounded telemetry summary of this selection, shared across dry-run replies,
-    /// pre-admission refusals, admitted `measurement.grasp_selection`, and INFO logs.
+    /// One bounded telemetry summary of this selection, shared across the selection-time INFO log,
+    /// dry-run replies, synchronous planning refusals, and admitted `measurement.grasp_selection`.
     pub fn summary(&self) -> GraspSelectionSummary {
         GraspSelectionSummary::from_adaptive(self)
     }

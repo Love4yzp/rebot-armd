@@ -255,26 +255,6 @@ pub enum ArmError {
     /// Config write expected_revision does not match the current revision.
     #[error("Policy revision mismatch: expected {expected}, current {current}")]
     PolicyRevisionMismatch { expected: u64, current: u64 },
-
-    /// Preserves an underlying refusal verbatim (including `safety_state`, workspace violation,
-    /// revision, and retry metadata) while attaching completed adaptive grasp selection telemetry
-    /// off-lock during [`crate::api::rest::ApiError`] conversion.
-    #[error("{source}")]
-    WithGraspSelection {
-        #[source]
-        source: Box<ArmError>,
-        telemetry: Box<crate::grasp::SelectionTelemetry>,
-    },
-}
-
-impl ArmError {
-    /// Returns the underlying error, unwrapping [`Self::WithGraspSelection`] when present.
-    pub fn unwrapped(&self) -> &Self {
-        match self {
-            Self::WithGraspSelection { source, .. } => source.unwrapped(),
-            other => other,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq, Clone)]
