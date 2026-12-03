@@ -396,6 +396,7 @@ pub(super) struct PendingPlan {
 }
 
 /// A macro action (crate::macro_action) checked under the lock, planned without it.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum PendingMacro {
     Grasp(crate::grasp::PendingGrasp),
     Place(crate::place::PendingPlace),

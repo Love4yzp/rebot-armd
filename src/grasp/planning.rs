@@ -583,6 +583,7 @@ fn plan_suction_top_down(
         adaptive: None,
         jaw: None,
         suction: true,
+        tool_tilt_deg: 0.0,
     })
 }
 

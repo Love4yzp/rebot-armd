@@ -33,10 +33,12 @@ pub const DEFAULT_PARK_RETENTION_MAX: Duration = Duration::from_secs(60);
 const INTERLOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Coherent off-RT view of the arm safety & lease state read from `StateHub` + `estop_state`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArmSafetyView {
     pub e_stop_latched: bool,
     pub is_fault: bool,
+    /// Arm is held by the 1.6.3 SAFE-HOLD route (e.g. `StartupEnergized` or detached SAFE-HOLD).
+    pub in_safe_hold: bool,
     pub lease_active: bool,
     pub is_torqued: bool,
     /// Arm joints are within the resting-pose position tolerances (position only).
@@ -49,11 +51,17 @@ impl ArmSafetyView {
         let e_stop_latched = supervisor
             .e_stop_latched
             .load(std::sync::atomic::Ordering::Acquire);
+        let route_safe_hold = supervisor.safety_route().is_some();
         let at_rest = supervisor.try_is_at_rest_position();
         let mirror_gen = supervisor.lease_generation();
         if let Some(snap) = supervisor.hub().latest() {
             let now = Instant::now();
             let is_fault = matches!(snap.obs.safety_state, SafetyState::Fault(_));
+            let obs_safe_hold = snap
+                .obs
+                .safe_hold
+                .as_ref()
+                .is_some_and(|sh| sh.reason != crate::model::SafeHoldReason::None);
             // Use `is_lease_active_at(now)` so expired leases drop immediately, while also
             // noticing a freshly-acquired lease (`mirror_gen > snap.owner.lease_generation`)
             // before the next tick publishes.
@@ -62,6 +70,7 @@ impl ArmSafetyView {
             Self {
                 e_stop_latched: e_stop_latched || snap.owner.e_stop_latched,
                 is_fault,
+                in_safe_hold: route_safe_hold || obs_safe_hold,
                 lease_active,
                 is_torqued: snap.owner.is_torqued,
                 at_rest,
@@ -70,6 +79,7 @@ impl ArmSafetyView {
             Self {
                 e_stop_latched,
                 is_fault: false,
+                in_safe_hold: route_safe_hold,
                 lease_active: mirror_gen != 0,
                 is_torqued: false,
                 at_rest,
@@ -79,7 +89,7 @@ impl ArmSafetyView {
 
     #[inline]
     pub fn is_estop_or_fault(self) -> bool {
-        self.e_stop_latched || self.is_fault
+        self.e_stop_latched || self.is_fault || self.in_safe_hold
     }
 }
 
@@ -593,10 +603,10 @@ mod tests {
         let t0 = Instant::now();
         let estop_view = ArmSafetyView {
             e_stop_latched: true,
-            is_fault: false,
             lease_active: true,
             is_torqued: true,
             at_rest: true,
+            ..Default::default()
         };
 
         // At t0: enters BoundedRetention, keeps pumping & keepalive ON, does NOT drop payload
@@ -631,10 +641,9 @@ mod tests {
         let t0 = Instant::now();
         let estop_view = ArmSafetyView {
             e_stop_latched: true,
-            is_fault: false,
-            lease_active: false,
             is_torqued: true,
             at_rest: true,
+            ..Default::default()
         };
 
         rt.step_interlock(estop_view, t0).await;
@@ -653,10 +662,8 @@ mod tests {
         let t0 = Instant::now();
         let estop_view = ArmSafetyView {
             e_stop_latched: true,
-            is_fault: false,
-            lease_active: false,
-            is_torqued: false,
             at_rest: true,
+            ..Default::default()
         };
 
         rt.step_interlock(estop_view, t0).await;
@@ -678,11 +685,9 @@ mod tests {
 
         // Lease expired, arm still torqued and executing watchdog_park back to rest pose:
         let parking_view = ArmSafetyView {
-            e_stop_latched: false,
-            is_fault: false,
-            lease_active: false,
             is_torqued: true,
             at_rest: true,
+            ..Default::default()
         };
         rt.step_interlock(parking_view, t0).await;
         assert!(mock.keepalive());
@@ -691,11 +696,8 @@ mod tests {
 
         // Arm reaches rest pose and disarms (`is_torqued = false`) -> breaks vacuum via `release`!
         let disarmed_view = ArmSafetyView {
-            e_stop_latched: false,
-            is_fault: false,
-            lease_active: false,
-            is_torqued: false,
             at_rest: true,
+            ..Default::default()
         };
         rt.step_interlock(disarmed_view, t0 + Duration::from_secs(3)).await;
         assert!(!mock.keepalive());
@@ -717,11 +719,9 @@ mod tests {
         // 1. Bench testing while arm was NEVER torqued (prev_torqued=false, is_torqued=false):
         // suction stays on and keepalive stays active.
         let disarmed_leased = ArmSafetyView {
-            e_stop_latched: false,
-            is_fault: false,
             lease_active: true,
-            is_torqued: false,
             at_rest: true,
+            ..Default::default()
         };
         rt.step_interlock(disarmed_leased, t0).await;
         assert!(mock.keepalive());
@@ -729,11 +729,10 @@ mod tests {
 
         // 2. Arm is torqued while holding workpiece with browser tab open (lease_active=true).
         let torqued_leased = ArmSafetyView {
-            e_stop_latched: false,
-            is_fault: false,
             lease_active: true,
             is_torqued: true,
             at_rest: true,
+            ..Default::default()
         };
         rt.step_interlock(torqued_leased, t0 + Duration::from_millis(50)).await;
         assert!(mock.keepalive());
@@ -747,7 +746,14 @@ mod tests {
     }
 
     fn view(lease_active: bool, is_torqued: bool, at_rest: bool) -> ArmSafetyView {
-        ArmSafetyView { e_stop_latched: false, is_fault: false, lease_active, is_torqued, at_rest }
+        ArmSafetyView {
+            e_stop_latched: false,
+            is_fault: false,
+            in_safe_hold: false,
+            lease_active,
+            is_torqued,
+            at_rest,
+        }
     }
 
     fn test_cfg() -> ToolIoSafetyConfig {
@@ -820,5 +826,30 @@ mod tests {
         let disarmed = view(true, false, false);
         rt.step_interlock(disarmed, t0 + Duration::from_millis(50)).await;
         assert!(rt.allow_lease_free_release(disarmed));
+    }
+
+    #[tokio::test]
+    async fn safe_hold_enters_bounded_retention_and_allows_lease_free_release() {
+        let mock = MockEndEffector::new(true);
+        let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
+        let t0 = Instant::now();
+        let safe_hold = ArmSafetyView {
+            in_safe_hold: true,
+            is_torqued: true,
+            ..Default::default()
+        };
+
+        // Entering SAFE-HOLD while holding a payload retains vacuum instead of dropping it,
+        // while allowing operators to vent via the lease-free escape hatch.
+        rt.step_interlock(safe_hold, t0).await;
+        assert!(mock.keepalive());
+        assert!(mock.calls().is_empty());
+        assert!(rt.observation().retention_active);
+        assert!(rt.allow_lease_free_release(safe_hold));
+
+        // Retention expires cleanly with a vent pulse.
+        rt.step_interlock(safe_hold, t0 + Duration::from_secs(30)).await;
+        assert!(!mock.keepalive());
+        assert_eq!(mock.calls(), vec!["release:All:Some(10)"]);
     }
 }

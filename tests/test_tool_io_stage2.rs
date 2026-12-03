@@ -239,10 +239,10 @@ async fn rest_observation_schema_and_estop_override_release_flow() {
     rt.step_interlock(
         ArmSafetyView {
             e_stop_latched: true,
-            is_fault: false,
             lease_active: true,
             is_torqued: true,
             at_rest: true,
+            ..Default::default()
         },
         Instant::now(),
     )

@@ -261,10 +261,11 @@ impl DetectionSource for SimSuctionCamera {
                 }
             }
             let id = self.frame_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let now = Instant::now();
             Ok(Some(DetectionFrame {
                 frame_id: id,
-                captured_at: Instant::now(),
-                policy_captured_at: None,
+                captured_at: now,
+                policy_captured_at: Some(now),
                 image_size_px: self.cam.size,
                 detections,
                 depth: None,

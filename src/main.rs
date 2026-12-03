@@ -845,7 +845,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let executor_handle = started?;
     armd::gripper_calib::spawn_baseline_persister(supervisor.clone());
     // Start external end-effector I/O adapter + lossless safety interlock off the RT control thread.
-    let tool_io: Option<Arc<armd::tool_io::ToolIoRuntime>> = tool_io_cfg.map(|cfg| {
+    let mut tool_io: Option<Arc<armd::tool_io::ToolIoRuntime>> = tool_io_cfg.map(|cfg| {
         info!(
             "Starting Electronic-Sucker WS adapter + BoundedRetention safety interlock (off-RT) -> {}",
             cfg.control_ws_url(false)
@@ -885,10 +885,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !server_finished {
                         let _ = tokio::time::timeout(Duration::from_millis(250), &mut server_handle).await;
                     }
+                    if let Some(rt) = tool_io.take() {
+                        let ee = rt.handle();
+                        if ee.state().is_holding_output() {
+                            info!("Releasing suction end-effector (vent pulse) after verified-rest SAFE-HOLD release");
+                            if let Err(e) = armd::tool_io::release_and_wait_vent(
+                                ee.as_ref(),
+                                armd::tool_io::EndEffectorZone::All,
+                                rt.config().vent_ms,
+                            )
+                            .await
+                            {
+                                warn!("Suction release after SAFE-HOLD release failed ({e}); issuing emergency_cut fallback");
+                                let _ = ee.emergency_cut().await;
+                            }
+                        }
+                        rt.shutdown().await;
+                    }
                     return Ok(());
                 }
                 _ = &mut late_startup_close => {
                     server_handle.abort();
+                    if let Some(rt) = tool_io.take() {
+                        rt.shutdown().await;
+                    }
                     info!("Startup writer closed the confirmed-disarmed transport; exiting");
                     return Ok(());
                 }
@@ -935,7 +955,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         || async {},
     )
     .await;
-    if let Some(rt) = tool_io {
+    if let Some(rt) = tool_io.take() {
         let ee = rt.handle();
         if ee.state().is_holding_output() {
             if shutdown_res.is_ok() {

@@ -519,7 +519,7 @@ fn launcher_tool_preset_and_bare_ip_argv() {
     let expected_pack_path = tool_dir.join("tool.json");
     std::fs::write(
         &expected_pack_path,
-        include_str!("../kits/recamera-b601dm/tools/electronic-sucker/tool.json"),
+        include_str!("../../kits/recamera-b601dm/tools/electronic-sucker/tool.json"),
     )
     .unwrap();
     let expected_pack = expected_pack_path.display().to_string();
@@ -555,15 +555,16 @@ fn launcher_tool_preset_and_bare_ip_argv() {
 
     // Feed K92's exact argv to the real `armd` binary: bare IP + packaged suction tool pack must
     // pass CLI/tool/tool-url validation and proceed all the way to opening `can_missing0`.
-    let armd_out = assert_armd_disarmed(&argv_sucker, true);
+    let armd_out = assert_armd_disarmed(&argv_sucker, true, &h.config_path);
     assert!(
         !armd_out.contains("invalid Electronic-Sucker URL")
             && !armd_out.contains("requires an active suction tool pack"),
         "real armd must accept bare IP with packaged electronic-sucker pack: {armd_out}"
     );
     assert!(
-        armd_out.contains("can_missing0"),
-        "real armd must proceed past --tool/--tool-url parsing to CAN open: {armd_out}"
+        armd_out.contains("Loaded tool 'electronic_sucker'")
+            && armd_out.contains("Invalid ARMD_BIND_HOST"),
+        "real armd must load electronic_sucker and pass --tool-url validation up to bind: {armd_out}"
     );
 
     // Calibrated override in /userdata/rebot-teleop/tools/electronic-sucker/tool.json takes
@@ -576,7 +577,7 @@ fn launcher_tool_preset_and_bare_ip_argv() {
     let user_pack_path = user_tool_dir.join("tool.json");
     std::fs::write(
         &user_pack_path,
-        include_str!("../kits/recamera-b601dm/tools/electronic-sucker/tool.json"),
+        include_str!("../../kits/recamera-b601dm/tools/electronic-sucker/tool.json"),
     )
     .unwrap();
     let (_, argv_userdata) = h.capture_argv("restart");
@@ -655,7 +656,7 @@ fn launcher_tool_preset_and_bare_ip_argv() {
             .any(|w| w == ["--tool-url", hostile_url.as_str()]),
         "hostile tool.url must remain a single verbatim --tool-url token: {argv_hostile:?}"
     );
-    let hostile_out = assert_armd_disarmed(&argv_hostile, true);
+    let hostile_out = assert_armd_disarmed(&argv_hostile, true, &h.config_path);
     assert!(
         hostile_out.contains("whitespace is not allowed in host"),
         "real armd must reject whitespace in hostile tool.url cleanly: {hostile_out}"

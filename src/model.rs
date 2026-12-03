@@ -17,7 +17,7 @@ pub use motor_settings::{
 
 mod observation;
 pub mod arm_ui;
-pub use observation::{ArmObservation, CanLinkState, CanObservation};
+pub use observation::{ArmObservation, CanLinkState, CanObservation, ToolIoObservation};
 
 mod safe_hold;
 pub use safe_hold::{SafeHoldObservation, SafeHoldReason, SafeHoldTorqueEvidence};
@@ -4352,9 +4352,8 @@ pub struct Capabilities {
     /// Multi-arm cell capabilities; omitted when no cell config is active (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell: Option<crate::cell::CellCapabilities>,
-    /// External non-joint end-effector I/O (`/api/v1/tool/io`, WS `/api/v1/tool/io/*`).
-    #[serde(default)]
-    pub tool_io: bool,
+    /// External end-effector I/O (`/api/v1/tool/io`).
+    #[serde(default)] pub tool_io: bool,
 }
 
 /// Policy-runtime features compiled into this armd instance.
@@ -4611,10 +4610,9 @@ impl Capabilities {
         let kin = config.kinematics.is_some();
         let six_arm = config.arm_dof() == 6 && matches!(config.dof, 6 | 7);
         let gripper = config.gripper_index().is_some() && config.gripper_policy.is_some();
-        #[cfg(not(target_arch = "wasm32"))]
-        let grasp = arm_with_gripper && kin && config.gripper_policy.is_some() && config.grasp.is_some();
-        #[cfg(target_arch = "wasm32")]
-        let grasp = false;
+        let grasp_measure = cfg!(not(target_arch = "wasm32")) && arm_with_gripper && kin && config.grasp.is_some()
+            && (config.gripper_policy.is_some() || config.active_tool.kind == "suction");
+        let grasp = grasp_measure && config.gripper_policy.is_some();
         #[cfg(all(feature = "policy-runtime", not(target_arch = "wasm32")))]
         let policy_runtime = Some(PolicyRuntimeCapabilities::compiled_default());
         #[cfg(not(all(feature = "policy-runtime", not(target_arch = "wasm32"))))]
@@ -4639,20 +4637,17 @@ impl Capabilities {
             residual_torques: config.gravity_model.is_some() && six_arm,
             tick_stats: true,
             place: arm_with_gripper && kin && config.gripper_policy.is_some(),
-            // The driver half is applied by ArmSupervisor::get_schema.
-            collision_guard: config.gravity_model.is_some() && six_arm,
+            collision_guard: config.gravity_model.is_some() && six_arm, // driver half in ArmSupervisor::get_schema
             safety_describe: true,
             replay: true,
-            // The driver half is applied by ArmSupervisor::get_schema.
-            torque_guard: crate::torque_guard::TorqueGuardInfo::from_config(config).is_some(),
-            // The driver half is applied by ArmSupervisor::get_schema.
-            power_budget: config.power_budget.as_ref().is_some_and(|p| p.enabled),
+            torque_guard: crate::torque_guard::TorqueGuardInfo::from_config(config).is_some(), // driver half in get_schema
+            power_budget: config.power_budget.as_ref().is_some_and(|p| p.enabled), // driver half in get_schema
             backlash_approach: true,
             auto_yaw: false,
             yaw_outward: arm_with_gripper && kin,
             move_path_joint: arm_with_gripper && kin,
             move_relative_jog: arm_with_gripper && kin,
-            grasp_measure: grasp,
+            grasp_measure,
             grasp_select: grasp && config.arm_dof() == 6,
             grasp_select_exec: grasp && config.arm_dof() == 6,
             measure_multiview: grasp_measure,
@@ -4671,9 +4666,7 @@ impl Capabilities {
                 mode_endpoint: VISION_MODE_ENDPOINT.to_string(),
                 ..Default::default()
             },
-            policy_runtime,
-            cell: None,
-            tool_io: false,
+            policy_runtime, cell: None, tool_io: false,
         }
     }
 }

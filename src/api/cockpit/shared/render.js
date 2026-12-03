@@ -413,13 +413,14 @@ function renderSuctionPanel(live, ctrl) {
 
   const ready = !!(io && link === 'ready');
   const stopped = isStopped();
-  // Engaging suction requires active lease + non-EStop/Fault + ready adapter; arm motors do NOT
-  // need to be torqued so operators can bench-test suction while disarmed.
-  const canEngage = live && !stopped && ctrl && ready;
+  const safeHold = !!(S.obs && S.obs.safe_hold && S.obs.safe_hold.reason && S.obs.safe_hold.reason !== 'none');
+  // Engaging suction requires active lease + non-EStop/Fault/SAFE-HOLD + ready adapter; arm motors
+  // do NOT need to be torqued so operators can bench-test suction while disarmed.
+  const canEngage = live && !stopped && !safeHold && ctrl && ready;
   const canStop = live && ctrl && !!io;
   // Vent release is allowed via leased WS during normal op, or via escape hatch during
-  // E-Stop / Fault / retention / no-lease.
-  const canVent = !!io && (ctrl || stopped || retActive || leaseOther() == null);
+  // E-Stop / Fault / SAFE-HOLD / retention / no-lease.
+  const canVent = !!io && (ctrl || stopped || safeHold || retActive || leaseOther() == null);
   const showTake = !!(io && (link === 'preempted' || link === 'control_busy'));
 
   const updateZone = (el, bit, name) => {

@@ -19,6 +19,7 @@ use crate::motion::{self, GoalFrame, GoalSpec, MotionError, RelFrame, Speed};
 use crate::tool_io::{release_and_wait_vent, EndEffectorZone};
 
 use super::probes::{align_guard, border_free_aim, frames_angle, Centred, BORDER_SHIFTS};
+use super::tracking::GRASP_TRIGGER_WAIT_MS;
 use super::{Orchestrator, POLL};
 use crate::grasp::suction::{
     dual_long_axis_yaw_delta, evaluate_eye_in_hand_recheck, select_suction_plan,
@@ -29,7 +30,7 @@ use crate::grasp::suction::{
 use crate::grasp::{
     approach_pose, box_centre, camera_down_pose, median, rescale_frame_to_cam, table_violation,
     transition_pose, DepthCache, DepthMeasurement, DetectionFrame, HeightSource, PlannedGrasp,
-    Tracker, WidthSource, GRASP_PIPELINES, TABLE_CLEARANCE_M, TRIGGER_WAIT_MS,
+    Tracker, WidthSource, GRASP_PIPELINES, TABLE_CLEARANCE_M,
 };
 
 impl Orchestrator {
@@ -66,7 +67,7 @@ impl Orchestrator {
                 if triggered {
                     tokio::time::sleep(not_before.saturating_duration_since(Instant::now())).await;
                     source
-                        .trigger_with_focus(GRASP_PIPELINES, TRIGGER_WAIT_MS, None)
+                        .trigger_with_focus(GRASP_PIPELINES, GRASP_TRIGGER_WAIT_MS, None)
                         .await
                 } else {
                     source.next_frame(a, 200).await
@@ -464,10 +465,10 @@ impl Orchestrator {
             && self.lens_known
             && (s.height_sources.contains(&HeightSource::Depth)
                 || s.height_record.contains(&HeightSource::Depth));
-        let depth_cache = if depth {
+        let (depth_cache, start_frame_id) = if depth {
             self.depth_start_frame(planned, &pose0).await
         } else {
-            DepthCache::default()
+            (DepthCache::default(), None)
         };
 
         // 1. Coarse approach (skips jaw `open`; uses full collision envelope including cup lips).
@@ -544,9 +545,15 @@ impl Orchestrator {
             predicted: planned.request.box_norm,
             gate_px: s.acquire_dist_px,
         };
-        tracker.predict_at(predicted);
-        let mut after = None;
-        let mut c = self
+        let depth_at = |p: &kinematics::Pose| {
+            kinematics::dot(
+                &kinematics::column(&self.cam.rotation(p), 2),
+                &kinematics::sub(&target, &self.cam.origin(p)),
+            )
+        };
+        tracker.predict_at_scaled(predicted, depth_at(&pose0) / depth_at(&pose));
+        let mut after = start_frame_id;
+        let (mut c, mut c_since) = self
             .centre(
                 "centring",
                 0.3,
@@ -572,7 +579,7 @@ impl Orchestrator {
             ) else {
                 break;
             };
-            c = self
+            (c, c_since) = self
                 .centre(
                     "centring",
                     0.3,
@@ -594,10 +601,10 @@ impl Orchestrator {
         // 3. Height estimation -> TOP SURFACE height (NEVER `h * height_grasp_fraction`).
         let (depth_meas, depth_why) = if depth {
             match self
-                .depth_overhead(&planned.request.label, &mut c, &mut after, &pose0, depth_cache)
+                .depth_overhead(&planned.request.label, &mut c, c_since, &mut after, &pose0, depth_cache)
                 .await
             {
-                Ok(m) => (Some(m), "no_measurement"),
+                Ok((m, _fresh_w)) => (Some(m), "no_measurement"),
                 Err(why) => (None, why),
             }
         } else {
@@ -634,8 +641,8 @@ impl Orchestrator {
                 HeightSource::Depth => self.depth_source(depth, depth_res),
                 HeightSource::Prior => self.prior_source(label),
                 HeightSource::Probe => match self.probe_height(&c, label, &mut after).await {
-                    Ok(Ok((h, source))) => (source.to_string(), None, SourceResult::Accept(h)),
-                    Ok(Err(reason)) => ("probe".to_string(), None, SourceResult::Reject(reason)),
+                    Ok((Ok((h, source)), _ev)) => (source.to_string(), None, SourceResult::Accept(h)),
+                    Ok((Err(reason), _ev)) => ("probe".to_string(), None, SourceResult::Reject(reason)),
                     Err(Stop::Fail(code, msg)) if code == "OBJECT_TOO_TALL" => {
                         ("probe".to_string(), None, SourceResult::Veto(Stop::Fail(code, msg)))
                     }

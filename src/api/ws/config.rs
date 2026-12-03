@@ -1055,6 +1055,7 @@ async fn commit_prepared_config(
     };
 
     // Clone only the lightweight pieces needed for the ACK and PublishedConfig update.
+    #[allow(clippy::large_enum_variant)]
     enum AckMeta {
         Keepout {
             profile_boxes: Vec<KeepoutBox>,

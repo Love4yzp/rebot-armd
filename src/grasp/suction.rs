@@ -212,7 +212,7 @@ pub fn suction_rigid_envelope(
 
 /// Compliance allowance strictly for vertical suction descents (`grasp` vertical `Descend` and
 /// `place` final vertical `Descend`): permits ONLY the compliant suction lip points (`tcp_offset`
-/// + both cup lips) to compress down to `floor_z_m - max_bellows_overtravel_m`, while all rigid
+/// and both cup lips) to compress down to `floor_z_m - max_bellows_overtravel_m`, while all rigid
 /// hardware (`end_link` origin, rigid housing check points, camera offset, link capsules) keep
 /// the unmodified `floor_z_m` and `table_z_m + TABLE_CLEARANCE_M`.
 #[derive(Debug, Clone)]
@@ -721,7 +721,7 @@ pub fn evaluate_eye_in_hand_recheck(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grasp::{camera_down, look_down, table_violation, GraspSetup, TABLE_CLEARANCE_M};
+    use crate::grasp::{camera_down, look_down, table_violation, GraspSetup};
     use crate::model::CameraMount;
 
     // U-01: Non-vertical Transition retains dual lip points (+5mm guard); vertical Descend rigid
