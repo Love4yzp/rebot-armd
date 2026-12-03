@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 pub use admission::{BestRefusal, JawCut, JawFit, TopAdvisory};
 pub use snapshot::{capture, capture_from_env, Snapshot};
 pub use telemetry::{
-    GraspSelectionSummary, RankedCandidateSummary, MAX_SUMMARY_CANDIDATES,
+    GraspSelectionSummary, RankedCandidateSummary, SelectionLogContext, MAX_SUMMARY_CANDIDATES,
     MAX_SUMMARY_REJECTION_CODES,
 };
 use candidates::{Chord, DirClass, Hypothesis, Rejection};

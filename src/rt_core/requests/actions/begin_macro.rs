@@ -87,6 +87,7 @@ pub(super) fn set_request_metadata(
             action.rt_macro_metadata = crate::motion::InlineMacroMetadata {
                 task,
                 orientation_levelled: spec.orientation_levelled,
+                admission_request_id: spec.admission_request_id,
             };
         });
     } else {

@@ -88,6 +88,17 @@ impl RankedCandidateSummary {
     }
 }
 
+/// Correlation metadata attached to a [`GraspSelectionSummary`] INFO log event.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SelectionLogContext {
+    /// Client-supplied wire `request_id` (WS JSON integer/string, or explicit caller ID).
+    pub request_id: Option<Value>,
+    /// Internal monotonic `AdmissionStamp.request_id` when running a live admission path.
+    pub admission_request_id: Option<u64>,
+    /// WebSocket connection identifier when initiated over WS.
+    pub connection_id: Option<u64>,
+}
+
 /// One bounded telemetry summary of an adaptive grasp selection, shared across dry-run replies,
 /// pre-admission refusal `details`, admitted action `measurement.grasp_selection`, and INFO logs.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -197,30 +208,47 @@ impl GraspSelectionSummary {
         serde_json::to_value(self).unwrap_or_else(|_| json!({}))
     }
 
-    /// Emit one structured INFO log per selection, correlated by `request_id` and `action_id`
-    /// when assigned.
-    pub fn log_info(&self, request_id: Option<u64>, action_id: Option<u64>, dry_run: bool) {
-        let ranked_json =
-            serde_json::to_string(&self.ranked_candidates).unwrap_or_else(|_| "[]".into());
-        let by_phase_json =
-            serde_json::to_string(&self.rejections_by_phase).unwrap_or_else(|_| "{}".into());
-        let by_code_json =
-            serde_json::to_string(&self.rejections_by_code).unwrap_or_else(|_| "{}".into());
+    /// Emit one structured INFO log per selection with a canonical `grasp_selection` JSON payload
+    /// identical to the wire/measurement summary, correlated by wire `request_id`,
+    /// `admission_request_id`, `connection_id`, and `action_id` when assigned.
+    pub fn log_info_with_json(
+        &self,
+        summary_json: &Value,
+        ctx: &SelectionLogContext,
+        action_id: Option<u64>,
+        dry_run: bool,
+    ) {
+        let payload = serde_json::to_string(summary_json).unwrap_or_else(|_| "{}".into());
+        let wire_req = ctx.request_id.as_ref().map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
         tracing::info!(
-            request_id = ?request_id,
-            action_id = ?action_id,
+            request_id = wire_req.as_deref(),
+            admission_request_id = ctx.admission_request_id,
+            connection_id = ctx.connection_id,
+            action_id = action_id,
             dry_run = dry_run,
             snapshot_id = %self.snapshot_id,
             outcome = self.outcome,
-            selected_route = self.selected_route.unwrap_or("null"),
-            selected_candidate_id = self.selected_candidate_id.as_deref().unwrap_or("null"),
+            selected_route = self.selected_route,
+            selected_candidate_id = self.selected_candidate_id.as_deref(),
             elapsed_ms = self.elapsed_ms,
             budget_ms = self.budget_ms,
-            ranked_candidates = %ranked_json,
-            rejections_by_phase = %by_phase_json,
-            rejections_by_code = %by_code_json,
+            grasp_selection = %payload,
             "grasp_selection"
         );
+    }
+
+    /// Convenience wrapper that serializes `self` and emits the single structured INFO log.
+    pub fn log_info(&self, request_id: Option<u64>, action_id: Option<u64>, dry_run: bool) {
+        let summary_json = self.to_json();
+        let ctx = SelectionLogContext {
+            request_id: request_id.map(Value::from),
+            admission_request_id: None,
+            connection_id: None,
+        };
+        self.log_info_with_json(&summary_json, &ctx, action_id, dry_run);
     }
 }
 
@@ -351,6 +379,11 @@ impl AdaptiveSelection {
     /// Serialize adaptive dry-run reply JSON reusing a prebuilt [`GraspSelectionSummary`] so
     /// logging and reply serialization share one single-source summary instance.
     pub fn to_json_with_summary(&self, s: &Snapshot, summary: &GraspSelectionSummary) -> Value {
+        self.to_json_with_summary_json(s, summary.to_json())
+    }
+
+    /// Serialize adaptive dry-run reply JSON reusing a pre-serialized `grasp_selection` JSON value.
+    pub fn to_json_with_summary_json(&self, s: &Snapshot, summary_json: Value) -> Value {
         let mut v = self.selection.to_json(s);
         match &self.route {
             Some(SelectedRoute::Chord(route)) => {
@@ -404,7 +437,7 @@ impl AdaptiveSelection {
             v["hint"] = json!(h);
         }
         v["legacy"] = self.legacy.to_json();
-        v["grasp_selection"] = summary.to_json();
+        v["grasp_selection"] = summary_json;
         v
     }
 }

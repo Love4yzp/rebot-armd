@@ -355,6 +355,7 @@ impl TerminalCaptureRecord {
             task: action.rt_macro_metadata.task.or_else(|| opt_label(action.task.as_ref())),
             orientation_levelled: action.rt_macro_metadata.orientation_levelled
                 || action.orientation.as_deref() == Some("levelled"),
+            admission_request_id: action.rt_macro_metadata.admission_request_id,
         };
         let sequence_id = opt_label(action.sequence_id.as_ref());
         let step_type = opt_label(action.step_type.as_ref());

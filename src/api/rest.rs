@@ -492,6 +492,18 @@ impl From<ArmError> for ApiError {
             ArmError::PolicyRevisionMismatch { expected, current } => {
                 ApiError::policy_revision_mismatch(expected, current)
             }
+            ArmError::WithGraspSelection { source, mut telemetry } => {
+                let mut api = ApiError::from(*source);
+                telemetry.log_once(None);
+                let summary_json = telemetry.summary_json();
+                let mut map = match api.details.take().map(|b| *b) {
+                    Some(serde_json::Value::Object(m)) => m,
+                    _ => serde_json::Map::new(),
+                };
+                crate::grasp::insert_grasp_selection_detail(&mut map, summary_json);
+                api.details = Some(Box::new(serde_json::Value::Object(map)));
+                api
+            }
             ArmError::Internal(msg) => {
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, msg, "INTERNAL_ERROR".to_string())
             }

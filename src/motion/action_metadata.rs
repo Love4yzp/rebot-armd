@@ -98,16 +98,20 @@ impl InlinePoseApproach {
 pub struct InlineMacroMetadata {
     pub(crate) task: Option<crate::model::HolderLabel>,
     pub(crate) orientation_levelled: bool,
+    /// Original A1 admission `request_id` copied zero-alloc on RT so off-RT sidecar measurements
+    /// staged before `BeginMacro` bind immediately on the first running or terminal observation.
+    pub(crate) admission_request_id: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl InlineMacroMetadata {
     pub(crate) fn attach(action: &mut super::ActionStatus) {
-        let metadata = std::mem::take(&mut action.rt_macro_metadata);
-        if let Some(task) = metadata.task {
+        let task = action.rt_macro_metadata.task.take();
+        let levelled = std::mem::replace(&mut action.rt_macro_metadata.orientation_levelled, false);
+        if let Some(task) = task {
             action.task.get_or_insert_with(|| task.as_str().to_owned());
         }
-        if metadata.orientation_levelled {
+        if levelled {
             action.orientation.get_or_insert_with(|| "levelled".into());
         }
     }

@@ -1623,6 +1623,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             check.abort.0.abort();
                             let mut r = json!({"type":"command_reject", "request_id":check.request_id, "status":409, "code":sig.code, "error":sig.code, "message":"Stopped before the action began"});
                             if let Some(ep) = sig.epoch { r["epoch_id"] = json!(ep); }
+                            if let Some(cs) = check.take_completed_grasp_selection() {
+                                crate::grasp::attach_selection_to_reject_json(&mut r, Some(cs.finish_refusal_json()));
+                            }
                             if !worker_writer.send_ordinary_control(r).await { break; }
                             let mut failed = false;
                             for queued_reply in worker_ordinary_queue.drain_cancellable(sig.code, sig.epoch) {
@@ -2466,7 +2469,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     );
                 }
                 if let Some((request_id, body)) = action_pending.dry_run_grasp.take() {
-                    response = Some(actions::complete_dry_run_grasp(request_id, body, &recv_supervisor, &recv_deps).await);
+                    response = Some(actions::complete_dry_run_grasp(request_id, body, recv_conn_id, &recv_supervisor, &recv_deps).await);
                 }
                 // Calibration apply / restore: its own tracked task (HTTP to rebot-vision, file writes);
                 // this loop goes on (heartbeats, stop) and the reply comes back through ack_tx.

@@ -45,6 +45,8 @@ pub use backend::{
 pub use admission::{
     begin, begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,
 };
+#[cfg(any(test, feature = "testing"))]
+pub use admission::set_executor_admit_pause;
 pub(crate) use admission::begin_executor_ws;
 
 pub use depth::{
@@ -83,11 +85,12 @@ use perception::{f, median, refusal_message};
 
 pub(crate) use planning::tilted_pregrasp;
 pub use planning::{
-    attach_selection_to_reject_json, dry_run, dry_run_task, dry_run_task_with_request_id,
-    expected_duration, insert_grasp_selection_detail, legacy_expected_duration, parse_grasp, plan,
-    planned_top_down, prepare, prepare_from_snapshot, take_selection_summary_from_error,
-    transition_estimate, top_down_pose, DryRun, GraspRequest, PendingAdaptive, PendingGrasp,
-    PlannedAdaptive, PlannedGrasp, SelectionTelemetry, TopDown,
+    attach_selection_to_reject_json, dry_run, dry_run_task, dry_run_task_with_context,
+    dry_run_task_with_request_id, expected_duration, insert_grasp_selection_detail,
+    legacy_expected_duration, parse_grasp, plan, planned_top_down, prepare, prepare_from_snapshot,
+    take_selection_handle_from_error, take_selection_summary_from_error, transition_estimate,
+    top_down_pose, DryRun, GraspRequest, PendingAdaptive, PendingGrasp, PlannedAdaptive,
+    PlannedGrasp, SelectionTelemetry, SelectionTelemetryHandle, TopDown,
 };
 use planning::{approach_pose, grasp_plane};
 

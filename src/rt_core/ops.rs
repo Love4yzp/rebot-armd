@@ -1074,7 +1074,7 @@ pub(crate) fn static_code(e: ArmError) -> &'static str {
         "MOTION_FORBIDDEN_IN_FAULT_STATE", "TORQUE_OFF_WOULD_DROP", "STOPPED", "TERMINALS_BUSY", "STAMP_REUSED", "HANDOVER_SETTLING", "DISABLE_PENDING", "TRANSITION_BUSY",
         "WRONG_TARGET", "DEADLINE_EXPIRED",
     ];
-    match &e {
+    match e.unwrapped() {
         ArmError::Motion(m) => m.code(),
         ArmError::Safety(s) => match s {
             S::EStopActive => "ESTOP_ACTIVE",
@@ -1102,7 +1102,7 @@ pub(crate) fn static_code(e: ArmError) -> &'static str {
         ArmError::Rejected { code, .. } | ArmError::Detailed { code, .. } => {
             KNOWN.iter().find(|k| **k == code.as_str()).copied().unwrap_or("REJECTED")
         }
-        ArmError::Trajectory(_) | ArmError::Recording(_) | ArmError::PolicyRevisionMismatch { .. } | ArmError::Internal(_) => "REJECTED",
+        ArmError::Trajectory(_) | ArmError::Recording(_) | ArmError::PolicyRevisionMismatch { .. } | ArmError::Internal(_) | ArmError::WithGraspSelection { .. } => "REJECTED",
     }
 }
 
