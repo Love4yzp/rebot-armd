@@ -833,7 +833,7 @@ async fn r6_so_arm101_mock_end_to_end_jog() {
         prev_seq = e.driven_seq;
         assert_eq!(e.positions().len(), dof);
         assert!(e.positions().iter().all(|x| x.is_finite()));
-        let wire = serde_json::to_value(&e).unwrap();
+        let wire = serde_json::to_value(e).unwrap();
         let obj = wire.as_object().unwrap();
         assert_eq!(obj.len(), 4, "wire JogEcho must have exactly 4 keys: {wire}");
         assert!(!obj.contains_key("driven_reached"), "driven_reached must be absent: {wire}");
@@ -912,7 +912,7 @@ fn r6_damiao_echo_matches_submitted_batch_and_partial_or_deferred_withholds() {
     let echo1 = core.current_observation().jog_echo.expect("DM full-mask echo");
     assert_eq!((echo1.armed, echo1.driven_seq), (armed, 1));
     assert_eq!(echo1.positions(), batch1.positions.as_slice());
-    let json1 = serde_json::to_value(&echo1).unwrap();
+    let json1 = serde_json::to_value(echo1).unwrap();
     assert_eq!(json1["positions"].as_array().unwrap().len(), 7);
     let back: JogEcho = serde_json::from_value(json1).unwrap();
     assert_eq!(back, echo1);
