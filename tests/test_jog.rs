@@ -334,7 +334,7 @@ fn so_arm101_extended_pose_pitch_refuses_on_rot_only_drift_while_regular_poses_p
     // Exercise the rot-only drift guard at ±0.5 / ±1.0 rad/s without the SO profile's
     // jog_speed_scale_max (0.3) clamping those inputs to 0.3 rad/s.
     let mut uncapped = so101();
-    uncapped.jog_speed_scale_max = None;
+    uncapped.jog_speed_scale_max = Some(1.0);
     let m = model(&uncapped);
     let q_ext = [0.0, 0.809, -0.937, 0.921, 0.0, 0.0, 0.0, 0.0];
     let reach = k::norm(&m.tcp_pose(&q_ext).p);

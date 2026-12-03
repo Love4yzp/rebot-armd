@@ -49,6 +49,7 @@ pub struct JogCaps {
 impl JogCaps {
     /// Effective Cartesian caps of the WASM jog:
     /// `min(default, profile speed_cap if set) * jog_speed_scale_max`.
+    /// When `jog_speed_scale_max` is omitted, Feetech arms default to 0.3 and others to 1.0.
     pub fn from_config(cfg: &ArmConfig) -> Self {
         let min_cap = |default: f64, prof: Option<f32>| match prof.map(f64::from) {
             Some(v) if v.is_finite() => default.min(v),
@@ -56,12 +57,22 @@ impl JogCaps {
             None => default,
         };
         let cap = cfg.speed_cap.as_ref();
-        let scale = cfg.jog_speed_scale_max.unwrap_or(1.0);
+        let scale = cfg.jog_speed_scale_max.unwrap_or_else(|| default_jog_speed_scale_max(cfg));
         Self {
             linear_mps: min_cap(DEFAULT_LINEAR_CAP_MPS, cap.and_then(|c| c.linear_mps)) * scale,
             angular_rps: min_cap(DEFAULT_ANGULAR_CAP_RPS, cap.and_then(|c| c.angular_rps)) * scale,
         }
     }
+}
+
+fn default_jog_speed_scale_max(cfg: &ArmConfig) -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    if cfg.feetech.is_some() {
+        return 0.3;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = cfg;
+    1.0
 }
 
 /// Solver tuning carried with the model.
@@ -308,4 +319,37 @@ impl JogModel {
 
     /// Camera rotation in the base frame for armd angles `q`.
     pub fn cam_rotation(&self, q: &[f64]) -> Mat3 { k::cam_rotation(&self.frames(q).end, &self.r_end_cam) }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jog_caps_default_scale_by_follower_hardware() {
+        let mut so_omitted = ArmConfig::from_profile_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/profiles/so_arm101.json"
+        ))
+        .unwrap();
+        so_omitted.jog_speed_scale_max = None;
+        let caps = JogCaps::from_config(&so_omitted);
+        assert!((caps.linear_mps - 0.09).abs() < 1e-12, "got {}", caps.linear_mps);
+        assert!((caps.angular_rps - 0.3).abs() < 1e-12, "got {}", caps.angular_rps);
+
+        let b601_dm = ArmConfig::from_profile_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/kits/recamera-b601dm/profile/rebot-b601dm.json"
+        ))
+        .unwrap();
+        let caps = JogCaps::from_config(&b601_dm);
+        assert!((caps.linear_mps - 0.3).abs() < 1e-12, "got {}", caps.linear_mps);
+        assert!((caps.angular_rps - 1.0).abs() < 1e-12, "got {}", caps.angular_rps);
+
+        let mut so_explicit = so_omitted;
+        so_explicit.jog_speed_scale_max = Some(1.0);
+        let caps = JogCaps::from_config(&so_explicit);
+        assert!((caps.linear_mps - 0.3).abs() < 1e-12, "got {}", caps.linear_mps);
+        assert!((caps.angular_rps - 1.0).abs() < 1e-12, "got {}", caps.angular_rps);
+    }
 }
