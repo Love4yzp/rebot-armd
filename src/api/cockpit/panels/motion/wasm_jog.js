@@ -18,7 +18,7 @@ const WJ = {
   lib: null, mod: null, body: null, modelRev: null, period: 0, caps: null, armDof: 0, timer: null, loadAt: -Infinity,
   state: 'Idle',                   // Idle | Active | Stopping
   gate: 'Open', focusAt: -Infinity, inputs: new Map(), tap: null,
-  g: null, endedAt: null, endedBoot: null, endedWs: null, lastEnd: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
+  g: null, endedAt: null, endedBoot: null, endedWs: null, lastEnd: null, restart: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
   fallbackPending: false, reclaim: false, needReseed: true, obsSeen: null, obsIntervalMs: 20, lastObsAt: 0,
   stepNote: '', log: [],           // recent gesture events (tests, diagnostics)
   trace: QS.has('wj_trace') ? [] : null, // ?wj_trace: per-frame {t, seq, st, limited, scale} (Playwright A4)
@@ -27,6 +27,7 @@ if (WJ_CART.includes('legacy')) { WJ.flag = false; WJ.owns = false; }
 const WJ_CART_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'KeyQ', 'KeyE', 'ArrowLeft', 'ArrowRight', 'KeyZ', 'KeyX']);
 const WJ_PADS = ['pad-cxy', 'pad-cz', 'pad-cp', 'pad-sxy', 'pad-sz', 'pad-srot', 'pad-sgrip'];
 const WJ_RING = 64;
+const WJ_MAX_RESTARTS = 3;
 const WJ_LIM = { LINEAR_CAP: 1 << 8, ANGULAR_CAP: 1 << 9, VELOCITY: 1 << 10, LAG_CAP: 1 << 11, ECHO_HOLD: 1 << 12, POSITION_LIMIT: 1 << 13, LAG_HOLD: 1 << 14 };
 function wjWasmBound(lim) {
   if (lim & WJ_LIM.LAG_HOLD) return 'lag_hold';
@@ -101,13 +102,20 @@ function wjQueueLookTap(ax, s, rad, srcId = null) {
 function wjPress(id, rec) {
   if (WJ.inputs.has(id)) return; // a repeat never creates an edge
   // a press outside Cartesian mode (a joint jog key) never becomes a Cartesian command after a mode switch
-  rec.at = wjNow(); rec.dead = WJ.gate !== 'Open' || S.mode !== 'cart';
+  rec.at = wjNow(); rec.dead = WJ.gate !== 'Open' || S.mode !== 'cart'; rec.restarts = 0;
   WJ.inputs.set(id, rec);
   if (WJ.owns && WJ.tap && !rec.dead) wjCancelTap();
 }
 // A release event that leaves no gated input held (and no active look tap) ends the gesture at once. A stick
 // still held at its centre keeps the gesture (zero twist), so it can cross the centre without a new press.
-function wjReleased() { if (WJ.owns && WJ.state === 'Active' && !wjInput().held && !wjTapActive()) wjEnd('release'); wjTryOpen(); }
+function wjReleased() {
+  if (WJ.restart) {
+    WJ.restart.entries = WJ.restart.entries.filter(([id, rec]) => WJ.inputs.get(id) === rec);
+    if (!WJ.restart.entries.length) WJ.restart = null;
+  }
+  if (WJ.owns && WJ.state === 'Active' && !wjInput().held && !wjTapActive()) wjEnd('release');
+  wjTryOpen();
+}
 function wjRelease(id) { if (WJ.inputs.delete(id)) wjReleased(); }
 function wjReleasePointer(pid, cancel = false) {
   let hit = false, cancelTap = false;
@@ -132,6 +140,7 @@ function wjRearm() { if (WJ.gate === 'Closed') { WJ.gate = 'Open'; wjNote('gate_
 // fence(): gate Closed, held inputs dead, local targets reset explicitly (no cartSync).
 function wjFence(cause) {
   WJ.gate = 'Closed';
+  WJ.restart = null;
   for (const r of WJ.inputs.values()) r.dead = true;
   wjClearTap();
   C.wq = [0, 0];
@@ -369,10 +378,75 @@ function wjNewSession(o) {
 }
 
 /* ---------- gesture ---------- */
+function wjIsStallCause(cause, vars) {
+  return cause === 'no_obs' || cause === 'no_echo' || (cause === 'jog_gen' && !!(vars && vars.code === 'MOTION_TIMEOUT'));
+}
+function wjMaybeRestart(o, now) {
+  const rs = WJ.restart;
+  if (!rs) return false;
+  const live = rs.entries.filter(([id, rec]) => WJ.inputs.get(id) === rec && (rec.restarts || 0) < WJ_MAX_RESTARTS);
+  if (!live.length) { WJ.restart = null; return false; }
+  rs.entries = live;
+  if (WJ.fallbackPending || WJ.load !== 'ready' || WJ.focusAt === Infinity
+      || S.ws !== rs.ws || S.leaseGeneration !== rs.leaseGen || S.epoch !== rs.epoch
+      || S.mode !== 'cart' || !armUi.allows('cart_mode') || (typeof CWZ !== 'undefined' && CWZ.running)
+      || !canMove() || gcOn() || S.presetRunning || WJ.reason === 'wj.e.stop_unconfirmed') {
+    WJ.restart = null;
+    return false;
+  }
+  if (o && WJ.endedAt != null && Number.isSafeInteger(o.jog_gen) && o.jog_gen > WJ.endedAt
+      && o.jog_cause && o.jog_cause.code && o.jog_cause.code !== 'STOPPED' && o.jog_cause.code !== 'MOTION_TIMEOUT') {
+    WJ.restart = null;
+    return false;
+  }
+  if (o && WJ.stop && WJ.stop.acked && WJ.stop.ack && Number.isSafeInteger(WJ.stop.ack.stop_generation)
+      && WJ.stop.ack.stop_generation > rs.stopGen && Number.isSafeInteger(o.stop_generation)
+      && o.stop_generation > WJ.stop.ack.stop_generation) {
+    WJ.restart = null;
+    return false;
+  }
+  if (o && o.motion_limit && (['blocked', 'torque', 'joint_limit', 'workspace'].includes(o.motion_limit.reason)
+      || (o.motion_limit.reason === 'power' && !!(o.power && o.power.hold)))) {
+    WJ.restart = null;
+    return false;
+  }
+  if (o && (o.fault || (o.collision && o.collision.active))) {
+    WJ.restart = null;
+    return false;
+  }
+  if (wjStopOutstanding() || now - WJ.focusAt < 300) return false;
+  if (!o || !isLive() || !obsFresh() || now - WJ.lastObsAt > 250) return false;
+  const why = wjGuard(o);
+  if (why === 'wj.g.gen' || why === 'wj.g.stop' || why === 'wj.g.epoch') return false;
+  if (why) { WJ.restart = null; return false; }
+  WJ.restart = null;
+  WJ.gate = 'Open';
+  let n = 0;
+  for (const [, rec] of live) {
+    rec.dead = false;
+    rec.restarts = (rec.restarts || 0) + 1;
+    if (rec.restarts > n) n = rec.restarts;
+  }
+  wjNote('restart', { cause: rs.cause, n, jog_gen: o.jog_gen });
+  return true;
+}
 function wjEnd(cause, vars = null) {
   if (!WJ.owns) return;
   const g = WJ.g;
   if (WJ.state !== 'Active' || !g) { if (cause !== 'release') wjFence(cause); return; }
+  const now = wjNow();
+  const wasTap = !!WJ.tap;
+  let restartEntries = null;
+  if (!wasTap && !(g.limited & WJ_LIM.LAG_HOLD) && wjIsStallCause(cause, vars)) {
+    const entries = [];
+    for (const [id, r] of WJ.inputs) {
+      if (r.dead) continue;
+      if ((r.kind !== 'btn' && !r.lookTap) || now - r.at >= CFG.cart.holdDelay) {
+        if ((r.restarts || 0) < WJ_MAX_RESTARTS) entries.push([id, r]);
+      }
+    }
+    if (entries.length) restartEntries = entries;
+  }
   wjFence(cause);
   WJ.endedAt = g.armed; WJ.g = null; WJ.stopResends = 0;
   WJ.endedWs = g.ws; WJ.endedBoot = wjBootId(S.obs) || S.bootId || null;
@@ -380,9 +454,17 @@ function wjEnd(cause, vars = null) {
   // measured jaw, so a translation-only gesture never carries an old jaw target
   const o = S.obs;
   S.grip = o && Array.isArray(o.positions) && o.positions.length > GRIP && Number.isFinite(o.positions[GRIP]) ? gripFrac(o.positions[GRIP]) : null;
-  WJ.lastEnd = { cause, vars, at: wjNow(), frames: g.seq, firstEchoMs: g.firstEchoMs };
+  WJ.lastEnd = { cause, vars, at: now, frames: g.seq, firstEchoMs: g.firstEchoMs };
   wjNote('end', { cause, armed: g.armed, frames: g.seq, firstEchoMs: g.firstEchoMs });
-  if (S.ws === g.ws && S.leaseGeneration === g.leaseGen && g.ws && g.ws.readyState === 1) { wjSendStop(g); WJ.state = 'Stopping'; WJ.stoppingAt = wjNow(); }
+  if (restartEntries && S.ws === g.ws && S.leaseGeneration === g.leaseGen && S.epoch === g.epoch
+      && g.ws && g.ws.readyState === 1 && S.mode === 'cart' && armUi.allows('cart_mode')
+      && !(typeof CWZ !== 'undefined' && CWZ.running) && canMove() && !gcOn() && !S.presetRunning) {
+    WJ.restart = {
+      cause: cause === 'jog_gen' && vars && vars.code ? vars.code : cause,
+      entries: restartEntries, ws: g.ws, leaseGen: g.leaseGen, epoch: g.epoch, stopGen: g.stopGen, at: now,
+    };
+  }
+  if (S.ws === g.ws && S.leaseGeneration === g.leaseGen && g.ws && g.ws.readyState === 1) { wjSendStop(g); WJ.state = 'Stopping'; WJ.stoppingAt = now; }
   else WJ.state = 'Idle';
 }
 function wjGuard(o) {
@@ -453,8 +535,8 @@ function wjActiveTick(inp, now) {
       wjClearTap();
     } else if (!wjTapHasRem() && !wjTapSrcDown()) {
       const waitMax = Math.min(500, Math.max(250, 3 * WJ.obsIntervalMs));
-      if (!WJ.tap.waitSeq || wjTapEchoConfirmed(g)) { wjClearTap(); return wjEnd('release'); }
-      if (now - WJ.tap.waitSince >= waitMax) { wjClearTap(); return wjEnd('no_echo'); }
+      if (!WJ.tap.waitSeq || wjTapEchoConfirmed(g)) return wjEnd('release');
+      if (now - WJ.tap.waitSince >= waitMax) return wjEnd('no_echo');
     }
   }
   if (!inp.held && !WJ.tap) return wjEnd('release'); // held at zero (stick through centre): zero twist, echoes keep flowing
@@ -610,7 +692,7 @@ function wjTick() {
     else return;
   }
   wjTryOpen();
-  const inp = wjInput();
+  let inp = wjInput();
   if (WJ.state === 'Active') return wjActiveTick(inp, now);
   // Idle
   wjMaybeSwitch();
@@ -618,7 +700,7 @@ function wjTick() {
   if (!WJ.owns) return;
   if (wjNewSession(o)) {
     wjNote('new_session', { endedAt: WJ.endedAt, jog_gen: o.jog_gen, boot: wjBootId(o) });
-    WJ.endedAt = null; WJ.endedBoot = null; WJ.endedWs = null; WJ.stopResends = 0;
+    WJ.endedAt = null; WJ.endedBoot = null; WJ.endedWs = null; WJ.stopResends = 0; WJ.restart = null;
     if (WJ.reason === 'wj.e.stop_unconfirmed') wjReason('');
   }
   // jog_gen above the ended gesture: armd ended it (Stop, lease / epoch / owner change, confirmed torque-off
@@ -632,6 +714,7 @@ function wjTick() {
   if (WJ.endedAt != null && o && o.jog_gen === WJ.endedAt && !wjStopOutstanding() && now - WJ.lastStopAt >= 500 && canSendStop()) {
     if (WJ.stopResends < 3) { WJ.stopResends++; wjSendStop({ ws: S.ws, leaseGen: S.leaseGeneration }); if (WJ.stopResends === 3) wjReason('wj.e.stop_unconfirmed'); }
   }
+  if (wjMaybeRestart(o, now)) inp = wjInput();
   if (!inp.any && !wjTapHasRem()) return;
   const why = wjGuard(o);
   if (why === 'wj.r.fields') return wjFail('wj.r.fields');
