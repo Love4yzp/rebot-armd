@@ -120,6 +120,23 @@ pub struct PlannedAdaptive {
     pub expected_generation: Option<u64>,
 }
 
+/// Insert `grasp_selection` nested under `details.grasp_selection` inside a synchronous planning
+/// refusal's `ArmError::Detailed` map (flattened identically by REST `ApiErrorResponse` and WS
+/// `rejection()`).
+fn insert_grasp_selection_detail(
+    map: &mut serde_json::Map<String, Value>,
+    summary_json: Value,
+) {
+    let entry = map
+        .entry("details")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(d) = entry.as_object_mut() {
+        d.insert("grasp_selection".into(), summary_json);
+    } else {
+        *entry = serde_json::json!({ "grasp_selection": summary_json });
+    }
+}
+
 /// A request checked under the lock, ready to be planned outside it.
 pub struct PendingGrasp {
     pub input: PlanInput,
@@ -132,6 +149,8 @@ pub struct PendingGrasp {
     /// Legacy requests: the same snapshot state, for the shared admission of the top-down
     /// candidate ([`crate::grasp_select::admission::plan_legacy_top_down`]).
     pub shared: Option<Box<PendingAdaptive>>,
+    /// Correlation metadata for adaptive route-selection logs.
+    pub log_ctx: crate::grasp_select::SelectionLogContext,
 }
 
 impl PendingGrasp {
@@ -143,6 +162,31 @@ impl PendingGrasp {
         if let Some(sh) = &mut self.shared {
             sh.snapshot.budget.cancel = Some(cancel);
         }
+    }
+
+    /// Attach the caller's request id for correlating adaptive route-selection logs.
+    pub fn set_request_id(&mut self, request_id: u64) {
+        self.log_ctx.request_id = Some(Value::from(request_id));
+    }
+
+    /// Attach both cancellation flag and wire/admission/connection log context in one call.
+    pub fn set_ws_request_context(
+        &mut self,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        wire_request_id: &Value,
+        admission_request_id: u64,
+        connection_id: u64,
+    ) {
+        self.set_cancel(cancel);
+        self.log_ctx.request_id = (!wire_request_id.is_null()).then(|| wire_request_id.clone());
+        self.log_ctx.admission_request_id = Some(admission_request_id);
+        self.log_ctx.connection_id = Some(connection_id);
+    }
+
+    /// Attach cancellation flag and a numeric request id (convenience wrapper).
+    pub fn set_request_context(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>, request_id: u64) {
+        self.set_cancel(cancel);
+        self.set_request_id(request_id);
     }
 }
 
@@ -165,6 +209,10 @@ pub struct PlannedGrasp {
     pub adaptive: Option<Box<PlannedAdaptive>>,
     /// Legacy: the admitted jaw fit (re-checked on the live measured width).
     pub jaw: Option<crate::grasp_select::admission::JawAdmission>,
+    /// Pre-serialized `{"grasp_selection": ...}` measurement payload built off-lock at selection
+    /// time for adaptive `TopDown` and `Chord` winners; moved into `ActionStatus.measurement` at
+    /// synchronous admission without building JSON under any lock.
+    pub selection_measurement: Option<Value>,
 }
 
 fn adaptive_prep_err(phase: &'static str, err: ArmError) -> ArmError {
@@ -289,6 +337,7 @@ fn prepare_any(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Pend
         physical_contact_end_m: inner.config.effective_physical_contact_end_m(),
         adaptive: None,
         shared: None,
+        log_ctx: crate::grasp_select::SelectionLogContext::default(),
     })
 }
 
@@ -401,6 +450,7 @@ fn prepare_from_env_parts(
         physical_contact_end_m: env.config.effective_physical_contact_end_m(),
         adaptive: None,
         shared: None,
+        log_ctx: crate::grasp_select::SelectionLogContext::default(),
     };
     let state = shared_env(env, commanded_positions, &pending, body, adaptive);
     if adaptive {
@@ -429,12 +479,15 @@ pub fn prepare_from_snapshot(
         }
         .into());
     }
-    prepare_from_env_parts(
+    let mut pending = prepare_from_env_parts(
         &snap.env,
         &snap.commanded_positions,
         || snap.plan_input_in(GoalFrame::EndLink),
         body,
-    )
+    )?;
+    pending.log_ctx.admission_request_id = Some(snap.stamp.admission.request_id);
+    pending.log_ctx.connection_id = Some(snap.stamp.admission.connection_id);
+    Ok(pending)
 }
 
 /// Lease-free read-only preparation from a [`crate::rt_core::requests::actions::ReadOnlySnapshot`]
@@ -478,13 +531,22 @@ pub fn planned_top_down(
         mode: None,
         adaptive: None,
         jaw: Some(tr.jaw),
+        selection_measurement: None,
     }
 }
 
 /// Outside the lock: estimate the target from the box-centre ray and plan the approach
 /// (legacy) or select & preflight the whole adaptive route (`strategy: "adaptive"`).
 pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
-    let PendingGrasp { input, request, open_rad: _, physical_contact_end_m: _, adaptive, shared } = pending;
+    let PendingGrasp {
+        input,
+        request,
+        open_rad: _,
+        physical_contact_end_m: _,
+        adaptive,
+        shared,
+        log_ctx,
+    } = pending;
     if let Some(pa) = adaptive {
         let sel = crate::grasp_select::select_adaptive_route(
             &pa.snapshot,
@@ -493,10 +555,15 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
             pa.close_speed_limit,
             pa.has_gravity_model,
         );
+        let summary = sel.summary();
+        let summary_json = summary.to_json();
+        summary.log_info_with_json(&summary_json, &log_ctx, None, false);
         if sel.selection.outcome == crate::grasp_select::Outcome::Selected {
             match sel.route {
                 Some(crate::grasp_select::SelectedRoute::TopDown(tr)) => {
-                    return Ok(planned_top_down(input, *request, tr));
+                    let mut planned = planned_top_down(input, *request, tr);
+                    planned.selection_measurement = Some(serde_json::json!({ "grasp_selection": summary_json }));
+                    return Ok(planned);
                 }
                 Some(crate::grasp_select::SelectedRoute::Chord(route)) => {
                     let target = [route.target_centroid[0], route.target_centroid[1], route.plan.grasp.p[2]];
@@ -517,6 +584,7 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
                             expected_generation: None,
                         })),
                         jaw: None,
+                        selection_measurement: Some(serde_json::json!({ "grasp_selection": summary_json })),
                     });
                 }
                 None => {}
@@ -534,6 +602,7 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
         let mut details = serde_json::Map::new();
         details.insert("failing_phase".into(), serde_json::json!(phase));
         details.insert("outcome".into(), serde_json::json!(sel.selection.outcome.name()));
+        insert_grasp_selection_detail(&mut details, summary_json);
         if let Some(hint) = checked_hint {
             details.insert("hint".into(), serde_json::json!(hint));
         }
@@ -707,7 +776,7 @@ impl DryRun {
 /// Returns (reachable, code, message). The task requirements are not checked (see
 /// [`dry_run_task`]).
 pub async fn dry_run(supervisor: &Arc<ArmSupervisor>, body: &Value) -> (bool, Option<String>, Option<String>) {
-    let res = dry_run_plan(supervisor, body).await;
+    let res = dry_run_plan(supervisor, body, crate::grasp_select::SelectionLogContext::default()).await;
     (res.reachable, res.code, res.message)
 }
 
@@ -717,6 +786,42 @@ pub async fn dry_run(supervisor: &Arc<ArmSupervisor>, body: &Value) -> (bool, Op
 /// [`super::preflight`] without switching models (reporting `needs_model_switch: true` when the
 /// task's `models` would change the loaded set).
 pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn DetectionSource, body: &Value) -> DryRun {
+    dry_run_task_with_context(
+        supervisor,
+        source,
+        body,
+        crate::grasp_select::SelectionLogContext::default(),
+    )
+    .await
+}
+
+/// [`dry_run_task`] carrying an optional numeric `request_id` for route-selection log correlation.
+pub async fn dry_run_task_with_request_id(
+    supervisor: &Arc<ArmSupervisor>,
+    source: &dyn DetectionSource,
+    body: &Value,
+    request_id: Option<u64>,
+) -> DryRun {
+    dry_run_task_with_context(
+        supervisor,
+        source,
+        body,
+        crate::grasp_select::SelectionLogContext {
+            request_id: request_id.map(Value::from),
+            admission_request_id: None,
+            connection_id: None,
+        },
+    )
+    .await
+}
+
+/// [`dry_run_task`] carrying full wire log correlation metadata (`request_id`, `connection_id`).
+pub async fn dry_run_task_with_context(
+    supervisor: &Arc<ArmSupervisor>,
+    source: &dyn DetectionSource,
+    body: &Value,
+    log_ctx: crate::grasp_select::SelectionLogContext,
+) -> DryRun {
     let DryRunPlanResult {
         mut reachable,
         mut code,
@@ -727,7 +832,7 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
         preflight_spec,
         mut adaptive,
         admission,
-    } = dry_run_plan(supervisor, body).await;
+    } = dry_run_plan(supervisor, body, log_ctx).await;
 
     if !reachable {
         let task = task_refusal.map(|reason| (false, Some(reason)));
@@ -832,7 +937,11 @@ fn admission_fields(r: &Result<PlannedGrasp, ArmError>) -> Option<serde_json::Ma
     (!m.is_empty()).then_some(m)
 }
 
-async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPlanResult {
+async fn dry_run_plan(
+    supervisor: &Arc<ArmSupervisor>,
+    body: &Value,
+    log_ctx: crate::grasp_select::SelectionLogContext,
+) -> DryRunPlanResult {
     let rejected = |e: ArmError| {
         let api = ApiError::from(e);
         (false, api.code.or(Some(api.error)), Some(api.message))
@@ -881,7 +990,10 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                             pa.close_speed_limit,
                             pa.has_gravity_model,
                         );
-                        (None, Some((pa.snapshot, sel)))
+                        let summary = sel.summary();
+                        let summary_json = summary.to_json();
+                        summary.log_info_with_json(&summary_json, &log_ctx, None, true);
+                        (None, Some((pa.snapshot, sel, summary_json)))
                     }
                     None => {
                         let legacy = plan(pending);
@@ -898,9 +1010,9 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                         task_refusal: None, preflight_spec, adaptive: None, admission,
                     }
                 }
-                Ok((None, Some((snap, sel)))) => {
+                Ok((None, Some((snap, sel, summary_json)))) => {
                     let selected_chord = matches!(sel.route, Some(crate::grasp_select::SelectedRoute::Chord(_)));
-                    let v = sel.to_json(&snap);
+                    let v = sel.to_json_with_summary_json(&snap, summary_json);
                     let reachable = sel.reachable();
                     let code = sel.selection.code;
                     let message = sel.selection.message;

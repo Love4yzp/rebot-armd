@@ -21,6 +21,7 @@ pub mod geometry;
 pub mod margin;
 pub mod score;
 pub mod snapshot;
+pub mod telemetry;
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -29,6 +30,10 @@ use serde_json::{json, Value};
 
 pub use admission::{BestRefusal, JawCut, JawFit, TopAdvisory};
 pub use snapshot::{capture, capture_from_env, Snapshot};
+pub use telemetry::{
+    GraspSelectionSummary, RankedCandidateSummary, SelectionLogContext, MAX_SUMMARY_CANDIDATES,
+    MAX_SUMMARY_REJECTION_CODES,
+};
 use candidates::{Chord, DirClass, Hypothesis, Rejection};
 pub use feasibility::{
     CarriedObjectBox, Checked, Margins, Work, BRANCH_CONSISTENCY_TOL_RAD, CONTACT_LATERAL_TOL_M,
@@ -367,63 +372,6 @@ impl AdaptiveSelection {
     pub fn reachable(&self) -> bool {
         self.selection.outcome == Outcome::Selected && self.route.is_some()
     }
-
-    /// Adaptive dry-run reply JSON (parity with Phase A fields plus authoritative route summary,
-    /// `failing_phase`, nested `legacy` verdict from the shared top-down check, optional
-    /// `top_advisory`, and checked-alternative `hint` only when verified).
-    pub fn to_json(&self, s: &Snapshot) -> Value {
-        let mut v = self.selection.to_json(s);
-        match &self.route {
-            Some(SelectedRoute::Chord(route)) => {
-                v["expected_duration_s"] = json!(route.budget.nominal_total_s);
-                v["tool_tilt_deg"] = json!(route.tilt_deg);
-                v["pregrasp_mode"] = json!(route.pregrasp_mode.name());
-                v["checked_phases"] = json!(route.checked_phases);
-                if let Some(sc) = v.get_mut("selected_candidate").and_then(Value::as_object_mut) {
-                    sc.insert("checked_phases".into(), json!(route.checked_phases));
-                    sc.insert("pregrasp_mode".into(), json!(route.pregrasp_mode.name()));
-                    sc.insert("expected_duration_s".into(), json!(route.budget.nominal_total_s));
-                }
-            }
-            Some(SelectedRoute::TopDown(tr)) => {
-                let phases = tr.checked_phases();
-                let exp_dur = crate::grasp::legacy_expected_duration(
-                    &s.setup,
-                    tr.approach_duration,
-                    tr.td.camera_down,
-                    tr.transition_duration,
-                );
-                let jaw_json = tr.jaw.to_json();
-                v["tool_tilt_deg"] = json!(tr.tool_tilt_deg);
-                v["expected_duration_s"] = json!(exp_dur);
-                v["pregrasp_mode"] = json!("legacy");
-                v["checked_phases"] = json!(phases);
-                v["selected_candidate"] = json!({
-                    "id": admission::top_down_id(s),
-                    "approach_class": if tr.tool_tilt_deg > 0.0 { "radial_outward" } else { "vertical" },
-                    "tilt_deg": tr.tool_tilt_deg,
-                    "jaw": jaw_json,
-                    "checked_phases": phases,
-                    "pregrasp_mode": "legacy",
-                    "expected_duration_s": exp_dur,
-                });
-                let fit = tr.jaw.fit();
-                v["margins"] = json!({
-                    "opening_reserve_m": fit.map(|f| f.reserve_m),
-                    "reserve_pos_m": fit.map(|f| f.reserve_pos_m),
-                    "reserve_neg_m": fit.map(|f| f.reserve_neg_m),
-                    "min_opening_m": fit.map(|f| f.min_opening_m),
-                });
-            }
-            None => {}
-        }
-        v["failing_phase"] = json!(self.failing_phase);
-        if let Some(h) = self.checked_hint.clone() {
-            v["hint"] = json!(h);
-        }
-        v["legacy"] = self.legacy.to_json();
-        v
-    }
 }
 
 /// Ordered macro child step produced from a selected [`ExecutionPlan`] for Phase B execution.
@@ -593,6 +541,9 @@ pub struct Selection {
     /// Advisory failure/timeout of `-top`'s adaptive whole-route preflight (never disqualifies
     /// `-top` and omitted from JSON when `None`).
     pub top_advisory: Option<admission::TopAdvisory>,
+    /// Scored `-top` candidate when its advisory preflight succeeded (kept separate from `ranked`
+    /// so `alternatives` stays unchanged while route telemetry can report its ranking metrics).
+    pub top_candidate: Option<Box<Candidate>>,
 }
 
 impl Selection {
@@ -708,7 +659,7 @@ impl Search<'_> {
         Selection {
             snapshot_id: self.s.id.clone(), outcome, code, message, ranked, rejected: self.rejected, rejections_by_phase: self.by_phase, rejections_by_code: self.by_code,
             evidence, stats: self.stats, elapsed_ms: self.total_start.elapsed().as_secs_f64() * 1000.0, budget_ms: self.s.budget.wall_ms, plan,
-            best_refusal: None, top_advisory: None,
+            best_refusal: None, top_advisory: None, top_candidate: None,
         }
     }
     fn exhausted(self, ranked_so_far: usize, evidence: Value) -> Selection {
@@ -827,6 +778,7 @@ fn exhausted_or_top(
     n: usize,
     ev: Value,
     top_route: Option<admission::TopDownRoute>,
+    top_advisory_cand: Option<Candidate>,
     top_advisory: Option<admission::TopAdvisory>,
     legacy: admission::LegacyVerdict,
 ) -> AdaptiveSelection {
@@ -835,6 +787,7 @@ fn exhausted_or_top(
             se.stats.fully_checked = 1;
             let mut sel = se.finish(Outcome::Selected, None, None, Vec::new(), ev);
             sel.top_advisory = top_advisory;
+            sel.top_candidate = top_advisory_cand.map(Box::new);
             return AdaptiveSelection {
                 selection: sel,
                 route: Some(SelectedRoute::TopDown(tr)),
@@ -903,7 +856,7 @@ fn select_adaptive_route_inner(
             message: Some(r.message.clone()),
             admission: None,
         };
-        return exhausted_or_top(se, 0, evidence_json(s, None), None, None, legacy);
+        return exhausted_or_top(se, 0, evidence_json(s, None), None, None, None, legacy);
     }
     // Build & check the legacy vertical route first (no 1.5 s wall deadline; cancellation only).
     let target_res = snapshot::target(s);
@@ -920,7 +873,7 @@ fn select_adaptive_route_inner(
     };
     if se.cancelled() {
         se.stats.work = work;
-        return exhausted_or_top(se, 0, evidence_json(s, target_res.as_ref().ok()), None, None, legacy);
+        return exhausted_or_top(se, 0, evidence_json(s, target_res.as_ref().ok()), None, None, None, legacy);
     }
     let t = match target_res {
         Ok(t) => t,
@@ -995,7 +948,7 @@ fn select_adaptive_route_inner(
     };
     if se.out_of_budget() {
         se.stats.work = work;
-        return exhausted_or_top(se, 0, ev, top_route, top_advisory, legacy);
+        return exhausted_or_top(se, 0, ev, top_route, top_advisory_cand, top_advisory, legacy);
     }
 
     let (chords, chord_rej) = candidates::chords(&t, &s.tool);
@@ -1013,7 +966,7 @@ fn select_adaptive_route_inner(
     if se.out_of_budget() {
         se.stats.work = work;
         se.stats.lattice_tests = cheap.lattice_tests;
-        return exhausted_or_top(se, 0, ev, top_route, top_advisory, legacy);
+        return exhausted_or_top(se, 0, ev, top_route, top_advisory_cand, top_advisory, legacy);
     }
 
     let canonical_seed = canonical_seed(s, &t);
@@ -1023,7 +976,7 @@ fn select_adaptive_route_inner(
         if se.out_of_budget() {
             se.stats.work = work;
             se.stats.lattice_tests = cheap.lattice_tests;
-            return exhausted_or_top(se, 0, ev, top_route, top_advisory, legacy);
+            return exhausted_or_top(se, 0, ev, top_route, top_advisory_cand, top_advisory, legacy);
         }
         let mut seeds = Vec::with_capacity(4);
         if let Some(q) = seed_cache.get(&(hy.class, hy.half_turn)) {
@@ -1041,7 +994,7 @@ fn select_adaptive_route_inner(
                 Err(feasibility::EndpointIkError::BudgetExhausted) => {
                     se.stats.work = work;
                     se.stats.lattice_tests = cheap.lattice_tests;
-                    return exhausted_or_top(se, 0, ev, top_route, top_advisory, legacy);
+                    return exhausted_or_top(se, 0, ev, top_route, top_advisory_cand, top_advisory, legacy);
                 }
                 Err(err) => {
                     se.reject(&hy, err.into_rejection("contact pose"), false, false);
@@ -1061,7 +1014,7 @@ fn select_adaptive_route_inner(
                 Err(feasibility::EndpointIkError::BudgetExhausted) => {
                     se.stats.work = work;
                     se.stats.lattice_tests = cheap.lattice_tests;
-                    return exhausted_or_top(se, 0, ev, top_route, top_advisory, legacy);
+                    return exhausted_or_top(se, 0, ev, top_route, top_advisory_cand, top_advisory, legacy);
                 }
                 Err(err) => {
                     se.reject(&hy, err.into_rejection("pre-grasp pose"), false, false);
@@ -1186,14 +1139,14 @@ fn select_adaptive_route_inner(
             let n = entries.len();
             se.stats.work = work;
             se.stats.lattice_tests = cheap.lattice_tests;
-            return exhausted_or_top(se, n, ev, top_route, top_advisory, legacy);
+            return exhausted_or_top(se, n, ev, top_route, top_advisory_cand, top_advisory, legacy);
         }
         let (hy, _, q_pre_seed, _) = &screened[i];
         if evaluate(&mut se, hy, *q_pre_seed, &mut work, &mut entries) {
             let n = entries.len();
             se.stats.work = work;
             se.stats.lattice_tests = cheap.lattice_tests;
-            return exhausted_or_top(se, n, ev, top_route, top_advisory, legacy);
+            return exhausted_or_top(se, n, ev, top_route, top_advisory_cand, top_advisory, legacy);
         }
     }
 
@@ -1227,7 +1180,7 @@ fn select_adaptive_route_inner(
                 let n = entries.len();
                 se.stats.work = work;
                 se.stats.lattice_tests = cheap.lattice_tests;
-                return exhausted_or_top(se, n, ev, top_route, top_advisory, legacy);
+                return exhausted_or_top(se, n, ev, top_route, top_advisory_cand, top_advisory, legacy);
             }
             next += 1;
             se.stats.refined += 1;
@@ -1261,14 +1214,14 @@ fn select_adaptive_route_inner(
                                         let n = entries.len();
                                         se.stats.work = work;
                                         se.stats.lattice_tests = cheap.lattice_tests;
-                                        return exhausted_or_top(se, n, ev, top_route, top_advisory, legacy);
+                                        return exhausted_or_top(se, n, ev, top_route, top_advisory_cand, top_advisory, legacy);
                                     }
                                 }
                                 Err(feasibility::EndpointIkError::BudgetExhausted) => {
                                     let n = entries.len();
                                     se.stats.work = work;
                                     se.stats.lattice_tests = cheap.lattice_tests;
-                                    return exhausted_or_top(se, n, ev, top_route, top_advisory, legacy);
+                                    return exhausted_or_top(se, n, ev, top_route, top_advisory_cand, top_advisory, legacy);
                                 }
                                 Err(err) => se.reject(&hy, err.into_rejection("refined pre-grasp pose"), true, false),
                             }
@@ -1277,7 +1230,7 @@ fn select_adaptive_route_inner(
                             let n = entries.len();
                             se.stats.work = work;
                             se.stats.lattice_tests = cheap.lattice_tests;
-                            return exhausted_or_top(se, n, ev, top_route, top_advisory, legacy);
+                            return exhausted_or_top(se, n, ev, top_route, top_advisory_cand, top_advisory, legacy);
                         }
                         Err(err) => se.reject(&hy, err.into_rejection("refined contact pose"), true, false),
                     }
@@ -1296,7 +1249,7 @@ fn select_adaptive_route_inner(
     // Enforce absolute optional-search budget before publishing a chord winner.
     if se.out_of_budget() {
         let n = entries.len();
-        return exhausted_or_top(se, n, ev, top_route, top_advisory, legacy);
+        return exhausted_or_top(se, n, ev, top_route, top_advisory_cand, top_advisory, legacy);
     }
     pick_adaptive_winner(se, entries, top_route, top_advisory_cand, top_advisory, ev, legacy)
 }
@@ -1337,6 +1290,7 @@ fn pick_adaptive_winner(
             let ranked: Vec<Candidate> = entries.into_iter().map(|(c, _)| c).collect();
             let mut sel = se.finish(Outcome::Selected, None, None, ranked, ev);
             sel.top_advisory = top_advisory;
+            sel.top_candidate = top_advisory_cand.map(Box::new);
             return AdaptiveSelection {
                 selection: sel,
                 route: Some(SelectedRoute::Chord(route)),
@@ -1349,6 +1303,7 @@ fn pick_adaptive_winner(
         let mut sel = se.finish(Outcome::Selected, None, None, ranked, ev);
         sel.plan = None;
         sel.top_advisory = top_advisory;
+        sel.top_candidate = top_advisory_cand.map(Box::new);
         return AdaptiveSelection {
             selection: sel,
             route: Some(SelectedRoute::TopDown(tr)),
@@ -2059,106 +2014,5 @@ pub fn select(s: &Snapshot) -> Selection {
             sel.best_refusal = best;
             sel
         }
-    }
-}
-
-fn pose_json(p: &Pose) -> Value {
-    json!({"p": p.p, "quat_wxyz": kinematics::r_to_quat(&p.r), "rpy": kinematics::r_to_rpy(&p.r)})
-}
-
-fn r6(q: &[f64; 6]) -> Vec<f64> { q.iter().map(|v| (v * 1e6).round() / 1e6).collect() }
-
-fn candidate_json(s: &Snapshot, c: &Candidate, with_plan: bool) -> Value {
-    let hy = &c.hy;
-    let mut v = json!({
-        "id": c.id,
-        "approach_class": hy.class.name(),
-        "tilt_deg": hy.tilt_deg,
-        "jaw_half_turn": hy.half_turn,
-        "station": c.chord.station,
-        "depth": if hy.deep { "deep" } else { "shallow" },
-        "chord": {"centre_m": c.chord.centre, "dir": c.chord.dir, "width_m": hy.width_m, "opposition": c.chord.opposition, "moment_q": c.chord.moment_q, "pad_support": c.chord.pad_support},
-        "contact": {"pad_overlap_m": hy.pad_overlap_m, "opening_reserve_m": hy.opening_reserve_m, "jaw_elevation_deg": hy.jaw_elevation_deg},
-        "scores": {"contact": c.scores.contact, "robustness": c.scores.robustness, "margins": c.scores.margins, "tie_break": c.scores.tie_break, "preference": c.scores.preference, "total": c.scores.total},
-        "robustness": {"worst_opening_reserve_m": c.robustness.worst_opening_reserve_m, "worst_pad_overlap_m": c.robustness.worst_pad_overlap_m,
-            "worst_table_clearance_m": c.robustness.worst_table_clearance_m, "perturbed_ik_ok": c.robustness.ik_ok, "perturbed_ik_tried": c.robustness.ik_tried},
-        "margins": {"joint_limit": c.checked.margins.joint_limit, "sigma_min_m": c.checked.margins.sigma_min, "jacobian_char_length_m": feasibility::JACOBIAN_CHAR_LENGTH_M,
-            "table_clearance_m": c.checked.margins.table_clearance_m, "payload_capacity_kg": c.checked.margins.payload_capacity_kg},
-        "duration_s": c.checked.duration_s,
-        "joint_travel_rad": c.checked.joint_travel_rad,
-        "visible_at_pregrasp": c.visible_at_pregrasp,
-        "insufficient_evidence": c.checked.insufficient_evidence,
-    });
-    if with_plan {
-        let p = c.plan(s);
-        v["plan"] = json!({
-            "frame": "tcp",
-            "pregrasp": pose_json(&p.pregrasp),
-            "insertion_dir": p.insertion_dir,
-            "insertion_m": p.insertion_m,
-            "grasp": pose_json(&p.grasp),
-            "jaw_opening_m": p.jaw_opening_m,
-            "chord_width_m": p.chord_width_m,
-            "separation": {"tcp": pose_json(&p.separation), "distance_m": feasibility::SEPARATION_M, "direction": [0.0, 0.0, 1.0]},
-            "lift": pose_json(&p.lift),
-            "withdrawal": {"to": "pregrasp", "direction": p.insertion_dir.map(|x| -x)},
-            "joints": {"pregrasp": r6(&p.q_pregrasp), "grasp": r6(&p.q_grasp), "lift": r6(&p.q_lift)},
-        });
-    }
-    v
-}
-
-impl Selection {
-    /// Reply fields of the adaptive dry run (merged into the command ack).
-    pub fn to_json(&self, s: &Snapshot) -> Value {
-        let selected = self.selected().map(|c| {
-            let mut v = candidate_json(s, c, true);
-            v["checked_phases"] = json!(c.checked.phases);
-            v
-        });
-        // alternatives: the best other candidate per class, then the shortlisted rejections
-        let mut alts: Vec<Value> = Vec::new();
-        let mut classes = Vec::new();
-        for c in self.ranked.iter().skip(usize::from(self.plan.is_some())) {
-            if alts.len() >= MAX_ALTERNATIVES / 2 { break; }
-            if classes.contains(&c.hy.class) { continue; }
-            classes.push(c.hy.class);
-            let mut v = candidate_json(s, c, false);
-            v["status"] = json!("feasible");
-            alts.push(v);
-        }
-        for r in self.rejected.iter().filter(|r| r.shortlisted) {
-            if alts.len() >= MAX_ALTERNATIVES { break; }
-            alts.push(json!({"id": r.id, "status": "rejected", "approach_class": r.hy.class.name(), "tilt_deg": r.hy.tilt_deg, "jaw_half_turn": r.hy.half_turn,
-                "phase": r.rejection.phase, "code": r.rejection.code, "message": r.rejection.message, "value": r.rejection.value, "bound": r.rejection.bound,
-                "geometry": r.rejection.geometry, "s": r.rejection.s}));
-        }
-        let mut out = json!({
-            "strategy": "adaptive",
-            "outcome": self.outcome.name(),
-            "snapshot_id": self.snapshot_id,
-            "selected_candidate": selected,
-            "checked_phases": self.selected().map(|c| c.checked.phases.clone()).unwrap_or_default(),
-            "margins": self.selected().map(|c| json!({"joint_limit": c.checked.margins.joint_limit, "sigma_min_m": c.checked.margins.sigma_min,
-                "table_clearance_m": c.checked.margins.table_clearance_m, "opening_reserve_m": c.robustness.worst_opening_reserve_m,
-                "pad_overlap_m": c.robustness.worst_pad_overlap_m, "payload_capacity_kg": c.checked.margins.payload_capacity_kg})),
-            "evidence": self.evidence,
-            "rejections": self.rejections_by_phase,
-            "rejection_codes": self.rejections_by_code,
-            "alternatives": alts,
-            "best_refusal": self.best_refusal.as_ref().map(admission::BestRefusal::to_json),
-            "search": {
-                "chords": self.stats.chords, "generated": self.stats.generated, "geometric_survivors": self.stats.geometric_survivors,
-                "ik_survivors": self.stats.ik_survivors, "shortlisted": self.stats.shortlisted, "refined": self.stats.refined,
-                "fully_checked": self.stats.fully_checked, "ik_iterations": self.stats.work.ik_iterations, "endpoint_solves": self.stats.work.endpoint_solves,
-                "path_checks": self.stats.work.path_checks, "path_samples": self.stats.work.path_samples, "lattice_tests": self.stats.lattice_tests,
-                "elapsed_ms": self.elapsed_ms, "budget_ms": self.budget_ms,
-                "quotas": {"shortlist": SHORTLIST, "reserved_radial_oblique": RESERVED_RADIAL_OBLIQUE, "max_per_class": MAX_PER_CLASS, "refine": REFINE},
-            },
-        });
-        if let Some(adv) = &self.top_advisory {
-            out["top_advisory"] = adv.to_json();
-        }
-        out
     }
 }

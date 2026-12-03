@@ -74,10 +74,10 @@ pub fn begin_with_stamp(
     stamp: crate::supervisor::AdmissionStamp,
     supervisor: &Arc<ArmSupervisor>,
     source: Arc<dyn DetectionSource>,
-    planned: PlannedGrasp,
+    mut planned: PlannedGrasp,
 ) -> Result<(u64, f64), ArmError> {
     use crate::rt_core::requests::actions::{
-        install_begin_macro, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
+        ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
     let spec = begin_macro_spec(
@@ -108,13 +108,14 @@ pub fn begin_with_stamp(
         crate::vision_detector::try_begin_vision_action()?
     };
     let owner_ctx = OwnerCheckCtx::for_legacy(inner);
-    let id = install_begin_macro(
+    let id = crate::rt_core::requests::actions::install_begin_macro_with_measurement(
         inner,
         &action_stamp,
         &owner_ctx,
         &spec,
         planned.request.tag.clone(),
         planned.request.task.clone(),
+        planned.selection_measurement.take(),
     )
     .map_err(|r| r.into_arm_error(inner))?;
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
@@ -129,7 +130,7 @@ pub fn begin_with_stamp(
 
 /// Begin a planned grasp under the write lock: the action record (with its `task`) and the
 /// orchestrator. Returns (action id, expected duration).
-pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupervisor>, source: Arc<dyn DetectionSource>, planned: PlannedGrasp) -> Result<(u64, f64), ArmError> {
+pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupervisor>, source: Arc<dyn DetectionSource>, mut planned: PlannedGrasp) -> Result<(u64, f64), ArmError> {
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
     let (inner, proof) = admitted.consume()?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
@@ -157,13 +158,14 @@ pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupe
         .adaptive
         .as_ref()
         .map_or(planned.input.workspace_revision, |pa| pa.revisions.workspace_revision);
-    let id = crate::rt_core::requests::actions::install_begin_macro_with_proof(
+    let id = crate::rt_core::requests::actions::install_begin_macro_with_proof_and_measurement(
         inner,
         &proof,
         &spec,
         Some(ws_rev),
         planned.request.tag.clone(),
         planned.request.task.clone(),
+        planned.selection_measurement.take(),
     )?;
     spawn_with_deadline_guarded(supervisor.clone(), source, id, planned, stamp, deadline, vision_guard);
     Ok((id, duration))
@@ -174,10 +176,12 @@ pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupe
 /// `stamp` under the owner lock through [`begin_with_stamp`], and spawns the orchestrator.
 /// Returns (action id, expected duration).
 pub async fn start(supervisor: &Arc<ArmSupervisor>, stamp: crate::supervisor::AdmissionStamp, source: Arc<dyn DetectionSource>, body: &Value) -> Result<(u64, f64), ApiError> {
-    let pending = {
+    let mut pending = {
         let inner = supervisor.inner().read().await;
         prepare(&inner, body, stamp.estop_epoch)?
     };
+    pending.log_ctx.admission_request_id = Some(stamp.request_id);
+    pending.log_ctx.connection_id = Some(stamp.connection_id);
     let mut planned = tokio::task::spawn_blocking(move || plan(pending)).await
         .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))??;
     preflight(source.as_ref(), &mut planned).await?;
@@ -234,7 +238,7 @@ async fn begin_executor_inner(
     supervisor: &Arc<ArmSupervisor>,
     stamp: crate::supervisor::AdmissionStamp,
     source: Arc<dyn DetectionSource>,
-    planned: PlannedGrasp,
+    mut planned: PlannedGrasp,
     policy: crate::rt_core::reply_router::ExternalDestinationPolicy,
     require_ack_commit: bool,
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
@@ -290,6 +294,9 @@ async fn begin_executor_inner(
         wire_tracker,
     )
     .await?;
+    if let Some(val) = planned.selection_measurement.take() {
+        supervisor.hub().record_action_measurement(id, val);
+    }
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
     } else {

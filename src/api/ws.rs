@@ -2466,7 +2466,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     );
                 }
                 if let Some((request_id, body)) = action_pending.dry_run_grasp.take() {
-                    response = Some(actions::complete_dry_run_grasp(request_id, body, &recv_supervisor, &recv_deps).await);
+                    response = Some(actions::complete_dry_run_grasp(request_id, body, stamp.request_id, recv_conn_id, &recv_supervisor, &recv_deps).await);
                 }
                 // Calibration apply / restore: its own tracked task (HTTP to rebot-vision, file writes);
                 // this loop goes on (heartbeats, stop) and the reply comes back through ack_tx.

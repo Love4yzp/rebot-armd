@@ -349,7 +349,13 @@ async fn selection_is_deterministic() {
     let sc = mounted_scene(0.40, 0.0, 0.26).await;
     let poly = banana([0.40, 0.0], 0.12, 30.0, 0.034, 90.0);
     let body = request(&sc, &poly, 0.035);
-    let strip = |mut v: Map<String, Value>| { v["search"]["elapsed_ms"] = Value::Null; v };
+    let strip = |mut v: Map<String, Value>| {
+        v["search"]["elapsed_ms"] = Value::Null;
+        if let Some(gs) = v.get_mut("grasp_selection").and_then(Value::as_object_mut) {
+            gs.insert("elapsed_ms".into(), Value::Null);
+        }
+        v
+    };
     let first = strip(dry(&sc, &body).await);
     for _ in 0..3 {
         assert_eq!(strip(dry(&sc, &body).await), first);

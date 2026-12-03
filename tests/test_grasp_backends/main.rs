@@ -321,6 +321,9 @@ fn strip_non_deterministic(mut m: Map<String, Value>, strip_task_fields: bool) -
     if let Some(Value::Object(search)) = m.get_mut("search") {
         search.remove("elapsed_ms");
     }
+    if let Some(Value::Object(gs)) = m.get_mut("grasp_selection") {
+        gs.remove("elapsed_ms");
+    }
     m
 }
 

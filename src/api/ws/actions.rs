@@ -883,7 +883,17 @@ pub(super) async fn handle_executor_ws_action(
             }));
         }
         *last_ordinary_request = request_id;
-        let dry = crate::grasp::dry_run_task(recv_supervisor, recv_deps.source.as_ref(), body).await;
+        let dry = crate::grasp::dry_run_task_with_context(
+            recv_supervisor,
+            recv_deps.source.as_ref(),
+            body,
+            crate::grasp_select::SelectionLogContext {
+                request_id: (!request_id_val.is_null()).then(|| request_id_val.clone()),
+                admission_request_id: Some(stamp.request_id),
+                connection_id: Some(recv_conn_id),
+            },
+        )
+        .await;
         let mut ack = off_lock_action_ack(recv_supervisor, &request_id_val, None, epoch);
         for (k, v) in dry.fields() {
             ack[k.as_str()] = v;
@@ -2162,12 +2172,13 @@ pub(super) fn spawn_macro_check(
     #[cfg(any(test, feature = "testing"))]
     let plan_conn = recv_connection.to_string();
     let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+    let wire_request_id = request_id.clone();
     let abort = worker_tasks.spawn_abortable(async move {
         let planned_res = async {
             let cancel_blk = cancel.clone();
             let mut pending = pending;
             if let PendingMacro::Grasp(g) = &mut pending {
-                g.set_cancel(cancel_blk.clone());
+                g.set_ws_request_context(cancel_blk.clone(), &wire_request_id, stamp.request_id, stamp.connection_id);
             }
             let mut planned = tokio::task::spawn_blocking(move || {
                 #[cfg(any(test, feature = "testing"))]
@@ -2337,10 +2348,22 @@ pub(super) async fn complete_pending_replay(
 pub(super) async fn complete_dry_run_grasp(
     request_id: Value,
     body: Value,
+    admission_request_id: u64,
+    recv_conn_id: u64,
     recv_supervisor: &Arc<ArmSupervisor>,
     recv_deps: &crate::grasp::GraspDeps,
 ) -> Value {
-    let dry = crate::grasp::dry_run_task(recv_supervisor, recv_deps.source.as_ref(), &body).await;
+    let dry = crate::grasp::dry_run_task_with_context(
+        recv_supervisor,
+        recv_deps.source.as_ref(),
+        &body,
+        crate::grasp_select::SelectionLogContext {
+            request_id: (!request_id.is_null()).then(|| request_id.clone()),
+            admission_request_id: Some(admission_request_id),
+            connection_id: Some(recv_conn_id),
+        },
+    )
+    .await;
     let snap = {
         let inner = recv_supervisor.inner().read().await;
         if !inner.detached {
