@@ -30,6 +30,50 @@ pub const RECORDER_DISPATCH_DRAIN_BOUND: usize = 64;
 /// Maximum uncollected sessions retained in [`RecorderAssembly`] before evicting the oldest.
 pub const MAX_PENDING_RECORDER_SESSIONS: usize = 4;
 
+/// Driver submission status for the control release that produced a [`RecorderSample`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DriverSubmitStatus {
+    #[default]
+    Driverless = 0,
+    Accepted = 1,
+    Deferred = 2,
+    Rejected = 3,
+}
+
+/// Optional per-release capture metadata attached to [`RecorderSample`] (0 alloc, `Copy`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecorderSampleMeta {
+    /// Per-axis host receive timestamp (seconds since supervisor start; `NaN` when absent).
+    pub feedback_rx_s: [f64; MAX_DOF],
+    /// Per-axis monotonic feedback sample sequence counter (`ArmCore::feedback().seqs()`).
+    pub feedback_seq: [u64; MAX_DOF],
+    /// Command release timestamp (seconds since supervisor start).
+    pub command_release_s: f64,
+    /// Active action or macro ID (`0` when idle).
+    pub action_id: u64,
+    /// Active macro child sequence (`0` when none).
+    pub child_seq: u32,
+    /// Compact FNV-1a hash of the active phase label (`0` when none).
+    pub phase_hash: u32,
+    /// Driver submission outcome for this release.
+    pub driver_submit_status: DriverSubmitStatus,
+}
+
+impl Default for RecorderSampleMeta {
+    fn default() -> Self {
+        Self {
+            feedback_rx_s: [f64::NAN; MAX_DOF],
+            feedback_seq: [0; MAX_DOF],
+            command_release_s: 0.0,
+            action_id: 0,
+            child_seq: 0,
+            phase_hash: 0,
+            driver_submit_status: DriverSubmitStatus::Driverless,
+        }
+    }
+}
+
 /// One control-release sample streamed from `armd-control` to off-RT [`RecorderAssembly`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecorderSample {
@@ -45,6 +89,20 @@ pub struct RecorderSample {
     pub observation_state: [f32; MAX_DOF],
     /// Commanded joint positions (`action`, `[..dof]`).
     pub action: [f32; MAX_DOF],
+    /// Per-axis host receive timestamp (seconds since supervisor start; `NaN` when absent).
+    pub feedback_rx_s: [f64; MAX_DOF],
+    /// Per-axis monotonic feedback sample sequence counter.
+    pub feedback_seq: [u64; MAX_DOF],
+    /// Command release timestamp (seconds since supervisor start).
+    pub command_release_s: f64,
+    /// Active action or macro ID (`0` when idle).
+    pub action_id: u64,
+    /// Active macro child sequence (`0` when none).
+    pub child_seq: u32,
+    /// Compact hash of active phase label (`0` when none).
+    pub phase_hash: u32,
+    /// Driver submission outcome for this release.
+    pub driver_submit_status: DriverSubmitStatus,
 }
 
 /// RT acknowledgement returned when `SessionSlot::Recorder` is admitted.
@@ -184,6 +242,7 @@ pub struct RtRecorder {
     pushed: usize,
     dropped: u64,
     last_ok_stream_seq: u64,
+    last_submit_status: DriverSubmitStatus,
     last_closed_fence: Option<RecorderStopFence>,
     shared: Arc<RtRecorderShared>,
 }
@@ -206,6 +265,7 @@ impl RtRecorder {
             pushed: 0,
             dropped: 0,
             last_ok_stream_seq: 0,
+            last_submit_status: DriverSubmitStatus::Driverless,
             last_closed_fence: None,
             shared: Arc::new(RtRecorderShared::default()),
         }
@@ -267,6 +327,16 @@ impl RtRecorder {
         self.shared.live_session.store(session_id.0, Ordering::Release);
     }
 
+    #[inline]
+    pub fn set_last_submit_status(&mut self, status: DriverSubmitStatus) {
+        self.last_submit_status = status;
+    }
+
+    #[inline]
+    pub fn last_submit_status(&self) -> DriverSubmitStatus {
+        self.last_submit_status
+    }
+
     /// Pushes one sample from the control release (0 alloc, 0 free, 0 lock).
     /// Returns `true` if accepted into the SPSC ring.
     #[inline]
@@ -276,6 +346,24 @@ impl RtRecorder {
         timestamp: f64,
         measured: &[f32],
         commanded: &[f32],
+    ) -> bool {
+        let meta = RecorderSampleMeta {
+            command_release_s: timestamp,
+            driver_submit_status: self.last_submit_status,
+            ..RecorderSampleMeta::default()
+        };
+        self.try_push_sample_with_meta(release_seq, timestamp, measured, commanded, meta)
+    }
+
+    /// Pushes one sample with full per-axis capture metadata (0 alloc, 0 free, 0 lock).
+    #[inline]
+    pub fn try_push_sample_with_meta(
+        &mut self,
+        release_seq: u64,
+        timestamp: f64,
+        measured: &[f32],
+        commanded: &[f32],
+        meta: RecorderSampleMeta,
     ) -> bool {
         if self.active_session == 0 || self.pushed >= self.max_frames {
             return false;
@@ -295,6 +383,13 @@ impl RtRecorder {
             dof: dof as u8,
             observation_state: obs,
             action: act,
+            feedback_rx_s: meta.feedback_rx_s,
+            feedback_seq: meta.feedback_seq,
+            command_release_s: meta.command_release_s,
+            action_id: meta.action_id,
+            child_seq: meta.child_seq,
+            phase_hash: meta.phase_hash,
+            driver_submit_status: meta.driver_submit_status,
         };
         match tx.try_push(sample) {
             Ok(seq) => {
@@ -365,6 +460,8 @@ impl RtRecorder {
 #[derive(Debug, Default)]
 pub struct CollectedSession {
     pub frames: Vec<RecordFrame>,
+    /// Raw control-release samples with per-axis feedback timestamps, sequences, and submission status.
+    pub samples: Vec<RecorderSample>,
     pub dropped: u64,
     pub first_release_seq: Option<u64>,
     pub last_release_seq: Option<u64>,
@@ -373,6 +470,7 @@ pub struct CollectedSession {
 struct SessionBucket {
     session_id: u64,
     frames: Vec<RecordFrame>,
+    samples: Vec<RecorderSample>,
     first_release_seq: Option<u64>,
     last_release_seq: Option<u64>,
 }
@@ -404,6 +502,7 @@ impl AssemblyInner {
                     observation_state: p.observation_state[..dof].to_vec(),
                     action: p.action[..dof].to_vec(),
                 });
+                b.samples.push(p);
                 b.first_release_seq.get_or_insert(p.release_seq);
                 b.last_release_seq = Some(p.release_seq);
                 return;
@@ -419,6 +518,7 @@ impl AssemblyInner {
             self.sessions.push_back(SessionBucket {
                 session_id: p.session_id,
                 frames: Vec::new(),
+                samples: Vec::new(),
                 first_release_seq: None,
                 last_release_seq: None,
             });
@@ -430,6 +530,7 @@ impl AssemblyInner {
             observation_state: p.observation_state[..dof].to_vec(),
             action: p.action[..dof].to_vec(),
         });
+        b.samples.push(p);
         b.first_release_seq.get_or_insert(p.release_seq);
         b.last_release_seq = Some(p.release_seq);
     }
@@ -537,6 +638,7 @@ impl RecorderAssembly {
             }
             return CollectedSession {
                 frames: Vec::new(),
+                samples: Vec::new(),
                 dropped: fence.dropped,
                 first_release_seq: None,
                 last_release_seq: None,
@@ -550,6 +652,7 @@ impl RecorderAssembly {
         );
         let mut out = CollectedSession {
             frames: Vec::new(),
+            samples: Vec::new(),
             dropped: fence.dropped,
             first_release_seq: None,
             last_release_seq: None,
@@ -558,6 +661,7 @@ impl RecorderAssembly {
             let bucket = g.sessions.remove(pos).expect("position in range");
             let missing = fence.pushed.saturating_sub(bucket.frames.len()) as u64;
             out.frames = bucket.frames;
+            out.samples = bucket.samples;
             out.first_release_seq = bucket.first_release_seq;
             out.last_release_seq = bucket.last_release_seq;
             out.dropped = out.dropped.saturating_add(missing);

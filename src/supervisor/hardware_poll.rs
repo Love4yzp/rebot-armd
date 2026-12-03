@@ -790,10 +790,15 @@ impl SupervisorInner {
                 }
             }
         } else {
-            // Driverless simulation mode: each control tick produces a fresh joint sample.
+            // Driverless simulation mode: advance feedback every tick unless a mock servo model
+            // is installed (which reports exact per-axis refresh events in `tick_reconcile_output`).
             self.driver_feedback_confirmed_cached = false;
             let sim_now = Instant::now();
-            self.core.simulate_feedback(self.config.dof, sim_now);
+            if self.mock_servo.is_none()
+                || self.core.feedback().seqs().iter().take(self.config.dof).any(|&s| s == 0)
+            {
+                self.core.simulate_feedback(self.config.dof, sim_now);
+            }
             if self.feedback_numeric_valid {
                 crate::rt_core::requests::park_continuation::qualify_feedback(
                     &mut self.park_continuation,

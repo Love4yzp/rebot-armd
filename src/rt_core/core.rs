@@ -163,12 +163,26 @@ impl ArmCore {
 
     /// Driverless simulation: every joint got a fresh sample at `now`.
     pub fn simulate_feedback(&mut self, dof: usize, now: Instant) {
+        self.simulate_feedback_masked(dof, now, u32::MAX);
+    }
+
+    /// Driverless simulation with per-joint refresh bitmask: only joints with bit `j` set
+    /// (or uninitialized `seq == 0`) advance their receive instant and sequence counter (0 alloc
+    /// when already sized to `dof`).
+    pub fn simulate_feedback_masked(&mut self, dof: usize, now: Instant, refreshed_mask: u32) {
         let f = &mut self.feedback;
-        f.instants.resize(dof, Some(now));
-        f.instants.fill(Some(now));
-        f.seqs.resize(dof, 0);
-        for seq in &mut f.seqs {
-            *seq = seq.wrapping_add(1);
+        if f.instants.len() != dof {
+            f.instants.resize(dof, None);
+        }
+        if f.seqs.len() != dof {
+            f.seqs.resize(dof, 0);
+        }
+        for j in 0..dof {
+            let refreshed = j >= 32 || (refreshed_mask & (1u32 << j)) != 0;
+            if refreshed || f.seqs[j] == 0 {
+                f.instants[j] = Some(now);
+                f.seqs[j] = f.seqs[j].wrapping_add(1);
+            }
         }
     }
 

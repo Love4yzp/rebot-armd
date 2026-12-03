@@ -70,6 +70,20 @@ impl SupervisorInner {
             (driverless_accepted || (allow_output_accepted && batch_completed))
                 && !self.safety.state().is_stopped();
         let tick_output_accepted = arm_output_accepted && !j7_stale;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::rt_core::recorder::DriverSubmitStatus;
+            let status = if self.driver.is_none() {
+                DriverSubmitStatus::Driverless
+            } else if tick_output_accepted {
+                DriverSubmitStatus::Accepted
+            } else if has_pending_motion || !allow_output_accepted {
+                DriverSubmitStatus::Deferred
+            } else {
+                DriverSubmitStatus::Rejected
+            };
+            self.rt_recorder.set_last_submit_status(status);
+        }
 
         if !gravity_handback_ran {
             let gravity_stiff_hold_completed =
@@ -253,6 +267,9 @@ impl SupervisorInner {
                     &mut self.measured_positions,
                     &mut self.measured_velocities,
                 );
+                let refreshed_mask = model.last_refreshed_mask();
+                self.core
+                    .simulate_feedback_masked(self.config.dof, now_fn(), refreshed_mask);
             } else {
                 copy_into(&mut self.measured_positions, &self.commanded_positions);
                 copy_into(&mut self.measured_velocities, &self.commanded_velocities);
@@ -334,5 +351,64 @@ impl SupervisorInner {
         let _ = self.jog_gen_now_with_lease(lease);
         #[cfg(any(test, feature = "testing"))]
         self.assert_jog_key_synced_with_lease(lease);
+    }
+
+    /// Streams one zero-alloc bounded recorder sample carrying per-axis receive timestamps,
+    /// receive sequences, command release timestamp, active action/phase metadata, and driver
+    /// submission status.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::supervisor) fn push_rt_recorder_sample(&mut self, timestamp: f64) -> bool {
+        use crate::rt_core::mailbox::MAX_DOF;
+        use crate::rt_core::recorder::RecorderSampleMeta;
+
+        let dof = self.config.dof.min(MAX_DOF);
+        let mut feedback_rx_s = [f64::NAN; MAX_DOF];
+        let mut feedback_seq = [0u64; MAX_DOF];
+        let fb = self.core.feedback();
+        let instants = fb.instants();
+        let seqs = fb.seqs();
+        for j in 0..dof {
+            if let Some(inst) = instants.get(j).copied().flatten() {
+                feedback_rx_s[j] = match inst.checked_duration_since(self.start_time) {
+                    Some(d) => d.as_secs_f64(),
+                    None => -self.start_time.saturating_duration_since(inst).as_secs_f64(),
+                };
+            }
+            if let Some(&s) = seqs.get(j) {
+                feedback_seq[j] = s;
+            }
+        }
+        let (action_id, child_seq) = match self.macro_run.as_ref() {
+            Some(m) => (m.id, m.child.seq),
+            None => (self.last_action.as_ref().map_or(0, |a| a.id), 0),
+        };
+        let phase_hash = self
+            .last_action
+            .as_ref()
+            .and_then(|a| a.phase.as_ref())
+            .map_or(0, |p| {
+                let mut h: u32 = 0x811c_9dc5;
+                for &b in p.as_str().as_bytes() {
+                    h ^= u32::from(b);
+                    h = h.wrapping_mul(0x0100_0193);
+                }
+                h
+            });
+        let meta = RecorderSampleMeta {
+            feedback_rx_s,
+            feedback_seq,
+            command_release_s: timestamp,
+            action_id,
+            child_seq,
+            phase_hash,
+            driver_submit_status: self.rt_recorder.last_submit_status(),
+        };
+        self.rt_recorder.try_push_sample_with_meta(
+            self.control_release_seq,
+            timestamp,
+            &self.measured_positions,
+            &self.commanded_positions,
+            meta,
+        )
     }
 }

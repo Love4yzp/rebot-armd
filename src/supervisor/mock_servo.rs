@@ -122,6 +122,7 @@ pub struct MockServoModel {
     arm_dof: usize,
     params: [MockServoJointParams; MAX_MOTION_DOF],
     state: [JointState; MAX_MOTION_DOF],
+    last_refreshed_mask: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,6 +287,7 @@ impl MockServoModel {
             arm_dof: n,
             params,
             state: [JointState::default(); MAX_MOTION_DOF],
+            last_refreshed_mask: u32::MAX,
         };
         model.reset(initial_positions);
         model
@@ -296,8 +298,15 @@ impl MockServoModel {
         &self.params[..self.arm_dof]
     }
 
+    /// Bitmask of joints whose reported feedback refreshed on the most recent [`Self::step`].
+    #[inline]
+    pub fn last_refreshed_mask(&self) -> u32 {
+        self.last_refreshed_mask
+    }
+
     /// Reset internal plant and delay buffers to `positions` with zero velocity (0 alloc).
     pub fn reset(&mut self, positions: &[f32]) {
+        self.last_refreshed_mask = u32::MAX;
         for j in 0..self.arm_dof {
             let q0 = positions.get(j).copied().filter(|x| x.is_finite()).unwrap_or(0.0) as f64;
             let st = &mut self.state[j];
@@ -329,6 +338,7 @@ impl MockServoModel {
         let dof = measured_positions.len().min(commanded_positions.len());
         let arm_n = self.arm_dof.min(dof);
         let dt_ok = dt.is_finite() && dt > 0.0;
+        let mut refreshed_mask: u32 = 0;
 
         for j in 0..arm_n {
             let p = self.params[j];
@@ -346,6 +356,9 @@ impl MockServoModel {
                 measured_positions[j] = st.q_reported as f32;
                 if j < measured_velocities.len() {
                     measured_velocities[j] = 0.0;
+                }
+                if j < 32 {
+                    refreshed_mask |= 1u32 << j;
                 }
                 continue;
             }
@@ -403,6 +416,9 @@ impl MockServoModel {
                 };
                 st.q_reported = q_q;
                 st.hold_counter = 0;
+                if j < 32 {
+                    refreshed_mask |= 1u32 << j;
+                }
             }
 
             measured_positions[j] = st.q_reported as f32;
@@ -417,7 +433,11 @@ impl MockServoModel {
             if j < measured_velocities.len() && j < commanded_velocities.len() {
                 measured_velocities[j] = commanded_velocities[j];
             }
+            if j < 32 {
+                refreshed_mask |= 1u32 << j;
+            }
         }
+        self.last_refreshed_mask = refreshed_mask;
     }
 }
 

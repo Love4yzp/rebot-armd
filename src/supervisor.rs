@@ -2416,12 +2416,7 @@ impl SupervisorInner {
                 .slot(crate::rt_core::session::SessionSlot::Recorder)
                 .is_some_and(crate::rt_core::session::ActiveSession::is_live)
             {
-                let _ = self.rt_recorder.try_push_sample(
-                    self.control_release_seq,
-                    timestamp,
-                    &self.measured_positions,
-                    &self.commanded_positions,
-                );
+                let _ = self.push_rt_recorder_sample(timestamp);
             }
         } else if self.recording_frame_room() {
             if self.core.recording_active() {
