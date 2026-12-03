@@ -1628,7 +1628,9 @@ async fn move_joints(ctx: &MacroCtx, plan: &Plan, phase: &str, q: &[f64; 6]) -> 
         snap.env.config.gripper_index(),
     );
     let limits = snap.env.planning_limits(Some(plan.request.speed_scale));
-    if !ctx.is_executor() {
+    if ctx.is_executor() {
+        ctx.publish_executor_phase(phase, 0.0);
+    } else {
         ctx.sup.inner().write().await.set_action_phase(ctx.id, phase, 0.0, None, None);
     }
     let scope = Some(crate::model::PlanningScope::arm_only(&snap.env.config));
@@ -1774,8 +1776,12 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
     for (k, &i) in order.iter().enumerate() {
         let o = offsets[i];
         if is_start(&o) { continue; } // the start capture
-        if !ctx.is_executor() {
-            ctx.sup.inner().write().await.set_action_phase(ctx.id, &format!("view:{k}"), k as f32 / (total + 1.0), None, None);
+        let view_phase = format!("view:{k}");
+        let view_prog = k as f32 / (total + 1.0);
+        if ctx.is_executor() {
+            ctx.publish_executor_phase(&view_phase, view_prog);
+        } else {
+            ctx.sup.inner().write().await.set_action_phase(ctx.id, &view_phase, view_prog, None, None);
         }
         let t_view = Instant::now();
         let mut candidates = vec![o];
@@ -1801,8 +1807,12 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
                         used.retain(|u| dist2(u, &o) > 1e-9);
                         used.push(c);
                     }
-                    if !ctx.is_executor() {
-                        ctx.sup.inner().write().await.set_action_phase(ctx.id, &format!("capture:{k}"), k as f32 / (total + 1.0), None, None);
+                    let cap_phase = format!("capture:{k}");
+                    let cap_prog = k as f32 / (total + 1.0);
+                    if ctx.is_executor() {
+                        ctx.publish_executor_phase(&cap_phase, cap_prog);
+                    } else {
+                        ctx.sup.inner().write().await.set_action_phase(ctx.id, &cap_phase, cap_prog, None, None);
                     }
                     let mut cap = capture(ctx, plan, src, frame_source, negotiated_gray, c, shift, margin, markers, plan.request.settle_min_s).await.map_err(|s| (s, true))?;
                     cap.timing.motion_ms = motion_ms;
@@ -2585,7 +2595,9 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let held = hold.insert(CameraHold::start(src_arc.clone(), frame_source == FrameSource::Gray, camera_hold_client(ctx.id)).await);
     let camera_hold = held.status;
     timing.negotiate_ms = t_neg.elapsed().as_secs_f64() * 1000.0;
-    if !ctx.is_executor() {
+    if ctx.is_executor() {
+        ctx.publish_executor_phase("capture:start", 0.0);
+    } else {
         ctx.sup.inner().write().await.set_action_phase(ctx.id, "capture:start", 0.0, None, None);
     }
     let t_detect = Instant::now();
@@ -2646,7 +2658,9 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let keep_views_for_debug = plan.request.debug && frame_source == FrameSource::Gray;
     let sil_inputs = sil_inputs(&caps, plan.request.min_score);
     let size = plan.cam.size;
-    if !ctx.is_executor() {
+    if ctx.is_executor() {
+        ctx.publish_executor_phase("compute", 0.9);
+    } else {
         ctx.sup.inner().write().await.set_action_phase(ctx.id, "compute", 0.9, None, None);
     }
     let task = tokio::task::spawn_blocking(move || {
