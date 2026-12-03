@@ -609,7 +609,7 @@ async fn dry_run_equals_live_verdict_on_same_snapshot_both_owners() {
 
         let pending2 = sc2.prepare_live(&req2).await.unwrap();
         let mut planned2 = grasp::plan(pending2).unwrap();
-        let pre_err = grasp::preflight(&src, &mut planned2).await.err().expect("preflight refuses");
+        let pre_err = grasp::preflight(&src, &mut planned2).await.expect_err("preflight refuses");
         let api2 = armd::api::rest::ApiError::from(pre_err);
         assert_eq!(api2.code.as_deref(), Some(TASK_UNSUPPORTED));
         assert!(
