@@ -1661,7 +1661,7 @@ pub struct ArmConfig {
     /// Optional jog tuning block (e.g. `jog.view.wmax`, default 0.8 rad/s).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub jog: Option<crate::jog::JogProfileConfig>,
     /// Qualified servo identification envelope; required on real followers.
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub servo_identification: Option<ServoIdentificationProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub servo_identification: Option<Box<ServoIdentificationProfile>>,
     /// Same-side (backlash-free) final approach (`src/backlash.rs`); None = direct motions.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub backlash_approach: Option<crate::backlash::BacklashApproach>,
     /// Collision guard (`src/collision.rs`); None = defaults, guard off.
@@ -2397,7 +2397,6 @@ impl ArmConfig {
                 "servo_max_lead_rad {} must be positive and below the following-error bound {} rad",
                 self.servo_max_lead_rad, self.following_error.max_error_rad));
         }
-        if let Some(si) = &self.servo_identification { si.validate(self.arm_dof(), self.gripper_index())?; }
         if !self.rest_pose_tolerance_rad.is_finite() || self.rest_pose_tolerance_rad <= 0.0 {
             return Err(format!("rest_pose_tolerance_rad {} must be finite and positive", self.rest_pose_tolerance_rad));
         }
@@ -2712,6 +2711,7 @@ impl ArmConfig {
             }
         }
         self.validate_control_mode()?;
+        if let Some(si) = &self.servo_identification { si.validate(self.arm_dof(), self.gripper_index())?; }
         Ok(())
     }
 
@@ -3704,7 +3704,7 @@ impl ArmConfig {
             jog_speed_scale_max: None,
             jog_lag: None,
             jog: Some(crate::jog::JogProfileConfig::default()),
-            servo_identification: Some(ServoIdentificationProfile::b601_dm()),
+            servo_identification: Some(Box::new(ServoIdentificationProfile::b601_dm())),
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
             backlash_approach: Some(crate::backlash::BacklashApproach::default()),

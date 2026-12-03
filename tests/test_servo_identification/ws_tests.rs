@@ -46,7 +46,7 @@ fn qualified_mock_config(base: ArmConfig, servo_id: Option<ServoIdentificationPr
     if let Some(col) = cfg.collision.as_mut() {
         col.enabled = true;
     }
-    cfg.servo_identification = servo_id;
+    cfg.servo_identification = servo_id.map(Box::new);
     cfg
 }
 
