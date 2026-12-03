@@ -911,44 +911,53 @@ async fn motion_start_gate_table_refuses_every_entry_point_after_stop() {
         let sandbox = Arc::new(SandboxState::new(dir.path().to_path_buf()));
         sandbox.set_policy_load_delay_ms(120);
         let sup = Arc::new(ArmSupervisor::new(cfg));
-        let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        tokio::spawn(async move {
+            let _exec = sup
+                .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                    Duration::from_millis(10),
+                ))
+                .await
+                .unwrap();
+            let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
 
-        let (mut ws, gen) = controller(addr).await;
-        let ep = sup.get_observation().await.epoch_id;
-        // Send policy/start (admitted at stop_gen=0), wait until loading starts, then send urgent Stop.
-        send(&mut ws, json!({
-            "type": "command", "request_id": 1001, "generation": gen, "epoch_id": ep,
-            "path": "/api/v1/action/policy/start",
-            "body": {"policy_id": "gate_pol", "mode": "shadow"}
-        })).await;
-        wait_until(Duration::from_secs(2), || {
-            sup.inner().try_read().is_ok_and(|g| g.policy_loading)
-        }).await;
-        send(&mut ws, json!({
-            "type": "command", "request_id": 1002, "generation": gen, "epoch_id": ep,
-            "path": "/api/v1/motion/stop", "body": {}
-        })).await;
+            let (mut ws, gen) = controller(addr).await;
+            let ep = sup.get_observation().await.epoch_id;
+            // Send policy/start (admitted at stop_gen=0), wait until loading starts, then send urgent Stop.
+            send(&mut ws, json!({
+                "type": "command", "request_id": 1001, "generation": gen, "epoch_id": ep,
+                "path": "/api/v1/action/policy/start",
+                "body": {"policy_id": "gate_pol", "mode": "shadow"}
+            })).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            send(&mut ws, json!({
+                "type": "command", "request_id": 1002, "generation": gen, "epoch_id": ep,
+                "path": "/api/v1/motion/stop", "body": {}
+            })).await;
 
-        let mut saw_stop_ack = false;
-        let mut saw_policy_stopped = false;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !(saw_stop_ack && saw_policy_stopped) && Instant::now() < deadline {
-            let msg = next_of(&mut ws, &["command_ack", "command_reject"]).await;
-            if msg["request_id"] == 1002 {
-                assert_eq!(msg["type"], "command_ack", "{msg}");
-                assert!(msg["stop_generation"].as_u64().unwrap_or(0) >= 1, "{msg}");
-                saw_stop_ack = true;
-            } else if msg["request_id"] == 1001 {
-                assert_eq!(msg["type"], "command_reject", "{msg}");
-                assert_eq!(msg["code"], "STOPPED", "{msg}");
-                saw_policy_stopped = true;
+            let mut saw_stop_ack = false;
+            let mut saw_policy_stopped = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !(saw_stop_ack && saw_policy_stopped) && Instant::now() < deadline {
+                let msg = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+                if msg["request_id"] == 1002 {
+                    assert_eq!(msg["type"], "command_ack", "{msg}");
+                    assert!(msg["stop_generation"].as_u64().unwrap_or(0) >= 1, "{msg}");
+                    saw_stop_ack = true;
+                } else if msg["request_id"] == 1001 {
+                    assert_eq!(msg["type"], "command_reject", "{msg}");
+                    assert_eq!(msg["code"], "STOPPED", "{msg}");
+                    saw_policy_stopped = true;
+                }
             }
-        }
-        assert!(saw_stop_ack && saw_policy_stopped, "stop={saw_stop_ack} policy={saw_policy_stopped}");
-        assert!(sup.inner().read().await.policy_run.is_none(), "policy must NOT start after Stop");
+            assert!(saw_stop_ack && saw_policy_stopped, "stop={saw_stop_ack} policy={saw_policy_stopped}");
+            assert!(
+                sup.get_observation().await.policy.as_ref().is_none_or(|p| !p.active),
+                "policy must NOT start after Stop"
+            );
+        }).await.unwrap();
     }
 
     // Also verify lease_gen mismatch -> LEASE_LOST and estop_epoch mismatch -> ESTOP_ACTIVE / EPOCH_MISMATCH.

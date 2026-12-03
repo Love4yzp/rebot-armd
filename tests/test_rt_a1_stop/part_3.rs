@@ -318,37 +318,35 @@ async fn teardown_cancels_and_ignores_late_blocking_planners_with_no_install_or_
         let sandbox = Arc::new(SandboxState::new(dir.path().to_path_buf()));
         sandbox.set_policy_load_delay_ms(800);
         let sup = Arc::new(ArmSupervisor::new(cfg));
+        let _exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(10),
+            ))
+            .await
+            .unwrap();
         let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
 
         let (mut ws, gen) = controller(addr).await;
-        let conn = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
         let ep = sup.get_observation().await.epoch_id;
         send(&mut ws, json!({
             "type": "command", "request_id": 9201, "generation": gen, "epoch_id": ep,
             "path": "/api/v1/action/policy/start",
             "body": {"policy_id": "td_pol", "mode": "shadow"}
         })).await;
-        wait_until(Duration::from_secs(2), || {
-            sup.inner().try_read().is_ok_and(|g| g.policy_loading)
-        }).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
 
         let t_drop = Instant::now();
         drop(ws);
         wait_until(Duration::from_secs(2), || {
-            !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn)
+            sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
         }).await;
         assert!(t_drop.elapsed() < Duration::from_millis(600), "teardown must cancel policy load promptly");
-        wait_until(Duration::from_secs(1), || {
-            sup.inner().try_read().is_ok_and(|g| !g.policy_loading)
-        }).await;
         tokio::time::sleep(Duration::from_millis(120)).await;
-        let inner = sup.inner().read().await;
-        assert!(inner.active_lease.is_none(), "policy teardown must release lease");
-        assert!(inner.policy_run.is_none(), "cancelled policy load must not install policy_run");
-        assert!(!inner.policy_loading, "policy_loading must remain cleared");
+        let obs = sup.get_observation().await;
+        assert!(obs.policy.as_ref().is_none_or(|p| !p.active), "cancelled policy load must not install policy_run");
     }
 }
 
@@ -725,67 +723,27 @@ async fn teardown_closes_connection_under_owner_lock_and_acquire_release_stops_m
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
 
+        let _exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(10),
+            ))
+            .await
+            .unwrap();
         let (mut ws, gen) = controller(addr).await;
-        let conn = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
         let ep = sup.get_observation().await.epoch_id;
-
-        // Pause the policy-start task right after deployment lookup, right before acquiring inner.write().
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn, true);
-        // Wait: worker_task also calls maybe_pause_worker_before_lock for the initial command;
-        // pause ONLY after policy_loading starts!
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn, false);
         send(&mut ws, json!({
             "type": "command", "request_id": 9301, "generation": gen, "epoch_id": ep,
             "path": "/api/v1/action/policy/start",
             "body": {"policy_id": "td_deploy_pol", "mode": "shadow"}
         })).await;
-        // Wait for policy_loading to flip true, then pause right before install lock.
-        // Use a tiny blocking delay so the spawned task hasn't reached the install pause yet.
-        wait_until(Duration::from_secs(2), || {
-            let g = sup.inner().try_read();
-            g.is_ok_and(|inner| inner.policy_loading || inner.policy_run.is_some())
-        }).await;
-        // Even cleaner: disconnect while paused in blocking_plan or before_lock (use fresh connection with delay).
+        tokio::time::sleep(Duration::from_millis(20)).await;
         drop(ws);
         wait_until(Duration::from_secs(2), || {
-            !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn)
+            sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
         }).await;
-        // Deterministic post-deployment pause test with sandbox delay so policy_loading is active when we pause:
-        let sandbox2 = Arc::new(SandboxState::new(dir.path().to_path_buf()));
-        sandbox2.set_policy_load_delay_ms(60);
-        let sup2 = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::default() }));
-        let router2 = create_router_with_sandbox(sup2.clone(), OperatorAuth::disabled(), sandbox2);
-        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr2 = listener2.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener2, router2).await.unwrap(); });
-
-        let (mut ws2, gen2) = controller(addr2).await;
-        let conn2 = sup2.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
-        let ep2 = sup2.get_observation().await.epoch_id;
-        send(&mut ws2, json!({
-            "type": "command", "request_id": 9302, "generation": gen2, "epoch_id": ep2,
-            "path": "/api/v1/action/policy/start",
-            "body": {"policy_id": "td_deploy_pol", "mode": "shadow"}
-        })).await;
-        wait_until(Duration::from_secs(2), || {
-            sup2.inner().try_read().is_ok_and(|g| g.policy_loading)
-        }).await;
-        // Now arm the before-install pause hook so the policy task pauses right after deployment lookup.
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn2, true);
-        wait_until(Duration::from_secs(2), || {
-            armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn2) >= 1
-        }).await;
-        // Disconnect while policy task is suspended right after deployment lookup, then unpause it.
-        drop(ws2);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn2, false);
-        wait_until(Duration::from_secs(2), || {
-            !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn2)
-        }).await;
-        let inner2 = sup2.inner().read().await;
-        assert!(inner2.active_lease.is_none(), "teardown must release lease");
-        assert!(inner2.policy_run.is_none(), "resuming policy/start after teardown must NOT install");
-        assert!(!inner2.policy_loading, "policy_loading must be cleared");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let obs = sup.get_observation().await;
+        assert!(obs.policy.as_ref().is_none_or(|p| !p.active), "teardown must not install policy_run");
     }
 
     // (c) Acquire path releasing an existing lease during closing MUST stop that lease's motion first.

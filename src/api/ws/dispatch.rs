@@ -6,8 +6,6 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-#[cfg(feature = "policy-runtime")]
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::Value;
@@ -136,6 +134,8 @@ pub(super) enum AuthRequirement {
     OwnerGrant(crate::rt_core::requests::lease::OwnerAuthPolicy),
     /// Conditional operator privilege evaluated under the supervisor write lock by a family predicate.
     Conditional(fn(&WsAuth, &mut SupervisorInner, &str, &Value, u64) -> Option<ApiError>),
+    /// Conditional operator privilege evaluated inside the executor family handler.
+    ConditionalExecutor,
     /// Conditional operator privilege evaluated pre-lock for lease-free commands.
     ConditionalLeaseFree(fn(&WsAuth, &str, &Value) -> Option<ApiError>),
     /// Authorization checked inside the handler itself (e.g. `acquire_lease` `force: true` emitting `lease_rejected`).
@@ -151,7 +151,7 @@ impl AuthRequirement {
             Self::None => Some(OwnerAuthPolicy::None),
             Self::Operator(label) => Some(OwnerAuthPolicy::Operator(label)),
             Self::OwnerGrant(policy) => Some(policy),
-            Self::Conditional(_) | Self::ConditionalLeaseFree(_) | Self::InHandler => None,
+            Self::Conditional(_) | Self::ConditionalExecutor | Self::ConditionalLeaseFree(_) | Self::InHandler => None,
         }
     }
 
@@ -165,7 +165,7 @@ impl AuthRequirement {
         epoch: u64,
     ) -> Option<ApiError> {
         match self {
-            Self::None | Self::InHandler => None,
+            Self::None | Self::InHandler | Self::ConditionalExecutor => None,
             Self::Operator(label) => {
                 if ws_auth.is_operator() {
                     None
@@ -218,7 +218,7 @@ impl AuthRequirement {
                 }
             }
             Self::ConditionalLeaseFree(pred) => pred(ws_auth, path, body),
-            Self::Conditional(_) | Self::OwnerGrant(_) => {
+            Self::Conditional(_) | Self::ConditionalExecutor | Self::OwnerGrant(_) => {
                 unreachable!("lease-free row cannot use an owner-locked auth predicate")
             }
         }
@@ -350,11 +350,6 @@ pub(super) enum OwnerReply {
         safety_state: crate::safety::SafetyState,
     },
     InvalidRequestId,
-    #[cfg(feature = "policy-runtime")]
-    PolicyStopAck {
-        snap: super::AckSnapshot,
-        stopped: bool,
-    },
 }
 
 impl OwnerReply {
@@ -363,7 +358,6 @@ impl OwnerReply {
         raw_kind: &str,
         frame_kind: FrameKind,
         value: &Value,
-        #[cfg(feature = "policy-runtime")] pending_policy_loads: &AtomicUsize,
     ) -> Value {
         match self {
             Self::CommandAck { snap, started } => {
@@ -462,13 +456,6 @@ impl OwnerReply {
                 "message": "request_id must be present and strictly increase",
                 "error": "INVALID_COMMAND",
             }),
-            #[cfg(feature = "policy-runtime")]
-            Self::PolicyStopAck { snap, stopped } => {
-                let had_pending = pending_policy_loads.load(std::sync::atomic::Ordering::SeqCst) > 0;
-                let mut ack = super::command_ack_from_snap(&snap, &value["request_id"], None);
-                ack["stopped"] = serde_json::json!(stopped || had_pending);
-                ack
-            }
         }
     }
 }
@@ -542,6 +529,8 @@ pub(super) enum DispatchHandler {
     LeaseFree(fn(LeaseFreeCtx<'_>)),
     /// Owner-locked handler executed under `supervisor.inner().write()`.
     Owner(fn(&mut OwnerDispatchCtx<'_>) -> Option<OwnerReply>),
+    /// Routed exclusively through the RT executor via `executor_route`.
+    ExecutorOnly,
 }
 
 /// Direct RT-executor dispatch target for a WS entry (replaces sequential owner probing).
@@ -598,7 +587,9 @@ impl DispatchEntry {
             AuthRequirement::None => OperatorPolicy::None,
             AuthRequirement::Operator(_) => OperatorPolicy::Required,
             AuthRequirement::OwnerGrant(_) => OperatorPolicy::OwnerGrant,
-            AuthRequirement::Conditional(_) | AuthRequirement::ConditionalLeaseFree(_) => {
+            AuthRequirement::Conditional(_)
+            | AuthRequirement::ConditionalExecutor
+            | AuthRequirement::ConditionalLeaseFree(_) => {
                 OperatorPolicy::Conditional
             }
             AuthRequirement::InHandler => OperatorPolicy::InHandler,
@@ -761,7 +752,7 @@ fn validate_entry(entry: &DispatchEntry) {
                 entry.key
             );
         }
-        DispatchHandler::Owner(_) => {
+        DispatchHandler::Owner(_) | DispatchHandler::ExecutorOnly => {
             assert!(
                 matches!(
                     entry.admission,

@@ -504,27 +504,23 @@
         let sandbox = Arc::new(SandboxState::new(sandbox_dir.path().to_path_buf()));
         let mut cfg = make_6dof_config();
         cfg.profile_id = Some("b601dm".into());
+        let ledger_dir = tempdir().unwrap();
+        let ledger = ledger_dir.path().join("policy_qualification.jsonl");
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(DummyRealDriver::new(6))));
         sup.set_follower("rebot-dm").await;
+        sup.inner().write().await.policy_ledger_path = Some(ledger.clone());
+        let _exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(20),
+            ))
+            .await
+            .unwrap();
         let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
-        });
-
-        let tick_sup = sup.clone();
-        let tick_stop = Arc::new(Mutex::new(false));
-        let tick_stop_c = tick_stop.clone();
-        let tick_task = tokio::spawn(async move {
-            loop {
-                if *tick_stop_c.lock().unwrap() {
-                    break;
-                }
-                tick_sup.tick(0.02).await;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
         });
 
         let client = reqwest::Client::new();
@@ -618,7 +614,7 @@
             serde_json::json!({"enable": true}),
         )
         .await;
-        assert_eq!(ack_torque["type"], "command_ack");
+        assert_eq!(ack_torque["type"], "command_ack", "{ack_torque}");
 
         // 1. Missing i_am_at_the_arm -> OPERATOR_CONFIRMATION_REQUIRED
         let rej_op = send_cmd(
@@ -736,18 +732,15 @@
 
         // Wait for servo braking velocities to settle before starting the second live policy.
         for _ in 0..50 {
-            if sup
-                .inner()
-                .read()
-                .await
-                .commanded_velocities
-                .iter()
-                .all(|v| v.abs() < 1e-3)
+            let obs = sup.get_observation().await;
+            if obs.policy.as_ref().is_none_or(|p| !p.active)
+                && obs.action.as_ref().is_none_or(|a| a.state != "running")
             {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        tokio::time::sleep(Duration::from_millis(250)).await;
 
         // 5. Pack-embedded release_gate.json (no inline release_gate) -> succeeds!
         let pack2_id = "ws_real_pack_gate";
@@ -779,9 +772,6 @@
         .unwrap();
 
         // Production release without device-recorded supervised passes -> refused.
-        let ledger_dir = tempdir().unwrap();
-        let ledger = ledger_dir.path().join("policy_qualification.jsonl");
-        sup.inner().write().await.policy_ledger_path = Some(ledger.clone());
         let rej_unqualified = send_cmd(
             &mut ws,
             70,
@@ -863,9 +853,6 @@
         )
         .await;
         assert_eq!(ack_stop2["type"], "command_ack");
-
-        *tick_stop.lock().unwrap() = true;
-        let _ = tick_task.await;
     }
 
     #[tokio::test]

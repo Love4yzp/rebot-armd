@@ -1562,8 +1562,6 @@ pub(super) struct ActionPending {
     pub(super) plan: Option<(PendingPlan, u64)>,
     pub(super) macro_action: Option<(Value, PendingMacro, u64)>,
     pub(super) replay: Option<(Value, crate::replay::ReplayInput, u64)>,
-    #[cfg(feature = "policy-runtime")]
-    pub(super) policy: Option<(Value, PendingPolicyStart, u64, PolicyLoadingGuard)>,
     pub(super) dry_run_grasp: Option<(Value, Value)>,
 }
 

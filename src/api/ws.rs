@@ -109,18 +109,6 @@ pub use test_hooks::{
     run_test_managed_park_worker,
 };
 
-fn sleep_cancellable_ms(delay_ms: u64, cancel: &AtomicBool) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_millis(delay_ms);
-    while std::time::Instant::now() < deadline {
-        if cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-        std::thread::sleep(rem.min(Duration::from_millis(5)));
-    }
-    !cancel.load(Ordering::Acquire)
-}
-
 fn ws_write_timeout(_connection_id: &str) -> Duration {
     #[cfg(any(test, feature = "testing"))]
     if TEST_WS_WRITE_HOOKS_ACTIVE.load(Ordering::Acquire) {
@@ -2175,8 +2163,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 plan: None,
                 macro_action: None,
                 replay: None,
-                #[cfg(feature = "policy-runtime")]
-                policy: None,
                 dry_run_grasp: None,
             };
             let mut pending_motion: Option<motion::PendingMotion> = None;
@@ -2306,6 +2292,15 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 })
                             } else if let Some(DispatchHandler::Owner(handler)) = entry.map(|e| e.handler) {
                                 call_owner!(handler, path, epoch, local_generation)
+                            } else if entry.is_some_and(|e| matches!(e.handler, DispatchHandler::ExecutorOnly)) {
+                                Some(dispatch::OwnerReply::CommandReject {
+                                    epoch: inner.safety.epoch_id(),
+                                    error: ApiError(
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        "RT executor ownership is required for this command".into(),
+                                        "EXECUTOR_UNAVAILABLE".into(),
+                                    ),
+                                })
                             } else {
                                 let error = dispatch::unknown_command_error(value.get("path").and_then(Value::as_str), &value["body"]);
                                 Some(dispatch::OwnerReply::CommandReject {
@@ -2350,8 +2345,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     raw_kind,
                     frame_kind,
                     &value,
-                    #[cfg(feature = "policy-runtime")]
-                    &pending_policy_loads,
                 );
                 servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                 reply
@@ -2444,26 +2437,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     reply_gate_guard = gate;
                     response = next;
                 }
-                #[cfg(feature = "policy-runtime")]
-                if let Some((request_id, pending, generation, loading_guard)) = action_pending.policy.take() {
-                    policy::spawn_policy_start(
-                        request_id,
-                        pending,
-                        generation,
-                        loading_guard,
-                        recv_conn_id,
-                        &recv_supervisor,
-                        &recv_sandbox,
-                        &recv_deps,
-                        &recv_connection,
-                        &recv_generation,
-                        &ack_tx,
-                        &worker_ws_closed,
-                        &pending_policy_loads,
-                        &ws_auth,
-                        &worker_tasks,
-                    );
-                }
                 if let Some((request_id, body)) = action_pending.dry_run_grasp.take() {
                     response = Some(actions::complete_dry_run_grasp(request_id, body, &recv_supervisor, &recv_deps).await);
                 }
@@ -2503,14 +2476,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     .await;
                 }
             } else {
-                #[cfg(feature = "policy-runtime")]
-                let has_policy = action_pending.policy.is_some();
-                #[cfg(not(feature = "policy-runtime"))]
-                let has_policy = false;
                 let unexpected_deferred = action_pending.plan.is_some()
                     || action_pending.macro_action.is_some()
                     || action_pending.replay.is_some()
-                    || has_policy
                     || action_pending.dry_run_grasp.is_some()
                     || pending_motion.is_some()
                     || pending_calibration.is_some()

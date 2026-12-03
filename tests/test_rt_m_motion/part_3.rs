@@ -1302,13 +1302,6 @@ async fn run_legacy_ws_ordinary_owner_handlers_lock_hold_audit() {
     measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/grasp/setup", "/api/v1/grasp/setup", json!({"table_z_m": 0.015}), true, &mut measurements).await;
     measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/tool/commissioning/confirm", "/api/v1/tool/commissioning/confirm", json!({"operator_confirmed": true}), false, &mut measurements).await;
 
-    // --- 5. Policy family (when policy-runtime feature is enabled) ---
-    #[cfg(feature = "policy-runtime")]
-    {
-        measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/action/policy/start", "/api/v1/action/policy/start", json!({"policy_id": "probe_missing_policy", "mode": "shadow"}), false, &mut measurements).await;
-        measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/action/policy/stop", "/api/v1/action/policy/stop", json!({}), true, &mut measurements).await;
-    }
-
     // --- 6. Torque off + Calibration / MotorZero / MIT family (all 6 DispatchHandler::Owner entries) ---
     arm.set_residual(2, 7.62);
     reset_test_arm_state(&arm, &sup, [0.0; 7]).await;
