@@ -425,7 +425,7 @@ async function run(name, fn) {
     const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
     const { IO, STEP_MODE } = jogWasmLib;
     P.ctx.viewActive = () => true;
-    WJ.caps = { linear_mps: 0.3, angular_rps: 1.0, view_wmax_rps: 0.8 };
+    WJ.caps = { linear_mps: 0.3, angular_rps: 1.0, view_wmax_rps: 0.8, look_wmax_base_rps: 1.5 };
     const calls = [];
     const io = WJ.mod.io();
     WJ.mod.step = () => {
@@ -441,13 +441,13 @@ async function run(name, fn) {
     P.ptr('pointerdown', 12, pad);
     P.run(80);
     assert.equal(WJ.state, 'Active');
-    assert.ok(calls.length >= 3 && calls.every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Simple look up uses MODE_JOINT_RATE');
+    assert.ok(calls.length >= 3 && calls.every((c) => c.mode === STEP_MODE.JOINT_RATE && c.frame === 2), 'Simple look up uses MODE_JOINT_RATE (FRAME_CAMERA)');
     near(calls.at(-1).tw, [0, 0, 0, -0.8, 0, 0], 1e-12, 'look up = J4 -0.8 rad/s');
     // Look right: sr = +1 -> v.r = +1 -> MODE_JOINT_RATE J5 = +0.8 rad/s
     C.axes.sp = 0; C.axes.sr = 1;
     const n0 = calls.length;
     P.run(80);
-    assert.ok(calls.slice(n0).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Simple look right uses MODE_JOINT_RATE');
+    assert.ok(calls.slice(n0).every((c) => c.mode === STEP_MODE.JOINT_RATE && c.frame === 2), 'Simple look right uses MODE_JOINT_RATE (FRAME_CAMERA)');
     near(calls.at(-1).tw, [0, 0, 0, 0, 0.8, 0], 1e-12, 'look right = J5 +0.8 rad/s');
     P.ptr('pointerup', 12);
     assert.notEqual(WJ.state, 'Active');
@@ -457,7 +457,7 @@ async function run(name, fn) {
     const WJ = P.ctx.WJ;
     const { IO, STEP_MODE } = jogWasmLib;
     P.ctx.viewActive = () => true;
-    WJ.caps = { linear_mps: 0.3, angular_rps: 1.0, view_wmax_rps: 0.8 };
+    WJ.caps = { linear_mps: 0.3, angular_rps: 1.0, view_wmax_rps: 0.8, look_wmax_base_rps: 1.5 };
     const io = WJ.mod.io();
     let q = [0, 0, 0, 0, 0, 0, 0.5];
     const calls = [];
@@ -832,27 +832,36 @@ async function run(name, fn) {
     const padCp = { id: 'pad-cp', closest: (sel) => (sel === '.cbtn' ? null : padCp) };
     const padCxy = { id: 'pad-cxy', closest: (sel) => (sel === '.cbtn' ? null : padCxy) };
 
-    // (a) Expert base look_right: only J5 moves (legacy joint mapping) at view.wmax = 0.8 rad/s
+    // (a) Expert base look_right: only J5 moves (legacy joint mapping) at look_wmax_base_rps = 1.5 rad/s (FRAME_BASE = 0)
     C.axes.p = 0; C.axes.r = 1;
     P.ptr('pointerdown', 91, padCp);
     P.run(120);
     assert.equal(WJ.state, 'Active');
-    assert.ok(calls.length >= 5 && calls.every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Expert base look_right uses MODE_JOINT_RATE');
-    near(calls.at(-1).tw, [0, 0, 0, 0, 0.8, 0], 1e-12, 'Expert look_right = J5 +0.8 rad/s');
+    assert.ok(calls.length >= 5 && calls.every((c) => c.mode === STEP_MODE.JOINT_RATE && c.frame === 0), 'Expert base look_right uses MODE_JOINT_RATE (FRAME_BASE)');
+    near(calls.at(-1).tw, [0, 0, 0, 0, 1.5, 0], 1e-12, 'Expert look_right = J5 +1.5 rad/s');
     const qAfterRight = getQ();
-    assert.ok(qAfterRight[4] > 0.05, `Expert look_right moved J5 > 0.05 rad (got ${qAfterRight[4]})`);
+    assert.ok(qAfterRight[4] > 0.10, `Expert look_right moved J5 > 0.10 rad (got ${qAfterRight[4]})`);
     for (const j of [0, 1, 2, 3, 5]) assert.equal(qAfterRight[j], 0, `Expert look_right must leave J${j + 1} at 0`);
 
-    // (b) Expert base look_up: only J4 moves at view.wmax = 0.8 rad/s (J4-only per design)
+    // (b) Expert base look_up: only J4 moves at look_wmax_base_rps = 1.5 rad/s (J4-only per design, FRAME_BASE = 0)
     const cUp0 = calls.length;
     C.axes.p = 1; C.axes.r = 0;
     P.run(120);
-    assert.ok(calls.slice(cUp0).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Expert base look_up uses MODE_JOINT_RATE');
-    near(calls.at(-1).tw, [0, 0, 0, -0.8, 0, 0], 1e-12, 'Expert look_up = J4 -0.8 rad/s');
+    assert.ok(calls.slice(cUp0).every((c) => c.mode === STEP_MODE.JOINT_RATE && c.frame === 0), 'Expert base look_up uses MODE_JOINT_RATE (FRAME_BASE)');
+    near(calls.at(-1).tw, [0, 0, 0, -1.5, 0, 0], 1e-12, 'Expert look_up = J4 -1.5 rad/s');
     const qAfterUp = getQ();
-    assert.ok(qAfterUp[3] < -0.05, `Expert look_up moved J4 < -0.05 rad (got ${qAfterUp[3]})`);
+    assert.ok(qAfterUp[3] < -0.10, `Expert look_up moved J4 < -0.10 rad (got ${qAfterUp[3]})`);
     for (const j of [0, 1, 2, 5]) assert.equal(qAfterUp[j], 0, `Expert look_up must leave J${j + 1} at 0`);
     assert.equal(qAfterUp[4], qAfterRight[4], 'Expert look_up must leave J5 unchanged');
+
+    // Custom look_wmax_base_rps from snapshot caps overrides the 1.5 rad/s default in Expert base frame
+    WJ.caps.look_wmax_base_rps = 1.2;
+    const cCustom0 = calls.length;
+    C.axes.p = 0; C.axes.r = 1;
+    P.run(40);
+    assert.ok(calls.slice(cCustom0).every((c) => c.mode === STEP_MODE.JOINT_RATE && c.frame === 0), 'custom base look uses MODE_JOINT_RATE (FRAME_BASE)');
+    near(calls.at(-1).tw, [0, 0, 0, 0, 1.2, 0], 1e-12, 'Expert base look honors custom look_wmax_base_rps');
+    WJ.caps.look_wmax_base_rps = 1.5;
 
     // (c) Translation + look held together stays Cartesian (FRAME_BASE = 0)
     const cBoth0 = calls.length;
@@ -863,22 +872,22 @@ async function run(name, fn) {
     assert.ok(bothCalls.length >= 3 && bothCalls.every((c) => c.mode === STEP_MODE.CARTESIAN && c.frame === 0), 'translation + look stays Cartesian in base frame');
     assert.ok(bothCalls.at(-1).tw[0] > 0 && bothCalls.at(-1).tw[5] < 0, 'combined Cartesian twist carries both linear x and angular -z');
 
-    // Releasing translation returns held pad-cp cleanly to MODE_JOINT_RATE
+    // Releasing translation returns held pad-cp cleanly to MODE_JOINT_RATE (FRAME_BASE)
     const cBack0 = calls.length;
     P.ptr('pointerup', 92);
     P.run(80);
-    assert.ok(calls.slice(cBack0).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'releasing translation returns Expert look to MODE_JOINT_RATE');
+    assert.ok(calls.slice(cBack0).every((c) => c.mode === STEP_MODE.JOINT_RATE && c.frame === 0), 'releasing translation returns Expert look to MODE_JOINT_RATE (FRAME_BASE)');
     P.ptr('pointerup', 91);
     assert.notEqual(WJ.state, 'Active');
 
-    // (d) Expert view frame: look-only uses MODE_JOINT_RATE J5-only; mixed translation + look stays Cartesian (FRAME_CAMERA = 2)
+    // (d) Expert view frame: look-only uses MODE_JOINT_RATE J5-only at view_wmax_rps = 0.8 rad/s (FRAME_CAMERA = 2); mixed stays Cartesian
     await P.flush(); P.run(40, (o) => ({ jog_gen: o.jog_gen + 1, stop_generation: P.stopGen }));
     P.ctx.viewActive = () => true;
     const cView0 = calls.length;
     C.axes.p = 0; C.axes.r = 1;
     P.ptr('pointerdown', 93, padCp);
     P.run(80);
-    assert.ok(calls.slice(cView0).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Expert view frame look_right uses MODE_JOINT_RATE');
+    assert.ok(calls.slice(cView0).every((c) => c.mode === STEP_MODE.JOINT_RATE && c.frame === 2), 'Expert view frame look_right uses MODE_JOINT_RATE (FRAME_CAMERA)');
     near(calls.at(-1).tw, [0, 0, 0, 0, 0.8, 0], 1e-12, 'Expert view look_right = J5 +0.8 rad/s');
     const cViewMix = calls.length;
     C.axes.xy = [0, 1];
@@ -890,7 +899,7 @@ async function run(name, fn) {
     P.ptr('pointerup', 94);
     P.ptr('pointerup', 93);
 
-    // (e) Simple view compatibility: held centered translation pad + held centered look pad stays MODE_JOINT_RATE
+    // (e) Simple view compatibility: held centered translation pad + held centered look pad stays MODE_JOINT_RATE (FRAME_CAMERA)
     await P.flush(); P.run(40, (o) => ({ jog_gen: o.jog_gen + 1, stop_generation: P.stopGen }));
     S.ui = 'simple';
     const padSxy = { id: 'pad-sxy', closest: (sel) => (sel === '.cbtn' ? null : padSxy) };
@@ -902,7 +911,7 @@ async function run(name, fn) {
     C.axes.sr = 0; // both pads held at centre in Simple view
     const cSimpleCenter = calls.length;
     P.run(60);
-    assert.ok(calls.slice(cSimpleCenter).length >= 2 && calls.slice(cSimpleCenter).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Simple view centered translation + centered look stays MODE_JOINT_RATE');
+    assert.ok(calls.slice(cSimpleCenter).length >= 2 && calls.slice(cSimpleCenter).every((c) => c.mode === STEP_MODE.JOINT_RATE && c.frame === 2), 'Simple view centered translation + centered look stays MODE_JOINT_RATE (FRAME_CAMERA)');
     P.ptr('pointerup', 96);
     P.ptr('pointerup', 95);
     assert.equal(IO.MODE, 34);

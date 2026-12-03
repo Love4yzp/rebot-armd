@@ -102,7 +102,7 @@ this.callInvalidate = (o) => invalidateControlIntents(o);
     if (!P.operator) return { ok: false, status: 403, json: async () => ({ code: 'OPERATOR_REQUIRED' }) };
     return { ok: true, status: 200, json: async () => ({ kin_abi: 3, build_id: 'b1', model_rev: MODEL_REV,
       wasm_jog: { available: true, kin_abi: 3, build_id: 'b1' },
-      snapshot: { caps: { linear_mps: 0.1, angular_rps: 0.5, view_wmax_rps: 0.8 }, arm_dof: 6, servo_max_lead_rad: 0.2, served_period_s: PERIOD / 1000 } }) };
+      snapshot: { caps: { linear_mps: 0.1, angular_rps: 0.5, view_wmax_rps: 0.8, look_wmax_base_rps: 1.5 }, arm_dof: 6, servo_max_lead_rad: 0.2, served_period_s: PERIOD / 1000 } }) };
   };
   Object.assign(ctx.WJ, {
     lib: jogWasmLib,

@@ -77,6 +77,10 @@ function wjViewWmax() {
   const w = WJ.caps && WJ.caps.view_wmax_rps;
   return Number.isFinite(w) && w > 0 ? w : (CFG.view && CFG.view.wmax) || 0.8;
 }
+function wjBaseLookWmax() {
+  const w = WJ.caps && WJ.caps.look_wmax_base_rps;
+  return Number.isFinite(w) && w > 0 ? w : (CFG.cart && CFG.cart.wmax) || 1.5;
+}
 function wjViewJointSign(j) {
   const map = WJ.body && WJ.body.snapshot && WJ.body.snapshot.model_joint_map;
   const s = map && map[j] && map[j].sign;
@@ -626,8 +630,9 @@ function wjActiveTick(inp, now) {
   const dtEff = Math.min(dt, 1.5 * periodS);
   if (useLookJointRate) {
     mode = MODES.JOINT_RATE;
-    frame = 0;
-    const W = wjViewWmax();
+    const isView = viewActive();
+    frame = isView ? 2 : 0;
+    const W = isView ? wjViewWmax() : wjBaseLookWmax();
     const rates = [0, 0, 0, 0, 0, 0];
     if (WJ.tap) {
       if (wjTapHasRem()) {
