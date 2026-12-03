@@ -202,6 +202,13 @@ fn snapshot_field_mutations_change_the_kin_content_hash() {
     m.check("jog view wmax override", |x| {
         x.cfg.jog = Some(crate::jog::JogProfileConfig {
             view: crate::jog::JogViewConfig { wmax: 0.6 },
+            ..Default::default()
+        });
+    });
+    m.check("jog cart wmax override", |x| {
+        x.cfg.jog = Some(crate::jog::JogProfileConfig {
+            cart: crate::jog::JogCartConfig { wmax: 1.2 },
+            ..Default::default()
         });
     });
     m.check("jog_lag tau_s override", |x| {

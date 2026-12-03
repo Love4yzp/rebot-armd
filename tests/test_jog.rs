@@ -70,11 +70,12 @@ fn jog_caps_honour_speed_cap_and_jog_speed_scale_max() {
     assert!((so_snap.caps.linear_mps - 0.09).abs() < 1e-12, "{:?}", so_snap.caps);
     assert!((so_snap.caps.angular_rps - 0.3).abs() < 1e-12, "{:?}", so_snap.caps);
 
-    // B601-DM built-in and kit profile: unchanged defaults 0.30 m/s, 1.0 rad/s, view.wmax 0.8 rad/s.
+    // B601-DM built-in and kit profile: unchanged defaults 0.30 m/s, 1.0 rad/s, view.wmax 0.8 rad/s, cart.wmax 1.5 rad/s.
     let dm_builtin = snapshot(&b601());
     assert!((dm_builtin.caps.linear_mps - 0.30).abs() < 1e-12, "{:?}", dm_builtin.caps);
     assert!((dm_builtin.caps.angular_rps - 1.0).abs() < 1e-12, "{:?}", dm_builtin.caps);
     assert!((dm_builtin.caps.view_wmax_rps - 0.8).abs() < 1e-12, "{:?}", dm_builtin.caps);
+    assert!((dm_builtin.caps.look_wmax_base_rps - 1.5).abs() < 1e-12, "{:?}", dm_builtin.caps);
     let dm_file = ArmConfig::from_profile_file(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/kits/recamera-b601dm/profile/rebot-b601dm.json"
@@ -84,26 +85,53 @@ fn jog_caps_honour_speed_cap_and_jog_speed_scale_max() {
     assert!((dm_file_snap.caps.linear_mps - 0.30).abs() < 1e-12, "{:?}", dm_file_snap.caps);
     assert!((dm_file_snap.caps.angular_rps - 1.0).abs() < 1e-12, "{:?}", dm_file_snap.caps);
     assert!((dm_file_snap.caps.view_wmax_rps - 0.8).abs() < 1e-12, "{:?}", dm_file_snap.caps);
-    // Custom jog.view.wmax overrides the default up to 3.0 rad/s; out-of-range values fail closed.
+    assert!((dm_file_snap.caps.look_wmax_base_rps - 1.5).abs() < 1e-12, "{:?}", dm_file_snap.caps);
+    assert!((so_snap.caps.look_wmax_base_rps - 1.5).abs() < 1e-12, "{:?}", so_snap.caps);
+    // Custom jog.view.wmax and jog.cart.wmax override defaults up to 3.0 rad/s; out-of-range values fail closed.
     for ok_w in [0.65, 3.0] {
         let mut custom_w = b601();
-        custom_w.jog = Some(armd::jog::JogProfileConfig { view: armd::jog::JogViewConfig { wmax: ok_w } });
+        custom_w.jog = Some(armd::jog::JogProfileConfig {
+            view: armd::jog::JogViewConfig { wmax: ok_w },
+            cart: armd::jog::JogCartConfig { wmax: ok_w },
+        });
         custom_w.validate().unwrap();
-        assert!((snapshot(&custom_w).caps.view_wmax_rps - ok_w).abs() < 1e-12);
+        let s = snapshot(&custom_w);
+        assert!((s.caps.view_wmax_rps - ok_w).abs() < 1e-12);
+        assert!((s.caps.look_wmax_base_rps - ok_w).abs() < 1e-12);
     }
     for bad in [0.0, -0.5, 3.01, 12.0, f64::NAN, f64::INFINITY] {
         let mut c = b601();
-        c.jog = Some(armd::jog::JogProfileConfig { view: armd::jog::JogViewConfig { wmax: bad } });
+        c.jog = Some(armd::jog::JogProfileConfig {
+            view: armd::jog::JogViewConfig { wmax: bad },
+            ..Default::default()
+        });
         let err = c.validate().expect_err(&format!("validate view.wmax={bad:?}"));
         assert!(err.contains("jog.view.wmax") && err.contains("3.0"), "unexpected error: {err}");
         let snap_err = KinSnapshot::from_config(&c, Vec::new(), served_period_s(&c), Vec::new())
             .expect_err(&format!("from_config view.wmax={bad:?}"));
         assert!(snap_err.contains("jog.view.wmax") && snap_err.contains("3.0"), "unexpected error: {snap_err}");
+
+        let mut cb = b601();
+        cb.jog = Some(armd::jog::JogProfileConfig {
+            cart: armd::jog::JogCartConfig { wmax: bad },
+            ..Default::default()
+        });
+        let err_b = cb.validate().expect_err(&format!("validate cart.wmax={bad:?}"));
+        assert!(err_b.contains("jog.cart.wmax") && err_b.contains("3.0"), "unexpected error: {err_b}");
+        let snap_err_b = KinSnapshot::from_config(&cb, Vec::new(), served_period_s(&cb), Vec::new())
+            .expect_err(&format!("from_config cart.wmax={bad:?}"));
+        assert!(snap_err_b.contains("jog.cart.wmax") && snap_err_b.contains("3.0"), "unexpected error: {snap_err_b}");
     }
     let mut bad_snap = snapshot(&b601());
     bad_snap.caps.view_wmax_rps = 3.01;
     let model_err = JogModel::from_snapshot(&bad_snap).expect_err("from_snapshot must reject view_wmax_rps > 3.0");
     assert!(model_err.contains("view_wmax_rps") && model_err.contains("3.0"), "unexpected error: {model_err}");
+    let mut bad_base_snap = snapshot(&b601());
+    bad_base_snap.caps.look_wmax_base_rps = 3.01;
+    let model_err_b = JogModel::from_snapshot(&bad_base_snap).expect_err("from_snapshot must reject look_wmax_base_rps > 3.0");
+    assert!(model_err_b.contains("look_wmax_base_rps") && model_err_b.contains("3.0"), "unexpected error: {model_err_b}");
+    bad_base_snap.caps.look_wmax_base_rps = 0.0;
+    assert!(JogModel::from_snapshot(&bad_base_snap).is_err(), "from_snapshot must reject look_wmax_base_rps <= 0");
 
     // speed_cap below default combines with jog_speed_scale_max via min(default, speed_cap) * scale.
     let mut cfg = b601();
@@ -181,6 +209,7 @@ fn self_test_rejects_each_altered_row() {
         ("served_period", |s| s.served_period_s = 0.025, 0),
         ("caps", |s| s.caps.linear_mps *= 0.5, 0),
         ("caps", |s| s.caps.view_wmax_rps *= 0.5, 0),
+        ("caps", |s| s.caps.look_wmax_base_rps *= 0.5, 0),
         ("jog_lag", |s| {
             s.jog_lag.tau_s[0] = 0.5;
             s.jog_lag.max_velocity[0] = armd::jog::lag::derive_joint_lag_cap(
@@ -520,15 +549,36 @@ fn parity_vectors() -> Value {
                     twist = [0.0, 0.20, 0.0, 0.0, 0.0, 0.0];
                     meas[0] = q[0] - 0.205; // >= L moving away -> LAG_HOLD
                     meas[1] = q[1] - 0.205;
-                } else if !fast && (16..20).contains(&i) {
-                    frame = FRAME_BASE;
+                } else if !fast && (16..22).contains(&i) {
                     mode = MODE_JOINT_RATE;
-                    twist = match i {
-                        16 => [0.0, 0.0, 0.0, -0.8, 0.0, 0.0],
-                        17 => [0.0, 0.0, 0.0, 0.0, 0.8, 0.0],
-                        18 => [0.0, 0.0, 0.0, 0.6, -0.6, 0.0],
-                        _ => [0.0; 6],
-                    };
+                    match i {
+                        // View-frame look (FRAME_CAMERA): capped at view_wmax_rps (0.8 rad/s).
+                        16 => {
+                            frame = FRAME_CAMERA;
+                            twist = [0.0, 0.0, 0.0, -0.8, 0.0, 0.0];
+                        }
+                        17 => {
+                            frame = FRAME_CAMERA;
+                            twist = [0.0, 0.0, 0.0, 0.0, 1.4, 0.0]; // > view_wmax_rps -> ANGULAR_CAP
+                        }
+                        // Base-frame look (FRAME_BASE): capped at look_wmax_base_rps (1.5 rad/s).
+                        18 => {
+                            frame = FRAME_BASE;
+                            twist = [0.0, 0.0, 0.0, 0.0, 1.4, 0.0]; // > view_wmax_rps, <= look_wmax_base_rps -> uncapped
+                        }
+                        19 => {
+                            frame = FRAME_BASE;
+                            twist = [0.0, 0.0, 0.0, -2.0, 0.0, 0.0]; // > look_wmax_base_rps -> ANGULAR_CAP
+                        }
+                        20 => {
+                            frame = FRAME_CAMERA;
+                            twist = [0.0, 0.0, 0.0, 0.6, -0.6, 0.0];
+                        }
+                        _ => {
+                            frame = FRAME_BASE;
+                            twist = [0.0; 6];
+                        }
+                    }
                 }
                 let inp = JogInput { q_meas: meas, echo: q, twist, frame, mode, dt_s: 0.02 + 0.01 * lcg(&mut seed).abs(), speed_scale: 0.5 + 0.5 * lcg(&mut seed).abs() };
                 let out = st.step(&m, &inp);
@@ -598,12 +648,16 @@ fn parity_vectors_are_deterministic_and_exercise_statuses() {
     let b = parity_vectors();
     assert_eq!(a, b);
     let mut seen = std::collections::BTreeSet::new();
+    let mut seen_jr_frames = std::collections::BTreeSet::new();
     let mut seen_limited = 0u32;
     let mut committed = 0;
     for p in a["profiles"].as_array().unwrap() {
         for s in p["sequences"].as_array().unwrap() {
             for st in s["steps"].as_array().unwrap() {
                 seen.insert(st["status"].as_u64().unwrap());
+                if st["mode"].as_u64() == Some(u64::from(MODE_JOINT_RATE)) {
+                    seen_jr_frames.insert(st["frame"].as_u64().unwrap());
+                }
                 seen_limited |= st["limited"].as_u64().unwrap() as u32;
                 committed += usize::from(st["commit"].as_bool().unwrap());
             }
@@ -613,7 +667,11 @@ fn parity_vectors_are_deterministic_and_exercise_statuses() {
     for want in [status::OK, status::SINGULAR, status::REFUSED, status::BRANCH] {
         assert!(seen.contains(&u64::from(want)), "status {want} missing from the vectors: {seen:?}");
     }
+    for want_f in [FRAME_BASE, FRAME_CAMERA] {
+        assert!(seen_jr_frames.contains(&u64::from(want_f)), "MODE_JOINT_RATE frame {want_f} missing: {seen_jr_frames:?}");
+    }
     for (name, bit) in [
+        ("ANGULAR_CAP", armd::jog::step::limited::ANGULAR_CAP),
         ("VELOCITY", armd::jog::step::limited::VELOCITY),
         ("LAG_CAP", armd::jog::step::limited::LAG_CAP),
         ("LAG_HOLD", armd::jog::step::limited::LAG_HOLD),
@@ -655,12 +713,26 @@ fn abi_slot_handles_reseed_and_staleness() {
     assert_eq!(io[IO_Q_TARGET + 6], 0.42);
     assert_ne!(io[IO_Q_TARGET], seed[0] + 1.0);
     assert_eq!(abi::commit(h), status::OK);
-    // joint-rate mode through IO_MODE moves only J4/J5 and keeps J1-J3 and J6 unchanged
+    // joint-rate mode through IO_MODE moves only J4/J5 and keeps J1-J3 and J6 unchanged;
+    // IO_FRAME selects look_wmax_base_rps (0) vs view_wmax_rps (2), rejecting other frames.
     let prev: [f64; 8] = std::array::from_fn(|i| io[IO_Q_TARGET + i]);
     io[8..16].copy_from_slice(&prev);
     io[16..24].copy_from_slice(&prev);
-    io[24..30].copy_from_slice(&[0.0, 0.0, 0.0, -0.8, 0.8, 0.0]);
+    io[24..30].copy_from_slice(&[0.0, 0.0, 0.0, 0.0, 1.5, 0.0]);
+    io[30] = 0.0; // FRAME_BASE: 1.5 rad/s is within look_wmax_base_rps (1.5)
     io[IO_MODE] = 1.0;
+    io[32] = 0.3;
+    assert_eq!(abi::step(h), status::OK);
+    assert_eq!((io[55] as u32) & armd::jog::step::limited::ANGULAR_CAP, 0, "base frame 1.5 rad/s must not hit ANGULAR_CAP");
+    assert!(((io[IO_Q_TARGET + 4] - prev[4]) - 1.5 * 0.3 * 0.02).abs() < 1e-12);
+    io[30] = 2.0; // FRAME_CAMERA: 1.5 rad/s is clamped to view_wmax_rps (0.8)
+    assert_eq!(abi::step(h), status::OK);
+    assert_ne!((io[55] as u32) & armd::jog::step::limited::ANGULAR_CAP, 0, "camera frame 1.5 rad/s must hit ANGULAR_CAP");
+    assert!(((io[IO_Q_TARGET + 4] - prev[4]) - 0.8 * 0.3 * 0.02).abs() < 1e-12);
+    io[30] = 1.0; // FRAME_TOOL: rejected in MODE_JOINT_RATE
+    assert_eq!(abi::step(h), status::INVALID_INPUT);
+    io[30] = 0.0;
+    io[24..30].copy_from_slice(&[0.0, 0.0, 0.0, -0.8, 0.8, 0.0]);
     io[32] = 0.6;
     assert_eq!(abi::step(h), status::OK);
     for j in [0, 1, 2, 5] {

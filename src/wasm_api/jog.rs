@@ -9,7 +9,7 @@
 //! | `[8..16)` | in: `q_meas` |
 //! | `[16..24)` | in: last echoed target |
 //! | `[24..30)` | in: twist `[vx, vy, vz, wx, wy, wz]` (mode 0) or joint rates `[dq0..dq5]` (mode 1) |
-//! | `30` / `31` / `32` | in: frame (0 base, 1 tool, 2 camera), `dt_s`, `speed_scale` |
+//! | `30` / `31` / `32` | in: frame (mode 0: 0 base, 1 tool, 2 camera; mode 1: 0 base look cap, 2 view look cap), `dt_s`, `speed_scale` |
 //! | `33` | in: flags, bit 0 reseed (cleared by the step that consumes it) |
 //! | `34` | in: step mode (0 Cartesian, 1 joint-rate) |
 //! | `[40..48)` | out: `q_target`; indices >= `arm_dof` are copied from `[0..8)` when finite |

@@ -129,6 +129,9 @@
   "jog": {
     "view": {
       "wmax": 0.8
+    },
+    "cart": {
+      "wmax": 1.5
     }
   },
   "kinematics": "RebotDevArm",

@@ -409,6 +409,11 @@ impl JogState {
         let s_in = inp.speed_scale;
         let q_ref = self.q_ref;
         if inp.mode == MODE_JOINT_RATE {
+            let wmax = match inp.frame {
+                FRAME_BASE => m.caps.look_wmax_base_rps,
+                FRAME_CAMERA => m.caps.view_wmax_rps,
+                _ => return self.reject(m, status::INVALID_INPUT, 0, inp),
+            };
             // Wrist look axes only (J4 = twist[3], J5 = twist[4]); J1-J3 and J6 must be zero.
             if n < 5
                 || inp.twist[0] != 0.0
@@ -423,7 +428,6 @@ impl JogState {
             if !nw.is_finite() {
                 return self.reject(m, status::INVALID_INPUT, 0, inp);
             }
-            let wmax = m.caps.view_wmax_rps;
             if nw > wmax {
                 let k_w = wmax / nw;
                 w[0] *= k_w;

@@ -168,6 +168,7 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> R
     if back.caps.linear_mps.to_bits() != caps.linear_mps.to_bits()
         || back.caps.angular_rps.to_bits() != caps.angular_rps.to_bits()
         || back.caps.view_wmax_rps.to_bits() != caps.view_wmax_rps.to_bits()
+        || back.caps.look_wmax_base_rps.to_bits() != caps.look_wmax_base_rps.to_bits()
     {
         return fail("caps", format!("live {caps:?}, snapshot {:?}", back.caps));
     }

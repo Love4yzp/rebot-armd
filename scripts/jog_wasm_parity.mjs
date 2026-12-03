@@ -82,7 +82,9 @@ const seen = new Set(vectors.profiles.flatMap((p) => p.sequences.flatMap((q) => 
 for (const st of [0, 1, 2, 3]) check(seen.has(st), `vectors lack status ${st}`);
 const seenModes = new Set(vectors.profiles.flatMap((p) => p.sequences.flatMap((q) => q.steps.map((s) => s.mode ?? 0))));
 for (const md of [0, 1]) check(seenModes.has(md), `vectors lack step mode ${md}`);
+const seenJrFrames = new Set(vectors.profiles.flatMap((p) => p.sequences.flatMap((q) => q.steps.filter((s) => (s.mode ?? 0) === 1).map((s) => s.frame))));
+for (const fr of [0, 2]) check(seenJrFrames.has(fr), `vectors lack MODE_JOINT_RATE frame ${fr}`);
 check(vectors.kin_abi === jog.x.armd_jog_abi(), `vectors kin_abi ${vectors.kin_abi} != wasm ${jog.x.armd_jog_abi()}`);
 if (servedPath) check(sha(readFileSync(servedPath)) === sha(bytes), 'served bytes sha256 differs from the artifact');
-console.log(JSON.stringify({ kin_abi: jog.x.armd_jog_abi(), wasm_bytes: bytes.length, sha256: sha(bytes), profiles: vectors.profiles.length, steps, statuses: [...seen].sort(), modes: [...seenModes].sort(), status_mismatch: statusMismatch, max_q_diff_rad: maxQ, max_tcp_diff_m: maxTcp, max_rpy_diff_rad: maxRpy, max_scale_diff: maxScale, max_lag_diff_rad: maxLag, max_residual_diff_m: maxResidual, failures: fail }));
+console.log(JSON.stringify({ kin_abi: jog.x.armd_jog_abi(), wasm_bytes: bytes.length, sha256: sha(bytes), profiles: vectors.profiles.length, steps, statuses: [...seen].sort(), modes: [...seenModes].sort(), jr_frames: [...seenJrFrames].sort(), status_mismatch: statusMismatch, max_q_diff_rad: maxQ, max_tcp_diff_m: maxTcp, max_rpy_diff_rad: maxRpy, max_scale_diff: maxScale, max_lag_diff_rad: maxLag, max_residual_diff_m: maxResidual, failures: fail }));
 process.exit(fail ? 1 : 0);

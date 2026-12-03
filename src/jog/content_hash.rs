@@ -109,6 +109,7 @@ pub fn kin_content_hash(
     h.write_u64(caps.linear_mps.to_bits());
     h.write_u64(caps.angular_rps.to_bits());
     h.write_u64(caps.view_wmax_rps.to_bits());
+    h.write_u64(caps.look_wmax_base_rps.to_bits());
     h.write_u64(crate::kinematics::PAR.w.to_bits());
     h.write_u64(DEFAULT_SIGMA0.to_bits());
     let lag = super::lag::resolve_inline(cfg, f64::from_bits(served_period_bits));

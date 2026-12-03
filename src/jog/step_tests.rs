@@ -731,17 +731,63 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
     assert_eq!(out_bad_mode.status, status::INVALID_INPUT);
     assert_eq!(st.q_cand(), st.q_ref());
 
-    // Direct caller exceeding view_wmax_rps is capped to view_wmax_rps * speed_scale (ANGULAR_CAP)
-    // even when well below v_lag and vmax.
+    // Direct caller exceeding view_wmax_rps (FRAME_CAMERA) or look_wmax_base_rps (FRAME_BASE)
+    // is capped to the respective frame's cap * speed_scale (ANGULAR_CAP) even when well below
+    // v_lag and vmax; invalid frames in MODE_JOINT_RATE fail closed.
     let mut cfg_w = so_cfg();
     cfg_w.jog = Some(crate::jog::JogProfileConfig {
         view: crate::jog::JogViewConfig { wmax: 0.4 },
+        cart: crate::jog::JogCartConfig { wmax: 1.2 },
     });
     let m_so = make_model(&cfg_w);
     let q_so = [0.0, -0.4, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
     let mut st_so = JogState::default();
     assert!(st_so.reseed(&m_so, &q_so));
-    let out_cap = st_so.step(
+    let out_cap_view = st_so.step(
+        &m_so,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: [0.0, 0.0, 0.0, 3.0, 0.0, 0.0],
+            frame: FRAME_CAMERA,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.5,
+        },
+    );
+    assert_eq!(out_cap_view.status, status::OK);
+    assert_ne!(out_cap_view.limited & limited::ANGULAR_CAP, 0);
+    assert_eq!(out_cap_view.limited & limited::LAG_CAP, 0);
+    let want_view_cap = 0.4 * 0.5 * dt;
+    assert!(
+        (out_cap_view.q_target[3] - q_so[3] - want_view_cap).abs() < 1e-12,
+        "expected view_wmax_rps cap {want_view_cap}, got {}",
+        out_cap_view.q_target[3] - q_so[3]
+    );
+    // Same model in FRAME_BASE: 1.0 rad/s is above view_wmax_rps (0.4) but below look_wmax_base_rps (1.2) -> uncapped.
+    let out_base_uncapped = st_so.step(
+        &m_so,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.5,
+        },
+    );
+    assert_eq!(out_base_uncapped.status, status::OK);
+    assert_eq!(out_base_uncapped.limited & limited::ANGULAR_CAP, 0);
+    assert_eq!(out_base_uncapped.limited & limited::LAG_CAP, 0);
+    let want_base_uncapped = 1.0 * 0.5 * dt;
+    assert!(
+        (out_base_uncapped.q_target[3] - q_so[3] - want_base_uncapped).abs() < 1e-12,
+        "expected uncapped base look {want_base_uncapped}, got {}",
+        out_base_uncapped.q_target[3] - q_so[3]
+    );
+    // Above look_wmax_base_rps (1.2) in FRAME_BASE -> capped to 1.2 * speed_scale with ANGULAR_CAP.
+    let out_cap_base = st_so.step(
         &m_so,
         &JogInput {
             q_meas: q_so,
@@ -753,15 +799,31 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
             speed_scale: 0.5,
         },
     );
-    assert_eq!(out_cap.status, status::OK);
-    assert_ne!(out_cap.limited & limited::ANGULAR_CAP, 0);
-    assert_eq!(out_cap.limited & limited::LAG_CAP, 0);
-    let want_cap = 0.4 * 0.5 * dt;
+    assert_eq!(out_cap_base.status, status::OK);
+    assert_ne!(out_cap_base.limited & limited::ANGULAR_CAP, 0);
+    assert_eq!(out_cap_base.limited & limited::LAG_CAP, 0);
+    let want_base_cap = 1.2 * 0.5 * dt;
     assert!(
-        (out_cap.q_target[3] - q_so[3] - want_cap).abs() < 1e-12,
-        "expected view_wmax_rps cap {want_cap}, got {}",
-        out_cap.q_target[3] - q_so[3]
+        (out_cap_base.q_target[3] - q_so[3] - want_base_cap).abs() < 1e-12,
+        "expected look_wmax_base_rps cap {want_base_cap}, got {}",
+        out_cap_base.q_target[3] - q_so[3]
     );
+    for bad_frame in [super::FRAME_TOOL, 9u8] {
+        let out_bad_frame = st_so.step(
+            &m_so,
+            &JogInput {
+                q_meas: q_so,
+                echo: q_so,
+                twist: [0.0, 0.0, 0.0, 0.4, 0.0, 0.0],
+                frame: bad_frame,
+                mode: MODE_JOINT_RATE,
+                dt_s: dt,
+                speed_scale: 1.0,
+            },
+        );
+        assert_eq!(out_bad_frame.status, status::INVALID_INPUT, "bad frame {bad_frame} must fail");
+        assert_eq!(st_so.q_cand(), st_so.q_ref());
+    }
     let out_so_bad = st_so.step(
         &m_so,
         &JogInput {

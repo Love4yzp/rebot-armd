@@ -1659,7 +1659,7 @@ pub struct ArmConfig {
     /// Optional per-joint servo lag model for the WASM jog speed cap; None uses actuator-family defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog_lag: Option<Box<crate::jog::JogLagPolicy>>,
-    /// Optional jog tuning block (e.g. `jog.view.wmax`, default 0.8 rad/s).
+    /// Optional jog tuning block (`jog.view.wmax` default 0.8 rad/s, `jog.cart.wmax` default 1.5 rad/s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog: Option<crate::jog::JogProfileConfig>,
     /// Same-side (backlash-free) final approach (`src/backlash.rs`); None = direct motions.
