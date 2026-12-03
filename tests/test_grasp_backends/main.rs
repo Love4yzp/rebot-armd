@@ -85,9 +85,45 @@ impl DetectionSource for RecordingSource {
         Box::pin(async move { res })
     }
 
-    fn set_models(&self, _body: &Value) -> BoxFuture<'_, Result<(u16, Value), String>> {
+    fn set_models(&self, body: &Value) -> BoxFuture<'_, Result<(u16, Value), String>> {
         self.set_models_calls.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok((200, json!({"generation": 99}))) })
+        let mut guard = self.mode.lock().unwrap();
+        let Ok(m) = guard.as_mut() else {
+            return Box::pin(async { Err("provider offline".into()) });
+        };
+        let Some(pm) = m.models.as_mut() else {
+            return Box::pin(async { Ok((404, json!({"error": "not found"}))) });
+        };
+        if let Some(det) = body.get("detector") {
+            match det.as_str() {
+                Some(name) => {
+                    pm.resident.detector = Some(name.to_string());
+                    m.yolo_available = true;
+                    m.model_kind = pm.catalogue_kinds.get(name).cloned();
+                }
+                None => {
+                    pm.resident.detector = None;
+                    m.yolo_available = false;
+                    m.model_kind = None;
+                }
+            }
+        }
+        if let Some(dep) = body.get("depth") {
+            match dep.as_str() {
+                Some(name) => {
+                    pm.resident.depth = Some(name.to_string());
+                    m.depth_available = true;
+                }
+                None => {
+                    pm.resident.depth = None;
+                    m.depth_available = false;
+                    m.depth_metric = false;
+                }
+            }
+        }
+        pm.generation += 1;
+        let gen = pm.generation;
+        Box::pin(async move { Ok((202, json!({"generation": gen}))) })
     }
 }
 
@@ -745,4 +781,273 @@ fn capability_list_per_profile() {
     assert!(!gen.grasp && !gen.grasp_select_exec);
     assert_eq!(gen.grasp_backends.len(), 2);
     assert!(gen.grasp_backends.iter().all(|b| !b.available && b.reason.is_some()));
+}
+
+/// Table-driven dry-run / live first-refusal parity across all 7 scenarios on both owners
+/// (`OWNER_LEGACY` and `OWNER_EXECUTOR`), with zero motion past preflight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dry_run_live_first_refusal_parity_table_both_owners() {
+    #[derive(Clone, Copy)]
+    enum Row {
+        UnloadRequiredSlot,
+        DepthSlotWrongKind,
+        ConflictingDetectorKind,
+        ProviderOffline,
+        InfeasibleGeometryAndUnmetReq,
+        PlannerUnavailable5Dof,
+        UnknownTask,
+        AllGood,
+    }
+
+    let rows: [(&str, Row, Option<&str>, bool); 8] = [
+        ("required_slot_unloaded", Row::UnloadRequiredSlot, Some(TASK_UNSUPPORTED), true),
+        ("depth_slot_wrong_kind", Row::DepthSlotWrongKind, Some(TASK_UNSUPPORTED), true),
+        ("conflicting_detector_kind", Row::ConflictingDetectorKind, Some(TASK_UNSUPPORTED), true),
+        ("provider_offline", Row::ProviderOffline, Some("DETECTION_UNAVAILABLE"), false),
+        ("infeasible_geom_and_unmet_req", Row::InfeasibleGeometryAndUnmetReq, Some("WORKSPACE_VIOLATION"), false),
+        ("planner_unavailable_5dof", Row::PlannerUnavailable5Dof, Some(TASK_UNSUPPORTED), false),
+        ("unknown_task", Row::UnknownTask, Some("INVALID_COMMAND"), false),
+        ("all_good", Row::AllGood, None, false),
+    ];
+
+    let mut failures: Vec<String> = Vec::new();
+    for owner in Owner::BOTH {
+        for (name, row, expected_code, must_not_switch) in rows {
+            let wall = KeepoutBox {
+                name: "wall".into(),
+                min_m: [0.20, -0.20, 0.01],
+                max_m: [0.45, 0.20, 0.22],
+            };
+            let (sc, src, task_name) = match row {
+                Row::UnloadRequiredSlot => {
+                    // Statically contradictory task (models.depth: null + requires.depth: metric)
+                    // is refused 422 TASK_UNSUPPORTED already at task save on both owners; on
+                    // Legacy we also bypass validation to verify runtime shared-preflight parity.
+                    let sc = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
+                    let save_patch = json!({
+                        "tasks": {
+                            "unload_depth": {
+                                "planner": "adaptive",
+                                "models": {"depth": null},
+                                "requires": {"depth": "metric"}
+                            }
+                        }
+                    });
+                    let save_code: Option<String> = {
+                        let router = armd::create_router(sc.sup.clone(), armd::OperatorAuth::disabled());
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let addr = listener.local_addr().unwrap();
+                        let srv = tokio::spawn(async move {
+                            let _ = axum::serve(listener, router).await;
+                        });
+                        {
+                            let mut inner = sc.sup.inner().write().await;
+                            inner.lease_enabled = true;
+                        }
+                        let (mut ws, gen_id) = common::controller(addr).await;
+                        let epoch = sc.sup.get_observation().await.epoch_id;
+                        let reply = common::rpc(&mut ws, gen_id, epoch, "/api/v1/grasp/setup", save_patch).await;
+                        srv.abort();
+                        if reply["type"] == "command_reject" {
+                            assert_eq!(reply["status"], json!(422), "{owner:?}/{name}: {reply}");
+                            reply["code"].as_str().map(str::to_string)
+                        } else {
+                            None
+                        }
+                    };
+                    if save_code.as_deref() != expected_code {
+                        failures.push(format!(
+                            "{owner:?}/{name}: task save code={save_code:?} expected={expected_code:?}"
+                        ));
+                    }
+                    if owner == Owner::Executor {
+                        sc.stop();
+                        continue;
+                    }
+                    // Legacy defense-in-depth: bypass save validation via set_grasp_setup and
+                    // confirm dry-run and live shared preflight both refuse with zero switches.
+                    let mut setup = sc.setup.clone();
+                    setup.tasks.insert(
+                        "unload_depth".into(),
+                        serde_json::from_value(json!({
+                            "planner": "adaptive",
+                            "models": {"depth": null},
+                            "requires": {"depth": "metric"}
+                        }))
+                        .unwrap(),
+                    );
+                    {
+                        let mut inner = sc.sup.inner().write().await;
+                        inner.lease_enabled = false;
+                        inner.set_grasp_setup(setup);
+                    }
+                    let mut m = mode_with_models(Some("seg"), "segment", true);
+                    m.models.as_mut().unwrap().resident.depth = Some("zd".into());
+                    (sc, RecordingSource::ok(m), "unload_depth")
+                }
+                Row::DepthSlotWrongKind => {
+                    // Non-null depth slot pointing at a detector model passes static save and is
+                    // refused by shared runtime preflight before switching on both owners.
+                    let sc = Scene::start_dm(
+                        owner,
+                        json!({
+                            "bad_depth_kind": {
+                                "planner": "adaptive",
+                                "models": {"depth": "det"},
+                                "requires": {"depth": "metric"}
+                            }
+                        }),
+                        vec![],
+                        [0.42, 0.0, 0.26],
+                    )
+                    .await;
+                    let mut m = mode_with_models(Some("seg"), "segment", true);
+                    m.models.as_mut().unwrap().resident.depth = Some("zd".into());
+                    (sc, RecordingSource::ok(m), "bad_depth_kind")
+                }
+                Row::ConflictingDetectorKind => {
+                    let sc = Scene::start_dm(
+                        owner,
+                        json!({
+                            "bad_kind": {
+                                "planner": "adaptive",
+                                "models": {"detector": "det"},
+                                "requires": {"model_kind": "segment"}
+                            }
+                        }),
+                        vec![],
+                        [0.42, 0.0, 0.26],
+                    )
+                    .await;
+                    let m = mode_with_models(Some("seg"), "segment", false);
+                    (sc, RecordingSource::ok(m), "bad_kind")
+                }
+                Row::ProviderOffline => {
+                    let sc = Scene::start_dm(
+                        owner,
+                        json!({"ad_off": {"planner": "adaptive"}}),
+                        vec![],
+                        [0.42, 0.0, 0.26],
+                    )
+                    .await;
+                    (sc, RecordingSource::unreachable(), "ad_off")
+                }
+                Row::InfeasibleGeometryAndUnmetReq => {
+                    let sc = Scene::start_dm(
+                        owner,
+                        json!({
+                            "geom_and_req": {
+                                "planner": "adaptive",
+                                "requires": {"depth": "metric"}
+                            }
+                        }),
+                        vec![wall],
+                        [0.30, 0.0, 0.26],
+                    )
+                    .await;
+                    let m = mode_with_models(Some("seg"), "segment", false);
+                    (sc, RecordingSource::ok(m), "geom_and_req")
+                }
+                Row::PlannerUnavailable5Dof => {
+                    let sc = Scene::start_so101(owner, json!({"ad5": {"planner": "adaptive"}})).await;
+                    let m = mode_with_models(Some("seg"), "segment", true);
+                    (sc, RecordingSource::ok(m), "ad5")
+                }
+                Row::UnknownTask => {
+                    let sc = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
+                    let m = mode_with_models(Some("seg"), "segment", true);
+                    (sc, RecordingSource::ok(m), "does_not_exist")
+                }
+                Row::AllGood => {
+                    let sc = Scene::start_dm(
+                        owner,
+                        json!({
+                            "ok_ad": {
+                                "planner": "adaptive",
+                                "requires": {"model_kind": "segment"}
+                            }
+                        }),
+                        vec![],
+                        [0.42, 0.0, 0.26],
+                    )
+                    .await;
+                    let m = mode_with_models(Some("seg"), "segment", true);
+                    (sc, RecordingSource::ok(m), "ok_ad")
+                }
+            };
+
+            let mut req = match row {
+                Row::PlannerUnavailable5Dof => json!({
+                    "label": "cup",
+                    "box_norm": [0.45, 0.45, 0.55, 0.55],
+                    "frame_id": 1
+                }),
+                Row::InfeasibleGeometryAndUnmetReq => {
+                    let poly = banana([0.30, 0.0], 0.12, 30.0, 0.034, 90.0);
+                    sc.request(&poly, 0.035)
+                }
+                _ => {
+                    let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
+                    sc.request(&poly, 0.035)
+                }
+            };
+            req["task"] = json!(task_name);
+            let mut dry_req = req.clone();
+            dry_req["dry_run"] = json!(true);
+
+            // 1. Dry-run verdict (zero mutations).
+            let dry = grasp::dry_run_task(&sc.sup, &src, &dry_req).await.fields();
+            let dry_code = dry["code"].as_str().map(str::to_string);
+            assert_eq!(src.set_models_calls.load(Ordering::SeqCst), 0, "{owner:?}/{name}: dry-run switched models");
+
+            // 2. Live pre-BeginMacro sequence (prepare -> plan -> preflight, no motion started).
+            let live_res: Result<(), ArmError> = async {
+                let pending = sc.prepare_live(&req).await?;
+                let mut planned = grasp::plan(pending)?;
+                grasp::preflight(&src, &mut planned).await?;
+                Ok(())
+            }
+            .await;
+            let live_code = live_res.err().map(|e| {
+                let api = armd::api::rest::ApiError::from(e);
+                api.code.unwrap_or(api.error)
+            });
+
+            if dry_code.as_deref() != live_code.as_deref() || dry_code.as_deref() != expected_code {
+                failures.push(format!(
+                    "{owner:?}/{name}: dry={dry_code:?} live={live_code:?} expected={expected_code:?} switches={}",
+                    src.set_models_calls.load(Ordering::SeqCst)
+                ));
+            } else if must_not_switch && src.set_models_calls.load(Ordering::SeqCst) != 0 {
+                failures.push(format!(
+                    "{owner:?}/{name}: doomed task mutated provider models (switches={})",
+                    src.set_models_calls.load(Ordering::SeqCst)
+                ));
+            }
+            assert!(sc.sup.get_observation().await.action.is_none(), "{owner:?}/{name}: no motion started");
+            sc.stop();
+        }
+    }
+    assert!(failures.is_empty(), "parity mismatches:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn task_save_refuses_unloading_required_slot_with_task_unsupported() {
+    let base = GraspSetup::default();
+    for bad_task in [
+        json!({"bad": {"models": {"depth": null}, "requires": {"depth": "metric"}}}),
+        json!({"bad": {"models": {"depth": null}, "requires": {"depth": "any"}}}),
+        json!({"bad": {"models": {"detector": null}, "requires": {"model_kind": "segment"}}}),
+    ] {
+        let err = base
+            .patched_arm(&json!({"tasks": bad_task}))
+            .expect_err("task unloading required slot must be refused at save");
+        let api = armd::api::rest::ApiError::from(err);
+        assert_eq!(api.status.as_u16(), 422, "{bad_task}: {api:?}");
+        assert_eq!(api.code.as_deref(), Some(TASK_UNSUPPORTED), "{bad_task}: {api:?}");
+    }
+    // Unloading an unrelated slot remains valid.
+    assert!(base
+        .patched_arm(&json!({"tasks": {"ok": {"models": {"depth": null}, "requires": {"model_kind": "segment"}}}}))
+        .is_ok());
 }
