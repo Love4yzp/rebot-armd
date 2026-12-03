@@ -286,34 +286,10 @@ pub(super) struct LeaseFreeCtx<'a> {
     pub(super) worker_tasks: &'a ConnectionTasks,
 }
 
-/// Context passed to owner-locked WS handlers (`&mut SupervisorInner` held).
-pub(super) struct OwnerDispatchCtx<'a> {
-    pub(super) inner: &'a mut SupervisorInner,
-    pub(super) stamp: AdmissionStamp,
-    pub(super) path: &'a str,
-    pub(super) value: &'a Value,
-    pub(super) epoch: u64,
-    pub(super) local_generation: u64,
-    pub(super) ws_auth: &'a WsAuth,
-    pub(super) recv_supervisor: &'a Arc<ArmSupervisor>,
-    pub(super) recv_deps: &'a crate::grasp::GraspDeps,
-    pub(super) recv_calib: &'a crate::calibration::CalibrationDeps,
-    pub(super) action_pending: &'a mut actions::ActionPending,
-}
-
-/// Lightweight WS reply payload captured under `SupervisorLock` and formatted into JSON
-/// strictly AFTER the lock guard is released (zero JSON serialization under the guard).
+/// Fail-closed non-executor WS reply payload captured under `SupervisorLock` and formatted into
+/// JSON strictly AFTER the lock guard is released (zero JSON serialization under the guard).
 #[allow(clippy::large_enum_variant)]
 pub(super) enum OwnerReply {
-    CommandAck {
-        snap: super::AckSnapshot,
-        started: super::Started,
-    },
-    CommandAckJob {
-        snap: super::AckSnapshot,
-        started: super::Started,
-        job_id: String,
-    },
     CommandReject {
         epoch: u64,
         error: ApiError,
@@ -344,18 +320,6 @@ impl OwnerReply {
         value: &Value,
     ) -> Value {
         match self {
-            Self::CommandAck { snap, started } => {
-                super::command_ack_from_snap(&snap, &value["request_id"], started)
-            }
-            Self::CommandAckJob {
-                snap,
-                started,
-                job_id,
-            } => {
-                let mut ack = super::command_ack_from_snap(&snap, &value["request_id"], started);
-                ack["job_id"] = serde_json::json!(job_id);
-                ack
-            }
             Self::CommandReject { epoch, error } => {
                 super::command_reject_at(epoch, &value["request_id"], error)
             }
@@ -492,8 +456,6 @@ pub(super) enum DispatchHandler {
     CommandAsync(for<'a> fn(CommandAsyncCtx<'a>) -> CommandAsyncFuture<'a>),
     /// Pre-lock lease-free command handler (`depth_measure`, `teach`).
     LeaseFree(fn(LeaseFreeCtx<'_>)),
-    /// Owner-locked handler executed under `supervisor.inner().write()`.
-    Owner(fn(&mut OwnerDispatchCtx<'_>) -> Option<OwnerReply>),
     /// Routed exclusively through the RT executor via `executor_route`.
     ExecutorOnly,
 }
@@ -717,7 +679,7 @@ fn validate_entry(entry: &DispatchEntry) {
                 entry.key
             );
         }
-        DispatchHandler::Owner(_) | DispatchHandler::ExecutorOnly => {
+        DispatchHandler::ExecutorOnly => {
             assert!(
                 matches!(
                     entry.admission,

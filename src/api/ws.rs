@@ -57,7 +57,7 @@ use writer::{
 };
 use dispatch::{
     AdmissionClass, AuthRequirement, DispatchHandler, ExecutorWsRoute, FrameKind, LeaseFreeCtx,
-    LeaseRequirement, OwnerDispatchCtx, ReplyPolicy, UrgentEStopCtx, UrgentStopCtx,
+    LeaseRequirement, UrgentEStopCtx, UrgentStopCtx,
 };
 
 /// Initialises the WS dispatch tables ahead of the first connection (see
@@ -247,15 +247,6 @@ pub(super) struct CommandReplyGateGuard {
 }
 
 impl CommandReplyGateGuard {
-    pub(super) fn enter(active: &Arc<AtomicBool>, hub: &Arc<crate::rt_core::publish::StateHub>) -> Self {
-        active.store(true, Ordering::Release);
-        Self {
-            active: Arc::clone(active),
-            hub: Arc::clone(hub),
-            ack_tracker: None,
-        }
-    }
-
     /// Enters both `command_reply_pending` and the per-socket `WsWireAckTracker` ACK barrier so
     /// neither the router sink nor telemetry/lag-resync frames can emit a newly-started action's
     /// terminal before `command_ack` is enqueued onto `ordinary_out_tx`.
@@ -532,17 +523,6 @@ pub(super) struct AckSnapshot {
     pub(super) safety_state: crate::safety::SafetyState,
     pub(super) is_torqued: bool,
     pub(super) control_mode: &'static str,
-}
-
-impl AckSnapshot {
-    pub(super) fn from_inner(inner: &SupervisorInner) -> Self {
-        Self {
-            epoch_id: inner.safety.epoch_id(),
-            safety_state: inner.safety.state().clone(),
-            is_torqued: inner.is_torqued,
-            control_mode: if inner.gravity_comp_active() { "gravity_comp" } else { "position" },
-        }
-    }
 }
 
 pub(super) fn command_ack_from_snap(snap: &AckSnapshot, request_id: &Value, started: Started) -> Value {
@@ -1636,16 +1616,13 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     continue;
                 }
                 joined = async { (&mut macro_check.as_mut().expect("guarded by the precondition").rx).await }, if macro_active => {
-                    let MacroCheck { request_id, command_path, generation, stamp, executor, .. } = macro_check.take().expect("checked above");
+                    let MacroCheck { request_id, generation, stamp, .. } = macro_check.take().expect("checked above");
                     let Some((reply, macro_gate, macro_ack_guard)) = actions::complete_macro_check(
                         request_id,
-                        command_path,
                         generation,
                         stamp,
-                        executor,
                         joined,
                         &recv_supervisor,
-                        &recv_connection,
                         &recv_generation,
                         &recv_deps,
                         &worker_closing,
@@ -2150,27 +2127,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 }
                 continue;
             }
-            if frame_kind == FrameKind::Command
-                && value.get("path").and_then(Value::as_str) == Some(crate::measure_multiview::PATH)
-                && crate::vision_detector::has_pending_swap()
-            {
-                let _ = crate::vision_detector::reconcile_pending_swap(recv_deps.source.as_ref()).await;
-            }
-            let mut response: Option<Value>;
-            let mut response_sent = false;
-            let evicted_notify: Option<(String, u64)> = None;
-            let mut action_pending = actions::ActionPending {
-                plan: None,
-                macro_action: None,
-                replay: None,
-                dry_run_grasp: None,
-            };
             #[cfg(any(test, feature = "testing"))]
             maybe_pause_worker_before_lock(&recv_connection).await;
             let command_label: &'static str = entry
                 .and_then(|e| e.key.path)
                 .unwrap_or_else(|| frame_kind.as_static_str());
-            let mut reply_gate_guard;
             let lock1_reply: Option<dispatch::OwnerReply> = {
                 let mut inner = recv_supervisor.inner().write().await;
                 inner.set_command(command_label);
@@ -2183,29 +2144,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         if !worker_writer.send_ordinary_control(reply).await { break; }
                     }
                     continue;
-                }
-                let prev_action_id = inner.last_action.as_ref().map(|a| a.id);
-                reply_gate_guard = Some(CommandReplyGateGuard::enter(
-                    &worker_command_reply_pending,
-                    recv_supervisor.hub(),
-                ));
-                macro_rules! call_owner {
-                    ($handler:expr, $path:expr, $epoch:expr, $gen:expr) => {{
-                        let mut ctx = OwnerDispatchCtx {
-                            inner: &mut inner,
-                            stamp,
-                            path: $path,
-                            value: &value,
-                            epoch: $epoch,
-                            local_generation: $gen,
-                            ws_auth: &ws_auth,
-                            recv_supervisor: &recv_supervisor,
-                            recv_deps: &recv_deps,
-                            recv_calib: &recv_calib,
-                            action_pending: &mut action_pending,
-                        };
-                        ($handler)(&mut ctx)
-                    }};
                 }
                 let (local_generation, authorized) = lease::check_lease_authority(
                     &mut inner,
@@ -2220,7 +2158,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 let missing_gen = (entry.is_some_and(|e| e.lease == LeaseRequirement::RequiredExplicitGeneration)
                     && value.get("generation").and_then(Value::as_u64).is_none())
                     || servo::is_missing_generation(raw_kind, &value);
-                let out = if missing_gen {
+                if missing_gen {
                     Some(dispatch::OwnerReply::ServoRejectReason("missing_generation"))
                 } else if !authorized && !is_dry_run {
                     let reason = if raw_kind != "command" && raw_kind != "release_lease" && local_generation != 0 {
@@ -2254,17 +2192,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                     epoch: inner.safety.epoch_id(),
                                     error: auth_err,
                                 })
-                            } else if let Some(code) = calibration_busy_code(&inner, path) {
-                                Some(dispatch::OwnerReply::CommandReject {
-                                    epoch: inner.safety.epoch_id(),
-                                    error: ApiError(
-                                        StatusCode::CONFLICT,
-                                        "a calibration apply, restore or motor zero is running".into(),
-                                        code.into(),
-                                    ),
-                                })
-                            } else if let Some(DispatchHandler::Owner(handler)) = entry.map(|e| e.handler) {
-                                call_owner!(handler, path, epoch, local_generation)
                             } else if entry.is_some_and(|e| matches!(e.handler, DispatchHandler::ExecutorOnly)) {
                                 Some(dispatch::OwnerReply::CommandReject {
                                     epoch: inner.safety.epoch_id(),
@@ -2282,8 +2209,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 })
                             }
                         }
-                    } else if let Some(DispatchHandler::Owner(handler)) = entry.map(|e| e.handler) {
-                        call_owner!(handler, "", epoch, local_generation)
                     } else if entry.is_some_and(|e| matches!(e.handler, DispatchHandler::ExecutorOnly)) {
                         match frame_kind {
                             FrameKind::Servo | FrameKind::ImplicitServo => {
@@ -2303,170 +2228,15 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     } else {
                         None
                     }
-                };
-                let started_action_id = match &out {
-                    Some(
-                        dispatch::OwnerReply::CommandAck {
-                            started: Some((aid, _)),
-                            ..
-                        }
-                        | dispatch::OwnerReply::CommandAckJob {
-                            started: Some((aid, _)),
-                            ..
-                        },
-                    ) => Some(*aid),
-                    _ => inner
-                        .last_action
-                        .as_ref()
-                        .map(|a| a.id)
-                        .filter(|&id| Some(id) != prev_action_id),
-                };
-                if let Some(aid) = started_action_id {
-                    inner.set_action_id(aid);
                 }
-                out
             };
-            // Write guard is now released; format every immediate WS reply strictly off-lock and
-            // enqueue it onto `ordinary_tx` while `reply_gate_guard` stays active so any terminal
-            // caused by this command cannot overtake its ACK on the wire.
-            response = lock1_reply.map(|r| {
-                let mut reply = r.into_value(
-                    raw_kind,
-                    frame_kind,
-                    &value,
-                );
-                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
-                reply
-            });
-            if evicted_notify.is_none()
-                && response
-                    .as_ref()
-                    .is_some_and(|r| r.get("type").and_then(Value::as_str) != Some("lease_granted"))
-                && !worker_writer.is_fatal()
-            {
-                if let Some(reply) = response.take() {
-                    match worker_writer.ordinary_tx.try_send(reply) {
-                        Ok(()) => {
-                            response_sent = true;
-                        }
-                        Err(mpsc::error::TrySendError::Full(reply)) => {
-                            response = Some(reply);
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            drop(reply_gate_guard.take());
-                            break;
-                        }
-                    }
-                }
-            }
-            if response.is_none() {
-                drop(reply_gate_guard.take());
-            }
-
-            let allows_deferred = entry.is_some_and(|e| e.reply == ReplyPolicy::CommandDeferred);
-            if allows_deferred {
-                if let Some((plan, generation)) = action_pending.plan.take() {
-                    let Some((next, gate)) = actions::complete_pending_plan(
-                        plan,
-                        generation,
-                        stamp,
-                        &recv_supervisor,
-                        &recv_connection,
-                        &recv_generation,
-                        &worker_closing,
-                        &worker_command_reply_pending,
-                    ).await else { break; };
-                    reply_gate_guard = gate;
-                    response = next;
-                }
-
-                if let Some((request_id, pending, generation)) = action_pending.macro_action.take() {
-                    macro_check = Some(actions::spawn_macro_check(
-                        request_id,
-                        pending,
-                        generation,
-                        stamp,
-                        &recv_deps,
-                        &worker_closing,
-                        &recv_connection,
-                        &worker_tasks,
-                    ));
-                }
-
-                if let Some((request_id, input, generation)) = action_pending.replay.take() {
-                    let Some((next, gate)) = actions::complete_pending_replay(
-                        request_id,
-                        input,
-                        generation,
-                        stamp,
-                        &recv_supervisor,
-                        &recv_connection,
-                        &recv_generation,
-                        &worker_closing,
-                        &worker_command_reply_pending,
-                    ).await else { break; };
-                    reply_gate_guard = gate;
-                    response = next;
-                }
-                if let Some((request_id, body)) = action_pending.dry_run_grasp.take() {
-                    response = Some(actions::complete_dry_run_grasp(request_id, body, &recv_supervisor, &recv_deps).await);
-                }
-            } else {
-                let unexpected_deferred = action_pending.plan.is_some()
-                    || action_pending.macro_action.is_some()
-                    || action_pending.replay.is_some()
-                    || action_pending.dry_run_grasp.is_some();
-                debug_assert!(
-                    !unexpected_deferred,
-                    "non-CommandDeferred entry populated a deferred async slot"
-                );
-                if unexpected_deferred
-                    || (entry.is_some_and(|e| e.reply == ReplyPolicy::CommandImmediate)
-                        && response.is_none()
-                        && !response_sent)
-                {
-                    tracing::error!(
-                        "WS dispatch contract violation: immediate entry {:?} produced no immediate reply or populated deferred slot",
-                        entry.map(|e| e.key)
-                    );
-                    response = Some(json!({
-                        "type": "command_reject",
-                        "request_id": value.get("request_id"),
-                        "status": 500,
-                        "code": "INTERNAL_ERROR",
-                        "error": "INTERNAL_ERROR",
-                        "message": "Command handler violated immediate reply policy"
-                    }));
-                }
-            }
-            // Control replies are never silently dropped: saturation closes the connection with an error.
-            if let Some(mut response) = response {
+            // Write guard is now released; format every fail-closed fallback reply strictly off-lock.
+            if let Some(mut response) = lock1_reply.map(|r| r.into_value(raw_kind, frame_kind, &value)) {
                 servo::tag_ws_reject_if_needed(jog_reply_tag, &mut response);
-                if response.get("type").and_then(Value::as_str) == Some("lease_granted") {
-                    #[cfg(any(test, feature = "testing"))]
-                    {
-                        let delay_ms = TEST_LEASE_GRANTED_DELAY_MS.load(Ordering::Relaxed);
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                    }
-                } else if reply_gate_guard.is_some()
-                    && response.get("type").and_then(Value::as_str) == Some("command_ack")
-                {
-                    #[cfg(any(test, feature = "testing"))]
-                    {
-                        let delay_ms = TEST_DEFERRED_ACK_DELAY_MS.load(Ordering::Relaxed);
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                    }
-                }
                 if !worker_writer.send_ordinary_control(response).await {
-                    drop(reply_gate_guard.take());
                     break;
                 }
             }
-            drop(reply_gate_guard.take());
         }
     });
     // Only the writer (fatal close after urgent flush, or socket error) and reader (client
