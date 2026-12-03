@@ -2,7 +2,7 @@
 //! measured-lag hard hold (`LAG_HOLD`), including family defaults, profile `jog_lag` validation,
 //! Cartesian direction preservation, and deterministic closed-loop lag stability.
 
-use super::{limited, status, JogInput, JogState, FRAME_BASE, FRAME_CAMERA, MODE_CARTESIAN, MODE_JOINT_RATE};
+use super::{limited, status, JogInput, JogState, YawRule, FRAME_BASE, FRAME_CAMERA, MODE_CARTESIAN, MODE_JOINT_RATE};
 use crate::jog::lag::{
     derive_joint_lag_cap, JogLagPolicy, ResolvedJogLag, DAMIAO_J1_J3_TAU_S, DAMIAO_J4_J6_TAU_S,
     FEETECH_DEAD_BAND_RAD, FEETECH_SERVED_PERIOD_S, FEETECH_TAU_S, LAG_HOLD_FRAC, LAG_MARGIN_RAD,
@@ -451,42 +451,65 @@ fn base_frame_6dof_frees_yaw_while_camera_frame_holds_orientation_and_base_yaw_r
     let m = make_model(&ArmConfig::rebot_dm());
     let dt = 0.02;
 
-    // 1) FRAME_BASE strafe right (-Y): free tool yaw -> status::OK (not SINGULAR), J1 drives
-    //    the strafe without J5/J6 counter-rotation, TCP moves along -Y, pitch/roll stay held.
-    let mut st_base = JogState::default();
-    assert!(st_base.reseed(&m, &B601_INSPECT));
-    let mut q_base = B601_INSPECT;
+    // 1) FRAME_BASE strafe right (-Y) and left (+Y): free tool yaw -> status::OK (not SINGULAR),
+    //    J1 drives the strafe without J5/J6 counter-rotation, pitch/roll stay held.
     let p0 = m.tcp_pose(&B601_INSPECT).p;
     let r0 = m.tcp_pose(&B601_INSPECT).r;
-    for _ in 0..25 {
-        let out = st_base.step(
-            &m,
-            &JogInput {
-                q_meas: q_base,
-                echo: q_base,
-                twist: [0.0, -0.18, 0.0, 0.0, 0.0, 0.0],
-                frame: FRAME_BASE,
-                mode: MODE_CARTESIAN,
-                dt_s: dt,
-                speed_scale: 1.0,
-            },
-        );
-        assert_eq!(out.status, status::OK, "base free-yaw step must not be SINGULAR: {out:?}");
-        st_base.commit();
-        q_base = out.q_target;
-    }
+    let run_base_strafe = |vy: f64| {
+        let mut st = JogState::default();
+        assert!(st.reseed(&m, &B601_INSPECT));
+        let mut q = B601_INSPECT;
+        for _ in 0..25 {
+            let out = st.step(
+                &m,
+                &JogInput {
+                    q_meas: q,
+                    echo: q,
+                    twist: [0.0, vy, 0.0, 0.0, 0.0, 0.0],
+                    frame: FRAME_BASE,
+                    mode: MODE_CARTESIAN,
+                    dt_s: dt,
+                    speed_scale: 1.0,
+                },
+            );
+            assert_eq!(out.status, status::OK, "base free-yaw step must not be SINGULAR: {out:?}");
+            st.commit();
+            q = out.q_target;
+        }
+        q
+    };
+    let q_base = run_base_strafe(-0.18);
     let dp_base = k::sub(&m.tcp_pose(&q_base).p, &p0);
     let dq_base: [f64; 6] = std::array::from_fn(|i| q_base[i] - B601_INSPECT[i]);
     assert!(dp_base[1] < -0.025, "expected strong -Y travel in base frame, got {dp_base:?}");
-    assert!(dq_base[0] < -0.08, "expected J1 to drive base strafe, got {dq_base:?}");
-    // J5 must not counter-rotate negatively against J1- strafe.
-    assert!(dq_base[4] >= -0.01, "J5 must not counter-rotate in base strafe: {dq_base:?}");
-    // Pitch and roll stay held (yaw turns with J1).
+    assert!(dq_base[0] < -0.08, "expected J1 to drive base strafe right, got {dq_base:?}");
+    assert!(dq_base[4].abs() < 0.05, "J5 must stay near zero on base strafe right: {dq_base:?}");
+    assert!(dq_base[5].abs() < 0.08, "J6 must stay near zero on base strafe right: {dq_base:?}");
     let rpy0 = k::r_to_rpy(&r0);
     let rpy_base = k::r_to_rpy(&m.tcp_pose(&q_base).r);
     assert!((rpy_base[0] - rpy0[0]).abs() < 0.02, "roll drifted: {rpy0:?} -> {rpy_base:?}");
     assert!((rpy_base[1] - rpy0[1]).abs() < 0.02, "pitch drifted: {rpy0:?} -> {rpy_base:?}");
     assert!(rpy_base[2] < -0.05, "tool yaw should turn with J1: {rpy0:?} -> {rpy_base:?}");
+
+    let q_left = run_base_strafe(0.18);
+    let dp_left = k::sub(&m.tcp_pose(&q_left).p, &p0);
+    let dq_left: [f64; 6] = std::array::from_fn(|i| q_left[i] - B601_INSPECT[i]);
+    assert!(dp_left[1] > 0.025, "expected strong +Y travel in base frame, got {dp_left:?}");
+    assert!(dq_left[0] > 0.08, "expected J1 to drive base strafe left, got {dq_left:?}");
+    assert!(dq_left[4].abs() < 0.05, "J5 must stay near zero on base strafe left: {dq_left:?}");
+    assert!(dq_left[5].abs() < 0.08, "J6 must stay near zero on base strafe left: {dq_left:?}");
+    let rpy_left = k::r_to_rpy(&m.tcp_pose(&q_left).r);
+    assert!((rpy_left[0] - rpy0[0]).abs() < 0.02, "roll drifted left: {rpy0:?} -> {rpy_left:?}");
+    assert!((rpy_left[1] - rpy0[1]).abs() < 0.02, "pitch drifted left: {rpy0:?} -> {rpy_left:?}");
+    assert!(rpy_left[2] > 0.05, "tool yaw should turn with J1+: {rpy0:?} -> {rpy_left:?}");
+
+    // Near base-axis consistency: 6-DOF FRAME_BASE keeps free_yaw = 1 even within r_xy < 0.03 m.
+    let near_axis = YawRule::new(6, FRAME_BASE, 0.0, &r0, &[0.01, 0.0, 0.35]);
+    assert_eq!(near_axis.free_yaw, 1.0);
+    assert_eq!(near_axis.z_weight, 0.0);
+    let near_axis_5 = YawRule::new(5, FRAME_BASE, 0.0, &r0, &[0.01, 0.0, 0.35]);
+    assert_eq!(near_axis_5.free_yaw, 0.0);
+    assert_eq!(near_axis_5.z_weight, 1.0);
 
     // 2) FRAME_CAMERA strafe right (+x_cam -> base -Y): full 6-DOF orientation still held.
     let mut st_cam = JogState::default();
@@ -654,12 +677,36 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
     assert_ne!(out_lim.limited & (1 << 4), 0);
     assert_eq!(out_lim.q_target[4], m.hi[4]);
 
-    // 5) Unknown mode and 5-DOF non-zero 6th joint rate are rejected fail-closed.
+    // 5) Off-axis rates (J1-J3, J6), unknown mode, and direct rate > view_wmax_rps enforcement.
+    assert!(st.reseed(&m, &B601_INSPECT));
+    for bad_twist in [
+        [0.2, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, -0.2, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.2, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.2],
+        [0.1, 0.0, 0.0, -0.4, 0.0, 0.0],
+    ] {
+        let out_off = st.step(
+            &m,
+            &JogInput {
+                q_meas: B601_INSPECT,
+                echo: B601_INSPECT,
+                twist: bad_twist,
+                frame: FRAME_BASE,
+                mode: MODE_JOINT_RATE,
+                dt_s: dt,
+                speed_scale: 1.0,
+            },
+        );
+        assert_eq!(out_off.status, status::INVALID_INPUT, "off-axis {bad_twist:?} must fail");
+        assert_eq!(st.q_cand(), st.q_ref(), "rejected off-axis must leave q_cand unchanged");
+    }
+
     let out_bad_mode = st.step(
         &m,
         &JogInput {
-            q_meas: at_lim,
-            echo: at_lim,
+            q_meas: B601_INSPECT,
+            echo: B601_INSPECT,
             twist: [0.0; 6],
             frame: FRAME_BASE,
             mode: 2,
@@ -668,11 +715,39 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
         },
     );
     assert_eq!(out_bad_mode.status, status::INVALID_INPUT);
+    assert_eq!(st.q_cand(), st.q_ref());
 
-    let m_so = make_model(&so_cfg());
+    // Direct caller exceeding view_wmax_rps is capped to view_wmax_rps * speed_scale (ANGULAR_CAP)
+    // even when well below v_lag and vmax.
+    let mut cfg_w = so_cfg();
+    cfg_w.jog = Some(crate::jog::JogProfileConfig {
+        view: crate::jog::JogViewConfig { wmax: 0.4 },
+    });
+    let m_so = make_model(&cfg_w);
     let q_so = [0.0, -0.4, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
     let mut st_so = JogState::default();
     assert!(st_so.reseed(&m_so, &q_so));
+    let out_cap = st_so.step(
+        &m_so,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: [0.0, 0.0, 0.0, 3.0, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.5,
+        },
+    );
+    assert_eq!(out_cap.status, status::OK);
+    assert_ne!(out_cap.limited & limited::ANGULAR_CAP, 0);
+    assert_eq!(out_cap.limited & limited::LAG_CAP, 0);
+    let want_cap = 0.4 * 0.5 * dt;
+    assert!(
+        (out_cap.q_target[3] - q_so[3] - want_cap).abs() < 1e-12,
+        "expected view_wmax_rps cap {want_cap}, got {}",
+        out_cap.q_target[3] - q_so[3]
+    );
     let out_so_bad = st_so.step(
         &m_so,
         &JogInput {
@@ -686,4 +761,5 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
         },
     );
     assert_eq!(out_so_bad.status, status::INVALID_INPUT);
+    assert_eq!(st_so.q_cand(), st_so.q_ref());
 }

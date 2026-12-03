@@ -660,6 +660,22 @@ fn abi_slot_handles_reseed_and_staleness() {
     assert!(io[IO_Q_TARGET + 3] < prev[3], "J4 must move negatively");
     assert!(io[IO_Q_TARGET + 4] > prev[4], "J5 must move positively");
     assert_eq!(abi::commit(h), status::OK);
+    // invalid IO_MODE encodings and off-axis joint rates fail closed with no candidate mutation
+    let committed: [f64; 8] = std::array::from_fn(|i| io[IO_Q_TARGET + i]);
+    io[8..16].copy_from_slice(&committed);
+    io[16..24].copy_from_slice(&committed);
+    for bad_mode in [f64::NAN, 0.5, -1.0, 2.0, f64::INFINITY] {
+        io[24..30].copy_from_slice(&[0.0, 0.0, 0.0, -0.5, 0.0, 0.0]);
+        io[IO_MODE] = bad_mode;
+        assert_eq!(abi::step(h), status::INVALID_INPUT, "bad IO_MODE {bad_mode:?} must fail");
+        assert_eq!(&io[IO_Q_TARGET..IO_Q_TARGET + 8], &committed, "q_cand must stay unchanged on bad mode {bad_mode:?}");
+    }
+    io[IO_MODE] = 1.0;
+    for off_axis in [[0.2, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.2]] {
+        io[24..30].copy_from_slice(&off_axis);
+        assert_eq!(abi::step(h), status::INVALID_INPUT, "off-axis {off_axis:?} must fail");
+        assert_eq!(&io[IO_Q_TARGET..IO_Q_TARGET + 8], &committed, "q_cand must stay unchanged on off-axis {off_axis:?}");
+    }
     io[IO_MODE] = 0.0;
     // a second init replaces the slot and invalidates the handle
     let r2: Value = serde_json::from_str(&abi::init_json(&serde_json::to_string(&snapshot(&cfg)).unwrap())).unwrap();

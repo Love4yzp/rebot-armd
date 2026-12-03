@@ -111,10 +111,6 @@ struct YawRule {
 
 impl YawRule {
     fn new(arm_dof: usize, frame: u8, w_b_z: f64, goal_r: &Mat3, goal_p: &Vec3) -> Self {
-        let r_xy = (goal_p[0] * goal_p[0] + goal_p[1] * goal_p[1]).sqrt();
-        if r_xy < 0.03 {
-            return Self { free_yaw: 0.0, z_weight: 1.0 };
-        }
         if arm_dof == 6 {
             return if frame == FRAME_BASE && w_b_z == 0.0 {
                 Self { free_yaw: 1.0, z_weight: 0.0 }
@@ -122,7 +118,8 @@ impl YawRule {
                 Self { free_yaw: 0.0, z_weight: 1.0 }
             };
         }
-        if arm_dof != 5 {
+        let r_xy = (goal_p[0] * goal_p[0] + goal_p[1] * goal_p[1]).sqrt();
+        if arm_dof != 5 || r_xy < 0.03 {
             return Self { free_yaw: 0.0, z_weight: 1.0 };
         }
         let x_z = k::column(goal_r, 0)[2];
@@ -413,31 +410,45 @@ impl JogState {
         let s_in = inp.speed_scale;
         let q_ref = self.q_ref;
         if inp.mode == MODE_JOINT_RATE {
-            if (n..6).any(|j| inp.twist[j] != 0.0) {
+            // Wrist look axes only (J4 = twist[3], J5 = twist[4]); J1-J3 and J6 must be zero.
+            if n < 5
+                || inp.twist[0] != 0.0
+                || inp.twist[1] != 0.0
+                || inp.twist[2] != 0.0
+                || inp.twist[5] != 0.0
+            {
                 return self.reject(m, status::INVALID_INPUT, 0, inp);
             }
-            let mut dq = [0.0f64; JOG_MAX_DOF];
-            let mut nonzero = false;
-            for j in 0..n {
-                let d = inp.twist[j] * s_in * dt;
-                if !d.is_finite() {
-                    return self.reject(m, status::INVALID_INPUT, 0, inp);
-                }
-                dq[j] = d;
-                if d != 0.0 {
-                    nonzero = true;
+            let mut w = [inp.twist[3], inp.twist[4]];
+            let nw = (w[0] * w[0] + w[1] * w[1]).sqrt();
+            if !nw.is_finite() {
+                return self.reject(m, status::INVALID_INPUT, 0, inp);
+            }
+            let wmax = m.caps.view_wmax_rps;
+            if nw > wmax {
+                let k_w = wmax / nw;
+                w[0] *= k_w;
+                w[1] *= k_w;
+                if nw > wmax * (1.0 + 1e-12) {
+                    lim |= limited::ANGULAR_CAP;
                 }
             }
-            if !nonzero {
+            let mut dq = [0.0f64; JOG_MAX_DOF];
+            dq[3] = w[0] * s_in * dt;
+            dq[4] = w[1] * s_in * dt;
+            if !dq[3].is_finite() || !dq[4].is_finite() {
+                return self.reject(m, status::INVALID_INPUT, 0, inp);
+            }
+            if dq[3] == 0.0 && dq[4] == 0.0 {
                 self.q_cand = q_ref;
-                return self.output(m, &q_ref, status::OK, 0, 1.0, 0.0, &inp.q_meas);
+                return self.output(m, &q_ref, status::OK, lim, 1.0, 0.0, &inp.q_meas);
             }
             let (q_c, scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt, s_in);
             if !all_finite(&q_c[..n]) {
-                return self.reject(m, status::BRANCH, bound_lim, inp);
+                return self.reject(m, status::BRANCH, lim | bound_lim, inp);
             }
             self.q_cand = q_c;
-            return self.output(m, &q_c, status::OK, bound_lim, scale, 0.0, &inp.q_meas);
+            return self.output(m, &q_c, status::OK, lim | bound_lim, scale, 0.0, &inp.q_meas);
         }
         if inp.mode != MODE_CARTESIAN {
             return self.reject(m, status::INVALID_INPUT, 0, inp);
