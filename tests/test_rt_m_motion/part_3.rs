@@ -6,60 +6,6 @@
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_deferred_park_enforces_original_deadline_on_both_owners() {
-    // 12a. Legacy WS owner: deferred park continuation uses the ORIGINAL request deadline
-    //      (80 ms here, NOT a fresh 15 s timeout); when rearm outlives the original deadline,
-    //      continuation fails DEADLINE_EXPIRED with no motion, and direct install past
-    //      `cont.deadline` is refused even with a freshly-extended slot deadline.
-    {
-        let (drv, _knobs) = MotionTestDriver::new(
-            vec![0.4, 0.2],
-            Duration::from_millis(200), // longer than the 80 ms original request deadline
-            Duration::from_millis(5),
-            None,
-        );
-        let sup = Arc::new(ArmSupervisor::new(parkable_2dof_config()).with_driver(Box::new(drv)));
-        let (mut ws, gen, _, sup, _) = common::torqued_rig(sup, &[0.4, 0.2]).await;
-
-        // Enter holding_after_clear via E-stop + clear_fault.
-        let _ = sup.trigger_e_stop().await;
-        sup.inner().write().await.tick(0.01);
-        sup.clear_fault().await.expect("clear_fault -> holding_after_clear");
-        assert!(sup.inner().read().await.holding_after_clear());
-
-        sup.set_motion_plan_deadline(Duration::from_millis(80)).await;
-        let epoch = sup.get_observation().await.epoch_id;
-        let req_started = Instant::now();
-        let ack = common::rpc(&mut ws, gen, epoch, "/api/v1/motion/unload", json!({})).await;
-        assert_eq!(ack["type"], "command_ack", "{ack}");
-
-        let cont = sup
-            .inner()
-            .read()
-            .await
-            .park_continuation()
-            .expect("deferred park continuation installed");
-        assert_eq!(cont.phase, ParkContinuationPhase::WaitingRearm);
-        assert!(
-            cont.deadline <= req_started + Duration::from_millis(500),
-            "continuation deadline must reflect the original ~80 ms request deadline, not a fresh 15 s timeout"
-        );
-
-        // Wait past the original 80 ms deadline (well under 15 s) without letting rearm complete first.
-        tokio::time::sleep(Duration::from_millis(140)).await;
-        for _ in 0..10 {
-            sup.inner().write().await.tick(0.01);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            if sup.inner().read().await.park_continuation().is_none() {
-                break;
-            }
-        }
-        let inner = sup.inner().read().await;
-        assert!(inner.park_continuation().is_none(), "expired park continuation must be cleared");
-        assert!(inner.active_trajectory.is_none(), "no motion may start after original deadline");
-        assert_eq!(inner.last_action.as_ref().and_then(|a| a.code.as_deref()), Some("DEADLINE_EXPIRED"));
-        assert!(inner.is_torqued && !inner.pending_normal_unload);
-    }
-
     // 12b. Direct `install_park_continuation_at`: even when `slot.authority.deadline` is freshly
     //      extended far into the future, `now > cont.deadline` is refused with `DeadlineExpired`.
     {
@@ -268,83 +214,6 @@ async fn ws_lock_attribution_records_static_command_and_action_id_in_tick_diagno
         assert_eq!(counts, AllocCounts::ZERO, "lock attribution hot path must allocate 0 bytes");
         assert_eq!(longest.command, Some("/api/v1/motion/jog"));
         assert_eq!(longest.action_id, Some(123));
-    }
-
-    // 11b. Real WS + HTTP GET /api/v1/diagnostics/tick: verify lock breakdowns name the WS
-    //      command path and action_id when the tick observes/waits on a WS write hold.
-    {
-        let cfg = dm_config_with_planning_load();
-        let mut q0 = cfg.home_positions.clone();
-        q0[0] += 0.20;
-        let sup = Arc::new(ArmSupervisor::new(cfg));
-        let (mut ws, gen, _, sup, addr) = common::torqued_rig(sup, &q0).await;
-        // Inject a 25 ms hold (> 20 ms tick period) inside Lock #2 of `/api/v1/motion/jog` so
-        // the 50 Hz control tick deterministically blocks on this write guard, guaranteeing that
-        // `max_tick` in `GET /api/v1/diagnostics/tick` names `/api/v1/motion/jog` and its action_id
-        // in both `waited_for` and `longest_hold`.
-        {
-            let mut inner = sup.inner().write().await;
-            inner.before_install_hook = Some(Box::new(|_| {
-                std::thread::sleep(Duration::from_millis(25));
-            }));
-        }
-        let ep = sup.get_observation().await.epoch_id;
-        let mut jog_t = q0.clone();
-        jog_t[0] -= 0.08;
-        let ack = common::rpc(
-            &mut ws,
-            gen,
-            ep,
-            "/api/v1/motion/jog",
-            json!({"target_positions": jog_t, "duration_secs": 0.4}),
-        )
-        .await;
-        assert_eq!(ack["type"], "command_ack", "{ack}");
-        let action_id = ack["action_id"].as_u64().expect("jog action_id");
-        // Wait for at least two 50 Hz ticks so the hold log is drained into `LockFreeTickStats`.
-        tokio::time::sleep(Duration::from_millis(80)).await;
-
-        let resp = reqwest::get(format!("http://{addr}/api/v1/diagnostics/tick"))
-            .await
-            .expect("GET /api/v1/diagnostics/tick");
-        assert!(resp.status().is_success());
-        let body: serde_json::Value = resp.json().await.expect("tick diagnostics JSON");
-
-        // Verify raw tick samples captured BOTH command path and action_id on the jog Lock #2 hold.
-        let samples = sup.tick_samples();
-        let jog_holder = samples
-            .iter()
-            .flat_map(|s| s.longest_hold.into_iter().chain(s.waited_for))
-            .find(|h| h.command == Some("/api/v1/motion/jog") && h.action_id == Some(action_id));
-        assert!(
-            jog_holder.is_some(),
-            "expected tick_samples to attribute /api/v1/motion/jog action_id={action_id}; samples={:?}",
-            samples
-                .iter()
-                .filter_map(|s| s.longest_hold.map(|h| (h.command, h.action_id, h.hold_us)))
-                .collect::<Vec<_>>()
-        );
-
-        // Verify the HTTP JSON lock breakdowns (`max_tick` / `max_release`) expose `command` and `action_id`.
-        let mt = &body["max_tick"];
-        let breakdown_holder = mt
-            .get("longest_hold")
-            .filter(|h| h.get("command").and_then(|c| c.as_str()) == Some("/api/v1/motion/jog"))
-            .or_else(|| {
-                mt.get("waited_for")
-                    .filter(|h| h.get("command").and_then(|c| c.as_str()) == Some("/api/v1/motion/jog"))
-            })
-            .or_else(|| {
-                body["max_release"]
-                    .get("longest_hold")
-                    .filter(|h| h.get("command").and_then(|c| c.as_str()) == Some("/api/v1/motion/jog"))
-            });
-        let h_json = breakdown_holder.unwrap_or_else(|| {
-            panic!("expected /api/v1/diagnostics/tick lock breakdown to name /api/v1/motion/jog; body={body}")
-        });
-        assert_eq!(h_json["command"], "/api/v1/motion/jog", "{h_json}");
-        assert_eq!(h_json["action_id"], action_id, "{h_json}");
-        assert_eq!(h_json["kind"], "write", "{h_json}");
     }
 }
 
@@ -556,15 +425,8 @@ async fn legacy_recording_start_active_sampling_during_motion_and_stop_lock_hold
     jog_t[0] += 0.18;
     jog_t[3] -= 0.10;
     let ep = sup.get_observation().await.epoch_id;
-    let jog_ack = common::rpc(
-        &mut ws,
-        gen,
-        ep,
-        "/api/v1/motion/jog",
-        json!({"target_positions": jog_t, "duration_secs": 0.4}),
-    )
-    .await;
-    assert_eq!(jog_ack["type"], "command_ack", "{jog_ack}");
+    let stamp = sup.capture_admission_stamp();
+    sup.jog(stamp, jog_t, Some(0.4), Some(ep)).await.unwrap();
     let jog_holds = sup.inner().take_hold_history();
 
     tokio::time::sleep(Duration::from_millis(320)).await;
@@ -681,202 +543,12 @@ async fn legacy_recording_start_active_sampling_during_motion_and_stop_lock_hold
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_ws_unload_and_park_presets_lock_holds_under_2ms_with_off_lock_planning() {
-    use armd::api::create_router_calibration;
-    use armd::api::proxy::DetectorUpstream;
-    use armd::calibration::CalibrationDeps;
-    use armd::diagnostics::DiagnosticsState;
-    use armd::grasp::GraspDeps;
     use common::{TestArm, INSPECT};
-    use tokio::net::TcpListener;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let keepout_path = tmp.path().join("keepout.json");
-    let gripper_calib_path = tmp.path().join("gripper_calib.json");
-    let commissioning_path = tmp.path().join("tool_commissioning.json");
-    let calib_path = tmp.path().join("calibration.json");
-    let setup_path = tmp.path().join("grasp_setup.json");
 
-    let mut cfg = dm_config_with_planning_load();
-    if let Some(ws) = cfg.workspace.as_mut() {
-        ws.keepout_boxes.push(KeepoutBox {
-            name: "rear_box".into(),
-            min_m: [-0.55, -0.45, 0.05],
-            max_m: [-0.35, -0.25, 0.25],
-        });
-    }
-    let arm = TestArm::new();
-    let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(arm.clone())));
-    // Run startup loaders exactly like real boot to verify the very first unload hits the cache.
-    armd::keepout::load_into(&sup, &keepout_path).await.unwrap();
-    armd::gripper_calib::load_into(&sup, &gripper_calib_path).await;
-    armd::tool::load_commissioning_into(&sup, &commissioning_path).await;
-    armd::calibration::load_into(&sup, &calib_path, None).await.unwrap();
-
-    let up = DetectorUpstream::parse("http://127.0.0.1:9").unwrap();
-    let grasp_deps = GraspDeps {
-        source: Arc::new(StubDetectionSource),
-        setup_path: Some(setup_path.clone()),
-    };
-    let mut calib_deps = CalibrationDeps::new(calib_path.clone(), Some(setup_path.clone()), up.clone());
-    calib_deps.backup_dir = tmp.path().join("backups");
-    let router = create_router_calibration(
-        sup.clone(),
-        up,
-        grasp_deps,
-        DiagnosticsState::global(),
-        calib_deps,
-        OperatorAuth::disabled(),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-
-    let ticker_stop = Arc::new(AtomicBool::new(false));
-    let ticker_stop_bg = ticker_stop.clone();
-    let ticker_sup = sup.clone();
-    let ticker_jh = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        while !ticker_stop_bg.load(Ordering::Acquire) {
-            interval.tick().await;
-            ticker_sup.tick(0.02).await;
-        }
-    });
-
-    let _ = tokio::task::spawn_blocking(|| {}).await;
-    let (mut ws, gen) = common::controller(addr).await;
-    let ep = sup.get_observation().await.epoch_id;
-    let ack = common::rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
-    assert_eq!(ack["type"], "command_ack", "{ack}");
-    reset_test_arm_state(&arm, &sup, INSPECT).await;
-
-    let cases: [(&str, bool, &str, Option<Vec<f32>>); 5] = [
-        ("/api/v1/motion/unload", false, "/api/v1/motion/unload", None),
-        ("preset:unload", true, "unload", None),
-        ("preset:park", true, "park", None),
-        ("preset:home", true, "home", None),
-        ("preset:custom", true, "custom_pose", Some({ let mut q = INSPECT.to_vec(); q[0] -= 0.18; q })),
-    ];
-
-    for (label, is_preset, target, pos_opt) in cases {
-        let pq_before = sup.inner().read().await.prepared_quintics_used;
-        sup.inner().set_hold_history_enabled(true);
-        let _ = sup.inner().take_hold_history();
-
-        let ep = sup.get_observation().await.epoch_id;
-        if is_preset {
-            let r = common::preset(&mut ws, gen, ep, target, pos_opt).await;
-            assert_eq!(r["type"], "preset_ack", "{label}: {r}");
-        } else {
-            let r = common::rpc(&mut ws, gen, ep, target, json!({})).await;
-            assert_eq!(r["type"], "command_ack", "{label}: {r}");
-        }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-
-        let holds = sup.inner().take_hold_history();
-        sup.inner().set_hold_history_enabled(false);
-        let non_tick: Vec<_> = holds.iter().copied().filter(|h| !h.is_control_tick).collect();
-        let (r_wall, r_cpu, w_wall, w_cpu) = summarize_holds(&non_tick);
-        eprintln!(
-            "[UNLOAD_LOCK_HOLD] {label:<24} n={:<3} read_max={r_wall:>4}us(cpu={r_cpu:>4}us) write_max={w_wall:>4}us(cpu={w_cpu:>4}us)",
-            non_tick.len(),
-        );
-        assert_all_holds_bounded_2ms(&non_tick, label);
-        assert!(
-            sup.inner().read().await.prepared_quintics_used > pq_before,
-            "{label} must install via off-lock PreparedMotionSlot"
-        );
-
-        reset_test_arm_state(&arm, &sup, INSPECT).await;
-        if !sup.get_observation().await.is_torqued {
-            let ep = sup.get_observation().await.epoch_id;
-            let ack = common::rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
-            assert_eq!(ack["type"], "command_ack", "re-torque after {label}: {ack}");
-            reset_test_arm_state(&arm, &sup, INSPECT).await;
-        }
-    }
-
-    // 2. Runtime config mutation (keepout activation) -> very first unload afterwards must hit
-    //    the refreshed off-lock motion config cache and stay <= 2 ms.
-    let ep = sup.get_observation().await.epoch_id;
-    let ko_ack = common::rpc(
-        &mut ws,
-        gen,
-        ep,
-        "/api/v1/workspace/keepout",
-        json!({"boxes": [{"name": "post_mut_box", "min_m": [0.45, -0.45, 0.05], "max_m": [0.55, -0.35, 0.20]}]}),
-    )
-    .await;
-    assert_eq!(ko_ack["type"], "command_ack", "keepout activation: {ko_ack}");
-    {
-        let pq_before = sup.inner().read().await.prepared_quintics_used;
-        sup.inner().set_hold_history_enabled(true);
-        let _ = sup.inner().take_hold_history();
-        let ep = sup.get_observation().await.epoch_id;
-        let r = common::rpc(&mut ws, gen, ep, "/api/v1/motion/unload", json!({})).await;
-        assert_eq!(r["type"], "command_ack", "post-mutation unload: {r}");
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let holds = sup.inner().take_hold_history();
-        sup.inner().set_hold_history_enabled(false);
-        let non_tick: Vec<_> = holds.iter().copied().filter(|h| !h.is_control_tick).collect();
-        let (r_wall, r_cpu, w_wall, w_cpu) = summarize_holds(&non_tick);
-        eprintln!(
-            "[UNLOAD_LOCK_HOLD] {:<24} n={:<3} read_max={r_wall:>4}us(cpu={r_cpu:>4}us) write_max={w_wall:>4}us(cpu={w_cpu:>4}us)",
-            "unload(post_keepout)",
-            non_tick.len(),
-        );
-        assert_all_holds_bounded_2ms(&non_tick, "unload(post_keepout)");
-        assert!(sup.inner().read().await.prepared_quintics_used > pq_before);
-        reset_test_arm_state(&arm, &sup, INSPECT).await;
-        if !sup.get_observation().await.is_torqued {
-            let ep = sup.get_observation().await.epoch_id;
-            let ack = common::rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
-            assert_eq!(ack["type"], "command_ack", "{ack}");
-            reset_test_arm_state(&arm, &sup, INSPECT).await;
-        }
-    }
-
-    // 3. Deferred park continuation (`holding_after_clear` -> `/api/v1/motion/unload` ->
-    //    `spawn_park_continuation` off-lock planning + short install) must keep every hold <= 2 ms.
-    {
-        let ep = sup.get_observation().await.epoch_id;
-        let estop_res = sup.trigger_e_stop().await;
-        assert!(estop_res.1 > ep);
-        let ep = sup.get_observation().await.epoch_id;
-        let clr = common::rpc(&mut ws, gen, ep, "/api/v1/safety/clear_fault", json!({})).await;
-        assert_eq!(clr["type"], "command_ack", "clear_fault for holding_after_clear: {clr}");
-        assert!(sup.inner().read().await.holding_after_clear());
-
-        let pq_before = sup.inner().read().await.prepared_quintics_used;
-        sup.inner().set_hold_history_enabled(true);
-        let _ = sup.inner().take_hold_history();
-        let ep = sup.get_observation().await.epoch_id;
-        let r = common::rpc(&mut ws, gen, ep, "/api/v1/motion/unload", json!({})).await;
-        assert_eq!(r["type"], "command_ack", "deferred continuation unload: {r}");
-        let wait_until = Instant::now() + Duration::from_secs(2);
-        while sup.inner().read().await.prepared_quintics_used == pq_before && Instant::now() < wait_until {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            sup.inner().read().await.prepared_quintics_used > pq_before,
-            "deferred park continuation must install planned quintic off-lock"
-        );
-        let holds = sup.inner().take_hold_history();
-        sup.inner().set_hold_history_enabled(false);
-        let non_tick: Vec<_> = holds.iter().copied().filter(|h| !h.is_control_tick).collect();
-        let (r_wall, r_cpu, w_wall, w_cpu) = summarize_holds(&non_tick);
-        eprintln!(
-            "[UNLOAD_LOCK_HOLD] {:<24} n={:<3} read_max={r_wall:>4}us(cpu={r_cpu:>4}us) write_max={w_wall:>4}us(cpu={w_cpu:>4}us)",
-            "unload(deferred_cont)",
-            non_tick.len(),
-        );
-        assert_all_holds_bounded_2ms(&non_tick, "unload(deferred_cont)");
-    }
-
-    ticker_stop.store(true, Ordering::Release);
-    let _ = ticker_jh.await;
-
-    // 4. Regression check: explicitly disabled PowerBudget (`enabled: false`) survives a config
-    //    activation without hashing the disabled budget to nonzero (must not fail with PLAN_STALE).
+    // Regression check: explicitly disabled PowerBudget (`enabled: false`) survives a config
+    // activation without hashing the disabled budget to nonzero (must not fail with PLAN_STALE).
     {
         let mut pb_cfg = dm_config_with_planning_load();
         if let Some(pb) = pb_cfg.power_budget.as_mut() {
@@ -886,27 +558,9 @@ async fn legacy_ws_unload_and_park_presets_lock_holds_under_2ms_with_off_lock_pl
         let pb_sup = Arc::new(ArmSupervisor::new(pb_cfg).with_driver(Box::new(pb_arm.clone())));
         let pb_keepout = tmp.path().join("pb_keepout.json");
         armd::keepout::load_into(&pb_sup, &pb_keepout).await.unwrap();
-        let pb_router = create_router(pb_sup.clone(), OperatorAuth::disabled());
-        let pb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pb_addr = pb_listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(pb_listener, pb_router).await.unwrap() });
-        let pb_stop = Arc::new(AtomicBool::new(false));
-        let pb_stop_bg = pb_stop.clone();
-        let pb_tick_sup = pb_sup.clone();
-        let pb_jh = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(20));
-            while !pb_stop_bg.load(Ordering::Acquire) {
-                interval.tick().await;
-                pb_tick_sup.tick(0.02).await;
-            }
-        });
-        let (mut pb_ws, pb_gen) = common::controller(pb_addr).await;
-        let ep = pb_sup.get_observation().await.epoch_id;
-        let ack = common::rpc(&mut pb_ws, pb_gen, ep, "/api/v1/torque", json!({"enable": true})).await;
-        assert_eq!(ack["type"], "command_ack", "{ack}");
-        reset_test_arm_state(&pb_arm, &pb_sup, INSPECT).await;
-        let ws_before = pb_sup.inner().read().await.workspace_revision;
-        let ep = pb_sup.get_observation().await.epoch_id;
+        let (mut pb_ws, pb_gen, ep, pb_sup, _addr, _exec) =
+            common::executor_torqued_rig(pb_sup, &INSPECT).await;
+        let ws_before = pb_sup.published_config().await.unwrap().keepout.revision;
         let ko = common::rpc(
             &mut pb_ws,
             pb_gen,
@@ -916,13 +570,9 @@ async fn legacy_ws_unload_and_park_presets_lock_holds_under_2ms_with_off_lock_pl
         )
         .await;
         assert_eq!(ko["type"], "command_ack", "{ko}");
-        let ws_after = pb_sup.inner().read().await.workspace_revision;
+        let ws_after = pb_sup.published_config().await.unwrap().keepout.revision;
         assert!(ws_after > ws_before, "keepout activation must bump workspace_revision");
-        let cached_pb = pb_sup.hub().legacy_motion_config().expect("legacy motion config cached");
-        assert_eq!(
-            cached_pb.workspace_revision, ws_after,
-            "config activation must refresh legacy_motion_config to the activated workspace_revision"
-        );
+        let cached_pb = pb_sup.hub().motion_config().expect("executor motion config cached");
         assert_eq!(
             cached_pb.power_budget_hash, 0,
             "disabled PowerBudget must hash to 0 in cached MotionConfigSnapshot"
@@ -930,8 +580,6 @@ async fn legacy_ws_unload_and_park_presets_lock_holds_under_2ms_with_off_lock_pl
         let ep = pb_sup.get_observation().await.epoch_id;
         let unload_ack = common::rpc(&mut pb_ws, pb_gen, ep, "/api/v1/motion/unload", json!({})).await;
         assert_eq!(unload_ack["type"], "command_ack", "disabled-PowerBudget unload must not PLAN_STALE: {unload_ack}");
-        pb_stop.store(true, Ordering::Release);
-        let _ = pb_jh.await;
     }
 }
 
@@ -1156,46 +804,7 @@ async fn run_legacy_ws_ordinary_owner_handlers_lock_hold_audit() {
     sup.inner().set_hold_history_enabled(true);
     let _ = sup.inner().take_hold_history();
 
-    // --- 1. Motion family (jog/move_joints, home, unload, presets, gravity_comp) ---
-    let mut jog_t = INSPECT.to_vec();
-    jog_t[0] += 0.22;
-    jog_t[1] += 0.12;
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/motion/jog", "/api/v1/motion/jog", json!({"target_positions": jog_t, "duration_secs": 0.6}), true, &mut measurements).await;
-    reset_test_arm_state(&arm, &sup, INSPECT).await;
-
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/motion/home", "/api/v1/motion/home", json!({"duration_secs": 0.6}), true, &mut measurements).await;
-    reset_test_arm_state(&arm, &sup, INSPECT).await;
-
-    measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/motion/unload", "/api/v1/motion/unload", json!({}), true, &mut measurements).await;
-    reset_test_arm_state(&arm, &sup, INSPECT).await;
-    if !sup.get_observation().await.is_torqued {
-        let ep = sup.get_observation().await.epoch_id;
-        let _ = common::rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
-        reset_test_arm_state(&arm, &sup, INSPECT).await;
-    }
-
-    for (label, name, pos_opt) in [
-        ("preset:home", "home", None),
-        ("preset:park", "park", None),
-        ("preset:unload", "unload", None),
-        ("preset:custom", "custom_pose", Some({ let mut q = INSPECT.to_vec(); q[0] -= 0.20; q })),
-    ] {
-        let before = sup.tick_samples().len();
-        let ep = sup.get_observation().await.epoch_id;
-        let r = common::preset(&mut ws, gen, ep, name, pos_opt).await;
-        assert_eq!(r["type"], "preset_ack", "{label}: {r}");
-        tokio::time::sleep(Duration::from_millis(45)).await;
-        let samples = sup.tick_samples();
-        let max_hold = samples[before.min(samples.len())..].iter().map(|s| s.writer_hold_us).max().unwrap_or(0);
-        measurements.push((label, max_hold, r["type"].to_string()));
-        reset_test_arm_state(&arm, &sup, INSPECT).await;
-        if !sup.get_observation().await.is_torqued {
-            let ep = sup.get_observation().await.epoch_id;
-            let _ = common::rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
-            reset_test_arm_state(&arm, &sup, INSPECT).await;
-        }
-    }
-
+    // --- 1. Motion family (jog/home/unload/presets are ExecutorOnly; gravity_comp is unified) ---
     measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/mode/gravity_comp(on)", "/api/v1/mode/gravity_comp", json!({"enable": true}), false, &mut measurements).await;
     measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/mode/gravity_comp(off)", "/api/v1/mode/gravity_comp", json!({"enable": false}), false, &mut measurements).await;
     reset_test_arm_state(&arm, &sup, INSPECT).await;

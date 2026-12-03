@@ -2165,30 +2165,12 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 replay: None,
                 dry_run_grasp: None,
             };
-            let mut pending_motion: Option<motion::PendingMotion> = None;
             let mut pending_config_write: Option<config::PendingConfigJob> = None;
             #[cfg(any(test, feature = "testing"))]
             maybe_pause_worker_before_lock(&recv_connection).await;
             let command_label: &'static str = entry
                 .and_then(|e| e.key.path)
                 .unwrap_or_else(|| frame_kind.as_static_str());
-            // Fetch cached legacy motion config (refreshing limits off-lock if a runtime limit
-            // commit bumped `motion_config_revision`) and pre-parse motion/preset requests strictly
-            // off `SupervisorLock` so Lock #1 performs zero `ArmConfig` clones and zero JSON parsing.
-            let cached_motion_cfg = if matches!(frame_kind, FrameKind::Preset)
-                || matches!(
-                    entry.and_then(|e| e.key.path),
-                    Some("/api/v1/motion/jog" | "/api/v1/motion/home" | "/api/v1/motion/unload")
-                ) {
-                recv_supervisor.get_fresh_legacy_motion_config().await
-            } else {
-                None
-            };
-            let mut preparsed_motion = motion::preparse_motion_frame(
-                frame_kind,
-                entry.and_then(|e| e.key.path),
-                &value,
-            );
             let mut reply_gate_guard;
             let lock1_reply: Option<dispatch::OwnerReply> = {
                 let mut inner = recv_supervisor.inner().write().await;
@@ -2213,7 +2195,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         let mut ctx = OwnerDispatchCtx {
                             inner: &mut inner,
                             stamp,
-                            received_at,
                             path: $path,
                             value: &value,
                             epoch: $epoch,
@@ -2223,9 +2204,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             recv_deps: &recv_deps,
                             recv_calib: &recv_calib,
                             action_pending: &mut action_pending,
-                            pending_motion: &mut pending_motion,
-                            cached_motion_cfg: cached_motion_cfg.as_ref(),
-                            preparsed_motion: &mut preparsed_motion,
                             pending_config_write: &mut pending_config_write,
                         };
                         ($handler)(&mut ctx)
@@ -2387,24 +2365,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 drop(reply_gate_guard.take());
             }
 
-            let allows_motion_deferred = entry.is_some_and(|e| matches!(e.reply, ReplyPolicy::CommandDeferred | ReplyPolicy::PresetReply));
-            if allows_motion_deferred {
-                if let Some(pending) = pending_motion.take() {
-                    let Some((next, gate)) = motion::complete_pending_motion(
-                        pending,
-                        stamp,
-                        &recv_supervisor,
-                        &recv_connection,
-                        &recv_generation,
-                        &worker_closing,
-                        &worker_command_reply_pending,
-                        &worker_tasks,
-                    ).await else { break; };
-                    reply_gate_guard = gate;
-                    response = next;
-                }
-            }
-
             let allows_deferred = entry.is_some_and(|e| e.reply == ReplyPolicy::CommandDeferred);
             if allows_deferred {
                 if let Some((plan, generation)) = action_pending.plan.take() {
@@ -2473,7 +2433,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     || action_pending.macro_action.is_some()
                     || action_pending.replay.is_some()
                     || action_pending.dry_run_grasp.is_some()
-                    || pending_motion.is_some()
                     || pending_config_write.is_some();
                 debug_assert!(
                     !unexpected_deferred,

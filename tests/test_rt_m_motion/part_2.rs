@@ -47,35 +47,6 @@ fn m1_prepared_plan_authority_and_deadline_enforced_at_install() {
         assert!(sup.inner().read().await.active_trajectory.is_none(), "expired home must not start motion");
         assert_eq!(sup.get_observation().await.commanded_positions, vec![0.8, 0.4]);
 
-        // 8b. Legacy WS /api/v1/motion/home delayed past bounded deadline is refused DEADLINE_EXPIRED.
-        {
-            struct PauseGuard(String);
-            impl Drop for PauseGuard {
-                fn drop(&mut self) { armd::api::ws::set_test_ws_blocking_plan_paused(&self.0, false); }
-            }
-            let (drv, _) = MotionTestDriver::new(vec![0.8, 0.4], Duration::ZERO, Duration::ZERO, None);
-            let sup = Arc::new(ArmSupervisor::new(parkable_2dof_config()).with_driver(Box::new(drv)));
-            sup.set_motion_plan_deadline(Duration::from_millis(50)).await;
-            let (mut ws, gen, ep, sup, _addr) = common::torqued_rig(sup, &[0.8, 0.4]).await;
-            let conn_id = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
-            armd::api::ws::set_test_ws_blocking_plan_paused(&conn_id, true);
-            let _guard = PauseGuard(conn_id.clone());
-            let unpause_conn = conn_id.clone();
-            tokio::spawn(async move {
-                let wait_until = tokio::time::Instant::now() + Duration::from_secs(2);
-                while armd::api::ws::test_ws_blocking_plan_blocked_count(&unpause_conn) < 1
-                    && tokio::time::Instant::now() < wait_until
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                tokio::time::sleep(Duration::from_millis(90)).await;
-                armd::api::ws::set_test_ws_blocking_plan_paused(&unpause_conn, false);
-            });
-            let resp = common::rpc(&mut ws, gen, ep, "/api/v1/motion/home", json!({})).await;
-            assert_eq!((&resp["type"], &resp["code"]), (&json!("command_reject"), &json!("DEADLINE_EXPIRED")), "{resp}");
-            assert!(sup.inner().read().await.active_trajectory.is_none());
-        }
-
         // 8c. Executor broker: a pre-Stop prepared plan staged into a post-Stop descriptor is refused
         //     with STOPPED inside the single install path (no motion starts).
         {
@@ -1173,25 +1144,21 @@ async fn m4_nine_dof_urdf_chain_plus_gripper_motion_and_over_limit_rejection() {
         "unexpected RT executor rejection: {rt_err:?}"
     );
 
-    // 11c. Legacy WS jog, home, unload (park) + ArmSupervisor::{jog,home} move ALL 9 joints
+    // 11c. Direct motion planning & install (jog, home, park) move ALL 9 joints
     //      (including joint 8 and gripper at index 8) without silent drop.
     let (drv, _) = MotionTestDriver::new(vec![0.0; 9], Duration::ZERO, Duration::ZERO, None);
     let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
-    let (mut ws, gen, _, sup, _) = common::torqued_rig(sup, &[0.0; 9]).await;
+    sup.set_lease_enabled(false).await;
+    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
     let epoch = sup.get_observation().await.epoch_id;
 
     let target9 = vec![0.10, -0.10, 0.15, -0.15, 0.20, -0.20, 0.25, -0.35, 0.45];
-    let jog_ack = common::rpc(
-        &mut ws,
-        gen,
-        epoch,
-        "/api/v1/motion/jog",
-        json!({ "target_positions": target9, "duration_secs": 0.2, "speed_scale": 0.5 }),
-    )
-    .await;
-    assert_eq!(jog_ack["type"], "command_ack", "{jog_ack}");
     {
-        let inner = sup.inner().read().await;
+        let mut inner = sup.inner().write().await;
+        let snap = MotionPlanSnapshot::from_supervisor(&inner);
+        let plan = req::prepare_motion(&snap, &MotionRequest::jog(target9.clone(), Some(0.2), Some(0.5))).unwrap();
+        let stamp = inner.current_admission_stamp();
+        req::install_jog(&mut inner, stamp, &plan.slot, plan.heap_traj, Some(epoch), false).unwrap();
         let (caps, cap_dof) = inner
             .active_trajectory
             .as_ref()
@@ -1208,7 +1175,7 @@ async fn m4_nine_dof_urdf_chain_plus_gripper_motion_and_over_limit_rejection() {
             break;
         }
     }
-    assert!(sup.inner().read().await.active_trajectory.is_none(), "9-DOF WS jog trajectory must finish");
+    assert!(sup.inner().read().await.active_trajectory.is_none(), "9-DOF jog trajectory must finish");
     let obs_after_jog = sup.get_observation().await;
     assert_eq!(obs_after_jog.commanded_positions.len(), 9);
     for (i, (&got, &want)) in obs_after_jog.commanded_positions.iter().zip(&target9).enumerate() {
@@ -1216,8 +1183,8 @@ async fn m4_nine_dof_urdf_chain_plus_gripper_motion_and_over_limit_rejection() {
     }
 
     // Home returns all 9 joints (including j8 and gripper) back to 0.0.
-    let home_ack = common::rpc(&mut ws, gen, epoch, "/api/v1/motion/home", json!({ "duration_secs": 0.2 })).await;
-    assert_eq!(home_ack["type"], "command_ack", "{home_ack}");
+    let stamp = sup.capture_admission_stamp();
+    sup.home(stamp, Some(0.2), Some(epoch)).await.expect("9-DOF home");
     for _ in 0..200 {
         let mut inner = sup.inner().write().await;
         inner.tick(0.01);
@@ -1225,13 +1192,13 @@ async fn m4_nine_dof_urdf_chain_plus_gripper_motion_and_over_limit_rejection() {
             break;
         }
     }
-    assert!(sup.inner().read().await.active_trajectory.is_none(), "9-DOF WS home trajectory must finish");
+    assert!(sup.inner().read().await.active_trajectory.is_none(), "9-DOF home trajectory must finish");
     let obs_after_home = sup.get_observation().await;
     for (i, &got) in obs_after_home.commanded_positions.iter().enumerate() {
         assert!(got.abs() < 1e-3, "joint {i} did not home to 0.0: got {got}");
     }
 
-    // Direct ArmSupervisor::jog and ArmSupervisor::home on 9-DOF profile.
+    // Direct ArmSupervisor::jog on 9-DOF profile.
     let direct_target = vec![0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.22, -0.33];
     let stamp = sup.capture_admission_stamp();
     sup.jog(stamp, direct_target.clone(), Some(0.15), Some(epoch)).await.expect("direct 9-DOF jog");
@@ -1249,8 +1216,13 @@ async fn m4_nine_dof_urdf_chain_plus_gripper_motion_and_over_limit_rejection() {
 
     // Unload (park) moves all 9 joints back to resting pose, settles all 9 in UnloadSettleSample,
     // and disables torque cleanly to SafetyState::Idle.
-    let unload_ack = common::rpc(&mut ws, gen, epoch, "/api/v1/motion/unload", json!({})).await;
-    assert_eq!(unload_ack["type"], "command_ack", "{unload_ack}");
+    {
+        let mut inner = sup.inner().write().await;
+        let snap = MotionPlanSnapshot::from_supervisor(&inner);
+        let plan = req::prepare_motion(&snap, &MotionRequest::park()).unwrap();
+        let stamp = inner.current_admission_stamp();
+        req::install_park(&mut inner, stamp, &plan.slot, plan.heap_traj, Some(epoch), false).unwrap();
+    }
     let mut saw_9dof_settle = false;
     for _ in 0..300 {
         let mut inner = sup.inner().write().await;

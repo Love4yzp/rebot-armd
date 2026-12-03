@@ -290,7 +290,6 @@ pub(super) struct LeaseFreeCtx<'a> {
 pub(super) struct OwnerDispatchCtx<'a> {
     pub(super) inner: &'a mut SupervisorInner,
     pub(super) stamp: AdmissionStamp,
-    pub(super) received_at: std::time::Instant,
     pub(super) path: &'a str,
     pub(super) value: &'a Value,
     pub(super) epoch: u64,
@@ -300,9 +299,6 @@ pub(super) struct OwnerDispatchCtx<'a> {
     pub(super) recv_deps: &'a crate::grasp::GraspDeps,
     pub(super) recv_calib: &'a crate::calibration::CalibrationDeps,
     pub(super) action_pending: &'a mut actions::ActionPending,
-    pub(super) pending_motion: &'a mut Option<motion::PendingMotion>,
-    pub(super) cached_motion_cfg: Option<&'a Arc<crate::rt_core::requests::motion::MotionConfigSnapshot>>,
-    pub(super) preparsed_motion: &'a mut Option<motion::PreparsedMotion>,
     pub(super) pending_config_write: &'a mut Option<config::PendingConfigJob>,
 }
 
@@ -327,9 +323,6 @@ pub(super) enum OwnerReply {
         epoch: u64,
         name: String,
         error: ApiError,
-    },
-    PresetCalibrationBusy {
-        epoch: u64,
     },
     ServoRejectReason(&'static str),
     LeaseLost {
@@ -372,15 +365,6 @@ impl OwnerReply {
                 reply["name"] = serde_json::json!(name);
                 reply
             }
-            Self::PresetCalibrationBusy { epoch } => serde_json::json!({
-                "type": "preset_reject",
-                "name": value.get("name"),
-                "status": 409,
-                "code": "MOTION_BUSY",
-                "error": "MOTION_BUSY",
-                "message": "a camera calibration apply or restore is running",
-                "epoch_id": epoch,
-            }),
             Self::ServoRejectReason(reason) => {
                 serde_json::json!({"type": "servo_reject", "reason": reason})
             }
