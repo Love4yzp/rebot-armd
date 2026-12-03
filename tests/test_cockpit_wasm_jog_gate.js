@@ -19,8 +19,12 @@ const ROOT = path.resolve(__dirname, '..');
 const html = require('../src/api/cockpit/assembler/assemble.cjs').assemble();
 const jogWasmLib = require(path.join(ROOT, 'src/api/jog_wasm.js'));
 const armUiSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/shared/arm_ui.js'), 'utf8');
+const wsSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/shared/ws.js'), 'utf8');
 const wasmJogSrc = fs.readFileSync(process.env.WJ_SRC || path.join(ROOT, 'src/api/cockpit/panels/motion/wasm_jog.js'), 'utf8');
-if (!process.env.WJ_SRC) assert.ok(html.includes(wasmJogSrc.trim()), 'assembled cockpit must contain wasm_jog.js');
+if (!process.env.WJ_SRC) {
+  assert.ok(html.includes(wasmJogSrc.trim()), 'assembled cockpit must contain wasm_jog.js');
+  assert.ok(wsSrc.includes('wjObserveAcceptedObs(o)'), 'shared/ws.js applyObservation must forward accepted observations to wjObserveAcceptedObs');
+}
 
 function fnSource(name) {
   const at = html.indexOf('function ' + name + '(');
@@ -45,7 +49,7 @@ function makePage() {
   const mkWs = () => ({ readyState: 1, bufferedAmount: 0, send(raw) { frames.push({ t: P.now, m: JSON.parse(raw) }); } });
   const win = { addEventListener: on('window') };
   const doc = { hidden: false, addEventListener: on('document'), querySelector: () => null, querySelectorAll: () => [] };
-  const P = { now: 1000, frames, stops, listeners, win, doc, mkWs, releaseAllCalls: 0, invalidateCalls: 0, stopGen: 3, deferStop: false, pendingStops: [] };
+  const P = { now: 1000, frames, stops, listeners, win, doc, mkWs, releaseAllCalls: 0, invalidateCalls: 0, stopGen: 3, deferStop: false, failNextStop: null, pendingStops: [] };
   const ctx = {
     console, Date, Math, Float64Array, URLSearchParams, Number, Array, Object, Map, Set, JSON, Promise, Error, String,
     performance: { now: () => P.now },
@@ -56,7 +60,17 @@ function makePage() {
     api: (p) => {
       stops.push({ t: P.now, path: p });
       if (p === '/api/v1/motion/stop') {
-        if (P.deferStop) return new Promise((resolve) => P.pendingStops.push(() => { P.stopGen++; resolve({ stop_generation: P.stopGen }); }));
+        if (P.failNextStop) {
+          const err = P.failNextStop;
+          P.failNextStop = null;
+          return Promise.reject(err);
+        }
+        if (P.deferStop) {
+          return new Promise((resolve, reject) => P.pendingStops.push({
+            ack(sg) { const gen = sg ?? ++P.stopGen; if (gen > P.stopGen) P.stopGen = gen; resolve({ stop_generation: gen }); },
+            fail(e) { reject(e || Object.assign(new Error('timeout'), { code: 'COMMAND_TIMEOUT' })); },
+          }));
+        }
         P.stopGen++;
         return Promise.resolve({ stop_generation: P.stopGen });
       }
@@ -88,6 +102,8 @@ ${fnSource('sendServoFrame')}
 ${wasmJogSrc}
 this.setArm = (d) => { ARM = d; };
 this.WJ = WJ; this.wjTick = wjTick; this.wjGuard = wjGuard; this.wjStatusText = wjStatusText;
+this.wjObserveAcceptedObs = wjObserveAcceptedObs;
+this.callApi = (p, b, o) => api(p, b, o);
 this.callReleaseAll = (o) => releaseAll(o);
 this.callInvalidate = (o) => invalidateControlIntents(o);
 `, ctx);
@@ -108,11 +124,17 @@ this.callInvalidate = (o) => invalidateControlIntents(o);
   P.key = (type, code) => P.fire('window', type, { type, code, key: code, repeat: false, target: { tagName: 'BODY' }, ctrlKey: false, metaKey: false, altKey: false });
   const btn = { closest: (sel) => (sel === '.cbtn' ? btn : null), dataset: { ax: 'x', s: '1' } };
   P.ptr = (type, pointerId, target = btn) => P.fire(type === 'pointerdown' ? 'document' : 'window', type, { type, pointerId, target });
+  // accept one observation through the production applyObservation -> wjObserveAcceptedObs hook (without ticking)
+  P.acceptObs = (over) => {
+    ctx.S.obs = obsWith(over || {}, ctx.S.obs);
+    ctx.wjObserveAcceptedObs(ctx.S.obs);
+    return ctx.S.obs;
+  };
   // advance the clock in ticks; each tick publishes a fresh observation (optionally changed) first
   P.run = (ms, change) => {
     for (let t = 0; t < ms; t += PERIOD) {
       P.now += PERIOD;
-      ctx.S.obs = obsWith({ ...(change ? change(ctx.S.obs) : {}) }, ctx.S.obs);
+      P.acceptObs(change ? change(ctx.S.obs) : {});
       ctx.wjTick();
     }
   };
@@ -866,6 +888,22 @@ async function run(name, fn) {
     assert.ok(mixViewCalls.at(-1).tw[2] > 0 && mixViewCalls.at(-1).tw[4] > 0, 'Expert view mixed twist preserves forward (+z_cam) and look-right (+y_cam)');
     P.ptr('pointerup', 94);
     P.ptr('pointerup', 93);
+
+    // (e) Simple view compatibility: held centered translation pad + held centered look pad stays MODE_JOINT_RATE
+    await P.flush(); P.run(40, (o) => ({ jog_gen: o.jog_gen + 1, stop_generation: P.stopGen }));
+    S.ui = 'simple';
+    const padSxy = { id: 'pad-sxy', closest: (sel) => (sel === '.cbtn' ? null : padSxy) };
+    const padSrot = { id: 'pad-srot', closest: (sel) => (sel === '.cbtn' ? null : padSrot) };
+    C.axes.sxy = [0, 0]; C.axes.sp = 0; C.axes.sr = 1;
+    P.ptr('pointerdown', 95, padSrot);
+    P.ptr('pointerdown', 96, padSxy);
+    P.run(40);
+    C.axes.sr = 0; // both pads held at centre in Simple view
+    const cSimpleCenter = calls.length;
+    P.run(60);
+    assert.ok(calls.slice(cSimpleCenter).length >= 2 && calls.slice(cSimpleCenter).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Simple view centered translation + centered look stays MODE_JOINT_RATE');
+    P.ptr('pointerup', 96);
+    P.ptr('pointerup', 95);
     assert.equal(IO.MODE, 34);
   });
 
@@ -1068,7 +1106,7 @@ async function run(name, fn) {
       P.ptr('pointerup', 121);
     }
 
-    // (b) Protection observation delivered DURING Stopping (delayed Stop ACK) -> invalidates restart permanently
+    // (b) Two accepted observations between ticks during Stopping (protective obs overwritten by clean obs before wjTick)
     for (const [label, obsPatch, dropCanMove] of [
       ['fault_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'TORQUE_OFF' }, fault: { code: 'FAULT' } }, true],
       ['collision_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'BLOCKED_HOLD' }, collision: { active: true } }, false],
@@ -1084,21 +1122,47 @@ async function run(name, fn) {
       assert.equal(WJ.state, 'Stopping', `${label}: still Stopping while Stop ACK is delayed`);
       assert.equal(WJ.lastEnd.cause, 'no_obs', `${label}: ended on no_obs`);
       if (dropCanMove) P.ctx.canMove = () => false;
-      // Protection observation arrives WHILE Stopping
-      P.run(PERIOD, () => ({ ...obsPatch, stop_generation: P.stopGen }));
-      // Now Stop ACK resolves and a clean STOPPED observation arrives
+      // Accept protective obs AND THEN overwrite it with a clean obs BEFORE the next wjTick
+      P.acceptObs({ ...obsPatch, stop_generation: P.stopGen });
       P.ctx.canMove = () => true;
-      while (P.pendingStops.length) P.pendingStops.shift()();
+      while (P.pendingStops.length) P.pendingStops.shift().ack();
       await P.flush();
+      P.acceptObs({ jog_gen: 13, stop_generation: P.stopGen, jog_cause: { gen: 13, code: 'STOPPED' }, fault: null, collision: null, motion_limit: null });
       const t0 = P.now;
       P.run(200, () => ({ jog_gen: 13, stop_generation: P.stopGen, jog_cause: { gen: 13, code: 'STOPPED' }, fault: null, collision: null, motion_limit: null }));
-      assert.equal(WJ.state, 'Idle', `${label}: must not auto-restart after Stopping protection obs`);
+      assert.equal(WJ.state, 'Idle', `${label}: must not auto-restart after overwritten Stopping protection obs`);
       assert.equal(P.jogFrames(t0).length, 0, `${label}: zero frames`);
       assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0, `${label}: no restart logged`);
       P.ptr('pointerup', 122);
     }
 
-    // (c) Intervening Stop (stop_generation jumps 3 -> 4 externally, our Stop ACKs 5) -> no restart
+    // (b2) Protection obs while Active before wjTick (overwritten by clean MOTION_TIMEOUT) + protection on MOTION_TIMEOUT obs itself
+    for (const variant of ['between_ticks_active', 'on_timeout_obs']) {
+      const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+      C.axes.xy = [1, 0];
+      P.ptr('pointerdown', 126, pad);
+      P.run(80);
+      assert.equal(WJ.state, 'Active', `${variant}: armed`);
+      if (variant === 'between_ticks_active') {
+        // Two accepted obs between ticks: same-gen joint_limit followed by clean MOTION_TIMEOUT
+        P.acceptObs({ jog_gen: 11, stop_generation: 3, motion_limit: { reason: 'joint_limit', joint: 0 } });
+        P.acceptObs({ jog_gen: 12, stop_generation: 3, jog_cause: { gen: 12, code: 'MOTION_TIMEOUT' }, motion_limit: null });
+        P.now += PERIOD; P.ctx.wjTick();
+      } else {
+        // Ending MOTION_TIMEOUT observation itself carries joint_limit
+        P.run(PERIOD, () => ({ jog_gen: 12, stop_generation: 3, jog_cause: { gen: 12, code: 'MOTION_TIMEOUT' }, motion_limit: { reason: 'joint_limit', joint: 0 } }));
+      }
+      assert.notEqual(WJ.state, 'Active', `${variant}: ended`);
+      await P.flush();
+      const t0 = P.now;
+      P.run(200, () => ({ jog_gen: 13, stop_generation: P.stopGen, jog_cause: { gen: 13, code: 'STOPPED' }, motion_limit: null }));
+      assert.equal(WJ.state, 'Idle', `${variant}: protective obs must veto restart`);
+      assert.equal(P.jogFrames(t0).length, 0, `${variant}: zero frames`);
+      assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0, `${variant}: zero restarts`);
+      P.ptr('pointerup', 126);
+    }
+
+    // (c) Intervening Stop (3 -> 4 externally, our Stop ACKs 5) AND failed recovery Stop + external Stop + cleanup retry -> no restart
     {
       const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
       C.axes.xy = [1, 0];
@@ -1117,6 +1181,49 @@ async function run(name, fn) {
       assert.equal(P.jogFrames(t0).length, 0);
       assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0);
       P.ptr('pointerup', 125);
+    }
+    {
+      // Failed first recovery Stop + external Stop (3 -> 4) + cleanup resend (4 -> 5) -> must NOT absorb external Stop
+      const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+      C.axes.xy = [1, 0];
+      P.ptr('pointerdown', 127, pad);
+      P.run(80);
+      assert.equal(WJ.state, 'Active');
+      P.failNextStop = Object.assign(new Error('not dispatched'), { code: 'COMMAND_TIMEOUT' });
+      tickWithoutObs(P, 300); // first Stop rejects before dispatch
+      assert.equal(WJ.lastEnd.cause, 'no_obs');
+      await P.flush();
+      P.stopGen = 4; // external Stop advances armd to 4
+      tickWithoutObs(P, 520); // cleanup resend fires and advances armd to 5
+      await P.flush();
+      assert.equal(P.stopGen, 5);
+      const t0 = P.now;
+      P.run(200, () => ({ jog_gen: 13, stop_generation: 5, jog_cause: { gen: 13, code: 'STOPPED' } }));
+      assert.equal(WJ.state, 'Idle', 'failed recovery Stop + cleanup resend must never auto-restart');
+      assert.equal(P.jogFrames(t0).length, 0);
+      assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0);
+      P.ptr('pointerup', 127);
+    }
+    {
+      // Timed-out pre-arm non-WASM Stop coalesces into base+1 ACK on the same {ws, leaseGen, epoch} -> vetoed
+      const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+      P.failNextStop = Object.assign(new Error('timeout'), { code: 'COMMAND_TIMEOUT' });
+      await assert.rejects(() => P.ctx.callApi('/api/v1/motion/stop', {}, { quiet: true }));
+      C.axes.xy = [1, 0];
+      P.ptr('pointerdown', 128, pad);
+      P.run(80);
+      assert.equal(WJ.state, 'Active');
+      assert.equal(WJ.g.stopGen, 3);
+      tickWithoutObs(P, 300); // recovery Stop gets coalesced base+1 ACK = 4
+      assert.equal(WJ.lastEnd.cause, 'no_obs');
+      await P.flush();
+      assert.equal(P.stopGen, 4);
+      const t0 = P.now;
+      P.run(200, () => ({ jog_gen: 12, stop_generation: 4, jog_cause: { gen: 12, code: 'STOPPED' } }));
+      assert.equal(WJ.state, 'Idle', 'unknown-outcome pre-arm Stop must veto auto-restart in same scope');
+      assert.equal(P.jogFrames(t0).length, 0);
+      assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0);
+      P.ptr('pointerup', 128);
     }
 
     // (d) Deliberate stop (Escape) during hold -> no restart
