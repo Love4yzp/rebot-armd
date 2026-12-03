@@ -259,8 +259,15 @@ fn a_stub_core_never_acknowledges_success() {
 #[test]
 fn a_planning_snapshot_is_stamped_with_the_publication_and_authority() {
     let (mut fx, _b, _tw, stop) = fixture(Capacities::default());
+    fx.core.attach_stop_requests(stop.clone());
     fx.step();
     stop.request();
+    assert!(stop.pending());
+    assert!(fx.core.has_pending_urgent());
+    assert_eq!(fx.core.planning_snapshot(&fx.ctx(fx.now())).authority.stop_generation, 0);
+    fx.step();
+    assert!(!stop.pending());
+    assert!(!fx.core.has_pending_urgent());
     let snap = fx.core.planning_snapshot(&fx.ctx(fx.now()));
     assert_eq!(snap.published_seq, fx.core.core.published_seq());
     assert_eq!(snap.authority.stop_generation, 1);
