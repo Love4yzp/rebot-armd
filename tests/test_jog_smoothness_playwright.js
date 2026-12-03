@@ -251,13 +251,13 @@ function stats(xs) {
 function analyzeWindow(obsSlice, armDof, tPressWall, tReleaseWall, traceSlice, endCause, tPressPerf, tReleasePerf) {
   const inGesture = obsSlice.filter((o) => o.t >= tPressWall && o.t <= tReleaseWall);
   if (inGesture.length < 6) {
-    return { bins: 0, dom: -1, cv_cmd: 0, mean_cmd: 0, cv_tcp: 0, mean_tcp_mm: 0, stall_frac: 1, max_lag: 0, bit11: 0, bit11_pct: 0, bit10: 0, bit12: 0, bit13: 0, armd_lead: 0, end_cause: endCause || '-' };
+    return { bins: 0, dom: -1, cv_cmd: 0, mean_cmd: 0, cv_tcp: 0, mean_tcp_mm: 0, stall_frac: 1, max_lag: 0, bit11: 0, bit11_pct: 0, bit10: 0, bit12: 0, bit13: 0, bit14: 0, steadyBit14: null, armd_lead: 0, end_cause: endCause || '-' };
   }
   const ts0 = inGesture[0].ts + STEADY_SKIP_S;
   const tsEnd = inGesture[inGesture.length - 1].ts;
   const win = inGesture.filter((o) => o.ts >= ts0 && o.ts <= tsEnd);
   if (win.length < 4) {
-    return { bins: 0, dom: -1, cv_cmd: 0, mean_cmd: 0, cv_tcp: 0, mean_tcp_mm: 0, stall_frac: 1, max_lag: 0, bit11: 0, bit11_pct: 0, bit10: 0, bit12: 0, bit13: 0, armd_lead: 0, end_cause: endCause || '-' };
+    return { bins: 0, dom: -1, cv_cmd: 0, mean_cmd: 0, cv_tcp: 0, mean_tcp_mm: 0, stall_frac: 1, max_lag: 0, bit11: 0, bit11_pct: 0, bit10: 0, bit12: 0, bit13: 0, bit14: 0, steadyBit14: null, armd_lead: 0, end_cause: endCause || '-' };
   }
   // Dominant arm joint by total commanded travel in steady window.
   let dom = 0, maxTravel = -1;
@@ -400,7 +400,7 @@ async function runReversal(c, family, armDof, key1, key2) {
 }
 
 function fmtLine(tag, m, rel) {
-  const base = `METRIC ${tag} bins=${m.bins} dom=J${m.dom + 1} cv_cmd=${m.cv_cmd.toFixed(3)} mean_cmd=${m.mean_cmd.toFixed(3)}rad/s cv_tcp=${m.cv_tcp.toFixed(3)} mean_tcp=${m.mean_tcp_mm.toFixed(1)}mm/s stall=${(m.stall_frac * 100).toFixed(1)}% max_lag=${m.max_lag.toFixed(3)}rad bit11=${m.bit11}/${m.frames}(${m.bit11_pct.toFixed(1)}%) bit14=${m.bit14} steady_bit14=${m.steadyBit14 ?? 0} bit10=${m.bit10} bit12=${m.bit12} bit13=${m.bit13} armd_lead=${m.armd_lead} end=${m.end_cause}`;
+  const base = `METRIC ${tag} bins=${m.bins} dom=J${m.dom + 1} cv_cmd=${m.cv_cmd.toFixed(3)} mean_cmd=${m.mean_cmd.toFixed(3)}rad/s cv_tcp=${m.cv_tcp.toFixed(3)} mean_tcp=${m.mean_tcp_mm.toFixed(1)}mm/s stall=${(m.stall_frac * 100).toFixed(1)}% max_lag=${m.max_lag.toFixed(3)}rad bit11=${m.bit11}/${m.frames}(${m.bit11_pct.toFixed(1)}%) bit14=${m.bit14} steady_bit14=${m.steadyBit14 ?? 'na'} bit10=${m.bit10} bit12=${m.bit12} bit13=${m.bit13} armd_lead=${m.armd_lead} end=${m.end_cause}`;
   if (!rel) return base;
   return `${base} | REL stop_dist=${rel.stop_dist_mm.toFixed(1)}mm cmd_stop=${rel.cmd_stop_ms.toFixed(0)}ms settle=${rel.settle_ms.toFixed(0)}ms frames_after=${rel.frames_after}`;
 }

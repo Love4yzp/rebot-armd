@@ -307,13 +307,13 @@ fn velocity_cap_lag_cap_and_hard_hold_limit_the_step() {
     let m = model(&cfg);
     let mut st = JogState::default();
     st.reseed(&m, &B601_INSPECT);
-    // lag at 95 % of the lead in the direction of motion: unfiltered hard hold (LAG_HOLD) stops the step
+    // lag at 102 % of the lead in the direction of motion: unfiltered hard hold (LAG_HOLD) stops the step
     let lead = f64::from(cfg.servo_max_lead_rad);
     let out = st.step(&m, &input(&B601_INSPECT, [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_BASE));
     let dq0: Vec<f64> = (0..6).map(|i| out.q_target[i] - B601_INSPECT[i]).collect();
     let j = (0..6).max_by(|a, b| dq0[*a].abs().total_cmp(&dq0[*b].abs())).unwrap();
     let mut meas = B601_INSPECT;
-    meas[j] -= dq0[j].signum() * 0.95 * lead;
+    meas[j] -= dq0[j].signum() * 1.02 * lead;
     let out = st.step(&m, &JogInput { q_meas: meas, ..input(&B601_INSPECT, [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_BASE) });
     assert_ne!(out.limited & armd::jog::step::limited::LAG_HOLD, 0);
     assert!(out.scale < 1e-9, "scale {}", out.scale);
@@ -476,8 +476,8 @@ fn parity_vectors() -> Value {
                 } else if !fast && (12..16).contains(&i) {
                     frame = FRAME_BASE;
                     twist = [0.0, 0.20, 0.0, 0.0, 0.0, 0.0];
-                    meas[0] = q[0] - 0.19; // >= 0.9 * L moving away -> LAG_HOLD
-                    meas[1] = q[1] - 0.19;
+                    meas[0] = q[0] - 0.205; // >= L moving away -> LAG_HOLD
+                    meas[1] = q[1] - 0.205;
                 }
                 let inp = JogInput { q_meas: meas, echo: q, twist, frame, dt_s: 0.02 + 0.01 * lcg(&mut seed).abs(), speed_scale: 0.5 + 0.5 * lcg(&mut seed).abs() };
                 let out = st.step(&m, &inp);
@@ -498,6 +498,25 @@ fn parity_vectors() -> Value {
         profiles.push(json!({"name": name, "arm_dof": cfg.arm_dof(), "snapshot": snap_json, "fk": fk, "sequences": seqs}));
     }
     json!({"kin_abi": armd::jog::KIN_ABI, "profiles": profiles})
+}
+
+#[test]
+fn self_test_accepts_json_roundtrip_one_ulp_lag_cap() {
+    // R2 edge case: tau_s = 0.017 (and other decimal overrides) can produce a derived cap whose
+    // serde_json decimal round-trip differs by 1 ULP; self_test must compare with tolerance.
+    let mut cfg = b601();
+    cfg.jog_lag = Some(Box::new(armd::jog::JogLagPolicy {
+        tau_s: vec![0.017, 0.70, 0.70, 0.185, 0.185, 0.185],
+        dead_band_rad: None,
+        feedback_age_s: None,
+    }));
+    cfg.validate().unwrap();
+    let mut snap = snapshot(&cfg);
+    self_test(&cfg, &snap, &live(&cfg)).expect("JSON roundtrip must pass self_test");
+    // Explicit 1-ULP shift on max_velocity[0] still passes self_test.
+    let v0 = snap.jog_lag.max_velocity[0].unwrap();
+    snap.jog_lag.max_velocity[0] = Some(f64::from_bits(v0.to_bits() - 1));
+    self_test(&cfg, &snap, &live(&cfg)).expect("1-ULP shift must pass self_test");
 }
 
 #[test]

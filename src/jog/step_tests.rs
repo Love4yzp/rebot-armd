@@ -48,13 +48,13 @@ fn dominant_joint(m: &JogModel, q0: &[f64; JOG_MAX_DOF], twist: [f64; 6]) -> (us
 
 #[test]
 fn lag_cap_math_and_family_defaults() {
-    // Direct formula check: v_j = (0.9 * L - 0.01 - b_j) / (tau_j + feedback_age + T_served).
+    // Direct formula check: v_j = (L - b_j - eps) / (tau_j + feedback_age + T_served).
     let v_dm_big = derive_joint_lag_cap(0.70, 0.0, 0.05, 0.02, 0.20).unwrap().unwrap();
-    assert!((v_dm_big - 0.17 / 0.77).abs() < 1e-12, "got {v_dm_big}");
+    assert!((v_dm_big - 0.195 / 0.77).abs() < 1e-12, "got {v_dm_big}");
     let v_dm_wrist = derive_joint_lag_cap(0.185, 0.0, 0.05, 0.02, 0.20).unwrap().unwrap();
-    assert!((v_dm_wrist - 0.17 / 0.255).abs() < 1e-12, "got {v_dm_wrist}");
-    let v_so = derive_joint_lag_cap(0.12, 0.03, 0.07, 0.04, 0.20).unwrap().unwrap();
-    assert!((v_so - 0.14 / 0.23).abs() < 1e-12, "got {v_so}");
+    assert!((v_dm_wrist - 0.195 / 0.255).abs() < 1e-12, "got {v_dm_wrist}");
+    let v_so = derive_joint_lag_cap(0.12, 0.03, 0.11, 0.04, 0.20).unwrap().unwrap();
+    assert!((v_so - 0.165 / 0.27).abs() < 1e-12, "got {v_so}");
     // Zero tau and zero dead band disables the lag cap.
     assert_eq!(derive_joint_lag_cap(0.0, 0.0, 0.05, 0.02, 0.20).unwrap(), None);
 
@@ -66,8 +66,8 @@ fn lag_cap_math_and_family_defaults() {
     assert!((dm_lag.feedback_age_s - 0.05).abs() < 1e-12);
     assert!((dm_lag.period_s - 0.02).abs() < 1e-12);
     let dm_lead = f64::from(dm_cfg.servo_max_lead_rad);
-    assert!((dm_lag.max_velocity[0].unwrap() - (0.9 * dm_lead - 0.01) / 0.77).abs() < 1e-12);
-    assert!((dm_lag.max_velocity[3].unwrap() - (0.9 * dm_lead - 0.01) / 0.255).abs() < 1e-12);
+    assert!((dm_lag.max_velocity[0].unwrap() - (dm_lead - LAG_MARGIN_RAD) / 0.77).abs() < 1e-12);
+    assert!((dm_lag.max_velocity[3].unwrap() - (dm_lead - LAG_MARGIN_RAD) / 0.255).abs() < 1e-12);
 
     // Feetech family default (SO-ARM101): includes 40 ms served/feedback period even if live period is 20 ms (mock).
     let so = so_cfg();
@@ -78,7 +78,7 @@ fn lag_cap_math_and_family_defaults() {
         assert_eq!(so_lag.dead_band_rad, vec![FEETECH_DEAD_BAND_RAD; 5]);
         assert!((so_lag.period_s - FEETECH_SERVED_PERIOD_S).abs() < 1e-12);
         assert!((so_lag.feedback_age_s - 0.11).abs() < 1e-12);
-        assert!((so_lag.max_velocity[0].unwrap() - (0.9 * so_lead - 0.01 - 0.03) / 0.27).abs() < 1e-12);
+        assert!((so_lag.max_velocity[0].unwrap() - (so_lead - LAG_MARGIN_RAD - 0.03) / 0.27).abs() < 1e-12);
     }
 
     // Generic / mock profile (neither damiao_ranges nor feetech): uncapped by lag.
@@ -101,7 +101,7 @@ fn jog_lag_profile_override_validation_fails_closed() {
     cfg.validate().unwrap();
     let lag = ResolvedJogLag::from_config(&cfg, 0.02).unwrap();
     let cfg_lead = f64::from(cfg.servo_max_lead_rad);
-    assert!((lag.max_velocity[0].unwrap() - (0.9 * cfg_lead - 0.01 - 0.01) / (0.5 + 0.06 + 0.02)).abs() < 1e-12);
+    assert!((lag.max_velocity[0].unwrap() - (cfg_lead - LAG_MARGIN_RAD - 0.01) / (0.5 + 0.06 + 0.02)).abs() < 1e-12);
     assert_eq!(lag.max_velocity[5], None);
 
     // Invalid overrides must be rejected by both ArmConfig::validate and KinSnapshot::from_config.
@@ -114,8 +114,8 @@ fn jog_lag_profile_override_validation_fails_closed() {
         JogLagPolicy { tau_s: vec![-0.1, 0.5, 0.5, 0.1, 0.1, 0.1], dead_band_rad: None, feedback_age_s: None },
         // Non-finite tau
         JogLagPolicy { tau_s: vec![f64::NAN, 0.5, 0.5, 0.1, 0.1, 0.1], dead_band_rad: None, feedback_age_s: None },
-        // Dead band consumes entire headroom (0.9 * 0.20 - 0.01 = 0.17)
-        JogLagPolicy { tau_s: vec![0.5; 6], dead_band_rad: Some(vec![0.171; 6]), feedback_age_s: None },
+        // Dead band consumes entire headroom (0.20 - 0.005 = 0.195)
+        JogLagPolicy { tau_s: vec![0.5; 6], dead_band_rad: Some(vec![0.196; 6]), feedback_age_s: None },
         // Negative dead band
         JogLagPolicy { tau_s: vec![0.5; 6], dead_band_rad: Some(vec![-0.01; 6]), feedback_age_s: None },
         // Negative feedback_age_s
@@ -133,9 +133,9 @@ fn jog_lag_profile_override_validation_fails_closed() {
         );
     }
 
-    // Family default with tiny lead (0.9 * 0.01 - 0.01 <= 0) must fail both ArmConfig::validate and snapshot.
+    // Family default with tiny lead (0.004 - 0.005 <= 0) must fail both ArmConfig::validate and snapshot.
     let mut small_lead = ArmConfig::rebot_dm();
-    small_lead.servo_max_lead_rad = 0.01;
+    small_lead.servo_max_lead_rad = 0.004;
     assert!(small_lead.validate().is_err(), "validate must reject family default with non-positive headroom");
     assert!(KinSnapshot::from_config(&small_lead, Vec::new(), 0.02, Vec::new()).is_err());
 

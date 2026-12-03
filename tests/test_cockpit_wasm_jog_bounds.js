@@ -164,9 +164,9 @@ this.wjEnd = wjEnd;
   assert.equal(h.ctx.WJ.trace[0].obs_armd_lead, false);
   assert.equal(h.ctx.WJ.trace[0].obs_echo_seq, null);
 
-  // 2. Hard hold (bit 14) wins wasm_bound; observation armd_lead is attributed to obs_echo_seq (distinct from sent seq).
+  // 2. Hard hold (bit 14) wins wasm_bound; observation armd_lead is attributed to obs_echo_seq (from wire field driven_seq).
   h.ctx.S.obs.motion_limit = { reason: 'lead', joint: 0 };
-  h.ctx.S.obs.jog_echo = { seq: 1, armed: 5, driven_positions: h.ctx.S.obs.positions };
+  h.ctx.S.obs.jog_echo = { driven_seq: 1, armed: 5, positions: h.ctx.S.obs.positions };
   h.setLimited(jogWasmLib.LIMITED.LAG_HOLD | 1);
   h.tick();
   assert.equal(h.ctx.WJ.g.limitBound, 'lag_hold');

@@ -59,7 +59,7 @@ for (const prof of vectors.profiles) {
       const out = jog.io();
       steps++;
       if (st !== s.status) { statusMismatch++; check(false, `${prof.name} step ${steps}: status ${st} != ${s.status}`); }
-      for (let i = 0; i < prof.arm_dof; i++) maxQ = Math.max(maxQ, Math.abs(out[IO.Q_TARGET + i] - s.q_target[i]));
+      for (let i = 0; i < 8; i++) maxQ = Math.max(maxQ, Math.abs(out[IO.Q_TARGET + i] - s.q_target[i]));
       for (let i = 0; i < 3; i++) maxTcp = Math.max(maxTcp, Math.abs(out[IO.TCP + i] - s.tcp[i]));
       for (let i = 3; i < 6; i++) maxRpy = Math.max(maxRpy, angDiff(out[IO.TCP + i], s.tcp[i]));
       maxScale = Math.max(maxScale, Math.abs(out[IO.SCALE] - s.scale));
