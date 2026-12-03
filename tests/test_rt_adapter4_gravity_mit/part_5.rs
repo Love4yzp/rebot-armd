@@ -5,10 +5,19 @@
 //     abort on Executor
 // ============================================================================
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dual_owner_mit_recovery_authority_revocation_and_new_estop_abort() {
-    // Boxed: the merged observation/torque state made this future overflow the 2 MiB test-thread stack.
-    Box::pin(async move {
+#[test]
+fn dual_owner_mit_recovery_authority_revocation_and_new_estop_abort() {
+    // Run on an 8 MiB stack: the merged observation/torque state overflows the default 2 MiB test thread.
+    std::thread::Builder::new()
+        .name("dual-owner-mit-recovery".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("build tokio runtime");
+            rt.block_on(async move {
     // Subcase C: NEW E-stop mid-recovery on Executor under an applied E-stop latch ->
     // `new_estop_since(recovery_baseline)` fires at the pre-TX gate and aborts cleanly!
     {
@@ -667,8 +676,11 @@ async fn dual_owner_mit_recovery_authority_revocation_and_new_estop_abort() {
             "default mit_expiry_recover_with_gate must NOT call ungated mit_expiry_recover()"
         );
     }
-    })
-    .await
+            });
+        })
+        .expect("spawn test thread")
+        .join()
+        .expect("test thread panicked");
 }
 
 // ============================================================================
