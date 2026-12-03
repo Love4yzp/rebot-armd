@@ -19,7 +19,7 @@ const WJ = {
   state: 'Idle',                   // Idle | Active | Stopping
   gate: 'Open', focusAt: -Infinity, inputs: new Map(),
   g: null, endedAt: null, endedBoot: null, endedWs: null, lastEnd: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
-  fallbackPending: false, needReseed: true, obsSeen: null, obsIntervalMs: 20, lastObsAt: 0,
+  fallbackPending: false, reclaim: false, needReseed: true, obsSeen: null, obsIntervalMs: 20, lastObsAt: 0,
   stepNote: '', log: [],           // recent gesture events (tests, diagnostics)
   trace: QS.has('wj_trace') ? [] : null, // ?wj_trace: per-frame {t, seq, st, limited, scale} (Playwright A4)
 };
@@ -146,6 +146,8 @@ function wjTwist(v, tcp) {
 /* ---------- load and activation (§3.1, A7) ---------- */
 function wjFail(key, vars) {
   wjReason(key, vars); WJ.load = 'failed';
+  // a retry after the operator unlock runs beside the legacy family: it stays in charge, nothing is fenced
+  if (!WJ.owns) { WJ.reclaim = false; wjNote('reclaim_failed', { key }); return; }
   if (WJ.state === 'Active') wjEnd('trap'); else wjFence('load_failed');
   WJ.fallbackPending = true; wjNote('fallback_pending', { key });
 }
@@ -163,7 +165,7 @@ async function wjLoadLib() {
   return WJ.lib;
 }
 async function wjLoad() {
-  if (!WJ.owns || WJ.load === 'loading') return;
+  if ((!WJ.owns && !WJ.reclaim) || WJ.load === 'loading') return;
   WJ.load = 'loading'; WJ.loadAt = wjNow(); wjReason('wj.r.loading');
   try {
     const res = await fetch('/api/v1/kinematics/model', { cache: 'no-store' });
@@ -188,8 +190,9 @@ async function wjLoad() {
     WJ.body = body; WJ.modelRev = body.model_rev; WJ.caps = sn.caps; WJ.armDof = sn.arm_dof; WJ.lead = sn.servo_max_lead_rad;
     const period = Math.round(sn.served_period_s * 1000);
     if (!(period >= 5 && period <= 200)) return wjFail('wj.r.init', { msg: 'served_period_s ' + sn.served_period_s });
-    if (period !== WJ.period) { WJ.period = period; clearInterval(WJ.timer); WJ.timer = setInterval(wjTick, period); }
-    WJ.needReseed = true; WJ.load = 'ready'; wjReason(''); wjNote('ready', { rev: WJ.modelRev, period });
+    if (period !== WJ.period || !WJ.timer) { WJ.period = period; clearInterval(WJ.timer); WJ.timer = setInterval(wjTick, period); }
+    WJ.needReseed = true; WJ.load = 'ready'; WJ.fallbackPending = false;
+    wjReason(WJ.owns ? '' : 'wj.r.reclaim'); wjNote('ready', { rev: WJ.modelRev, period, owns: WJ.owns });
   } catch (e) {
     wjFail(e && e.code === 'LOADER' ? 'wj.r.wasm404' : 'wj.r.init', { msg: (e && e.message) || String(e), status: '-' });
   }
@@ -201,6 +204,28 @@ function wjMaybeSwitch() {
   wjOrigReleaseAll({ sendStop: false });
   WJ.owns = false; clearInterval(WJ.timer); WJ.timer = null;
   wjNote('fallback');
+}
+
+/* ---------- operator unlock: load again without a page reload ---------- */
+// /api/v1/kinematics/model is operator-only. A load refused with wj.r.operator is retried once per operator session
+// start (unlock, or an auth status that reports the operator role; auth.js). The retry loads beside the legacy family;
+// the WASM path takes ownership back only in Idle with the gate Open and nothing held (wjMaybeReclaim), so a key or
+// stick held across the unlock never becomes a WASM gesture: the first WASM frame needs a fresh press.
+function wjOnOperator() {
+  if (!WJ.flag || WJ.reclaim || S.auth.role !== 'operator') return;
+  if (WJ.load !== 'failed' || WJ.reason !== 'wj.r.operator') return;
+  WJ.reclaim = true; wjNote('operator_retry', { owns: WJ.owns });
+  wjLoad();
+}
+function wjMaybeReclaim() {
+  if (!WJ.reclaim || WJ.load === 'loading') return;
+  // locked or expired before the switch: fail closed, the legacy family stays
+  if (S.auth.enforced && S.auth.role !== 'operator') { WJ.reclaim = false; WJ.load = 'failed'; wjReason('wj.r.operator'); wjNote('reclaim_locked'); return; }
+  if (WJ.load !== 'ready') { WJ.reclaim = false; return; }
+  wjTryOpen();
+  if (WJ.gate !== 'Open' || wjAnyDown()) return;
+  WJ.reclaim = false; WJ.owns = true; WJ.state = 'Idle'; WJ.needReseed = true;
+  wjReason(''); wjNote('reclaim');
 }
 
 /* ---------- Stop ---------- */
@@ -368,7 +393,7 @@ function wjActiveTick(inp, now) {
   if (WJ.trace && WJ.trace.length < 5000) WJ.trace.push({ t: now, seq, armed: g.armed, st, limited: g.limited, scale: g.scale, tcp: g.tcp });
 }
 function wjTick() {
-  if (!WJ.owns) return;
+  if (!WJ.owns) { wjMaybeReclaim(); return; }
   const now = wjNow(), o = S.obs;
   if (o && o !== WJ.obsSeen) {
     if (WJ.lastObsAt) WJ.obsIntervalMs = 0.8 * WJ.obsIntervalMs + 0.2 * Math.min(1000, now - WJ.lastObsAt);
@@ -387,6 +412,7 @@ function wjTick() {
   if (WJ.state === 'Active') return wjActiveTick(inp, now);
   // Idle
   wjMaybeSwitch();
+  if (WJ.owns) WJ.reclaim = false;
   if (!WJ.owns) return;
   if (wjNewSession(o)) {
     wjNote('new_session', { endedAt: WJ.endedAt, jog_gen: o.jog_gen, boot: wjBootId(o) });
