@@ -528,7 +528,7 @@ async fn ws_jog_model_stale_and_calibration_busy_decided_by_rt_and_malformed_dur
             e.lease_generation == rig.gen
                 && e.armed == armed2
                 && e.driven_seq == 1
-                && e.driven_reached
+                && e.positions() == q_hold.as_slice()
         }) && s.obs.velocities.iter().all(|v| v.abs() < 1e-4)
     })
     .await;

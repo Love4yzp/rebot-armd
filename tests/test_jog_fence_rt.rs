@@ -812,9 +812,9 @@ fn t10_serialized_observation_jog_echo_lead_cap_zero_change_drop_and_no_echo() {
             "lease_generation": r.gen,
             "armed": armed0,
             "driven_seq": 1,
-            "driven_reached": true
+            "positions": obs_zero.commanded_positions
         }),
-        "zero-change step must emit jog_echo with driven_reached: true"
+        "zero-change step must emit self-describing jog_echo with submitted positions"
     );
     for _ in 0..3 {
         r.fx.core.tick_control(0.02);
@@ -850,9 +850,9 @@ fn t10_serialized_observation_jog_echo_lead_cap_zero_change_drop_and_no_echo() {
             "lease_generation": r.gen,
             "armed": armed0,
             "driven_seq": 2,
-            "driven_reached": false
+            "positions": obs_lead.commanded_positions
         }),
-        "lead-capped step must set driven_reached == false and update driven_seq"
+        "lead-capped step must emit jog_echo with submitted positions and driven_seq == 2"
     );
 
     // (c2) Velocity-limited step (not lead-capped): align measured = commanded and step toward +0.20 rad.
@@ -874,9 +874,9 @@ fn t10_serialized_observation_jog_echo_lead_cap_zero_change_drop_and_no_echo() {
             "lease_generation": r.gen,
             "armed": armed0,
             "driven_seq": 3,
-            "driven_reached": false
+            "positions": obs_vel.commanded_positions
         }),
-        "velocity-limited step must set driven_reached == false and driven_seq == 3"
+        "velocity-limited step must emit jog_echo with submitted positions and driven_seq == 3"
     );
 
     // (d) First frame dropped (seq 1 never delivered), then seq 2 consumed & stepped -> driven_seq == 2.
@@ -892,16 +892,15 @@ fn t10_serialized_observation_jog_echo_lead_cap_zero_change_drop_and_no_echo() {
     assert_eq!(v_seq2["jog_echo"]["armed"].as_u64(), Some(armed_drop_first));
     assert_eq!(v_seq2["jog_echo"]["driven_seq"].as_u64(), Some(2));
 
-    // (e) None echoed (frames dropped before RT): `jog_echo` never appears for `armed_none`.
-    let armed_none = r.advance_via_abort(OffRtAbortClass::BacklogFull);
+    // (e) None echoed (frames dropped before RT): gen bump clears `jog_echo` and it stays absent.
+    let _armed_none = r.advance_via_abort(OffRtAbortClass::BacklogFull);
     for step in 0..5 {
         r.fx.core.tick_control(0.02);
         let obs_none = r.fill_obs(0.10 + 0.02 * step as f64);
         let v_none = serde_json::to_value(&obs_none).unwrap();
-        assert_ne!(
-            v_none["jog_echo"]["armed"].as_u64(),
-            Some(armed_none),
-            "dropped frames must never produce a jog_echo for armed_none"
+        assert!(
+            !v_none.as_object().unwrap().contains_key("jog_echo"),
+            "gen bump must clear jog_echo and dropped frames must not emit for armed_none: {v_none}"
         );
     }
     // Also confirm on a fresh rig where no frames ever reach RT, `jog_echo` key stays absent.
@@ -1237,8 +1236,12 @@ fn settled_zero_change_jog_still_times_out_after_capped_inactivity_deadline() {
     );
     let obs_settled = r.fill_obs(0.04);
     assert_eq!(
-        obs_settled.jog_echo.map(|e| (e.armed, e.driven_seq, e.driven_reached)),
-        Some((armed, 1, true))
+        obs_settled.jog_echo.map(|e| (e.armed, e.driven_seq)),
+        Some((armed, 1))
+    );
+    assert_eq!(
+        obs_settled.jog_echo.unwrap().positions(),
+        obs_settled.commanded_positions.as_slice()
     );
 
     // Wait just past `frame.deadline + 200ms` with no further frames; next tick fires MOTION_TIMEOUT.
@@ -1358,9 +1361,9 @@ fn mailbox_jog_seq_monotonicity_busy_message_and_unleased_abort_guard() {
     assert_eq!(rep8.target, Some((f8.seq, Err("INVALID_JOG"))));
     assert!(r.fx.core.servo_target.is_none());
     assert_eq!(r.jog_snapshot(), (armed + 1, "INVALID_JOG".to_string()));
-    assert_eq!(
-        r.fill_obs(0.04).jog_echo.map(|e| (e.armed, e.driven_seq)),
-        Some((armed, 9))
+    assert!(
+        r.fill_obs(0.04).jog_echo.is_none(),
+        "INVALID_JOG gen bump must clear jog_echo"
     );
 
     // Un-leased caller (`lease_generation == 0`) cannot abort an active lease holder's `jog_gen`.
