@@ -1652,6 +1652,10 @@ pub struct ArmConfig {
     /// Speed cap for every planned motion (actions, jog, home, park); None = no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_cap: Option<SpeedCap>,
+    /// Upper scale factor `(0, 1]` on the WASM Cartesian jog capability caps
+    /// (`min(default, speed_cap) * jog_speed_scale_max`); None defaults to 1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jog_speed_scale_max: Option<f64>,
     /// Same-side (backlash-free) final approach (`src/backlash.rs`); None = direct motions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlash_approach: Option<crate::backlash::BacklashApproach>,
@@ -1822,6 +1826,7 @@ impl Default for ArmConfig {
             tx_budget_ms: None,
             tx_stall_ticks: None,
             speed_cap: None,
+            jog_speed_scale_max: None,
             backlash_approach: None,
             collision: None,
             torque_guard: None,
@@ -2339,6 +2344,11 @@ impl ArmConfig {
             }
         }
         if let Some(cap) = &self.speed_cap { cap.validate()?; }
+        if let Some(scale) = self.jog_speed_scale_max {
+            if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+                return Err("jog_speed_scale_max must be finite in (0, 1]".into());
+            }
+        }
         if let Some(b) = &self.backlash_approach { b.validate(&self.joint_names, &self.arm_joint_indices())?; }
         if let Some(c) = &self.collision { c.validate()?; }
         if let Some(t) = &self.torque_guard {
@@ -3684,6 +3694,7 @@ impl ArmConfig {
             tx_budget_ms: Some(10),
             tx_stall_ticks: None,
             speed_cap: None,
+            jog_speed_scale_max: None,
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
             backlash_approach: Some(crate::backlash::BacklashApproach::default()),

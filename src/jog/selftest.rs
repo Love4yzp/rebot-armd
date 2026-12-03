@@ -2,7 +2,7 @@
 //! `wasm-jog-spec` §2 "Self-test"): the snapshot is serialized, a [`JogModel`] is rebuilt from
 //! the JSON, and both are compared. armd publishes `wasm_jog` only when every check passes.
 
-use super::snapshot::{JogModel, KinModelSpec, KinSnapshot};
+use super::snapshot::{JogCaps, JogModel, KinModelSpec, KinSnapshot};
 use crate::chain::MAX_CHAIN_JOINTS;
 use crate::kinematics::{self as k};
 use crate::model::ArmConfig;
@@ -163,6 +163,12 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> R
     }
     if back.served_period_s.to_bits() != driver_served_period_s.to_bits() {
         return fail("served_period", format!("snapshot {} s, driver {driver_served_period_s} s", back.served_period_s));
+    }
+    let caps = JogCaps::from_config(cfg);
+    if back.caps.linear_mps.to_bits() != caps.linear_mps.to_bits()
+        || back.caps.angular_rps.to_bits() != caps.angular_rps.to_bits()
+    {
+        return fail("caps", format!("live {caps:?}, snapshot {:?}", back.caps));
     }
     Ok(())
 }

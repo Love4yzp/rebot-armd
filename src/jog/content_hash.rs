@@ -10,8 +10,7 @@ use crate::model::{
 };
 
 use super::snapshot::{
-    DEFAULT_ANGULAR_CAP_RPS, DEFAULT_LINEAR_CAP_MPS, DEFAULT_SIGMA0, JOG_MAX_DOF,
-    JOINT_MAP_CONVENTION, KIN_ABI, SNAPSHOT_SCHEMA,
+    JogCaps, DEFAULT_SIGMA0, JOG_MAX_DOF, JOINT_MAP_CONVENTION, KIN_ABI, SNAPSHOT_SCHEMA,
 };
 
 /// Tool point layers are checked individually here because profile validation bounds
@@ -106,17 +105,9 @@ pub fn kin_content_hash(
     for z in joint_zero_offsets {
         h.write_u32(z.to_bits());
     }
-    let caps = cfg.speed_cap.as_ref();
-    h.write_u64(
-        caps.and_then(|c| c.linear_mps)
-            .map_or(DEFAULT_LINEAR_CAP_MPS, f64::from)
-            .to_bits(),
-    );
-    h.write_u64(
-        caps.and_then(|c| c.angular_rps)
-            .map_or(DEFAULT_ANGULAR_CAP_RPS, f64::from)
-            .to_bits(),
-    );
+    let caps = JogCaps::from_config(cfg);
+    h.write_u64(caps.linear_mps.to_bits());
+    h.write_u64(caps.angular_rps.to_bits());
     h.write_u64(crate::kinematics::PAR.w.to_bits());
     h.write_u64(DEFAULT_SIGMA0.to_bits());
     h.finish().max(1)

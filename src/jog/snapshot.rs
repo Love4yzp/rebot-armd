@@ -46,6 +46,24 @@ pub struct JogCaps {
     pub angular_rps: f64,
 }
 
+impl JogCaps {
+    /// Effective Cartesian caps of the WASM jog:
+    /// `min(default, profile speed_cap if set) * jog_speed_scale_max`.
+    pub fn from_config(cfg: &ArmConfig) -> Self {
+        let min_cap = |default: f64, prof: Option<f32>| match prof.map(f64::from) {
+            Some(v) if v.is_finite() => default.min(v),
+            Some(v) => v,
+            None => default,
+        };
+        let cap = cfg.speed_cap.as_ref();
+        let scale = cfg.jog_speed_scale_max.unwrap_or(1.0);
+        Self {
+            linear_mps: min_cap(DEFAULT_LINEAR_CAP_MPS, cap.and_then(|c| c.linear_mps)) * scale,
+            angular_rps: min_cap(DEFAULT_ANGULAR_CAP_RPS, cap.and_then(|c| c.angular_rps)) * scale,
+        }
+    }
+}
+
 /// Solver tuning carried with the model.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -119,8 +137,19 @@ impl KinSnapshot {
         if !joint_zero_offsets.iter().all(|v| v.is_finite()) || !served_period_s.is_finite() {
             return Err("joint zero offsets and the served period must be finite".into());
         }
+        if let Some(scale) = cfg.jog_speed_scale_max {
+            if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+                return Err("jog_speed_scale_max must be finite in (0, 1]".into());
+            }
+        }
+        let caps = JogCaps::from_config(cfg);
+        if !(caps.linear_mps > 0.0 && caps.angular_rps > 0.0)
+            || !caps.linear_mps.is_finite()
+            || !caps.angular_rps.is_finite()
+        {
+            return Err("jog caps must be positive and finite".into());
+        }
         let servo = cfg.servo_limits();
-        let cap = cfg.speed_cap.as_ref();
         Ok(Self {
             schema: SNAPSHOT_SCHEMA,
             kin_abi: KIN_ABI,
@@ -143,10 +172,7 @@ impl KinSnapshot {
             servo_max_lead_rad: cfg.servo_max_lead_rad,
             served_period_s,
             joint_zero_offsets,
-            caps: JogCaps {
-                linear_mps: cap.and_then(|c| c.linear_mps).map_or(DEFAULT_LINEAR_CAP_MPS, f64::from),
-                angular_rps: cap.and_then(|c| c.angular_rps).map_or(DEFAULT_ANGULAR_CAP_RPS, f64::from),
-            },
+            caps,
             tuning: JogTuning { rot_weight: k::PAR.w, sigma0: DEFAULT_SIGMA0 },
         })
     }
