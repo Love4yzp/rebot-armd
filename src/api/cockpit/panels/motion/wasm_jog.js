@@ -19,6 +19,7 @@ const WJ = {
   state: 'Idle',                   // Idle | Active | Stopping
   gate: 'Open', focusAt: -Infinity, inputs: new Map(), tap: null,
   g: null, endedAt: null, endedBoot: null, endedWs: null, lastEnd: null, restart: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
+  otherStopPending: 0, unknownStopScope: null,
   fallbackPending: false, reclaim: false, needReseed: true, obsSeen: null, obsIntervalMs: 20, lastObsAt: 0,
   stepNote: '', log: [],           // recent gesture events (tests, diagnostics)
   trace: QS.has('wj_trace') ? [] : null, // ?wj_trace: per-frame {t, seq, st, limited, scale} (Playwright A4)
@@ -356,25 +357,45 @@ function wjMaybeReclaim() {
 }
 
 /* ---------- Stop ---------- */
+let wjSendingStop = false;
+function wjInUnknownStopScope() {
+  const sc = WJ.unknownStopScope;
+  if (!sc) return false;
+  if (S.ws !== sc.ws || S.leaseGeneration !== sc.leaseGen || S.epoch !== sc.epoch) { WJ.unknownStopScope = null; return false; }
+  return true;
+}
+function wjMarkUnknownStop(ws, leaseGen, epoch) {
+  WJ.restart = null;
+  if (WJ.g) WJ.g.otherStop = true;
+  if (ws && leaseGen != null && epoch != null) WJ.unknownStopScope = { ws, leaseGen, epoch };
+}
 function wjSendStop(g) {
-  const rec = { ws: g.ws, leaseGen: g.leaseGen, at: wjNow(), done: false, acked: false };
+  const rec = { ws: g.ws, leaseGen: g.leaseGen, epoch: g.epoch ?? S.epoch, at: wjNow(), done: false, acked: false };
   WJ.stop = rec; WJ.lastStopAt = rec.at;
   wjNote('stop_sent');
-  api('/api/v1/motion/stop', {}, { quiet: true })
+  wjSendingStop = true;
+  let req;
+  try { req = api('/api/v1/motion/stop', {}, { quiet: true }); }
+  finally { wjSendingStop = false; }
+  req
     .then((ack) => {
       rec.acked = S.ws === rec.ws && S.leaseGeneration === rec.leaseGen;
       rec.ack = ack;
       if (WJ.restart && WJ.stop === rec) {
         const sg = ack && ack.stop_generation;
-        if (!rec.acked || !Number.isSafeInteger(sg) || sg <= WJ.restart.stopGen || sg > WJ.restart.stopGen + WJ.restart.stopsSent) {
+        if (!rec.acked || !Number.isSafeInteger(sg) || sg !== WJ.restart.expectedStopGen + 1) {
           WJ.restart = null;
         } else {
-          WJ.restart.ackStopGen = sg;
+          WJ.restart.expectedStopGen = sg;
+          WJ.restart.acked = true;
         }
       }
       wjNote('stop_ack', { stop_generation: ack && ack.stop_generation });
     })
-    .catch((e) => { wjNote('stop_err', { code: e && e.code }); })
+    .catch((e) => {
+      if (WJ.stop === rec) wjMarkUnknownStop(rec.ws, rec.leaseGen, rec.epoch);
+      wjNote('stop_err', { code: e && e.code });
+    })
     .finally(() => { rec.done = true; });
 }
 const wjStopOutstanding = () => !!(WJ.stop && !WJ.stop.done);
@@ -393,21 +414,26 @@ function wjNewSession(o) {
 function wjIsStallCause(cause, vars) {
   return cause === 'no_obs' || cause === 'no_echo' || (cause === 'jog_gen' && !!(vars && vars.code === 'MOTION_TIMEOUT'));
 }
-function wjRestartUnsafeObs(o, rs) {
+function wjObsIsProtective(o) {
   if (!o) return false;
   if (!canMove() || gcOn() || S.presetRunning) return true;
   if (o.fault || (o.collision && o.collision.active)) return true;
   if (o.motion_limit && (['blocked', 'torque', 'joint_limit', 'workspace'].includes(o.motion_limit.reason)
       || (o.motion_limit.reason === 'power' && !!(o.power && o.power.hold)))) return true;
-  if (WJ.endedAt != null && Number.isSafeInteger(o.jog_gen) && o.jog_gen > WJ.endedAt
-      && o.jog_cause && o.jog_cause.code && o.jog_cause.code !== 'STOPPED' && o.jog_cause.code !== 'MOTION_TIMEOUT') return true;
-  if (Number.isSafeInteger(o.stop_generation)) {
-    if (o.stop_generation > rs.stopGen + rs.stopsSent) return true;
-    if (rs.ackStopGen != null && o.stop_generation > rs.ackStopGen) return true;
-  }
   return false;
 }
-function wjObserveRestart(o) {
+function wjRestartUnsafeObs(o, rs) {
+  if (!o) return false;
+  if (wjObsIsProtective(o)) return true;
+  if (WJ.endedAt != null && Number.isSafeInteger(o.jog_gen) && o.jog_gen > WJ.endedAt
+      && o.jog_cause && o.jog_cause.code && o.jog_cause.code !== 'STOPPED' && o.jog_cause.code !== 'MOTION_TIMEOUT') return true;
+  if (Number.isSafeInteger(o.stop_generation)
+      && o.stop_generation > rs.expectedStopGen + (wjStopOutstanding() ? 1 : 0)) return true;
+  return false;
+}
+function wjObserveAcceptedObs(o) {
+  if (!o) return;
+  if (WJ.g && wjObsIsProtective(o)) WJ.g.unsafeObs = true;
   if (WJ.restart && wjRestartUnsafeObs(o, WJ.restart)) WJ.restart = null;
 }
 function wjWouldMove(entries) {
@@ -423,6 +449,7 @@ function wjMaybeRestart(o, now) {
   if (!live.length) { WJ.restart = null; return false; }
   rs.entries = live;
   if (WJ.fallbackPending || WJ.load !== 'ready' || WJ.focusAt === Infinity
+      || WJ.otherStopPending > 0 || wjInUnknownStopScope()
       || S.ws !== rs.ws || S.leaseGeneration !== rs.leaseGen || S.epoch !== rs.epoch
       || S.mode !== 'cart' || !armUi.allows('cart_mode') || (typeof CWZ !== 'undefined' && CWZ.running)
       || !canMove() || gcOn() || S.presetRunning || WJ.reason === 'wj.e.stop_unconfirmed'
@@ -431,10 +458,10 @@ function wjMaybeRestart(o, now) {
     return false;
   }
   if (wjStopOutstanding() || now - WJ.focusAt < 300) return false;
-  if (rs.ackStopGen == null || !WJ.stop || !WJ.stop.acked) return false;
+  if (!rs.acked || !WJ.stop || !WJ.stop.acked) return false;
   if (!o || o === rs.endObs || !isLive() || !obsFresh() || now - WJ.lastObsAt > 250) return false;
-  if (!Number.isSafeInteger(o.stop_generation) || o.stop_generation < rs.ackStopGen) return false;
-  if (o.stop_generation > rs.ackStopGen) { WJ.restart = null; return false; }
+  if (!Number.isSafeInteger(o.stop_generation) || o.stop_generation < rs.expectedStopGen) return false;
+  if (o.stop_generation > rs.expectedStopGen) { WJ.restart = null; return false; }
   const why = wjGuard(o);
   if (why === 'wj.g.gen' || why === 'wj.g.stop' || why === 'wj.g.epoch') return false;
   if (why) { WJ.restart = null; return false; }
@@ -457,7 +484,8 @@ function wjEnd(cause, vars = null) {
   const now = wjNow();
   const wasTap = !!WJ.tap;
   let restartEntries = null;
-  if (!wasTap && !(g.limited & (WJ_LIM.LAG_HOLD | WJ_LIM.POSITION_LIMIT)) && wjIsStallCause(cause, vars)) {
+  if (!wasTap && !g.otherStop && !g.unsafeObs && WJ.otherStopPending === 0 && !wjInUnknownStopScope()
+      && !(g.limited & (WJ_LIM.LAG_HOLD | WJ_LIM.POSITION_LIMIT)) && wjIsStallCause(cause, vars)) {
     const entries = [];
     for (const [id, r] of WJ.inputs) {
       if (r.dead) continue;
@@ -479,11 +507,12 @@ function wjEnd(cause, vars = null) {
   if (restartEntries && S.ws === g.ws && S.leaseGeneration === g.leaseGen && S.epoch === g.epoch
       && g.ws && g.ws.readyState === 1 && S.mode === 'cart' && armUi.allows('cart_mode')
       && !(typeof CWZ !== 'undefined' && CWZ.running) && canMove() && !gcOn() && !S.presetRunning) {
-    WJ.restart = {
+    const cand = {
       cause: cause === 'jog_gen' && vars && vars.code ? vars.code : cause,
       entries: restartEntries, ws: g.ws, leaseGen: g.leaseGen, epoch: g.epoch,
-      stopGen: g.stopGen, stopsSent: 1, ackStopGen: null, endObs: o, at: now,
+      expectedStopGen: g.stopGen, acked: false, endObs: o,
     };
+    if (!wjRestartUnsafeObs(o, cand)) WJ.restart = cand;
   }
   if (S.ws === g.ws && S.leaseGeneration === g.leaseGen && g.ws && g.ws.readyState === 1) { wjSendStop(g); WJ.state = 'Stopping'; WJ.stoppingAt = now; }
   else WJ.state = 'Idle';
@@ -508,6 +537,7 @@ function wjArm(o) {
   WJ.g = { ws: S.ws, leaseGen: S.leaseGeneration, epoch: S.epoch, armed: o.jog_gen, stopGen: o.stop_generation, modelRev: WJ.modelRev,
     seq: 0, ring: new Array(WJ_RING), seed, q: seed.slice(), echo: seed.slice(), echoSeq: 0, echoPos: null, staleEchoSince: 0,
     firstSentAt: 0, firstEchoAt: 0, firstEchoMs: null, lastTickAt: wjNow() - WJ.period, limitBound: '',
+    otherStop: WJ.otherStopPending > 0 || wjInUnknownStopScope(), unsafeObs: wjObsIsProtective(o),
     backlogSince: 0, divSince10: 0, divSince03: 0, tcp: o.tcp && Array.isArray(o.tcp.xyz_m) ? [...o.tcp.xyz_m, ...(o.tcp.rpy_rad || [0, 0, 0])] : [0, 0, 0, 0, 0, 0] };
   const io = WJ.mod.io();
   for (let i = 0; i < 8; i++) io[i] = i < seed.length ? seed[i] : 0;
@@ -580,7 +610,9 @@ function wjActiveTick(inp, now) {
     S.gripCmdAt = Date.now();
   }
   const MODES = wjStepModes();
-  const hasTrans = !!(inp.v.x || inp.v.y || inp.v.z || inp.transHeld);
+  const hasTrans = S.ui === 'expert'
+    ? !!(inp.v.x || inp.v.y || inp.v.z || inp.transHeld)
+    : !!(inp.v.x || inp.v.y || inp.v.z);
   const hasLook = !!(inp.v.p || inp.v.r);
   const useLookJointRate = WJ.armDof >= 5 && (S.ui !== 'expert' && viewActive()
     ? (!!WJ.tap || hasLook || (!hasTrans && !!inp.lookHeld))
@@ -703,8 +735,8 @@ function wjTick() {
   if (o && o !== WJ.obsSeen) {
     if (WJ.lastObsAt) WJ.obsIntervalMs = 0.8 * WJ.obsIntervalMs + 0.2 * Math.min(1000, now - WJ.lastObsAt);
     WJ.obsSeen = o; WJ.lastObsAt = now;
+    wjObserveAcceptedObs(o);
     if (WJ.state === 'Active') { wjOnObs(o, now); if (WJ.state !== 'Active') return; }
-    else wjObserveRestart(o);
     // a published model change reloads the module in Idle (the gesture guard refuses until then)
     if (WJ.state === 'Idle' && WJ.load === 'ready' && typeof o.model_rev === 'string' && o.model_rev !== WJ.modelRev && now - WJ.loadAt >= 1000) wjLoad();
   }
@@ -736,8 +768,8 @@ function wjTick() {
   if (WJ.endedAt != null && o && o.jog_gen === WJ.endedAt && !wjStopOutstanding() && now - WJ.lastStopAt >= 500 && canSendStop()) {
     if (WJ.stopResends < 3) {
       WJ.stopResends++;
-      if (WJ.restart) WJ.restart.stopsSent++;
-      wjSendStop({ ws: S.ws, leaseGen: S.leaseGeneration });
+      if (WJ.restart) WJ.restart.acked = false;
+      wjSendStop({ ws: S.ws, leaseGen: S.leaseGeneration, epoch: S.epoch });
       if (WJ.stopResends === 3) { WJ.restart = null; wjReason('wj.e.stop_unconfirmed'); }
     }
   }
@@ -803,8 +835,22 @@ function wjInstall() {
   // key or button held before it never starts motion (wjEnd fences in every state); the originals run afterwards
   wjOrigReleaseAll = releaseAll;
   const origInvalidate = invalidateControlIntents;
+  const origApi = api;
   releaseAll = function (opts) { if (WJ.owns) wjEnd('release_all'); return wjOrigReleaseAll(opts); }; // eslint-disable-line no-func-assign
   invalidateControlIntents = function (opts) { if (WJ.owns) wjEnd('epoch'); return origInvalidate(opts); }; // eslint-disable-line no-func-assign
+  api = function (path, body, opts) { // eslint-disable-line no-func-assign
+    if (WJ.owns && path === '/api/v1/motion/stop' && !wjSendingStop) {
+      const ws = S.ws, leaseGen = S.leaseGeneration, epoch = S.epoch;
+      WJ.otherStopPending++;
+      WJ.restart = null;
+      if (WJ.g) WJ.g.otherStop = true;
+      return Promise.resolve(origApi(path, body, opts)).then(
+        (v) => { WJ.otherStopPending = Math.max(0, WJ.otherStopPending - 1); return v; },
+        (e) => { WJ.otherStopPending = Math.max(0, WJ.otherStopPending - 1); wjMarkUnknownStop(ws, leaseGen, epoch); throw e; }
+      );
+    }
+    return origApi(path, body, opts);
+  };
   for (const r of document.querySelectorAll('.wj-rearm')) r.addEventListener('click', (e) => { e.preventDefault(); wjRearm(); });
   setInterval(wjRender, 100);
   i18nHooks.push(wjRender);
