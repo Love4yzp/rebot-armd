@@ -1653,7 +1653,7 @@ pub struct ArmConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_cap: Option<SpeedCap>,
     /// Upper scale factor `(0, 1]` on the WASM Cartesian jog capability caps
-    /// (`min(default, speed_cap) * jog_speed_scale_max`); None defaults to 1.0.
+    /// (`min(default, speed_cap) * jog_speed_scale_max`); None defaults to 0.3 on Feetech arms, 1.0 otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog_speed_scale_max: Option<f64>,
     /// Same-side (backlash-free) final approach (`src/backlash.rs`); None = direct motions.
