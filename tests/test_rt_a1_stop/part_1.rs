@@ -769,6 +769,7 @@ fn config_with_slow_task() -> ArmConfig {
             overrides: Default::default(),
             requires: armd::grasp::TaskRequires { model_kind: None, depth: Some(armd::grasp::DepthReq::Any) },
             models: None,
+            planner: None,
             description: None,
         },
     );

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::supervisor::ArmError;
 
-use super::{f, refusal_message, DetectionSource, ModeInfo, PlannedGrasp, ResidentModels};
+use super::{f, refusal_message, DetectionSource, ModeInfo, PlannedGrasp, Planner, ResidentModels};
 
 /// A named grasp task (`GraspSetup.tasks`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,6 +20,9 @@ pub struct GraspTask {
     /// Models the provider loads for the task (`POST /api/models` before the grasp begins).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<TaskModels>,
+    /// Grasp planner backend (`top_down` default, or `adaptive`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner: Option<Planner>,
     /// Free text, at most 200 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,

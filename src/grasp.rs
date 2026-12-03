@@ -37,7 +37,9 @@ mod planning;
 mod setup;
 mod tasks;
 
-pub use backend::{parse_explicit_strategy, Planner, PlannerSource, ResolvedPlanner};
+pub use backend::{
+    check_availability, parse_explicit_strategy, Planner, PlannerSource, ResolvedPlanner,
+};
 
 pub use admission::{
     begin, begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,

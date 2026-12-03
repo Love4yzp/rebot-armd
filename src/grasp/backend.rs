@@ -7,9 +7,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::grasp_select::Strategy;
+use crate::grasp_select::{BestRefusal, Strategy};
 use crate::model::ArmConfig;
 use crate::motion::MotionError;
+use crate::supervisor::ArmError;
+
+use super::{GraspRequest, TASK_UNSUPPORTED};
 
 /// Grasp planner backend (`GraspTask.planner`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,9 +158,50 @@ pub fn parse_explicit_strategy(body: &Value) -> Result<Option<Strategy>, MotionE
 
 /// True when the raw request body explicitly sets `strategy: "adaptive"`.
 /// Used only to preserve `[request]` error wrapping for failures before `parse_grasp` runs.
-#[allow(dead_code)]
 pub(super) fn body_requests_adaptive(body: &Value) -> bool {
     body.get("strategy").and_then(Value::as_str) == Some("adaptive")
+}
+
+/// Verify that `request.planner` is supported on `config`, mapping a task-sourced unavailability
+/// to `TASK_UNSUPPORTED` (with task, planner, and remedy) and a `strategy`-sourced one to the
+/// existing `UNSUPPORTED` error.
+pub fn check_availability(request: &GraspRequest, config: &ArmConfig) -> Result<(), ArmError> {
+    let Err(why) = request.planner.availability(config) else {
+        return Ok(());
+    };
+    if request.planner_source == PlannerSource::Task {
+        let task = request.task.as_deref().unwrap_or("?");
+        let planner = request.planner.name();
+        let message = format!(
+            "task {task} needs planner {planner}: {why}; use a task with planner \"top_down\" or omit planner"
+        );
+        let refusal = BestRefusal {
+            candidate_id: None,
+            phase: "task".into(),
+            code: TASK_UNSUPPORTED.into(),
+            message: message.clone(),
+            value: None,
+            bound: None,
+        };
+        return Err(ArmError::Detailed {
+            status: 422,
+            code: TASK_UNSUPPORTED.into(),
+            message: message.clone(),
+            details: Box::new(serde_json::json!({
+                "failing_phase": "task",
+                "outcome": "infeasible",
+                "planner": planner,
+                "task_supported": false,
+                "task_reason": message,
+                "best_refusal": refusal.to_json(),
+            })),
+        });
+    }
+    let msg = match request.planner {
+        Planner::Adaptive => format!("strategy \"adaptive\" {why}"),
+        Planner::TopDown => format!("Grasp {why}"),
+    };
+    Err(MotionError::Unsupported(msg).into())
 }
 
 #[cfg(test)]
