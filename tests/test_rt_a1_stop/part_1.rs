@@ -752,6 +752,27 @@ impl armd::grasp::DetectionSource for SlowDetector {
 }
 
 async fn serve_with_slow_detector(sup: Arc<ArmSupervisor>, det: Arc<SlowDetector>) -> SocketAddr {
+    // Place the arm at a look-down pose so `dry_run_task` passes geometry planning and enters
+    // provider `mode_info().await` (unified ordered preflight does not probe on unreachable geometry).
+    {
+        let arm = armd::chain::ArmModel::REBOT_DEV_ARM;
+        let inspect6: [f64; 6] = std::array::from_fn(|i| INSPECT[i] as f64);
+        let p0 = arm.fk(&inspect6).p;
+        let goal = armd::kinematics::Pose::new(armd::grasp::look_down(&arm.fk(&inspect6).r), [p0[0], p0[1], 0.24]);
+        let lo = [-3.1, -2.05, -2.6, -3.1, -2.05, -6.2];
+        let hi = [3.1, 2.05, 2.6, 3.1, 2.05, 6.2];
+        let mut q = inspect6;
+        for _ in 0..20 {
+            let sol = arm.solve_dls(&goal, &q, &lo, &hi, armd::kinematics::PAR.w);
+            q = sol.q;
+            if sol.ok { break; }
+        }
+        let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q[i] as f32 } else { 0.0 }).collect();
+        let mut inner = sup.inner().write().await;
+        inner.commanded_positions = q7.clone();
+        inner.measured_positions = q7.clone();
+        inner.target_positions = q7;
+    }
     let deps = armd::grasp::GraspDeps { source: det, setup_path: None };
     let upstream = armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap();
     let router = armd::api::create_router_with(sup, upstream, deps, OperatorAuth::disabled());
