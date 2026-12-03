@@ -156,6 +156,104 @@ async fn serve_from(dir: &Path, rel: &str) -> Response {
     }
 }
 
+/// Parse `Accept-Encoding` per RFC 9110 §12.5.3 for `gzip` support. Explicit `gzip` q-values
+/// take precedence over `*`.
+pub fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+    let mut gzip_q: Option<f32> = None;
+    let mut star_q: Option<f32> = None;
+    for val in headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()) {
+        for item in val.split(',') {
+            let mut parts = item.split(';');
+            let name = parts.next().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            let q = parts
+                .find_map(|p| {
+                    let (k, v) = p.trim().split_once('=')?;
+                    k.trim().eq_ignore_ascii_case("q").then(|| v.trim().parse::<f32>().ok())?
+                })
+                .unwrap_or(1.0);
+            if !q.is_finite() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("gzip") {
+                gzip_q = Some(gzip_q.map_or(q, |prev| prev.max(q)));
+            } else if name == "*" {
+                star_q = Some(star_q.map_or(q, |prev| prev.max(q)));
+            }
+        }
+    }
+    gzip_q.or(star_q).is_some_and(|q| q > 0.0)
+}
+
+/// Static asset embedded both plain and pre-gzipped at build time (no runtime compression on
+/// the SG2002). Strong ETags differ per content-coding (RFC 9110 §8.8.3.3).
+pub struct PrecompressedAsset {
+    pub content_type: &'static str,
+    pub cache_control: &'static str,
+    pub plain: &'static [u8],
+    pub gzip: &'static [u8],
+    pub etag_plain: &'static str,
+    pub etag_gzip: &'static str,
+}
+
+fn if_none_match_matches(headers: &axum::http::HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+}
+
+/// Serve a build-time pre-gzipped asset, negotiating `gzip` via `Accept-Encoding` and setting
+/// `Vary: Accept-Encoding` and encoding-specific `ETag` (honouring `If-None-Match` -> 304).
+pub fn serve_precompressed(headers: &axum::http::HeaderMap, asset: &PrecompressedAsset) -> Response {
+    let use_gzip = accepts_gzip(headers);
+    let (body, etag) = if use_gzip {
+        (asset.gzip, asset.etag_gzip)
+    } else {
+        (asset.plain, asset.etag_plain)
+    };
+    if if_none_match_matches(headers, etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, asset.cache_control),
+                (header::VARY, "Accept-Encoding"),
+            ],
+        )
+            .into_response();
+    }
+    if use_gzip {
+        (
+            [
+                (header::CONTENT_TYPE, asset.content_type),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::VARY, "Accept-Encoding"),
+                (header::CACHE_CONTROL, asset.cache_control),
+                (header::ETAG, etag),
+            ],
+            body,
+        )
+            .into_response()
+    } else {
+        (
+            [
+                (header::CONTENT_TYPE, asset.content_type),
+                (header::VARY, "Accept-Encoding"),
+                (header::CACHE_CONTROL, asset.cache_control),
+                (header::ETAG, etag),
+            ],
+            body,
+        )
+            .into_response()
+    }
+}
+
 // three.js 0.186.1 (MIT) + urdf-loader 0.13.1 (Apache-2.0), bundled and gzipped by
 // scripts/vendor_three.mjs; fetched only when the 3D view is opened.
 static THREE_URDF_GZ: &[u8] = include_bytes!("vendor/three-urdf.min.js.gz");
@@ -163,22 +261,14 @@ static THREE_URDF_GZ: &[u8] = include_bytes!("vendor/three-urdf.min.js.gz");
 /// Served gzip-encoded only (browsers always accept gzip); a client that does not accept
 /// it gets 406.
 pub async fn serve_three(headers: axum::http::HeaderMap) -> Response {
-    let gzip_ok = headers.get_all(header::ACCEPT_ENCODING).iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .any(|e| {
-            let mut parts = e.split(';');
-            let name = parts.next().unwrap_or("").trim();
-            let q = parts.find_map(|p| p.trim().strip_prefix("q=").and_then(|v| v.trim().parse::<f32>().ok())).unwrap_or(1.0);
-            (name.eq_ignore_ascii_case("gzip") || name == "*") && q > 0.0
-        });
-    if !gzip_ok {
+    if !accepts_gzip(&headers) {
         return (StatusCode::NOT_ACCEPTABLE, "three-urdf.min.js is only available gzip-encoded; send Accept-Encoding: gzip").into_response();
     }
     (
         [
             (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
             (header::CONTENT_ENCODING, "gzip"),
+            (header::VARY, "Accept-Encoding"),
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
         ],
         THREE_URDF_GZ,

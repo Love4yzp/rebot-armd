@@ -539,12 +539,33 @@ pub async fn get_kinematics_model(State(supervisor): State<Arc<ArmSupervisor>>) 
 }
 
 /// `GET /api/v1/kinematics/jog.wasm`: the embedded jog WASM module (404 when armd was built
-/// without `ARMD_JOG_WASM`).
-pub async fn get_jog_wasm() -> axum::response::Response {
+/// without `ARMD_JOG_WASM`). Serves pre-gzipped bytes when the client accepts gzip; the digest
+/// (`ARMD_JOG_WASM_SHA256`) always refers to the uncompressed module.
+pub async fn get_jog_wasm(headers: axum::http::HeaderMap) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match crate::rt_core::publish::kin_model::artifact::JOG_WASM {
-        Some(bytes) => ([(axum::http::header::CONTENT_TYPE, "application/wasm"), (axum::http::header::CACHE_CONTROL, "no-store")], bytes).into_response(),
-        None => (axum::http::StatusCode::NOT_FOUND, Json(serde_json::json!({"code": "NOT_FOUND", "message": "armd was built without the jog WASM module"}))).into_response(),
+    use crate::rt_core::publish::kin_model::artifact;
+    match (
+        artifact::JOG_WASM,
+        artifact::JOG_WASM_GZ,
+        artifact::JOG_WASM_ETAG_PLAIN,
+        artifact::JOG_WASM_ETAG_GZIP,
+    ) {
+        (Some(plain), Some(gzip), Some(etag_plain), Some(etag_gzip)) => {
+            let asset = crate::api::assets::PrecompressedAsset {
+                content_type: "application/wasm",
+                cache_control: "no-store",
+                plain,
+                gzip,
+                etag_plain,
+                etag_gzip,
+            };
+            crate::api::assets::serve_precompressed(&headers, &asset)
+        }
+        _ => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"code": "NOT_FOUND", "message": "armd was built without the jog WASM module"})),
+        )
+            .into_response(),
     }
 }
 
