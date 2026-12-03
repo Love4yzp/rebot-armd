@@ -31,6 +31,27 @@ impl SupervisorInner {
                 .read_driver_for_tick()
                 .is_some_and(|drv| drv.tx().pending_motion_tx_len() > 0);
         let j7_stale = tick_output.j7_stale();
+        let stream_attempted = std::mem::take(&mut self.jog_rt.stream_output_attempted);
+        if feetech_release_index.is_none() {
+            if stream_attempted && !self.safety.state().is_stopped() && !self.jog_rt.exhausted {
+                if self.driver.is_some() {
+                    let full_mask = self.full_dof_mask();
+                    let full_submitted = allow_output_accepted
+                        && !j7_stale
+                        && matches!(
+                            tick_output,
+                            TickOutput::Complete { is_hold: false, sent_mask, .. }
+                                if (sent_mask & full_mask) == full_mask
+                        );
+                    if full_submitted {
+                        self.record_jog_echo_from_targets();
+                    }
+                } else if driverless_accepted {
+                    self.record_jog_echo_from_commanded();
+                }
+            }
+            self.jog_rt.working_tag = None;
+        }
         let batch_completed = self.classify_tick_output(tick_output, true, has_pending_motion);
 
         if self.servo_stream_active

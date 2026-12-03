@@ -12,12 +12,22 @@ pub(crate) struct JogKey {
     pub(crate) rt_owned: bool,
 }
 
+/// Provenance of the working reference (`commanded_positions`), carried through scheduled Feetech
+/// odd slots and invalidated on rollback, rebase, or gesture end. Kept separate from `echo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JogStepTag {
+    pub(crate) lease_generation: u64,
+    pub(crate) armed: u64,
+    pub(crate) seq: u32,
+}
+
 /// Owner-side RT state for `jog_gen`, retained jog targets, gesture inactivity timeout, and echo.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct JogTargetState {
     pub(crate) gen: u64,
     pub(crate) cause: &'static str,
     pub(crate) seen: JogKey,
+    pub(crate) last_torqued: bool,
     pub(crate) exhausted: bool,
     pub(crate) pending_release_cause: Option<&'static str>,
     pub(crate) target_armed: u64,
@@ -27,6 +37,8 @@ pub(crate) struct JogTargetState {
     pub(crate) gripper_armed: u64,
     /// Gesture-level inactivity deadline `(armed, deadline)` that survives single-target settle.
     pub(crate) active_inactivity: Option<(u64, Instant)>,
+    pub(crate) working_tag: Option<JogStepTag>,
+    pub(crate) stream_output_attempted: bool,
     pub(crate) echo: Option<crate::model::JogEcho>,
     /// In test builds, records the `active_lease.generation` that was observed zeroed (expired or
     /// fenced) during the most recent `jog_gen_now_with_lease(0)` reconciliation, so the RT oracle
@@ -41,6 +53,7 @@ impl Default for JogTargetState {
             gen: 1,
             cause: "INIT",
             seen: JogKey::default(),
+            last_torqued: false,
             exhausted: false,
             pending_release_cause: None,
             target_armed: 0,
@@ -49,6 +62,8 @@ impl Default for JogTargetState {
             target_lease_gen: 0,
             gripper_armed: 0,
             active_inactivity: None,
+            working_tag: None,
+            stream_output_attempted: false,
             echo: None,
             #[cfg(any(test, feature = "testing"))]
             last_zeroed_lease_gen: 0,
@@ -97,8 +112,80 @@ impl SupervisorInner {
             }
         }
         self.jog_rt.installed_seq = 0;
+        self.clear_jog_echo_rt();
         self.release_stale_jog_intent_rt();
         self.jog_rt.gen
+    }
+
+    /// Clears the published jog echo and unpublished working-reference provenance (0 alloc, 0 lock).
+    pub(crate) fn clear_jog_echo_rt(&mut self) {
+        self.jog_rt.echo = None;
+        self.jog_rt.working_tag = None;
+    }
+
+    pub(in crate::supervisor) fn full_dof_mask(&self) -> u64 {
+        if self.config.dof >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.config.dof) - 1
+        }
+    }
+
+    /// Publishes `jog_rt.echo` inline from `scratch.targets[..dof]` (submitted joint-space goals
+    /// before device encoding) and consumes `working_tag`. No-op if not a tagged jog submission.
+    pub(in crate::supervisor) fn record_jog_echo_from_targets(&mut self) {
+        let Some(tag) = self.jog_rt.working_tag.take() else {
+            return;
+        };
+        if self.jog_rt.exhausted
+            || tag.armed == 0
+            || tag.armed != self.jog_rt.gen
+            || !self.is_torqued
+            || !self.rt_executor_owned
+        {
+            return;
+        }
+        let dof = self.config.dof.min(crate::model::MAX_MOTION_DOF);
+        if self.scratch.targets.len() < dof {
+            return;
+        }
+        let mut positions = [0.0f32; crate::model::MAX_MOTION_DOF];
+        for (dst, target) in positions[..dof].iter_mut().zip(&self.scratch.targets[..dof]) {
+            *dst = target.position;
+        }
+        self.jog_rt.last_torqued = true;
+        self.jog_rt.echo = Some(crate::model::JogEcho::new(
+            tag.lease_generation,
+            tag.armed,
+            tag.seq,
+            &positions[..dof],
+        ));
+    }
+
+    /// Driverless equivalent of [`Self::record_jog_echo_from_targets`] reading `commanded_positions`.
+    pub(in crate::supervisor) fn record_jog_echo_from_commanded(&mut self) {
+        let Some(tag) = self.jog_rt.working_tag.take() else {
+            return;
+        };
+        if self.jog_rt.exhausted
+            || tag.armed == 0
+            || tag.armed != self.jog_rt.gen
+            || !self.is_torqued
+            || !self.rt_executor_owned
+        {
+            return;
+        }
+        let dof = self.config.dof.min(crate::model::MAX_MOTION_DOF);
+        if self.commanded_positions.len() < dof {
+            return;
+        }
+        self.jog_rt.last_torqued = true;
+        self.jog_rt.echo = Some(crate::model::JogEcho::new(
+            tag.lease_generation,
+            tag.armed,
+            tag.seq,
+            &self.commanded_positions[..dof],
+        ));
     }
 
     /// Releases any retained jog arm/jaw target or inactivity window whose `armed` no longer
@@ -113,6 +200,9 @@ impl SupervisorInner {
             .is_some_and(|(a, _)| exhausted || a != cur)
         {
             self.jog_rt.active_inactivity = None;
+        }
+        if self.jog_rt.working_tag.is_some_and(|t| exhausted || t.armed != cur) {
+            self.jog_rt.working_tag = None;
         }
         if self.jog_rt.target_armed != 0 && (exhausted || self.jog_rt.target_armed != cur) {
             self.release_servo_arm_target();
@@ -136,6 +226,10 @@ impl SupervisorInner {
             } else {
                 0
             };
+        }
+        if self.is_torqued != self.jog_rt.last_torqued || !self.is_torqued || !self.rt_executor_owned {
+            self.jog_rt.last_torqued = self.is_torqued;
+            self.clear_jog_echo_rt();
         }
         let key = self.current_jog_key_with_lease(lease);
         if key != self.jog_rt.seen {
@@ -288,6 +382,7 @@ impl SupervisorInner {
                 || self.jog_rt.active_inactivity.is_some_and(|(a, _)| a == cur));
         let cause = self.jog_rt.pending_release_cause.take().unwrap_or("RELEASED");
         self.release_servo_arm_target();
+        self.jog_rt.working_tag = None;
         self.jog_rt.active_inactivity = None;
         if self.gripper_stream_kin_hash != 0 || self.jog_rt.gripper_armed != 0 {
             self.release_tagged_jaw();

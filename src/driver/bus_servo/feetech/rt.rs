@@ -100,7 +100,7 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pub(super) disable_authority: Option<(Option<Instant>, Option<u64>)>,
     pub(super) disable_keys: RequestedDisableKeyState,
     pub(super) output_lease: Option<u64>,
-    pub(super) target_sent: u64,
+    pub(in crate::driver::bus_servo) target_sent: u64,
     last_goal_steps: [Option<u16>; MAX_DOF],
     motion_wait_since: Option<Instant>,
     hold_wait_since: Option<Instant>,
@@ -177,7 +177,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             && self.rt.transition.is_none_or(|job| job.disable.is_none())
     }
 
-    pub(super) fn axis_mask(&self) -> u64 {
+    pub(in crate::driver::bus_servo) fn axis_mask(&self) -> u64 {
         (1_u64 << self.servo_ids.len().min(MAX_DOF)) - 1
     }
 
@@ -1002,6 +1002,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         targets: &[JointTarget],
         hold: bool,
     ) -> Result<HoldPassReport, ArmDriverError> {
+        if !hold {
+            self.rt.target_sent = 0;
+        }
         if targets.len() != self.servo_ids.len() || !self.rt_available() {
             return Err(ArmDriverError::JointCountMismatch {
                 expected: self.servo_ids.len(),

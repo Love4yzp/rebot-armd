@@ -1332,6 +1332,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
                 }
             });
         }
+        self.rt.target_sent = 0;
         self.assert_clock_matches_transport();
         if targets.len() != self.servo_ids.len() {
             return Err(ArmDriverError::JointCountMismatch {
@@ -1358,6 +1359,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         self.line.legacy_write_all(&sync_pkt)?;
         self.line.transport_mut().flush()?;
         self.drain_tx_echo(&sync_pkt)?;
+        self.rt.target_sent = self.axis_mask();
         let write_done = self.clock_now();
         self.last_motion_write_at.fill(Some(write_done));
         #[cfg(not(target_arch = "wasm32"))]

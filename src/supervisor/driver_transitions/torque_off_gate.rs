@@ -287,6 +287,7 @@ impl SupervisorInner {
             let _ = self.safety.set_torque(false)?;
         }
         self.reset_gripper_stall();
+        self.clear_jog_echo_rt();
         self.gripper_hold_vel_ceiling = None;
         if self.driver.is_none() { self.measured_velocities.fill(0.0); }
         Ok(())
@@ -298,6 +299,7 @@ impl SupervisorInner {
             self.safety.set_torque_rt(false)?;
         }
         self.reset_gripper_stall();
+        self.clear_jog_echo_rt();
         self.gripper_hold_vel_ceiling = None;
         if self.driver.is_none() {
             self.measured_velocities.fill(0.0);

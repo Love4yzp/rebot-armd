@@ -31,13 +31,74 @@ impl Default for JogCause {
     }
 }
 
-/// Echo of the most recently stepped jog-tagged target, filled in the same tick as `commanded_positions`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// Echo of the last complete jog submission, carrying the exact joint-space goals submitted to
+/// the bus (arm joint order, radians, before device encoding).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JogEcho {
     pub lease_generation: u64,
     pub armed: u64,
     pub driven_seq: u32,
-    pub driven_reached: bool,
+    dof: u8,
+    positions: [f32; crate::model::MAX_MOTION_DOF],
+}
+
+impl JogEcho {
+    pub fn new(lease_generation: u64, armed: u64, driven_seq: u32, src: &[f32]) -> Self {
+        let mut positions = [0.0f32; crate::model::MAX_MOTION_DOF];
+        let dof = src.len().min(crate::model::MAX_MOTION_DOF);
+        positions[..dof].copy_from_slice(&src[..dof]);
+        Self {
+            lease_generation,
+            armed,
+            driven_seq,
+            dof: dof as u8,
+            positions,
+        }
+    }
+
+    pub fn dof(&self) -> usize {
+        usize::from(self.dof).min(crate::model::MAX_MOTION_DOF)
+    }
+
+    pub fn positions(&self) -> &[f32] {
+        &self.positions[..self.dof()]
+    }
+}
+
+impl Serialize for JogEcho {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("JogEcho", 4)?;
+        state.serialize_field("lease_generation", &self.lease_generation)?;
+        state.serialize_field("armed", &self.armed)?;
+        state.serialize_field("driven_seq", &self.driven_seq)?;
+        state.serialize_field("positions", self.positions())?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for JogEcho {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            lease_generation: u64,
+            armed: u64,
+            driven_seq: u32,
+            positions: Vec<f32>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.positions.len() > crate::model::MAX_MOTION_DOF {
+            return Err(serde::de::Error::custom(
+                "jog_echo.positions exceeds MAX_MOTION_DOF",
+            ));
+        }
+        Ok(Self::new(
+            wire.lease_generation,
+            wire.armed,
+            wire.driven_seq,
+            &wire.positions,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

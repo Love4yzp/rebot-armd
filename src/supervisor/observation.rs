@@ -634,7 +634,15 @@ impl SupervisorInner {
             gen: self.jog_rt.gen,
             code: crate::model::HolderLabel::new(self.jog_rt.cause),
         };
-        out.jog_echo = self.jog_rt.echo;
+        out.jog_echo = if self.is_torqued
+            && self.rt_executor_owned
+            && !self.jog_rt.exhausted
+            && self.jog_rt.echo.is_some_and(|e| e.armed == self.jog_rt.gen)
+        {
+            self.jog_rt.echo
+        } else {
+            None
+        };
         let (action_spare, prev_action_spare) = match spares.as_mut() {
             Some(s) => (
                 Some((&mut s.action_msg, &mut s.action_durability_warning)),

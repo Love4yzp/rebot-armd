@@ -313,6 +313,7 @@ impl SupervisorInner {
                                     }),
                             );
                             self.scratch.targets = targets;
+                            self.jog_rt.stream_output_attempted = candidate.is_none();
                             *tick_output = self.write_output_scratch(servo_dt);
                             match &*tick_output {
                                 TickOutput::Complete { .. } => {
@@ -417,6 +418,7 @@ impl SupervisorInner {
                     self.tracking.holding_fallback_pose = keep_fallback;
                 }
                 if self.driver.is_some() {
+                    self.jog_rt.stream_output_attempted = candidate.is_none();
                     *tick_output = self.write_untracked_output(
                         feetech_schedule, candidate, servo_dt, gravity_output_enabled,
                     );
@@ -424,6 +426,7 @@ impl SupervisorInner {
                         *allow_output_accepted = true;
                     }
                 } else {
+                    self.jog_rt.stream_output_attempted = candidate.is_none();
                     *driverless_accepted = true;
                 }
             }

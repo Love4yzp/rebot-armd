@@ -400,7 +400,7 @@ impl SupervisorInner {
                     TickOutput::EstopInhibited { .. } | TickOutput::LeaseFenced => {}
                 }
             }
-            Ok(PosForceEmitOutcome::Sent { joint, pf_status, .. }) => {
+            Ok(PosForceEmitOutcome::Sent { joint, freeze, pf_status }) => {
                 let status = if matches!(pf_status, crate::driver::PosForceTxStatus::Stale { .. }) {
                     JointHoldStatus::HeldStaleTarget
                 } else {
@@ -431,6 +431,8 @@ impl SupervisorInner {
                         if *is_hold {
                             *due_mask |= pf_bit_hold;
                             *sent_mask |= pf_bit_hold;
+                        } else if !j7_is_hold && !freeze {
+                            *sent_mask |= pf_bit_motion;
                         }
                         *dst_pf = pf_status;
                     }
@@ -822,7 +824,7 @@ impl SupervisorInner {
                 now,
                 max_age,
                 due_mask,
-                sent_mask: hold_sent_mask,
+                sent_mask: if is_hold { hold_sent_mask } else { drv.tx().last_target_tx_sent_mask() },
                 pf_status,
             },
             Ok(TxBatchOutcome::Deferred { pending }) => TickOutput::Deferred {

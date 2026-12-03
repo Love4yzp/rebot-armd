@@ -358,6 +358,9 @@ impl SupervisorInner {
 
         // 3.1 Servo streaming (park release / unload settle runs AFTER output acceptance below
         //     so park never advances or cuts torque on a deferred or rejected release).
+        if reference_stepped || self.pending_normal_unload || self.servo_target.is_none() {
+            self.jog_rt.working_tag = None;
+        }
         if !(self.pending_normal_unload && self.active_trajectory.is_none()) && self.servo_target.is_some() {
             if j7_pf_stale_before_step {
                 if let Some(g) = self.config.gripper_index() {
@@ -558,15 +561,15 @@ impl SupervisorInner {
                                     std::mem::swap(&mut self.commanded_velocities, &mut next_velocities);
                                     copy_into(&mut self.target_positions, &self.commanded_positions);
 
-                                    if self.jog_rt.target_armed != 0 {
-                                        let driven_reached = reached_flags[..self.config.dof].iter().all(|&r| r);
-                                        self.jog_rt.echo = Some(crate::model::JogEcho {
+                                    self.jog_rt.working_tag = if self.jog_rt.target_armed != 0 {
+                                        Some(crate::supervisor::streams::servo_target::JogStepTag {
                                             lease_generation: self.jog_rt.target_lease_gen,
                                             armed: self.jog_rt.target_armed,
-                                            driven_seq: self.jog_rt.target_seq,
-                                            driven_reached,
-                                        });
-                                    }
+                                            seq: self.jog_rt.target_seq,
+                                        })
+                                    } else {
+                                        None
+                                    };
 
                                     // Update hysteresis counter for each axis: if reached, increment; if not reached, reset to 0
                                     for i in 0..self.config.dof {

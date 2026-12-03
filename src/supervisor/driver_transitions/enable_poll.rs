@@ -987,6 +987,7 @@ impl SupervisorInner {
                     self.enable_lifecycle = EnableLifecycle::Armed;
                     self.measured_hold.clear();
                     self.is_torqued = true;
+                    self.clear_jog_echo_rt();
                     self.pending_rearm = false;
                     self.disable_pending = false;
                     self.background_disable_retry = None;
@@ -1033,6 +1034,7 @@ impl SupervisorInner {
                     self.enable_lifecycle = EnableLifecycle::Armed;
                     self.measured_hold.clear();
                     self.is_torqued = true;
+                    self.clear_jog_echo_rt();
                     self.pending_rearm = false;
                     self.disable_pending = false;
                     self.background_disable_retry = None;
