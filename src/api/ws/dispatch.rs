@@ -547,8 +547,6 @@ pub(super) enum DispatchHandler {
 /// Direct RT-executor dispatch target for a WS entry (replaces sequential owner probing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExecutorWsRoute {
-    /// Not routed on the RT executor (`RouteOwnership::LegacyOnly`).
-    None,
     /// Dispatched via unified / owner-agnostic lane (`UrgentEStop`, `UrgentStop`, `Auth`,
     /// `Heartbeat`, `SessionAsync`, `CommandAsync`).
     Unified,
@@ -688,14 +686,6 @@ pub(crate) fn all_entries() -> impl Iterator<Item = &'static DispatchEntry> {
 /// metadata is mutually consistent with executable routing at table initialization time.
 fn validate_entry(entry: &DispatchEntry) {
     assert!(!entry.handler_name.is_empty(), "{:?}", entry.key);
-    match entry.ownership {
-        RouteOwnership::LegacyOnly => {
-            assert_eq!(entry.executor_route, ExecutorWsRoute::None, "{:?}", entry.key);
-        }
-        RouteOwnership::OwnerAgnostic | RouteOwnership::ExecutorRequest => {
-            assert_ne!(entry.executor_route, ExecutorWsRoute::None, "{:?}", entry.key);
-        }
-    }
     match entry.handler {
         DispatchHandler::UrgentEStop(_) => {
             assert_eq!(entry.admission, AdmissionClass::UrgentEStop, "{:?}", entry.key);
@@ -765,9 +755,9 @@ fn validate_entry(entry: &DispatchEntry) {
             assert!(
                 matches!(
                     entry.executor_route,
-                    ExecutorWsRoute::None | ExecutorWsRoute::Unified | ExecutorWsRoute::LeaseFree
+                    ExecutorWsRoute::Unified | ExecutorWsRoute::LeaseFree
                 ),
-                "LeaseFree handler must use None (LegacyOnly), Unified or LeaseFree (ExecutorRequest) route: {:?}",
+                "LeaseFree handler must use Unified or LeaseFree (ExecutorRequest) route: {:?}",
                 entry.key
             );
         }
@@ -1054,9 +1044,9 @@ mod tests {
             lease: LeaseRequirement::Required,
             auth: AuthRequirement::None,
             reply: ReplyPolicy::CommandDeferred,
-            ownership: RouteOwnership::LegacyOnly,
+            ownership: RouteOwnership::ExecutorRequest,
             fault: FaultAvailability::Fenced,
-            executor_route: ExecutorWsRoute::None,
+            executor_route: ExecutorWsRoute::LeaseFree,
         };
         validate_entry(&bad);
     }

@@ -42,17 +42,6 @@ pub(super) fn is_calibration_path(path: &str) -> bool {
     ENTRIES.iter().any(|e| e.key.path == Some(path))
 }
 
-/// Returns true if `path` (and its request body) is an out-of-scope hardware commissioning
-/// operation that must fail closed with `409 EXECUTOR_UNSUPPORTED` on the RT executor.
-/// With C-F1 part 2, all six calibration / zero / MIT endpoints route through the executor.
-pub(super) async fn is_executor_calibration_unsupported(
-    _path: &str,
-    _body: &Value,
-    _sup: &Arc<ArmSupervisor>,
-) -> bool {
-    false
-}
-
 /// Formats a synchronous WS ingress calibration error from the RT owner, preserving the exact
 /// legacy ingress lease-loss reply (`This connection does not own an active lease` + `epoch_id`)
 /// and legacy `ws.rs:2902` concurrent `CONFIG_BUSY` envelope (`epoch_id` + `safety_state`) when
@@ -545,20 +534,6 @@ pub(super) async fn handle_executor_calibration_ws(
     });
     forward_deferred_calib_job(worker_tasks, job, request_id, tx);
     None
-}
-
-/// Fail-closed capability refusal for calibration, motor-zero, joint-zero, and MIT endpoints
-/// while the RT executor owns the arm (never touches disk or live state).
-pub(super) fn dispatch_executor_calibration_command(path: &str, value: &Value, epoch: u64) -> Value {
-    json!({
-        "type": "command_reject",
-        "request_id": value["request_id"],
-        "status": 409,
-        "code": "EXECUTOR_UNSUPPORTED",
-        "error": "EXECUTOR_UNSUPPORTED",
-        "message": format!("{path} is unavailable on the RT executor in this armd version. Check the API documentation for supported operations."),
-        "epoch_id": epoch,
-    })
 }
 
 fn dispatch_calibration_entry(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {

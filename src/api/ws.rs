@@ -1850,12 +1850,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             // Unified table-bound lease-free off-RT commands (depth measurement, teach episode /
             // recorder store): single request-ID ordering, operator auth, and dispatch path across
             // all owners permitted by the route registry's `ownership` classification.
-            if let Some((ownership, auth_req, DispatchHandler::LeaseFree(handler))) =
-                entry.map(|e| (e.ownership, e.auth, e.handler))
+            if let Some((auth_req, DispatchHandler::LeaseFree(handler))) =
+                entry.map(|e| (e.auth, e.handler))
             {
                 let allowed = owner_mode == crate::supervisor::OWNER_LEGACY
-                    || (owner_mode == crate::supervisor::OWNER_EXECUTOR
-                        && ownership != super::routes::RouteOwnership::LegacyOnly);
+                    || owner_mode == crate::supervisor::OWNER_EXECUTOR;
                 if allowed {
                     let request_id = value.get("request_id").and_then(Value::as_u64);
                     if request_id.is_none()
@@ -1901,7 +1900,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 if owner_mode == crate::supervisor::OWNER_EXECUTOR {
                     if let Some(exec_route) = entry.map(|e| e.executor_route) {
                         match exec_route {
-                            ExecutorWsRoute::None | ExecutorWsRoute::Unified => {}
+                            ExecutorWsRoute::Unified => {}
                             ExecutorWsRoute::Servo => {
                                 if let Some(opt_reply) = servo::handle_executor_ws_servo(
                                     frame_kind,

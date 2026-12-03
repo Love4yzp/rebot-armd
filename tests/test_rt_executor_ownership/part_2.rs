@@ -565,12 +565,19 @@ async fn parity_sim_udp_loopback_and_damiao_and_router_allowlist() {
     let jog_body = axum::body::to_bytes(jog_resp.into_body(), 4096).await.unwrap();
     assert!(String::from_utf8_lossy(&jog_body).contains("LEASE_REQUIRED"), "{jog_body:?}");
 
-    let legacy_resp = app
+    let unregistered_resp = app
         .clone()
-        .oneshot(armd::api::routes::build_legacy_only_rest_probe_request())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(armd::gripper_calib::CALIBRATE_PATH)
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
         .await
         .unwrap();
-    assert_eq!(legacy_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(unregistered_resp.status(), StatusCode::NOT_FOUND);
 
     // Stage 3 §2 A1: `/api/v1/ws` is allowed through the executor gate (for WS E-stop and
     // urgent Stop); a plain HTTP GET without WS upgrade headers fails WebSocket extraction

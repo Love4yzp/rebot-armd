@@ -1565,17 +1565,6 @@ pub(super) async fn handle_executor_ws_command(
     let request_id_val = value.get("request_id").cloned().unwrap_or(Value::Null);
     let epoch = current_epoch_off_lock(recv_supervisor, 1);
 
-    // Out-of-scope hardware calibration / motor-zero / MIT ops fail closed unconditionally
-    // on the RT executor before touching any file or live state.
-    if is_cal
-        && calibration::is_executor_calibration_unsupported(path, &value["body"], recv_supervisor)
-            .await
-    {
-        return Some(Some(calibration::dispatch_executor_calibration_command(
-            path, value, epoch,
-        )));
-    }
-
     // 1. Lease check (same rules as `lease::check_lease_authority`, without `SupervisorLock`).
     let local_generation = recv_generation.load(Ordering::SeqCst);
     let supplied_generation = value.get("generation").and_then(Value::as_u64).unwrap_or(0);

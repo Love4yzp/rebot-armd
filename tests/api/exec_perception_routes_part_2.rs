@@ -290,7 +290,13 @@ async fn dual_owner_multiview_and_motion_action_rest_stubs_lease_contract() {
 
         // 3) The unregistered calibration POST falls through to the router.
         if owner == OwnerKind::Executor {
-            let r = common::send_legacy_only_rest_probe(&http, &base, Some(&tok)).await;
+            let r = http
+                .post(format!("{base}{}", armd::gripper_calib::CALIBRATE_PATH))
+                .bearer_auth(&tok)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(r.status().as_u16(), 404);
             // GET /api/v1/diagnostics/power now serves live StateHub telemetry off-thread on Executor.
             let pwr = http.get(format!("{base}/api/v1/diagnostics/power")).send().await.unwrap();

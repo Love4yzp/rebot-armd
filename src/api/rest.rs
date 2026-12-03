@@ -738,8 +738,8 @@ pub async fn get_owner_status(
             })
         }),
         legacy_only_routes: LegacyOnlyRoutes {
-            rest: crate::api::routes::legacy_only_rest_routes(),
-            ws: crate::api::routes::legacy_only_ws_commands(),
+            rest: &[],
+            ws: &[],
         },
     })
 }
