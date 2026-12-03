@@ -1176,7 +1176,7 @@ fn jog_gen_exhaustion_disables_wasm_jog() {
     f_zero_hash.seq = 3;
     f_zero_hash.kin_hash = 0;
     f_zero_hash.jog_seq = 3;
-    assert_eq!(r.consume_at(&f_zero_hash, now2), Err("JOG_ENDED"));
+    assert_eq!(r.consume_at(&f_zero_hash, now2), Err("MODEL_STALE"));
     assert!(r.fx.core.servo_target.is_none());
     assert_eq!(r.fx.core.core.hub().jog_fence().current(), u64::MAX);
 }

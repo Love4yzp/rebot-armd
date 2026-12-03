@@ -4,6 +4,7 @@
 //! 2. `ws_jog_model_stale_and_calibration_busy_decided_by_rt_and_malformed_during_calib` (P1b)
 //! 3. `ws_routing_refusals_tag_without_posting_abort` (P1b)
 //! 4. `jog_frames_ignore_and_preserve_ordinary_sequence_watermark` (P2)
+//! 5. `rt_armed_jog_with_zero_kin_hash_refused_and_fenced` (r5.1 Major 1)
 
 #[path = "common/mod.rs"]
 mod common;
@@ -950,4 +951,115 @@ async fn jog_frames_ignore_and_preserve_ordinary_sequence_watermark() {
     assert!(moved.obs.commanded_positions[0] > before_pos + 0.01);
 
     rig.shutdown().await;
+}
+
+/// Test 5 (r5.1 Major 1 — strict armed jog frames with `kin_hash == 0` refused as `MODEL_STALE`
+/// and fenced if retained; non-jog `kin_hash == 0` frames remain unaffected).
+#[test]
+fn rt_armed_jog_with_zero_kin_hash_refused_and_fenced() {
+    let mut rig = RtJogRig::default_dm();
+    let h = rig.kin_hash();
+    assert!(rig.fx.core.rt_executor_owned);
+    rig.fx.core.core.hub().kin_model().set_hash_for_test(h);
+    assert!(
+        rig.fx.core.core.hub().kin_model().rev_for(h).is_some(),
+        "precondition: active_kin_hash must be ready so a normal armed jog would succeed"
+    );
+
+    // --- Sub-case A: consumption refuses strict armed jog frame with kin_hash == 0 ---
+    let now = Instant::now();
+    let (cur, _) = rig.jog_snapshot();
+    let q1 = rig.pose_offset(0.03);
+    let f_zero = rig.build_jog_frame(&q1, 0, cur, 1, now, now + Duration::from_secs(1));
+
+    let err = rig
+        .consume_at(&f_zero, now)
+        .expect_err("strict armed jog frame with kin_hash == 0 must be refused as MODEL_STALE");
+    assert_eq!(err, "MODEL_STALE");
+
+    let (gen_after, cause_after) = rig.jog_snapshot();
+    assert_eq!(gen_after, cur + 1);
+    assert_eq!(cause_after, "MODEL_STALE");
+    assert!(
+        rig.fx.core.servo_target.is_none(),
+        "refused zero-kin_hash jog frame must not install servo_target"
+    );
+
+    // --- Sub-case B: retained arm jog target with zero kin_hash is fenced ---
+    let (cur2, _) = rig.jog_snapshot();
+    let q2 = rig.pose_offset(0.05);
+    let f_valid = rig.build_jog_frame(&q2, h, cur2, 1, now, now + Duration::from_secs(1));
+    assert_eq!(rig.consume_at(&f_valid, now), Ok(()));
+    assert!(
+        rig.fx.core.servo_target.is_some(),
+        "valid armed jog with ready kin_hash must install servo_target"
+    );
+    assert_ne!(
+        rig.fx.core.target_positions[0],
+        rig.fx.core.commanded_positions[0]
+    );
+
+    // Simulate a zero-hash retained arm jog target while jog_rt.target_armed == cur2.
+    rig.fx.core.clear_retained_target_kin_hash_for_test();
+    rig.fx.core.fence_stale_model_target_for_test();
+
+    assert!(
+        rig.fx.core.servo_target.is_none(),
+        "retained arm jog target with kin_hash == 0 must be fenced"
+    );
+    assert_eq!(
+        rig.fx.core.target_positions, rig.fx.core.commanded_positions,
+        "fenced arm target must reset target_positions to commanded_positions"
+    );
+    let (gen_b, cause_b) = rig.jog_snapshot();
+    assert_eq!(gen_b, cur2 + 1);
+    assert_eq!(cause_b, "MODEL_STALE");
+
+    // --- Sub-case C: retained jaw jog target with zero kin_hash is fenced ---
+    let g_idx = rig
+        .fx
+        .core
+        .config
+        .gripper_index()
+        .expect("rebot_dm fixture has a gripper joint");
+    let (cur3, _) = rig.jog_snapshot();
+    let jaw_target = rig.fx.core.commanded_positions[g_idx] - 0.05;
+    rig.fx.core.target_positions[g_idx] = jaw_target;
+    rig.fx.core.set_zero_hash_jog_jaw_for_test(jaw_target, cur3);
+    assert_eq!(rig.fx.core.gripper_stream_target, Some(jaw_target));
+
+    rig.fx.core.fence_stale_model_target_for_test();
+
+    assert!(
+        rig.fx.core.gripper_stream_target.is_none(),
+        "retained jaw jog target with kin_hash == 0 must be fenced"
+    );
+    assert_eq!(
+        rig.fx.core.target_positions[g_idx], rig.fx.core.commanded_positions[g_idx],
+        "fenced jaw target must reset gripper target_position to commanded_position"
+    );
+    let (gen_c, cause_c) = rig.jog_snapshot();
+    assert_eq!(gen_c, cur3 + 1);
+    assert_eq!(cause_c, "MODEL_STALE");
+
+    // --- Non-jog control: plain servo frame (jog_armed == 0, kin_hash == 0) is NOT fenced ---
+    let mut q_plain = rig.pose_offset(0.04);
+    q_plain[g_idx] = rig.fx.core.commanded_positions[g_idx] - 0.04;
+    let f_plain = rig.build_jog_frame(&q_plain, 0, 0, 0, now, now + Duration::from_secs(1));
+    assert_eq!(rig.consume_at(&f_plain, now), Ok(()));
+    assert!(rig.fx.core.servo_target.is_some());
+    assert!(rig.fx.core.gripper_stream_target.is_some());
+
+    rig.fx.core.fence_stale_model_target_for_test();
+
+    assert!(
+        rig.fx.core.servo_target.is_some(),
+        "non-jog servo_target (kin_hash == 0, target_armed == 0) must NOT be fenced"
+    );
+    assert!(
+        rig.fx.core.gripper_stream_target.is_some(),
+        "non-jog gripper_stream_target (kin_hash == 0, gripper_armed == 0) must NOT be fenced"
+    );
+    let (gen_plain, _) = rig.jog_snapshot();
+    assert_eq!(gen_plain, gen_c);
 }

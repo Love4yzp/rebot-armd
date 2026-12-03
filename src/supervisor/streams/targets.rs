@@ -651,7 +651,7 @@ impl SupervisorInner {
         if frame.jog_armed != 0 && self.config.feetech.is_some() {
             return Err(Refusal::code("JOG_UNSUPPORTED"));
         }
-        if self.stale_jog_hash(frame.kin_hash) {
+        if self.stale_jog_hash(frame.kin_hash, frame.jog_armed) {
             return Err(Refusal::code("MODEL_STALE"));
         }
         self.jog_admit(frame, ctx)?;

@@ -224,6 +224,23 @@ impl SupervisorInner {
     }
 
     #[cfg(any(test, feature = "testing"))]
+    pub fn clear_retained_target_kin_hash_for_test(&mut self) {
+        self.servo_target_kin_hash = 0;
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_zero_hash_jog_jaw_for_test(&mut self, target: f32, armed: u64) {
+        self.gripper_stream_target = Some(target);
+        self.gripper_stream_kin_hash = 0;
+        self.jog_rt.gripper_armed = armed;
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fence_stale_model_target_for_test(&mut self) {
+        self.fence_stale_model_target();
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub fn jog_rt_exhausted(&self) -> bool {
         self.jog_rt.exhausted
     }
@@ -365,9 +382,9 @@ impl SupervisorInner {
         self.jog_rt.gripper_armed = 0;
     }
 
-    pub(crate) fn stale_jog_hash(&self, kin_hash: u64) -> bool {
+    pub(crate) fn stale_jog_hash(&self, kin_hash: u64, jog_armed: u64) -> bool {
         if kin_hash == 0 {
-            return false;
+            return jog_armed != 0;
         }
         if !self.rt_executor_owned || kin_hash != self.active_kin_hash {
             return true;
@@ -429,13 +446,13 @@ impl SupervisorInner {
 
     /// Release stale arm and gripper intent before intake or either output stage reads it.
     pub(crate) fn fence_stale_model_target(&mut self) {
-        if self.stale_jog_hash(self.servo_target_kin_hash) {
+        if self.stale_jog_hash(self.servo_target_kin_hash, self.jog_rt.target_armed) {
             self.jog_rt.pending_release_cause = Some("MODEL_STALE");
             self.release_servo_target();
             let n = self.target_positions.len().min(self.commanded_positions.len());
             self.target_positions[..n].copy_from_slice(&self.commanded_positions[..n]);
             self.servo_settled_ticks.fill(0);
-        } else if self.stale_jog_hash(self.gripper_stream_kin_hash) {
+        } else if self.stale_jog_hash(self.gripper_stream_kin_hash, self.jog_rt.gripper_armed) {
             let drops_current =
                 !self.jog_rt.exhausted && self.jog_rt.gripper_armed == self.jog_rt.gen;
             self.release_tagged_jaw();
