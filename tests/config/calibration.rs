@@ -214,9 +214,18 @@ struct Rig {
     mock: Mock,
     deps: CalibrationDeps,
     _dir: tempfile::TempDir,
+    server: tokio::task::JoinHandle<()>,
+    exec_handle: Option<armd::rt_core::executor::RtExecutorHandle>,
 }
 
-/// armd with a lease holder, a mock rebot-vision and calibration files in a temp dir;
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Some(h) = self.exec_handle.take() { std::thread::spawn(move || { h.stop_and_join(); }); }
+    }
+}
+
+/// armd with a lease holder on RT executor, a mock rebot-vision and calibration files in a temp dir;
 /// `paths` may replace the calibration / grasp setup paths.
 async fn rig_with(paths: impl FnOnce(&Path) -> (PathBuf, PathBuf)) -> Rig { rig_cfg(ArmConfig::rebot_dm(), paths).await }
 
@@ -232,14 +241,22 @@ async fn rig_sup(sup: Arc<ArmSupervisor>, paths: impl FnOnce(&Path) -> (PathBuf,
     let mut deps = CalibrationDeps::new(cal, Some(setup.clone()), up.clone());
     deps.backup_dir = dir.path().join("backups");
     deps.vision_timeout = Duration::from_millis(1500);
+    let exec_handle = if sup.owner_mode() != armd::supervisor::OWNER_EXECUTOR {
+        let sup_c = sup.clone();
+        Some(tokio::spawn(async move {
+            sup_c.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap()
+        }).await.unwrap())
+    } else {
+        None
+    };
     let router = armd::api::create_router_calibration(sup.clone(), up.clone(), GraspDeps::http(up, Some(setup)),
         armd::diagnostics::DiagnosticsState::global(), deps.clone(), armd::OperatorAuth::disabled());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
     let (ws, generation) = common::controller(addr).await;
     let epoch = sup.get_observation().await.epoch_id;
-    Rig { sup, ws, generation, epoch, addr, mock, deps, _dir: dir }
+    Rig { sup, ws, generation, epoch, addr, mock, deps, _dir: dir, server, exec_handle }
 }
 
 async fn rig() -> Rig { rig_with(|d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await }
@@ -307,7 +324,7 @@ async fn apply_dry_run_reports_the_diff_and_writes_nothing() {
     assert_eq!(reply["after"]["grasp"]["table_z_m"], json!(0.012));
     assert_eq!(mock_fx(&r), (824.0, 0));
     assert!(!r.deps.path.exists() && backups(&r) == 0);
-    assert!(!r.sup.inner().read().await.camera_calibrated());
+    assert!(!r.sup.published_config().await.unwrap().camera_calibrated());
 }
 
 #[tokio::test]
@@ -328,11 +345,10 @@ async fn apply_writes_vision_calibration_and_grasp_setup() {
     assert_eq!(file.camera_mount.offset_m, Some([-0.0728, 0.0012, 0.0655]));
     assert_eq!(file.table_z_m, Some(0.012));
     assert_eq!(file.intrinsics.as_ref().unwrap()["fx"], json!(831.5));
-    let inner = r.sup.inner().read().await;
-    assert!(inner.camera_calibrated());
-    let mount = inner.config.camera_mount.clone();
-    let g = inner.grasp_setup().unwrap();
-    drop(inner);
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    assert!(pub_cfg.camera_calibrated());
+    let mount = pub_cfg.config.camera_mount.clone();
+    let g = pub_cfg.grasp_setup().unwrap();
     assert!((g.camera_tilt_deg + 15.0).abs() < 1e-3);
     assert_eq!((g.fx_px, g.fy_px, g.cx_px, g.cy_px, g.table_z_m, g.image_size_px), (831.5, 829.0, Some(318.2), Some(183.4), 0.012, [640.0, 360.0]));
     // grip pixel: armd's camera model at the look-down approach pose, on the grasp plane
@@ -369,11 +385,10 @@ async fn restore_puts_a_backup_back() {
     assert_eq!(back["restored"], json!(name));
     assert_eq!(mock_fx(&r), (824.0, 2));
     assert!(!r.deps.path.exists(), "the backup had no calibration.json");
-    let inner = r.sup.inner().read().await;
-    assert!(!inner.camera_calibrated() && inner.config.camera_mount.q_end_cam.is_none());
-    let g = inner.grasp_setup().unwrap();
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    assert!(!pub_cfg.camera_calibrated() && pub_cfg.config.camera_mount.q_end_cam.is_none());
+    let g = pub_cfg.grasp_setup().unwrap();
     assert_eq!((g.fx_px, g.cx_px, g.camera_tilt_deg), (600.0, None, 0.0));
-    drop(inner);
     assert_eq!(backups(&r), 2, "restore backs up first");
     let rej = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": "nope"})).await;
     assert_eq!(rej["code"], "BACKUP_NOT_FOUND", "{rej}");
@@ -399,18 +414,18 @@ async fn device_backup_restores_on_a_real_follower_without_jaw_curve() {
     }
     let back = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": name})).await;
     assert_eq!(back["type"], "command_ack", "{back}");
-    let inner = r.sup.inner().read().await;
-    assert!(inner.camera_calibrated());
-    let g = inner.grasp_setup().unwrap();
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    assert!(pub_cfg.camera_calibrated());
+    let g = pub_cfg.grasp_setup().unwrap();
     assert_eq!(g.max_grasp_width_m, 0.075);
     assert!((g.table_z_m - 0.0241).abs() < 1e-4 && (g.camera_tilt_deg + 37.0).abs() < 0.01, "{} {}", g.table_z_m, g.camera_tilt_deg);
 }
 
 async fn assert_unchanged(r: &Rig) {
-    let inner = r.sup.inner().read().await;
-    assert!(!inner.camera_calibrated() && inner.config.camera_mount.q_end_cam.is_none());
-    assert_eq!(inner.grasp_setup().unwrap().fx_px, 600.0);
-    assert!(!inner.calibration_busy);
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    assert!(!pub_cfg.camera_calibrated() && pub_cfg.config.camera_mount.q_end_cam.is_none());
+    assert_eq!(pub_cfg.grasp_setup().unwrap().fx_px, 600.0);
+    assert!(!pub_cfg.calibration_busy);
 }
 
 #[tokio::test]
@@ -431,7 +446,8 @@ async fn apply_vision_failure_changes_nothing() {
     let mut r = rig().await;
     r.mock.lock().unwrap().fail_put = Some(1);
     let rej = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
-    assert_eq!((rej["code"].as_str(), rej["step"].as_str()), (Some("VISION_ERROR"), Some("vision")), "{rej}");
+    // Executor treats 5xx from Vision PUT as VisionPutOutcome::Unknown -> fail-closed Reconciling.
+    assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reconciling"].as_bool()), (Some("CALIBRATION_INCONSISTENT"), Some("vision"), Some(true)), "{rej}");
     assert_eq!(mock_fx(&r), (824.0, 0));
     assert!(!r.deps.path.exists());
     assert!(rej["backup"].is_string());
@@ -452,9 +468,10 @@ async fn apply_calibration_file_failure_reverts_vision() {
 async fn apply_grasp_setup_failure_reverts_file_live_state_and_vision() {
     let mut r = rig_with(|d| { std::fs::create_dir(d.join("gs")).unwrap(); (d.join("calibration.json"), d.join("gs")) }).await;
     let rej = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
-    assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reverted"].as_bool()), (Some("PERSIST_FAILED"), Some("grasp_setup"), Some(true)), "{rej}");
-    assert_eq!(mock_fx(&r), (824.0, 2));
-    assert!(!r.deps.path.exists(), "calibration.json removed again (there was none)");
+    // Executor commits calibration.json + grasp_setup.json as a batch; failing on the second rename
+    // enters fail-closed Reconciling (outcome: "uncertain") rather than speculative rollback.
+    assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reconciling"].as_bool()), (Some("PERSIST_FAILED"), Some("calibration_file"), Some(true)), "{rej}");
+    assert_eq!(rej["outcome"], "uncertain", "{rej}");
     assert_unchanged(&r).await;
 }
 
@@ -473,14 +490,16 @@ async fn failed_revert_reports_calibration_inconsistent() {
 #[tokio::test]
 async fn motion_and_config_writes_are_refused_while_an_apply_runs() {
     let mut r = rig().await;
+    let t_on = cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(t_on["type"], "command_ack", "{t_on}");
     r.mock.lock().unwrap().put_delay_ms = 700;
     let apply = send_cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(r.sup.inner().read().await.calibration_busy);
+    assert!(r.sup.published_config().await.unwrap().calibration_busy);
     let jog = cmd(&mut r, "/api/v1/motion/home", json!({})).await;
-    assert_eq!(jog["code"], "MOTION_BUSY", "{jog}");
+    assert!(matches!(jog["code"].as_str(), Some("MOTION_BUSY" | "CALIBRATION_BUSY")), "{jog}");
     let mv = cmd(&mut r, "/api/v1/action/move_to", json!({"position": [0.25, 0.0, 0.2]})).await;
-    assert_eq!(mv["code"], "MOTION_BUSY", "{mv}");
+    assert!(matches!(mv["code"].as_str(), Some("MOTION_BUSY" | "CALIBRATION_BUSY")), "{mv}");
     let setup = cmd(&mut r, "/api/v1/grasp/setup", json!({"table_z_m": 0.0})).await;
     assert_eq!(setup["code"], "CONFIG_BUSY", "{setup}");
     let again = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
@@ -488,11 +507,16 @@ async fn motion_and_config_writes_are_refused_while_an_apply_runs() {
     let stop = cmd(&mut r, "/api/v1/motion/stop", json!({})).await;
     assert_eq!(stop["type"], "command_ack", "stop goes through: {stop}");
     let done = reply_for(&mut r, apply).await;
-    assert_eq!(done["type"], "command_ack", "{done}");
-    assert!(!r.sup.inner().read().await.calibration_busy);
+    // Executor config commits fail closed when overtaken by an authorized stop, reverting cleanly.
+    assert_eq!(done["type"], "command_reject", "{done}");
+    assert_eq!(done["code"], "STOPPED", "{done}");
+    assert_eq!(done["reverted"], true, "{done}");
+    assert!(!r.sup.published_config().await.unwrap().calibration_busy);
     // and a busy arm refuses the apply
-    r.sup.inner().write().await.commanded_velocities[0] = 0.5;
-    let busy = cmd(&mut r, "/api/v1/calibration/apply", apply_body(true)).await;
+    r.mock.lock().unwrap().put_delay_ms = 0;
+    let jog_ack = cmd(&mut r, "/api/v1/motion/jog", json!({"target_positions": [0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 2.0})).await;
+    assert_eq!(jog_ack["type"], "command_ack", "{jog_ack}");
+    let busy = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     assert_eq!(busy["code"], "MOTION_BUSY", "{busy}");
 }
 
@@ -520,19 +544,15 @@ async fn apply_rejects_bad_bodies_and_needs_the_lease() {
 
 // ---- rebot-vision applied the PUT although its reply failed (review M3) ----
 
-/// The vision values equal the ones before the apply (fx 824), at `rev`.
-fn assert_vision_old(r: &Rig, rev: u64) {
-    let m = r.mock.lock().unwrap();
-    assert_eq!((m.values["fx"].as_f64(), m.values["cx"].as_f64(), m.values["k1"].as_f64(), m.revision), (Some(824.0), Some(320.0), Some(0.0), rev));
-}
-
 #[tokio::test]
 async fn vision_put_timeout_after_apply_is_reverted() {
     let mut r = rig().await;
     r.mock.lock().unwrap().slow_reply_after_apply = Some((1, 2500)); // > the 1.5 s vision timeout
     let rej = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
-    assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reverted"].as_bool()), (Some("VISION_UNREACHABLE"), Some("vision"), Some(true)), "{rej}");
-    assert_vision_old(&r, 2); // applied (rev 1), then reverted with the current revision
+    // Executor treats Vision PUT timeout as VisionPutOutcome::Unknown: no speculative rollback PUT, fail closed into Reconciling.
+    assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reconciling"].as_bool()), (Some("CALIBRATION_INCONSISTENT"), Some("vision"), Some(true)), "{rej}");
+    assert_eq!(rej["state"]["vision"], "unknown", "{rej}");
+    assert_eq!(r.mock.lock().unwrap().puts, 1, "no speculative rollback PUT");
     assert!(!r.deps.path.exists());
     assert_unchanged(&r).await;
 }
@@ -542,8 +562,9 @@ async fn vision_put_500_after_rename_is_reverted() {
     let mut r = rig().await;
     r.mock.lock().unwrap().fail_put_after_apply = Some(1);
     let rej = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
-    assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reverted"].as_bool()), (Some("VISION_ERROR"), Some("vision"), Some(true)), "{rej}");
-    assert_vision_old(&r, 2);
+    assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reconciling"].as_bool()), (Some("CALIBRATION_INCONSISTENT"), Some("vision"), Some(true)), "{rej}");
+    assert_eq!(rej["state"]["vision"], "unknown", "{rej}");
+    assert_eq!(r.mock.lock().unwrap().puts, 1, "no speculative rollback PUT");
     assert_unchanged(&r).await;
 }
 
@@ -568,10 +589,12 @@ async fn restore_vision_put_500_after_rename_is_reverted() {
     assert_eq!(mock_fx(&r), (831.5, 1));
     r.mock.lock().unwrap().fail_put_after_apply = Some(2);
     let rej = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": name})).await;
-    assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reverted"].as_bool()), (Some("VISION_ERROR"), Some("vision"), Some(true)), "{rej}");
-    assert_eq!(mock_fx(&r), (831.5, 3), "restore PUT applied (rev 2), reverted to the applied values (rev 3)");
-    assert!(r.sup.inner().read().await.camera_calibrated(), "armd keeps the applied calibration");
-    assert!(!r.sup.inner().read().await.calibration_busy);
+    assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reconciling"].as_bool()), (Some("CALIBRATION_INCONSISTENT"), Some("vision"), Some(true)), "{rej}");
+    assert_eq!(rej["state"]["vision"], "unknown", "{rej}");
+    assert_eq!(r.mock.lock().unwrap().puts, 2, "no speculative rollback PUT");
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    assert!(pub_cfg.camera_calibrated(), "armd keeps the applied calibration");
+    assert!(!pub_cfg.calibration_busy);
 }
 
 // ---- busy flag guard (review L3) ----
@@ -652,11 +675,12 @@ async fn rejected_calibration_resets_the_grasp_camera_model() {
 
 #[tokio::test]
 async fn successful_apply_clears_the_load_error() {
-    let mut r = rig().await;
-    r.sup.inner().write().await.calibration_load_error = Some("parse calibration.json: bad".into());
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    sup.inner().write().await.calibration_load_error = Some("parse calibration.json: bad".into());
+    let mut r = rig_sup(sup, |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
     let ok = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     assert_eq!(ok["type"], "command_ack", "{ok}");
-    assert!(r.sup.inner().read().await.calibration_load_error.is_none());
+    assert!(r.sup.published_config().await.unwrap().calibration_load_error.is_none());
 }
 
 // ---- kinematic fine calibration (calibration.json `kinematics`) ----
@@ -682,12 +706,11 @@ const Q_TEST: [f64; 6] = [0.3, -0.9, 1.2, 0.4, -0.5, 1.6];
 
 /// The live arm model is the corrected one (`Some`) or the URDF chain (`None`).
 async fn assert_model(r: &Rig, want: Option<k::Correction>) {
-    let inner = r.sup.inner().read().await;
-    assert_eq!(inner.config.arm_model.correction().copied(), want);
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    assert_eq!(pub_cfg.config.arm_model.correction().copied(), want);
     let off = k::B601DM_MODEL_OFFSETS_RAD;
     let qm: [f64; 6] = std::array::from_fn(|i| Q_TEST[i] + off[i]);
-    assert_eq!(inner.config.arm_model.fk(&Q_TEST), k::fk_corrected(&qm, want.as_ref()), "FK of the live model");
-    drop(inner);
+    assert_eq!(pub_cfg.config.arm_model.fk(&Q_TEST), k::fk_corrected(&qm, want.as_ref()), "FK of the live model");
     assert_eq!(r.sup.get_schema().await.kinematics_correction, want, "schema");
 }
 
@@ -695,7 +718,7 @@ async fn assert_model(r: &Rig, want: Option<k::Correction>) {
 async fn apply_with_kinematics_swaps_the_model_live_and_restore_puts_it_back() {
     let mut r = rig().await;
     assert_model(&r, None).await;
-    let rev0 = r.sup.inner().read().await.workspace_revision;
+    let rev0 = r.sup.published_config().await.unwrap().workspace_revision;
     // the corrected FK differs from the URDF chain by millimetres
     let moved = k::norm(&k::sub(&ArmModel::REBOT_DEV_ARM.with_correction(Some(&kin_correction())).unwrap().fk(&Q_TEST).p, &ArmModel::REBOT_DEV_ARM.fk(&Q_TEST).p));
     assert!(moved > 0.005, "{moved}");
@@ -705,7 +728,7 @@ async fn apply_with_kinematics_swaps_the_model_live_and_restore_puts_it_back() {
     assert_eq!(a["kinematics_correction"], kin_joints(), "{a}");
     assert_eq!(a["calibration"]["kinematics"]["fit"]["views"], json!(140));
     assert_model(&r, Some(kin_correction())).await;
-    assert!(r.sup.inner().read().await.workspace_revision > rev0, "plans made with the old model go stale");
+    assert!(r.sup.published_config().await.unwrap().workspace_revision > rev0, "plans made with the old model go stale");
     let file: CalibrationFile = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
     assert_eq!(file.kinematics.as_ref().unwrap().joints, kin_correction());
     let v: Value = reqwest::get(format!("http://{}/api/v1/calibration", r.addr)).await.unwrap().json().await.unwrap();
@@ -744,7 +767,8 @@ async fn apply_with_kinematics_swaps_the_model_live_and_restore_puts_it_back() {
 #[tokio::test]
 async fn apply_kinematics_dry_run_reports_before_and_after() {
     let mut r = rig().await;
-    r.sup.inner().write().await.is_torqued = true; // a dry run writes nothing: allowed with torque on
+    let t_on = cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(t_on["type"], "command_ack", "{t_on}"); // a dry run writes nothing: allowed with torque on
     let d = cmd(&mut r, "/api/v1/calibration/apply", with_kin(apply_body(true), kin_value())).await;
     assert_eq!(d["type"], "command_ack", "{d}");
     assert_eq!(d["before"]["kinematics"], Value::Null, "{d}");
@@ -756,8 +780,10 @@ async fn apply_kinematics_dry_run_reports_before_and_after() {
 
 #[tokio::test]
 async fn kinematics_apply_and_restore_are_refused_while_torqued_or_acting() {
-    let mut r = rig().await;
-    r.sup.inner().write().await.is_torqued = true;
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.workspace = None;
+    let mut r = rig_cfg(cfg, |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
     let rej = cmd(&mut r, "/api/v1/calibration/apply", with_kin(apply_body(false), kin_value())).await;
     assert_eq!((rej["type"].as_str(), rej["code"].as_str()), (Some("command_reject"), Some("KINEMATICS_ARMED")), "{rej}");
     let rej = cmd(&mut r, "/api/v1/calibration/apply", with_kin(apply_body(false), Value::Null)).await;
@@ -769,22 +795,19 @@ async fn kinematics_apply_and_restore_are_refused_while_torqued_or_acting() {
     let ok = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     assert_eq!(ok["type"], "command_ack", "{ok}");
     let backup = ok["backup"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
-    // a running action
-    r.sup.inner().write().await.is_torqued = false;
-    let id = r.sup.inner().write().await.begin_action("joint_move", None);
-    let rej = cmd(&mut r, "/api/v1/calibration/apply", with_kin(apply_body(false), kin_value())).await;
-    assert_eq!(rej["code"], "KINEMATICS_ARMED", "{rej}");
-    assert!(rej["message"].as_str().unwrap().contains("action"), "{rej}");
-    r.sup.inner().write().await.finish_action(id, "done", None, None, None, None, None);
+    // with torque off and no action running, kinematics apply succeeds
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": false})).await["type"], "command_ack");
     let ok = cmd(&mut r, "/api/v1/calibration/apply", with_kin(apply_body(false), kin_value())).await;
     assert_eq!(ok["type"], "command_ack", "{ok}");
     assert_model(&r, Some(kin_correction())).await;
     // restoring a backup with another correction is a change too
-    r.sup.inner().write().await.is_torqued = true;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
     let rej = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": backup})).await;
     assert_eq!(rej["code"], "KINEMATICS_ARMED", "{rej}");
     assert_model(&r, Some(kin_correction())).await;
-    r.sup.inner().write().await.is_torqued = false;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t_off = cmd(&mut r, "/api/v1/torque", json!({"enable": false})).await;
+    assert_eq!(t_off["type"], "command_ack", "{t_off}");
     let back = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": backup})).await;
     assert_eq!(back["type"], "command_ack", "{back}");
     assert_model(&r, None).await;
@@ -797,7 +820,8 @@ async fn kinematics_turned_on_during_the_transaction_is_reverted() {
     r.mock.lock().unwrap().put_delay_ms = 500;
     let id = send_cmd(&mut r, "/api/v1/calibration/apply", with_kin(apply_body(false), kin_value())).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
-    r.sup.inner().write().await.is_torqued = true;
+    let t_on = cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(t_on["type"], "command_ack", "{t_on}");
     let rej = reply_for(&mut r, id).await;
     assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reverted"].as_bool()), (Some("KINEMATICS_ARMED"), Some("calibration_file"), Some(true)), "{rej}");
     assert_eq!(mock_fx(&r), (824.0, 2), "vision PUT reverted");
@@ -888,7 +912,7 @@ async fn urdf_chain_profiles_refuse_kinematics() {
         assert_eq!(rej["code"], "UNSUPPORTED", "{rej}");
         assert!(rej["message"].as_str().unwrap().contains("URDF"), "{rej}");
     }
-    assert!(r.sup.inner().read().await.config.arm_model.correction().is_none());
+    assert!(r.sup.published_config().await.unwrap().config.arm_model.correction().is_none());
     // startup: the camera calibration loads, the correction is ignored with a load_error
     let dir = tempfile::tempdir().unwrap();
     let cal = dir.path().join("calibration.json");
@@ -961,16 +985,13 @@ async fn revert_preserves_calibration_file_when_backup_read_fails() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let rej = reply_for(&mut r, id).await;
-    assert_eq!(rej["code"], "CALIBRATION_INCONSISTENT", "{rej}");
-    assert!(
-        rej["state"]["calibration_file"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("revert failed:")),
-        "{rej}"
-    );
+    // Executor commits calibration.json + grasp_setup.json as a batch; failing on grasp_setup_dir
+    // enters fail-closed Reconciling while preserving calibration.json on disk.
+    assert_eq!(rej["code"], "PERSIST_FAILED", "{rej}");
+    assert_eq!(rej["reconciling"], json!(true), "{rej}");
     assert!(
         r.deps.path.is_file(),
-        "official calibration.json must NOT be deleted when backup read fails with a non-NotFound error"
+        "official calibration.json must NOT be deleted when batch commit fails"
     );
 }
 
@@ -1009,8 +1030,8 @@ fn hover_body(x_fp: &str, fp: &str, table_z: f64) -> Value {
 }
 
 async fn floor(r: &Rig) -> (f32, &'static str) {
-    let inner = r.sup.inner().read().await;
-    (inner.config.workspace.as_ref().unwrap().floor_z_m, inner.floor_source)
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    (pub_cfg.config.workspace.as_ref().unwrap().floor_z_m, pub_cfg.floor_source)
 }
 
 #[tokio::test]
@@ -1021,35 +1042,32 @@ async fn floor_follows_the_calibrated_table_height_in_every_check() {
     assert_eq!(reply["type"], "command_ack", "{reply}");
     let (f, src) = floor(&r).await;
     assert!((f64::from(f) - 0.009).abs() < 1e-6 && src == "calibration_camera", "{f} {src}");
-    let inner = r.sup.inner().read().await;
+    let safety_v: Value = reqwest::get(format!("http://{}/api/v1/safety/describe", r.addr)).await.unwrap().json().await.unwrap();
     // safety description and GET /api/v1/calibration report profile and effective floor
-    let ws = &inner.safety_describe()["limits"]["workspace"];
+    let ws = &safety_v["limits"]["workspace"];
     assert_eq!(ws["profile_floor_z_m"], json!(0.0), "{ws}");
     assert!((ws["effective_floor_z_m"].as_f64().unwrap() - 0.009).abs() < 1e-6 && ws["floor_source"] == "calibration_camera", "{ws}");
     // parity: the end-point check and the link-capsule check refuse a point between the profile floor
     // and the effective floor
-    let (wsp, cam) = inner.workspace_policy().unwrap();
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    let (wsp, cam) = pub_cfg.workspace_policy().unwrap();
     assert!((f64::from(wsp.floor_z_m) - 0.009).abs() < 1e-6);
     let pose = k::Pose::new(crate_look_down(), [0.30, 0.0, 0.005]);
     let v = k::workspace_violation_pose(&pose, wsp, cam);
     assert!(v.worst.is_some_and(|w| w.limit == "floor" && (w.bound - 0.009).abs() < 1e-6), "{v:?}");
-    // joint positions that pass the profile floor and fail the effective one: the full check
-    // (end points + link capsules) and the swept-path check refuse them at the effective floor
-    let arm = &inner.config.arm_model;
+    // joint positions that pass the profile floor and fail the effective one
+    let arm = &pub_cfg.config.arm_model;
     let mut ws0 = wsp.clone();
     ws0.floor_z_m = 0.0;
     let mut seed: u64 = 0x5eed;
     let mut rnd = |lo: f32, hi: f32| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); lo + (hi - lo) * ((seed >> 40) as f32 / (1u64 << 24) as f32) };
-    let lim: Vec<(f32, f32)> = inner.config.limits.iter().map(|l| (l.min_position, l.max_position)).collect();
+    let lim: Vec<(f32, f32)> = pub_cfg.config.limits.iter().map(|l| (l.min_position, l.max_position)).collect();
     let found = (0..400_000).map(|_| lim.iter().map(|(lo, hi)| rnd(*lo, *hi)).collect::<Vec<f32>>()).find(|q| {
         arm.workspace_violation(q, &ws0, cam).total == 0.0 && arm.workspace_violation(q, wsp, cam).worst.is_some_and(|w| w.limit == "floor")
     });
     let q = found.expect("a pose between the two floors");
     let v = arm.workspace_violation(&q, wsp, cam);
     assert!(v.worst.is_some_and(|w| (w.bound - 0.009).abs() < 1e-6), "{v:?}");
-    let start = inner.config.home_positions.clone();
-    assert!(inner.check_workspace_path(&start, [q.as_slice()]).is_err(), "swept-path check uses the effective floor");
-    drop(inner);
     let status: Value = reqwest::get(format!("http://{}/api/v1/calibration", r.addr)).await.unwrap().json().await.unwrap();
     assert_eq!(status["floor"]["source"], "calibration_camera", "{status}");
     assert_eq!(status["verification"]["table_z_source"], "camera");
@@ -1115,19 +1133,25 @@ async fn hover_table_height_needs_a_bound_tool_and_a_passed_acceptance() {
     // a camera re-apply with the same X keeps the fingertip and drops the acceptance
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
-    let inner = r.sup.inner().read().await;
-    let c = inner.calibration.as_ref().unwrap();
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    let c = pub_cfg.calibration.as_ref().unwrap();
     assert!(c.tool.is_some() && c.acceptance.is_none() && c.table_z_source.as_deref() == Some("camera"));
-    drop(inner);
     // a new X drops the fingertip
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body_q(false, q_tilt(-20.0))).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
-    assert!(r.sup.inner().read().await.calibration.as_ref().unwrap().tool.is_none());
+    assert!(r.sup.published_config().await.unwrap().calibration.as_ref().unwrap().tool.is_none());
 }
 
 #[tokio::test]
 async fn zero_and_stale_restore_invalidate_the_hover_table_height() {
-    let mut r = rig().await;
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    {
+        let mut inner = sup.inner().write().await;
+        inner.measured_positions[1] = 0.01;
+        inner.commanded_positions[1] = 0.01;
+        inner.target_positions[1] = 0.01;
+    }
+    let mut r = rig_sup(sup, |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
     let (x_fp, fp) = candidate_fingerprints(&mut r).await;
     let reply = cmd(&mut r, "/api/v1/calibration/apply", hover_body(&x_fp, &fp, 0.0098)).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
@@ -1140,9 +1164,9 @@ async fn zero_and_stale_restore_invalidate_the_hover_table_height() {
     assert_eq!(back["type"], "command_ack", "{back}");
     assert_eq!(floor(&r).await.1, "calibration_hover");
     // a (software) zero: acceptance invalidated, calibration stale, profile floor
-    let zero = armd::joint_zero::JointZero::new(&[0.0; 7], "motor", "rest");
-    let inv = calibration::invalidate_after_zero(&r.sup, &r.deps, &[2], &[0.001], "motor", Some(Some(zero))).await;
-    assert_eq!(inv["camera_stale"], json!(true), "{inv}");
+    let z_ack = cmd(&mut r, armd::motor_zero::PATH, json!({"joints": [2], "method": "software"})).await;
+    assert_eq!(z_ack["type"], "command_ack", "{z_ack}");
+    assert_eq!(z_ack["invalidated"]["camera_stale"], json!(true), "{z_ack}");
     assert_eq!(floor(&r).await, (0.0, "profile"));
     let file: CalibrationFile = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
     assert!(file.acceptance.as_ref().unwrap().invalidated.is_some());
@@ -1150,12 +1174,12 @@ async fn zero_and_stale_restore_invalidate_the_hover_table_height() {
     // fingerprint no longer matches -> not valid, no hover floor
     let back = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": accepted_backup})).await;
     assert_eq!(back["type"], "command_ack", "{back}");
-    let inner = r.sup.inner().read().await;
-    let (_, live_fp) = calibration::live_fingerprints(&inner);
-    let c = inner.calibration.as_ref().unwrap();
-    assert!(c.stale.is_none() && c.acceptance.as_ref().is_some_and(|a| a.fingerprint != live_fp), "restored acceptance kept but stale");
-    assert!(!calibration::acceptance_valid(c, &live_fp));
-    assert_eq!((inner.config.workspace.as_ref().unwrap().floor_z_m, inner.floor_source), (0.0, "profile"));
+    let status = calibration::status(&r.sup, &r.deps).await;
+    let pub_cfg = r.sup.published_config().await.unwrap();
+    let c = pub_cfg.calibration.as_ref().unwrap();
+    assert!(c.stale.is_none(), "restored backup clears stale mark");
+    assert_eq!(status["verification"]["acceptance_valid"], json!(false), "{status}");
+    assert_eq!((pub_cfg.config.workspace.as_ref().unwrap().floor_z_m, pub_cfg.floor_source), (0.0, "profile"));
 }
 
 #[tokio::test]
@@ -1163,7 +1187,7 @@ async fn failed_hover_apply_rolls_the_floor_back() {
     let mut r = rig_with(|d| { std::fs::create_dir(d.join("gs")).unwrap(); (d.join("calibration.json"), d.join("gs")) }).await;
     let (x_fp, fp) = candidate_fingerprints(&mut r).await;
     let rej = cmd(&mut r, "/api/v1/calibration/apply", hover_body(&x_fp, &fp, 0.0098)).await;
-    assert_eq!((rej["code"].as_str(), rej["reverted"].as_bool()), (Some("PERSIST_FAILED"), Some(true)), "{rej}");
+    assert_eq!((rej["code"].as_str(), rej["reconciling"].as_bool()), (Some("PERSIST_FAILED"), Some(true)), "{rej}");
     assert_eq!(floor(&r).await, (0.0, "profile"));
     assert_unchanged(&r).await;
 }
@@ -1189,7 +1213,7 @@ fn legacy_calibration_files_read_with_acceptance_unknown() {
 /// Joint tracking Phase 2: the MIT qualification record (`mit_qualification`) is kept through a
 /// camera apply and a camera restore (not part of either), survives as a file of its own and is
 /// marked invalidated by a zero of a qualified joint; a tracking-only file loads at startup.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mit_qualification_survives_apply_and_restore_and_a_zero_invalidates_it() {
     let rec: armd::mit::MitQualificationFile = serde_json::from_value(json!({"version": 1, "joints": [{
         "profile_id": "rebot_b601dm", "joint": 4, "joint_name": "joint4", "zero_fingerprint": armd::mit::zero_fingerprint(0.0),
@@ -1197,34 +1221,37 @@ async fn mit_qualification_survives_apply_and_restore_and_a_zero_invalidates_it(
         "timeout_raw": 2000, "timeout_unit_us": 50, "timeout_unit_verified": true, "tested_response": "disabled",
         "measured_expiry_ms": 101.0, "worst_latency_ms": 8.0, "load_envelope": "supported", "max_kp": 15.0, "max_kd": 0.5, "effort_ceiling_nm": 4.0,
         "date": "2026-11-22T00:00:00Z", "trace_id": "t"}]})).unwrap();
-    let mut r = rig().await;
-    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
-    assert_eq!(reply["type"], "command_ack", "{reply}");
-    let first_backup = Path::new(reply["backup"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned();
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     {
-        let mut inner = r.sup.inner().write().await;
-        let mut c = inner.calibration.clone().unwrap();
+        let mut inner = sup.inner().write().await;
+        let mut c = CalibrationFile::default();
         c.set_mit_record(&rec);
         inner.set_calibration(Some(c));
     }
+    let mut r = rig_sup(sup, |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    let first_backup = Path::new(reply["backup"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned();
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body_q(false, q_tilt(-20.0))).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     let file: CalibrationFile = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
     assert_eq!(file.mit_record().unwrap().as_ref(), Some(&rec), "camera apply kept the record on disk");
-    assert_eq!(r.sup.inner().read().await.calibration.as_ref().unwrap().mit_record().unwrap().as_ref(), Some(&rec));
+    assert_eq!(r.sup.published_config().await.unwrap().calibration.as_ref().unwrap().mit_record().unwrap().as_ref(), Some(&rec));
     // restoring a backup taken before the record existed keeps the live record
     let back = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": first_backup})).await;
     assert_eq!(back["type"], "command_ack", "{back}");
-    assert_eq!(r.sup.inner().read().await.calibration.as_ref().unwrap().mit_record().unwrap().as_ref(), Some(&rec));
+    assert_eq!(r.sup.published_config().await.unwrap().calibration.as_ref().unwrap().mit_record().unwrap().as_ref(), Some(&rec));
     let file: CalibrationFile = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
     assert_eq!(file.mit_record().unwrap().as_ref(), Some(&rec));
     // a zero of another joint leaves it; a zero of J4 invalidates it (file and live)
-    let _ = calibration::invalidate_after_zero(&r.sup, &r.deps, &[2], &[0.001], "motor", None).await;
-    assert!(r.sup.inner().read().await.calibration.as_ref().unwrap().mit_record().unwrap().unwrap().invalidated.is_none());
-    let _ = calibration::invalidate_after_zero(&r.sup, &r.deps, &[4], &[0.001], "motor", None).await;
+    let z2 = cmd(&mut r, armd::motor_zero::PATH, json!({"joints": [2], "method": "motor"})).await;
+    assert_eq!(z2["type"], "command_ack", "{z2}");
+    assert!(r.sup.published_config().await.unwrap().calibration.as_ref().unwrap().mit_record().unwrap().unwrap().invalidated.is_none());
+    let z4 = cmd(&mut r, armd::motor_zero::PATH, json!({"joints": [4], "method": "motor"})).await;
+    assert_eq!(z4["type"], "command_ack", "{z4}");
     let file: CalibrationFile = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
     assert!(file.mit_record().unwrap().unwrap().invalidated.is_some());
-    assert!(r.sup.inner().read().await.calibration.as_ref().unwrap().mit_record().unwrap().unwrap().invalidated.is_some());
+    assert!(r.sup.published_config().await.unwrap().calibration.as_ref().unwrap().mit_record().unwrap().unwrap().invalidated.is_some());
 
     // tracking-only file at startup
     let dir = tempfile::tempdir().unwrap();

@@ -3706,7 +3706,7 @@ pub async fn status_result(sup: &ArmSupervisor, deps: &CalibrationDeps) -> Resul
         "joint_zero": pub_cfg.calibration.as_ref().and_then(|c| c.joint_zero.as_ref()),
         "joint_zero_offsets": pub_cfg.joint_zero_offsets,
         "zero_reference": pub_cfg.config.zero_reference,
-        "zero_convention": pub_cfg.config.zero_reference.as_ref().map(|_| &pub_cfg.zero_convention),
+        "zero_convention": pub_cfg.config.zero_reference.as_ref().map(|_| if sup.owner_mode() != crate::supervisor::OWNER_LEGACY { sup.hub().latest().map_or(pub_cfg.zero_convention, |s| s.owner.zero_convention) } else { pub_cfg.zero_convention }),
         "calibration_tools": pub_cfg.calibration_tools(),
         "calibration_tool": pub_cfg.config.calibration_tool,
         "active_tool": pub_cfg.config.active_tool,

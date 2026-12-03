@@ -1096,6 +1096,9 @@ impl ArmSupervisor {
                     } else {
                         None
                     };
+                    if let Some((pub_cfg, _)) = self.published_config.latest_with_gen_if_available() {
+                        schema.kinematics_correction = pub_cfg.config.arm_model.correction().copied();
+                    }
                     return Ok(schema);
                 }
                 Err(observation_unavailable())

@@ -606,6 +606,11 @@ impl ArmSupervisor {
     }
 
     pub async fn gripper_calibration_response(&self) -> crate::gripper_calib::GripperCalibrationResponse {
+        if self.owner_mode() != OWNER_LEGACY {
+            if let Ok(pub_cfg) = self.published_config().await {
+                return pub_cfg.gripper_calibration_response();
+            }
+        }
         self.inner.read().await.gripper_calibration_response()
     }
 }

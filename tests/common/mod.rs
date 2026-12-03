@@ -141,6 +141,19 @@ impl ArmDriver for TestArm {
     fn is_feedback_valid(&self) -> bool { true }
     fn is_enabled(&self) -> bool { self.0.lock().unwrap().torqued }
     fn feedback_ages(&self) -> Vec<Option<Duration>> { vec![Some(Duration::ZERO); 7] }
+    fn has_driver_fresh_position_api(&self) -> bool { true }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        let s = self.0.lock().unwrap();
+        let mut q6 = [0.0; 6];
+        q6.copy_from_slice(&s.q[..6]);
+        let g = armd::compute_gravity_torques(&q6).unwrap();
+        out.clear();
+        out.extend((0..7).map(|i| JointState {
+            position: s.q[i], velocity: 0.0, temperature: 30.0,
+            torque: if i < 6 { g[i] + s.extra[i] } else { 0.0 },
+        }));
+        Some(())
+    }
     fn fresh_joint_positions_into(
         &self,
         indices: &[usize],
@@ -182,6 +195,9 @@ impl ArmDriver for TestArm {
         s.mit = false;
         Ok(())
     }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for TestArm {
@@ -189,5 +205,57 @@ impl armd::driver::JointModeExt for TestArm {
     fn set_joint_modes(&mut self, modes: &[JointMode], _hold: &[JointTarget]) -> Result<(), ArmDriverError> {
         self.0.lock().unwrap().mit = modes.iter().take(6).any(|m| *m == JointMode::Mit);
         Ok(())
+    }
+}
+impl armd::driver::rt_contract::RtDriverExt for TestArm {
+    fn startup_probe(
+        &mut self,
+        _deadline: std::time::Instant,
+        axes: &mut [armd::driver::rt_contract::AxisProbe],
+    ) -> armd::driver::rt_contract::ProbeReport {
+        use armd::driver::rt_contract::*;
+        let torqued = self.0.lock().unwrap().torqued;
+        axes.fill(AxisProbe::Answered {
+            torque: if torqued { TorqueReg::On } else { TorqueReg::Off },
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: std::time::Instant::now(),
+        });
+        ProbeReport::PASSIVE
+    }
+    fn rt_io_bounds(&self) -> armd::driver::rt_contract::RtIoBounds {
+        use armd::driver::rt_contract::*;
+        RtIoBounds {
+            unit: IoUnit::CanFrame,
+            max_tx_per_release: 16,
+            max_rx_per_release: 16,
+            worst_unit_time: Duration::from_micros(500),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(100),
+            evidence_reads_required: 1,
+            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+        }
+    }
+    fn begin_release(&mut self, _io: armd::driver::rt_contract::ReleaseIo) {}
+    fn end_release(&mut self) -> armd::driver::rt_contract::ReleaseIoUsed {
+        armd::driver::rt_contract::ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
+    }
+    fn torque_evidence_into(&self, out: &mut [armd::driver::rt_contract::TorqueEvidence]) -> usize {
+        use armd::driver::rt_contract::*;
+        let n = 7usize.min(out.len());
+        let state = if self.0.lock().unwrap().torqued { TorqueReg::On } else { TorqueReg::Off };
+        out[..n].fill(TorqueEvidence {
+            state,
+            request_seq: 1,
+            last_torque_tx_seq: 1,
+            at: Some(std::time::Instant::now()),
+            reads: 1,
+        });
+        n
+    }
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<armd::driver::rt_contract::StopOutput, ArmDriverError> {
+        let mask = (1u64 << hold.len()) - 1;
+        Ok(armd::driver::rt_contract::StopOutput::Sent { mask })
     }
 }

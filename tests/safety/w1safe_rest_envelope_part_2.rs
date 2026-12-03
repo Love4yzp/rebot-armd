@@ -4,7 +4,7 @@ async fn w1safe_r2_m3_legacy_ws_motor_zero_uses_scalar_gate_only() {
     let cfg = ArmConfig::rebot_dm();
     let home = cfg.home_positions.clone();
 
-    // Part A: Legacy WS motor_zero at +0.045 rad/joint (within 0.05 scalar, total_dev 0.27 > 0.22
+    // Part A: Executor WS motor_zero at +0.045 rad/joint (within 0.05 scalar, total_dev 0.27 > 0.22
     // canonical envelope, J2 tau 3.0 > 2.333) MUST SUCCEED via the scalar MotorZeroDisable gate!
     {
         let bus = DmBus::wall_clock();
@@ -20,21 +20,19 @@ async fn w1safe_r2_m3_legacy_ws_motor_zero_uses_scalar_gate_only() {
         let drv = make_damiao_driver(bus.clone(), &cfg);
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
         sup.try_set_driver(Box::new(drv)).await.unwrap();
-        assert_eq!(sup.owner_mode(), armd::supervisor::OWNER_LEGACY);
+        let exec_handle = sup.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap();
 
-        // Background legacy tick loop keeps feedback fresh and builds K=3 scalar window.
+        // Background feedback feeder keeps feedback fresh and builds K=3 scalar window.
         let stop_loop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop_loop);
         let loop_bus = bus.clone();
-        let loop_sup = sup.clone();
         let ticker = tokio::spawn(async move {
             while !loop_stop.load(std::sync::atomic::Ordering::Relaxed) {
                 loop_bus.push_all_fb();
-                loop_sup.tick(0.02).await;
                 tokio::time::sleep(ms(12)).await;
             }
         });
-        tokio::time::sleep(ms(100)).await;
+        tokio::time::sleep(ms(150)).await;
 
         let tmp_dir = tempfile::tempdir().unwrap();
         let calib_path = tmp_dir.path().join("calibration.json");
@@ -95,9 +93,10 @@ async fn w1safe_r2_m3_legacy_ws_motor_zero_uses_scalar_gate_only() {
         stop_loop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = ticker.await;
         server.abort();
+        let _ = tokio::task::spawn_blocking(move || exec_handle.stop_and_join()).await;
     }
 
-    // Part B: Legacy WS motor_zero at J6 = -0.067 (inside 0.08 envelope, outside 0.05 scalar)
+    // Part B: Executor WS motor_zero at J6 = -0.067 (inside 0.08 envelope, outside 0.05 scalar)
     // MUST STILL BE REFUSED with 0 CMD_SET_ZERO!
     {
         let bus = DmBus::wall_clock();
@@ -109,19 +108,18 @@ async fn w1safe_r2_m3_legacy_ws_motor_zero_uses_scalar_gate_only() {
         let drv = make_damiao_driver(bus.clone(), &cfg);
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
         sup.try_set_driver(Box::new(drv)).await.unwrap();
+        let exec_handle = sup.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap();
 
         let stop_loop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop_loop);
         let loop_bus = bus.clone();
-        let loop_sup = sup.clone();
         let ticker = tokio::spawn(async move {
             while !loop_stop.load(std::sync::atomic::Ordering::Relaxed) {
                 loop_bus.push_all_fb();
-                loop_sup.tick(0.02).await;
                 tokio::time::sleep(ms(12)).await;
             }
         });
-        tokio::time::sleep(ms(100)).await;
+        tokio::time::sleep(ms(150)).await;
 
         let tmp_dir = tempfile::tempdir().unwrap();
         let calib_path = tmp_dir.path().join("calibration.json");
@@ -182,5 +180,6 @@ async fn w1safe_r2_m3_legacy_ws_motor_zero_uses_scalar_gate_only() {
         stop_loop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = ticker.await;
         server.abort();
+        let _ = tokio::task::spawn_blocking(move || exec_handle.stop_and_join()).await;
     }
 }
