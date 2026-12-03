@@ -228,7 +228,15 @@ const SO_JOG_EDGE_CODES = new Set(['IK_UNREACHABLE', 'IK_BRANCH_FLIP', 'WORKSPAC
 function cartKick() { C.lastInput = performance.now(); C.tailUntil = C.lastInput + CFG.cart.tailMs; }
 function cartStep(ax, s) {
   if (!armUi.allows('cart_mode')) return; // declared Cartesian family only
-  if (WJ.owns && !wjLegacyMayMove()) return; // ?cart=wasm: only in WASM Idle with the gate Open
+  if (WJ.owns) {
+    if (viewActive() && (ax === 'p' || ax === 'r')) {
+      if (leaseModalOrPending()) return;
+      if (S.leaseGeneration == null) { promptTakeControl(); return; }
+      wjQueueLookTap(ax, s, CFG.cart.steps[C.stepIdx] / DEG);
+      return;
+    }
+    if (!wjLegacyMayMove()) return; // ?cart=wasm: only in WASM Idle with the gate Open
+  }
   if (leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   if (isSoArmProfile()) {

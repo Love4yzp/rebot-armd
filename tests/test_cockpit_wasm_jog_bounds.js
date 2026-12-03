@@ -12,7 +12,7 @@ const armUiSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/shared/arm_ui.
 const wasmJogSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/panels/motion/wasm_jog.js'), 'utf8');
 const jogWasmLib = require(path.join(ROOT, 'src/api/jog_wasm.js'));
 
-assert.equal(jogWasmLib.KIN_ABI, 2);
+assert.equal(jogWasmLib.KIN_ABI, 3);
 assert.equal(jogWasmLib.LIMITED.LAG_CAP, 1 << 11);
 assert.equal(jogWasmLib.LIMITED.LAG_HOLD, 1 << 14);
 
@@ -118,7 +118,7 @@ this.wjEnd = wjEnd;
   ctx.WJ.period = 20;
   ctx.WJ.caps = { linear_mps: 0.3, angular_rps: 1.0 };
   ctx.WJ.lastObsAt = nowMs;
-  ctx.WJ.lib = { KIN_ABI: 2, STATUS: {}, LIMITED: jogWasmLib.LIMITED };
+  ctx.WJ.lib = { KIN_ABI: 3, STATUS: {}, LIMITED: jogWasmLib.LIMITED };
   ctx.WJ.mod = {
     io: () => ioBuf,
     step() {
