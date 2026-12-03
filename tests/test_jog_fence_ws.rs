@@ -1337,23 +1337,29 @@ async fn pending_off_rt_stop_refuses_both_applied_and_requested_stop_generation(
 
     // 4. No-pending-Stop active-jog sub-case: a future `stop_generation == 1 > stamp.stop_gen (0)`
     //    returns tagged STOPPED without posting an off-RT abort, leaving both the active gesture
-    //    generation and retained target intact across subsequent RT releases.
-    let mut live = WsJogRig::default_dm().await;
+    //    generation and retained moving target advancing across subsequent RT releases.
+    let mut live = WsJogRig::start(dm_cfg(Some(0.20)), None, PersistTestHooks::default()).await;
     assert!(!live.handle.stop_requests().pending());
     let l0 = live.latest();
     assert_eq!(l0.obs.stop_generation, 0);
     let armed_live = l0.obs.jog_gen;
-    let q_live_1 = live.pose_offset(0.04);
-    live.send_jog(&q_live_1, armed_live, 1, 0).await;
-    wait_snap(&live.sup, Duration::from_secs(2), |s| {
+    let q_live_0 = l0.obs.commanded_positions[0];
+    let q_far = live.pose_offset(0.25);
+    live.send_jog(&q_far, armed_live, 1, 0).await;
+    let started = wait_snap(&live.sup, Duration::from_secs(2), |s| {
         s.obs.jog_echo.is_some_and(|e| {
             e.lease_generation == live.gen && e.armed == armed_live && e.driven_seq == 1
-        })
+        }) && (s.obs.commanded_positions[0] - q_live_0).abs() > 1e-4
     })
     .await;
+    let q_start = started.obs.commanded_positions[0];
+    assert!(
+        (q_far[0] - q_start).abs() > 0.05,
+        "active jog target must still be mid-motion (q_start={q_start}, q_far={})",
+        q_far[0]
+    );
 
-    let q_live_2 = live.pose_offset(0.06);
-    let rej_live_future = live.reply_jog(&q_live_2, armed_live, 2, 1, &["servo_reject"]).await;
+    let rej_live_future = live.reply_jog(&q_far, armed_live, 2, 1, &["servo_reject"]).await;
     assert_eq!(
         (rej_live_future["code"].as_str(), rej_live_future["reason"].as_str()),
         (Some("STOPPED"), Some("stopped")),
@@ -1365,9 +1371,10 @@ async fn pending_off_rt_stop_refuses_both_applied_and_requested_stop_generation(
         "{rej_live_future}"
     );
 
-    let seq_after = live.latest().meta.seq;
+    let at_refusal = live.latest();
+    let (q_at_refusal, seq_at_refusal) = (at_refusal.obs.commanded_positions[0], at_refusal.meta.seq);
     let survived = wait_snap(&live.sup, Duration::from_secs(2), |s| {
-        s.meta.seq >= seq_after + 2
+        s.meta.seq >= seq_at_refusal + 4
     })
     .await;
     assert_eq!(survived.obs.jog_gen, armed_live);
@@ -1377,9 +1384,15 @@ async fn pending_off_rt_stop_refuses_both_applied_and_requested_stop_generation(
         "active jog echo must survive future-stop refusal: {:?}",
         survived.obs.jog_echo
     );
+    assert!(
+        (q_far[0] - survived.obs.commanded_positions[0]).abs() + 1e-4
+            < (q_far[0] - q_at_refusal).abs(),
+        "active moving target must continue advancing without release (q_at_refusal={q_at_refusal}, q_after={}, q_far={})",
+        survived.obs.commanded_positions[0],
+        q_far[0]
+    );
 
-    let q_live_3 = live.pose_offset(0.08);
-    live.send_jog(&q_live_3, armed_live, 3, 0).await;
+    live.send_jog(&q_far, armed_live, 3, 0).await;
     let progressed = wait_snap(&live.sup, Duration::from_secs(2), |s| {
         s.obs.jog_echo.is_some_and(|e| {
             e.lease_generation == live.gen && e.armed == armed_live && e.driven_seq == 3
