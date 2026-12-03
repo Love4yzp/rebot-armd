@@ -286,17 +286,31 @@ async fn switch_models(source: &dyn DetectionSource, body: &Value, task: &str) -
 }
 
 /// The dry-run task verdict on one mode reading (no switch): a budget refusal computed from the
-/// provider's catalogue, else `needs model switch` (supported) when the resident set differs,
-/// else the requirement check on the current set.
-pub(super) fn task_verdict(task: &str, requires: &TaskRequires, models: Option<&TaskModels>, mode: &ModeInfo) -> (bool, Option<String>) {
+/// provider's catalogue, else `needs model switch` (supported, `needs_model_switch = true`) when
+/// the resident set differs, else the requirement check on the current set.
+pub(super) fn task_verdict_detail(
+    task: &str,
+    requires: &TaskRequires,
+    models: Option<&TaskModels>,
+    mode: &ModeInfo,
+) -> (bool, Option<String>, bool) {
     if let Some(want) = models.filter(|w| w.switch_body(mode).is_some()) {
         let budget = mode.models.as_ref().and_then(|pm| pm.budget(&want.after(&pm.resident)));
         return match budget {
-            Some(Err(why)) => (false, Some(format!("task {task}: model switch refused: {why}"))),
-            _ => (true, Some("needs model switch".into())),
+            Some(Err(why)) => (false, Some(format!("task {task}: model switch refused: {why}")), false),
+            _ => (true, Some("needs model switch".into()), true),
         };
     }
-    match requires.check(task, mode) { Ok(()) => (true, None), Err(r) => (false, Some(r)) }
+    match requires.check(task, mode) {
+        Ok(()) => (true, None, false),
+        Err(r) => (false, Some(r), false),
+    }
+}
+
+#[cfg(test)]
+fn task_verdict(task: &str, requires: &TaskRequires, models: Option<&TaskModels>, mode: &ModeInfo) -> (bool, Option<String>) {
+    let (ok, reason, _) = task_verdict_detail(task, requires, models, mode);
+    (ok, reason)
 }
 
 
