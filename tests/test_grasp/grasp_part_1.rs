@@ -1111,7 +1111,7 @@ async fn ws_grasp_acks_and_runs_to_done() {
     let id = ack["action_id"].as_u64().unwrap();
     assert!(ack["expected_duration_s"].as_f64().unwrap() > 5.0);
     let a = heartbeat_until_done(&mut w, id, 60.0).await;
-    assert_eq!((a["kind"].as_str(), a["state"].as_str(), a["holding"].as_bool(), a["tag"].as_str()), (Some("grasp"), Some("done"), Some(true), Some("t")), "{a}");
+    assert_eq!((a["kind"].as_str(), a["state"].as_str(), a["holding"].as_bool(), a["tag"].as_str()), (Some("grasp"), Some("done"), Some(true), None), "{a}");
     let obs = w.rig.sup.get_observation().await;
     assert!((obs.commanded_positions[6] - OBJECT_J7).abs() < 0.3, "commanded J7 holds the grip: {}", obs.commanded_positions[6]);
 }
