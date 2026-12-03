@@ -101,7 +101,7 @@ function wjInput() {
       if (now - r.at >= CFG.cart.holdDelay) v[r.ax] += r.s; // a tap stays the legacy step (cartStep)
     } else if (r.pad === 'pad-cxy') { v.x += shape(C.axes.xy[1]); v.y -= shape(C.axes.xy[0]); }
     else if (r.pad === 'pad-cz') v.z += shape(C.axes.z);
-    else if (r.pad === 'pad-cp') v.p -= shape(C.axes.p);
+    else if (r.pad === 'pad-cp') { v.p -= shape(C.axes.p); v.r += shape(C.axes.r); }
     else if (r.pad === 'pad-sxy') { if (S.poseMode) { v.p -= shape(C.axes.sp); v.r += shape(C.axes.sr); } else { v.x += shape(C.axes.sxy[1]); v.y -= shape(C.axes.sxy[0]); } }
     else if (r.pad === 'pad-sz') v.z += shape(C.axes.sz);
     else if (r.pad === 'pad-srot') { v.p -= shape(C.axes.sp); v.r += shape(C.axes.sr); }
@@ -234,7 +234,8 @@ function wjArm(o) {
     ? o.commanded_positions : o.positions;
   const seed = cmd.slice(0, S.dof);
   WJ.g = { ws: S.ws, leaseGen: S.leaseGeneration, epoch: S.epoch, armed: o.jog_gen, stopGen: o.stop_generation, modelRev: WJ.modelRev,
-    seq: 0, ring: new Array(WJ_RING), seed, echo: seed.slice(), firstSentAt: 0, firstEchoAt: 0, firstEchoMs: null, lastTickAt: wjNow() - WJ.period,
+    seq: 0, ring: new Array(WJ_RING), seed, echo: seed.slice(), echoSeq: 0, echoPos: null, staleEchoSince: 0,
+    firstSentAt: 0, firstEchoAt: 0, firstEchoMs: null, lastTickAt: wjNow() - WJ.period,
     backlogSince: 0, divSince10: 0, divSince03: 0, tcp: o.tcp && Array.isArray(o.tcp.xyz_m) ? [...o.tcp.xyz_m, ...(o.tcp.rpy_rad || [0, 0, 0])] : [0, 0, 0, 0, 0, 0] };
   const io = WJ.mod.io();
   for (let i = 0; i < 8; i++) io[i] = i < seed.length ? seed[i] : 0;
@@ -252,17 +253,20 @@ function wjOnObs(o, now) {
   if (o.model_rev !== g.modelRev) return wjEnd('model');
   const e = o.jog_echo;
   if (!e || e.lease_generation !== g.leaseGen || e.armed !== g.armed || !(e.driven_seq >= 1)) return;
+  if (!Array.isArray(e.positions) || e.positions.length !== S.dof || !e.positions.every(Number.isFinite)) return;
+  if (e.driven_seq < g.echoSeq) return wjEnd('echo_ring');
   const r = g.ring && g.ring[e.driven_seq % WJ_RING];
   if (!r || r.seq !== e.driven_seq || e.driven_seq > g.seq) return wjEnd('echo_ring');
+  const pos = e.positions.slice();
+  const advanced = e.driven_seq > g.echoSeq || (g.echoPos !== null && pos.some((x, i) => x !== g.echoPos[i]));
   if (!g.firstEchoAt) { g.firstEchoAt = now; g.firstEchoMs = now - g.firstSentAt; wjNote('first_echo', { ms: Math.round(g.firstEchoMs) }); }
-  g.echo = r.q;
-  if (e.driven_reached === false && Array.isArray(o.commanded_positions)) {
-    let d = 0;
-    for (let i = 0; i < WJ.armDof; i++) d = Math.max(d, Math.abs(o.commanded_positions[i] - r.q[i]));
-    g.divSince10 = d > 0.10 ? (g.divSince10 || now) : 0;
-    g.divSince03 = d > 0.03 ? (g.divSince03 || now) : 0;
-    if ((g.divSince10 && now - g.divSince10 >= 300) || (g.divSince03 && now - g.divSince03 >= 1500)) return wjEnd('diverge');
-  } else { g.divSince10 = 0; g.divSince03 = 0; }
+  if (advanced) { g.echoSeq = e.driven_seq; g.echoPos = pos; g.staleEchoSince = g.seq > g.echoSeq ? now : 0; }
+  g.echo = pos;
+  let d = 0;
+  for (let i = 0; i < WJ.armDof; i++) d = Math.max(d, Math.abs(pos[i] - r.q[i]));
+  g.divSince10 = d > 0.10 ? (g.divSince10 || now) : 0;
+  g.divSince03 = d > 0.03 ? (g.divSince03 || now) : 0;
+  if ((g.divSince10 && now - g.divSince10 >= 300) || (g.divSince03 && now - g.divSince03 >= 1500)) return wjEnd('diverge');
 }
 function wjStepNote(st) { return st === 1 ? 'wj.st.singular' : st === 2 ? 'wj.st.refused' : st === 3 ? 'wj.st.branch' : ''; }
 function wjActiveTick(inp, now) {
@@ -273,7 +277,9 @@ function wjActiveTick(inp, now) {
   if (!canMove() || gcOn()) return wjEnd('stopped');
   if (!inp.any) return wjEnd('release');
   if (now - WJ.lastObsAt > 250) return wjEnd('no_obs');
-  if (g.firstSentAt && !g.firstEchoAt && now - g.firstSentAt > Math.max(500, 3 * WJ.obsIntervalMs)) return wjEnd('no_echo');
+  const echoWait = Math.max(500, 3 * WJ.obsIntervalMs);
+  if (g.firstSentAt && !g.firstEchoAt && now - g.firstSentAt > echoWait) return wjEnd('no_echo');
+  if (g.staleEchoSince && now - g.staleEchoSince > echoWait) return wjEnd('no_echo');
   if (g.ws.bufferedAmount > 0) {
     g.backlogSince = g.backlogSince || now;
     if (now - g.backlogSince > 200) return wjEnd('backlog');
@@ -316,6 +322,7 @@ function wjActiveTick(inp, now) {
   WJ.mod.commit();
   g.seq = seq; g.ring[seq % WJ_RING] = { seq, q: out }; g.tcp = g.tcpNext;
   if (!g.firstSentAt) g.firstSentAt = now;
+  if (g.firstEchoAt && g.seq > g.echoSeq && !g.staleEchoSince) g.staleEchoSince = now;
   S.lastIntentAt = Date.now();
   if (WJ.trace && WJ.trace.length < 5000) WJ.trace.push({ t: now, seq, armed: g.armed, st, limited: g.limited, scale: g.scale, tcp: g.tcp });
 }
