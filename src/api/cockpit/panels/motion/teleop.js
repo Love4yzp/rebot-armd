@@ -226,13 +226,14 @@ const SO_JOG_CHUNK_S = 0.35;
 const SO_JOG_MIN_STEP_M = 0.015;
 const SO_JOG_EDGE_CODES = new Set(['IK_UNREACHABLE', 'IK_BRANCH_FLIP', 'WORKSPACE_VIOLATION']);
 function cartKick() { C.lastInput = performance.now(); C.tailUntil = C.lastInput + CFG.cart.tailMs; }
-function cartStep(ax, s) {
+function cartStep(ax, s, pid = null) {
   if (!armUi.allows('cart_mode')) return; // declared Cartesian family only
   if (WJ.owns) {
     if (viewActive() && (ax === 'p' || ax === 'r')) {
       if (leaseModalOrPending()) return;
       if (S.leaseGeneration == null) { promptTakeControl(); return; }
-      wjQueueLookTap(ax, s, CFG.cart.steps[C.stepIdx] / DEG);
+      const srcId = pid != null ? `btn:${ax}:${s}:${pid}` : null;
+      wjQueueLookTap(ax, s, CFG.cart.steps[C.stepIdx] / DEG, srcId);
       return;
     }
     if (!wjLegacyMayMove()) return; // ?cart=wasm: only in WASM Idle with the gate Open
@@ -753,7 +754,7 @@ function cartButton(parent, ax, s, label, sub, arrow) {
     pid = e.pointerId;
     try { b.setPointerCapture(pid); } catch (_) {}
     b.classList.add('pressed'); buzz(8);
-    cartStep(ax, s);
+    cartStep(ax, s, pid);
     timer = setTimeout(() => { if (pid !== null) { held = true; C.hold[ax][idx]++; } }, CFG.cart.holdDelay);
   });
   for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(ev, (e) => { if (e.pointerId === pid) stop(); });

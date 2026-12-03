@@ -17,6 +17,7 @@ const assert = require('node:assert/strict');
 
 const ROOT = path.resolve(__dirname, '..');
 const html = require('../src/api/cockpit/assembler/assemble.cjs').assemble();
+const jogWasmLib = require(path.join(ROOT, 'src/api/jog_wasm.js'));
 const armUiSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/shared/arm_ui.js'), 'utf8');
 const wasmJogSrc = fs.readFileSync(process.env.WJ_SRC || path.join(ROOT, 'src/api/cockpit/panels/motion/wasm_jog.js'), 'utf8');
 if (!process.env.WJ_SRC) assert.ok(html.includes(wasmJogSrc.trim()), 'assembled cockpit must contain wasm_jog.js');
@@ -60,8 +61,9 @@ function makePage() {
     clamp: (x, lo, hi) => Math.max(lo, Math.min(hi, x)),
     shape: (x) => x, promptTakeControl: () => {}, obsFresh: () => true, isLive: () => true, canSendStop: () => true,
     lockReason: () => '', isDeliberateStopTarget: () => false,
-    CFG: { gripRate: 0.5, deadzone: 0.1, cart: { holdDelay: 180, tx: 'ws' } },
-    C: { wq: [0, 0], axes: {}, gripJog: 0 },
+    CFG: { gripRate: 0.5, deadzone: 0.1, cart: { holdDelay: 180, steps: [1, 5, 10], tx: 'ws' } },
+    C: { wq: [0, 0], axes: {}, gripJog: 0, stepIdx: 1 },
+    DEG: 180 / Math.PI,
     GRIP: 6, motionIntentSeq: 0,
   };
   ctx.S = {
@@ -90,7 +92,7 @@ this.callInvalidate = (o) => invalidateControlIntents(o);
   const io = new Float64Array(64);
   let n = 0;
   Object.assign(ctx.WJ, {
-    load: 'ready', modelRev: MODEL_REV, armDof: 6, period: PERIOD, caps: { linear_mps: 0.1, angular_rps: 0.5 }, lib: { STATUS: {} },
+    load: 'ready', modelRev: MODEL_REV, armDof: 6, period: PERIOD, caps: { linear_mps: 0.1, angular_rps: 0.5 }, lib: jogWasmLib,
     mod: { io: () => io, step() { n++; for (let i = 0; i < 6; i++) io[40 + i] = 0.0001 * n; for (let i = 48; i < 54; i++) io[i] = 0; io[55] = 0; io[56] = 1; return 0; }, commit() {} },
   });
   P.ctx = ctx;
@@ -120,7 +122,7 @@ function obsWith(over, prev) {
   };
 }
 
-const CASES = new Set((process.env.CASES || 'fence,lostptr,grip,session,confirm,torque_off,rsign,thru_centre,lift_z,look_joint_rate,look_tap').split(','));
+const CASES = new Set((process.env.CASES || 'fence,lostptr,grip,session,confirm,torque_off,rsign,thru_centre,lift_z,look_joint_rate,look_tap,look_tap_cancel,look_tap_stall,look_tap_concurrent,look_key_parity,look_tap_limit_attr').split(','));
 // B601-DM at the inspect pose [0, -1.167, -1.565, 1.435, 0, 0, 0]: snapshot r_end_cam from armd --follower mock
 // (rebot-b601dm.json) and the TCP the jog module reports there (xyz m, rpy rad).
 const DM_R_END_CAM = [[0.0, 0.0, 1.0], [-0.9999999957076562, 9.265358966236544e-05, 0.0], [-9.265358966236544e-05, -0.9999999957076562, 0.0]];
@@ -351,15 +353,16 @@ async function run(name, fn) {
 
   await run('look_joint_rate', async () => {
     const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+    const { IO, STEP_MODE } = jogWasmLib;
     P.ctx.viewActive = () => true;
     WJ.caps = { linear_mps: 0.3, angular_rps: 1.0, view_wmax_rps: 0.8 };
     const calls = [];
     const io = WJ.mod.io();
     WJ.mod.step = () => {
-      calls.push({ mode: io[34], frame: io[30], tw: Array.from(io.subarray(24, 30)), scale: io[32] });
-      for (let i = 0; i < 6; i++) io[40 + i] = io[8 + i] + (io[34] === 1 ? io[24 + i] * io[32] * io[31] : 0);
-      for (let i = 48; i < 54; i++) io[i] = 0;
-      io[55] = 0; io[56] = 1;
+      calls.push({ mode: io[IO.MODE], frame: io[IO.FRAME], tw: Array.from(io.subarray(IO.TWIST, IO.TWIST + 6)), scale: io[IO.SPEED_SCALE] });
+      for (let i = 0; i < 6; i++) io[IO.Q_TARGET + i] = io[IO.Q_MEAS + i] + (io[IO.MODE] === STEP_MODE.JOINT_RATE ? io[IO.TWIST + i] * io[IO.SPEED_SCALE] * io[IO.DT] : 0);
+      for (let i = IO.TCP; i < IO.TCP + 6; i++) io[i] = 0;
+      io[IO.LIMITED] = 0; io[IO.SCALE] = 1;
       return 0;
     };
     const pad = { id: 'pad-srot', closest: (sel) => (sel === '.cbtn' ? null : pad) };
@@ -368,60 +371,276 @@ async function run(name, fn) {
     P.ptr('pointerdown', 12, pad);
     P.run(80);
     assert.equal(WJ.state, 'Active');
-    assert.ok(calls.length >= 3 && calls.every((c) => c.mode === 1), 'Simple look up uses MODE_JOINT_RATE');
+    assert.ok(calls.length >= 3 && calls.every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Simple look up uses MODE_JOINT_RATE');
     near(calls.at(-1).tw, [0, 0, 0, -0.8, 0, 0], 1e-12, 'look up = J4 -0.8 rad/s');
     // Look right: sr = +1 -> v.r = +1 -> MODE_JOINT_RATE J5 = +0.8 rad/s
     C.axes.sp = 0; C.axes.sr = 1;
     const n0 = calls.length;
     P.run(80);
-    assert.ok(calls.slice(n0).every((c) => c.mode === 1), 'Simple look right uses MODE_JOINT_RATE');
+    assert.ok(calls.slice(n0).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Simple look right uses MODE_JOINT_RATE');
     near(calls.at(-1).tw, [0, 0, 0, 0, 0.8, 0], 1e-12, 'look right = J5 +0.8 rad/s');
     P.ptr('pointerup', 12);
     assert.notEqual(WJ.state, 'Active');
   });
 
-  await run('look_tap', async () => {
-    const P = makePage(), WJ = P.ctx.WJ;
+  function installJointRateMock(P, opts = {}) {
+    const WJ = P.ctx.WJ;
+    const { IO, STEP_MODE } = jogWasmLib;
     P.ctx.viewActive = () => true;
     WJ.caps = { linear_mps: 0.3, angular_rps: 1.0, view_wmax_rps: 0.8 };
     const io = WJ.mod.io();
     let q = [0, 0, 0, 0, 0, 0, 0.5];
     const calls = [];
     WJ.mod.step = () => {
-      if (io[33] & 1) { q = Array.from(io.subarray(0, 7)); io[33] = 0; }
-      calls.push({ t: P.now, mode: io[34], tw: Array.from(io.subarray(24, 30)) });
-      for (let i = 0; i < 6; i++) io[40 + i] = q[i] + (io[34] === 1 ? io[24 + i] * io[32] * io[31] : 0);
-      io[46] = q[6];
-      for (let i = 48; i < 54; i++) io[i] = 0;
-      io[55] = 0; io[56] = 1;
+      if (io[IO.FLAGS] & 1) { q = Array.from(io.subarray(IO.Q_RESEED, IO.Q_RESEED + 7)); io[IO.FLAGS] = 0; }
+      const call = { t: P.now, mode: io[IO.MODE], frame: io[IO.FRAME], tw: Array.from(io.subarray(IO.TWIST, IO.TWIST + 6)), scale: io[IO.SPEED_SCALE], dt: io[IO.DT] };
+      calls.push(call);
+      if (opts.onStep) return opts.onStep(io, q, call);
+      for (let i = 0; i < 6; i++) {
+        const dq = io[IO.MODE] === STEP_MODE.JOINT_RATE ? io[IO.TWIST + i] * io[IO.SPEED_SCALE] * Math.min(io[IO.DT], 1.5 * PERIOD / 1000) : 0;
+        io[IO.Q_TARGET + i] = q[i] + dq;
+      }
+      io[IO.Q_TARGET + 6] = q[6];
+      for (let i = IO.TCP; i < IO.TCP + 6; i++) io[i] = 0;
+      io[IO.LIMITED] = 0; io[IO.SCALE] = 1;
       return 0;
     };
-    WJ.mod.commit = () => { q = Array.from(io.subarray(40, 47)); };
-    // (a) Short tap (< 350 ms): 5 deg on J4- plays out via MODE_JOINT_RATE and ends cleanly after release
+    WJ.mod.commit = () => { q = Array.from(io.subarray(IO.Q_TARGET, IO.Q_TARGET + 7)); };
+    return { calls, getQ: () => q.slice() };
+  }
+
+  await run('look_tap', async () => {
+    const P = makePage(), WJ = P.ctx.WJ;
+    const { STEP_MODE } = jogWasmLib;
+    const { calls, getQ } = installJointRateMock(P);
+    // (a) Short tap (< 350 ms): 5 deg on J4- waits for matching final driven echo before sending Stop,
+    //     and normal pointerup followed by lostpointercapture preserves playback.
     const btnP = { closest: (sel) => (sel === '.cbtn' ? btnP : null), dataset: { ax: 'p', s: '-1' } };
     const tapRad = 5 * Math.PI / 180;
     P.ptr('pointerdown', 21, btnP);
-    assert.equal(P.ctx.wjQueueLookTap('p', -1, tapRad), true);
+    assert.equal(P.ctx.wjQueueLookTap('p', -1, tapRad, 'btn:p:-1:21'), true);
     P.run(60);
-    P.ptr('pointerup', 21); // lifted well before holdDelay (180 ms)
-    assert.equal(WJ.state, 'Active', 'tap continues until queued angle completes');
-    P.run(200);
-    assert.notEqual(WJ.state, 'Active', `tap ends once angle completes (tap=${WJ.tap})`);
-    assert.ok(calls.length > 0 && calls.every((c) => c.mode === 1), 'tap uses MODE_JOINT_RATE');
+    P.ptr('pointerup', 21);
+    P.ptr('lostpointercapture', 21); // normal browser order after pointerup: must NOT cancel tap
+    assert.equal(WJ.state, 'Active', 'tap continues after pointerup + lostpointercapture');
+    // Run until remainder hits 0 while echoing an earlier seq (< final tap seq, delayed RT processing) -> Stop must wait.
+    let tapFinalSeq = 0;
+    P.run(120, () => {
+      if (!tapFinalSeq && WJ.tap.waitSeq > 0) tapFinalSeq = WJ.tap.waitSeq;
+      const f = P.jogFrames().at(-1);
+      const maxLagSeq = tapFinalSeq ? tapFinalSeq - 1 : (f ? f.m.jog.seq - 1 : 0);
+      const lagFrame = maxLagSeq >= 1 ? P.jogFrames().find((x) => x.m.jog.seq === maxLagSeq) : null;
+      return lagFrame ? { jog_echo: { lease_generation: 1, armed: 11, driven_seq: maxLagSeq, positions: lagFrame.m.positions.slice() } } : {};
+    });
+    assert.equal(WJ.tap.rem[0], 0, 'tap remainder reached 0');
+    assert.ok(WJ.tap.waitSeq > 0, 'waiting for final driven echo');
+    assert.equal(WJ.state, 'Active', 'must stay Active until final driven echo arrives');
+    assert.equal(P.stops.length, 0, 'no premature Stop before final driven echo');
+    // Now deliver the matching final driven echo: tap ends cleanly on the next tick.
+    const finalFrame = P.jogFrames().find((x) => x.m.jog.seq === WJ.tap.waitSeq);
+    assert.ok(finalFrame, 'final tap frame recorded');
+    P.run(PERIOD, () => ({ jog_echo: { lease_generation: 1, armed: 11, driven_seq: finalFrame.m.jog.seq, positions: finalFrame.m.positions.slice() } }));
+    assert.notEqual(WJ.state, 'Active', 'tap ends cleanly once final driven echo confirms target');
+    assert.equal(P.stops.length, 1, 'one Stop after final echo confirmation');
+    assert.ok(calls.length > 0 && calls.every((c) => c.mode === STEP_MODE.JOINT_RATE), 'tap uses MODE_JOINT_RATE');
+    const q = getQ();
     assert.ok(Math.abs(q[3] - (-tapRad)) < 1e-6, `tap moved J4 by -5 deg (got ${q[3]}, want ${-tapRad})`);
     for (const j of [0, 1, 2, 4, 5]) assert.equal(q[j], 0, `tap must leave J${j + 1} unchanged`);
-    // (b) Hold past holdDelay: tap + continuous hold stay in the same gesture without fencing
+
+    // (b) Hold past holdDelay: tap + continuous hold stay in the same gesture without fencing.
     await P.flush(); P.run(40, (o) => ({ jog_gen: o.jog_gen + 1, positions: q.slice(), commanded_positions: q.slice() }));
     const btnR = { closest: (sel) => (sel === '.cbtn' ? btnR : null), dataset: { ax: 'r', s: '1' } };
     const c0 = calls.length;
     P.ptr('pointerdown', 22, btnR);
-    assert.equal(P.ctx.wjQueueLookTap('r', 1, 1 * Math.PI / 180), true);
+    assert.equal(P.ctx.wjQueueLookTap('r', 1, 1 * Math.PI / 180, 'btn:r:1:22'), true);
     P.run(300); // crosses holdDelay (180 ms) while finger stays down
     assert.equal(WJ.state, 'Active', 'hold past holdDelay stays Active in the same gesture');
-    assert.ok(calls.slice(c0).every((c) => c.mode === 1), 'hold continues in MODE_JOINT_RATE');
-    assert.ok(q[4] > 0.08, `continuous hold advanced J5 past initial 1 deg tap (got ${q[4]})`);
+    assert.ok(calls.slice(c0).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'hold continues in MODE_JOINT_RATE');
+    assert.ok(getQ()[4] > 0.08, `continuous hold advanced J5 past initial 1 deg tap (got ${getQ()[4]})`);
     P.ptr('pointerup', 22);
-    assert.notEqual(WJ.state, 'Active', 'release ends continuous hold');
+    assert.notEqual(WJ.state, 'Active', 'release ends continuous hold immediately');
+
+    // (c) Bounded wait when final echo never catches up to waitSeq: ends within bounded interval.
+    await P.flush(); P.run(40, (o) => ({ jog_gen: o.jog_gen + 1, positions: getQ(), commanded_positions: getQ() }));
+    const stopsBefore = P.stops.length;
+    P.ptr('pointerdown', 23, btnP);
+    assert.equal(P.ctx.wjQueueLookTap('p', -1, 1 * Math.PI / 180, 'btn:p:-1:23'), true);
+    P.ptr('pointerup', 23);
+    P.run(PERIOD); // completes 1 deg tap in 1 tick, enters waitSeq
+    assert.equal(WJ.state, 'Active', 'waiting for echo');
+    // Feed echo stuck at seq 1 with mismatched target so no_echo does not fire before bounded tap wait
+    P.run(300, () => ({ jog_echo: { lease_generation: 1, armed: P.ctx.S.obs.jog_gen, driven_seq: 1, positions: [0, 0, 0, 0, 0, 0, 0.5] } }));
+    assert.notEqual(WJ.state, 'Active', 'bounded echo wait must end tap cleanly');
+    assert.equal(P.stops.length, stopsBefore + 1, 'Stop sent when bounded wait expires');
+  });
+
+  await run('look_tap_cancel', async () => {
+    for (const ev of ['pointercancel', 'lostpointercapture']) {
+      // (a) Cancelled BEFORE the first jog tick -> zero frames, zero wrist motion.
+      const P1 = makePage(), WJ1 = P1.ctx.WJ;
+      const { getQ: getQ1 } = installJointRateMock(P1);
+      const btn = { closest: (sel) => (sel === '.cbtn' ? btn : null), dataset: { ax: 'p', s: '-1' } };
+      P1.ptr('pointerdown', 31, btn);
+      assert.equal(P1.ctx.wjQueueLookTap('p', -1, 5 * Math.PI / 180, 'btn:p:-1:31'), true);
+      P1.ptr(ev, 31);
+      P1.run(200);
+      assert.equal(P1.jogFrames().length, 0, `${ev} before first tick must send 0 jog frames`);
+      assert.equal(getQ1()[3], 0, `${ev} before first tick must produce 0 wrist motion`);
+      assert.equal(WJ1.tap.rem[0], 0, `${ev} before first tick clears remainder`);
+
+      // (b) Cancelled DURING playback -> discards remainder immediately and sends Stop.
+      const P2 = makePage(), WJ2 = P2.ctx.WJ;
+      const { getQ: getQ2 } = installJointRateMock(P2);
+      P2.ptr('pointerdown', 32, btn);
+      assert.equal(P2.ctx.wjQueueLookTap('p', -1, 10 * Math.PI / 180, 'btn:p:-1:32'), true);
+      P2.run(60); // 3 ticks into a ~218 ms tap
+      assert.equal(WJ2.state, 'Active');
+      const qAtCancel = getQ2()[3];
+      assert.ok(qAtCancel < -0.02 && Math.abs(WJ2.tap.rem[0]) > 0.05, `${ev}: mid-tap remainder still active`);
+      const tCancel = P2.now;
+      P2.ptr(ev, 32);
+      assert.notEqual(WJ2.state, 'Active', `${ev} mid-tap must end gesture immediately`);
+      assert.equal(WJ2.tap.rem[0], 0, `${ev} mid-tap must discard remainder`);
+      P2.run(200);
+      assert.equal(P2.jogFrames(tCancel).length, 0, `${ev} mid-tap must send no frames after cancellation`);
+      assert.equal(getQ2()[3], qAtCancel, `${ev} mid-tap must not move further`);
+      assert.equal(P2.stops.length, 1, `${ev} mid-tap sends Stop`);
+    }
+  });
+
+  await run('look_tap_stall', async () => {
+    // Released tap blocked by LAG_HOLD (returns OK with dq == 0) while driven_seq advances at fixed target:
+    // must cancel the tap and send Stop instead of looping forever.
+    const P = makePage(), WJ = P.ctx.WJ;
+    const { IO, LIMITED } = jogWasmLib;
+    installJointRateMock(P, {
+      onStep(io, q) {
+        for (let i = 0; i < 7; i++) io[IO.Q_TARGET + i] = q[i];
+        for (let i = IO.TCP; i < IO.TCP + 6; i++) io[i] = 0;
+        io[IO.LIMITED] = LIMITED.LAG_HOLD | (1 << 3);
+        io[IO.SCALE] = 0;
+        return 0;
+      },
+    });
+    const btn = { closest: (sel) => (sel === '.cbtn' ? btn : null), dataset: { ax: 'p', s: '-1' } };
+    P.ptr('pointerdown', 41, btn);
+    assert.equal(P.ctx.wjQueueLookTap('p', -1, 5 * Math.PI / 180, 'btn:p:-1:41'), true);
+    P.ptr('pointerup', 41);
+    P.run(2000, () => {
+      const last = P.jogFrames().at(-1);
+      return last ? { jog_echo: { lease_generation: 1, armed: 11, driven_seq: last.m.jog.seq, positions: [0, 0, 0, 0, 0, 0, 0.5] } } : {};
+    });
+    assert.notEqual(WJ.state, 'Active', 'stalled released tap must end gesture');
+    assert.equal(WJ.tap.rem[0], 0, 'stalled released tap clears queued angle');
+    assert.equal(P.stops.length, 1, 'stalled released tap sends Stop');
+    assert.ok(P.jogFrames().length <= 3, `stalled tap must stop promptly (got ${P.jogFrames().length} frames)`);
+  });
+
+  await run('look_tap_concurrent', async () => {
+    const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+    const { STEP_MODE } = jogWasmLib;
+    const { calls, getQ } = installJointRateMock(P);
+    const btnP = { closest: (sel) => (sel === '.cbtn' ? btnP : null), dataset: { ax: 'p', s: '-1' } };
+    const padMove = { id: 'pad-sxy', closest: (sel) => (sel === '.cbtn' ? null : padMove) };
+    const padLook = { id: 'pad-srot', closest: (sel) => (sel === '.cbtn' ? null : padLook) };
+    const tapRad = 5 * Math.PI / 180;
+
+    // (a) Translation starts and ends during a look tap: tap is NOT erased, finishes on J4,
+    //     and translation runs in FRAME_CAMERA once tap completes.
+    P.ptr('pointerdown', 51, btnP);
+    assert.equal(P.ctx.wjQueueLookTap('p', -1, tapRad, 'btn:p:-1:51'), true);
+    P.ptr('pointerup', 51);
+    P.run(40); // 2 ticks into tap
+    C.axes.sxy = [1, 0]; // strafe right starts mid-tap
+    P.ptr('pointerdown', 52, padMove);
+    P.run(200); // tap finishes (~80 ms more), then translation runs in FRAME_CAMERA
+    assert.ok(Math.abs(getQ()[3] - (-tapRad)) < 1e-6, `tap preserved across translation (got ${getQ()[3]}, want ${-tapRad})`);
+    const cartCalls = calls.filter((c) => c.mode === STEP_MODE.CARTESIAN);
+    assert.ok(cartCalls.length >= 2, 'translation runs in FRAME_CAMERA after tap completes');
+    assert.ok(cartCalls.every((c) => c.frame === 2 && c.tw[3] === 0 && c.tw[4] === 0 && c.tw[5] === 0), 'view translation never routes look through Cartesian rotation');
+    P.ptr('pointerup', 52);
+    assert.notEqual(WJ.state, 'Active');
+
+    // (b) Translation begins and ends during a held look input: look stays on MODE_JOINT_RATE (J5)
+    //     and never flips to whole-arm Cartesian rotation; after look releases, held translation proceeds.
+    await P.flush(); P.run(40, (o) => ({ jog_gen: o.jog_gen + 1, positions: getQ(), commanded_positions: getQ() }));
+    const c1 = calls.length;
+    C.axes.sp = 0; C.axes.sr = 1;
+    P.ptr('pointerdown', 53, padLook);
+    P.run(60);
+    C.axes.sxy = [0, 1]; // start forward translation while look stick is held
+    P.ptr('pointerdown', 54, padMove);
+    P.run(80);
+    assert.ok(calls.slice(c1).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'held look stays on MODE_JOINT_RATE while translation is concurrent');
+    const c2 = calls.length;
+    P.ptr('pointerup', 53); // release look while translation stays held
+    P.run(80);
+    assert.ok(calls.slice(c2).every((c) => c.mode === STEP_MODE.CARTESIAN && c.frame === 2 && c.tw[3] === 0 && c.tw[4] === 0 && c.tw[5] === 0), 'held translation takes over in FRAME_CAMERA cleanly');
+    P.ptr('pointerup', 54);
+    assert.notEqual(WJ.state, 'Active');
+  });
+
+  await run('look_key_parity', async () => {
+    const P = makePage(), WJ = P.ctx.WJ;
+    const { STEP_MODE } = jogWasmLib;
+    const { calls, getQ } = installJointRateMock(P);
+    const stepRad = P.ctx.CFG.cart.steps[P.ctx.C.stepIdx] / P.ctx.DEG; // 5 deg
+
+    // (a) keydown + keyup BETWEEN two jog ticks: still plays out exact discrete step on J4+.
+    P.key('keydown', 'KeyQ');
+    P.key('keyup', 'KeyQ');
+    P.run(220, () => {
+      const f = P.jogFrames().at(-1);
+      return f ? { jog_echo: { lease_generation: 1, armed: 11, driven_seq: f.m.jog.seq, positions: f.m.positions.slice() } } : {};
+    });
+    assert.ok(calls.length > 0 && calls.every((c) => c.mode === STEP_MODE.JOINT_RATE), 'key tap uses MODE_JOINT_RATE');
+    assert.ok(Math.abs(getQ()[3] - stepRad) < 1e-6, `key tap between ticks moved J4 by +5 deg (got ${getQ()[3]}, want ${stepRad})`);
+    assert.notEqual(WJ.state, 'Active', 'key tap ends cleanly after driven echo');
+
+    // (b) Holding ArrowRight past holdDelay: tap + continuous hold in MODE_JOINT_RATE without replaying tap.
+    await P.flush(); P.run(40, (o) => ({ jog_gen: o.jog_gen + 1, positions: getQ(), commanded_positions: getQ() }));
+    const c0 = calls.length;
+    P.key('keydown', 'ArrowRight');
+    P.run(320, () => {
+      const f = P.jogFrames().at(-1);
+      return f ? { jog_echo: { lease_generation: 1, armed: P.ctx.S.obs.jog_gen, driven_seq: f.m.jog.seq, positions: f.m.positions.slice() } } : {};
+    });
+    assert.equal(WJ.state, 'Active', 'held look key stays Active past holdDelay');
+    assert.ok(calls.slice(c0).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'held look key stays on MODE_JOINT_RATE');
+    assert.ok(getQ()[4] > stepRad + 0.04, `held look key advanced J5 continuously past tap (got ${getQ()[4]})`);
+    P.key('keyup', 'ArrowRight');
+    assert.notEqual(WJ.state, 'Active', 'keyup ends continuous look key hold immediately');
+  });
+
+  await run('look_tap_limit_attr', async () => {
+    // Two-axis tap: J4 wins uniform LAG_CAP (bit 3 + LAG_CAP) while J5 hits POSITION_LIMIT (bit 4 + POSITION_LIMIT).
+    // Only J5's tap remainder may be cleared; J4 must keep playing out its remaining angle.
+    const P = makePage(), WJ = P.ctx.WJ;
+    const { IO, LIMITED } = jogWasmLib;
+    const j5Hi = 0.005;
+    installJointRateMock(P, {
+      onStep(io, q) {
+        const dtEff = Math.min(io[IO.DT], 1.5 * PERIOD / 1000);
+        const scale = 0.5; // J4 hits uniform LAG_CAP at 0.5x
+        let lim = LIMITED.LAG_CAP | (1 << 3);
+        for (let i = 0; i < 6; i++) io[IO.Q_TARGET + i] = q[i];
+        io[IO.Q_TARGET + 3] = q[3] + scale * io[IO.TWIST + 3] * io[IO.SPEED_SCALE] * dtEff;
+        const v5 = q[4] + scale * io[IO.TWIST + 4] * io[IO.SPEED_SCALE] * dtEff;
+        if (v5 > j5Hi) { io[IO.Q_TARGET + 4] = j5Hi; lim |= LIMITED.POSITION_LIMIT | (1 << 4); }
+        else io[IO.Q_TARGET + 4] = v5;
+        io[IO.Q_TARGET + 6] = q[6];
+        for (let i = IO.TCP; i < IO.TCP + 6; i++) io[i] = 0;
+        io[IO.LIMITED] = lim;
+        io[IO.SCALE] = scale;
+        return 0;
+      },
+    });
+    const tapRad = 5 * Math.PI / 180;
+    assert.equal(P.ctx.wjQueueLookTap('p', -1, tapRad), true);
+    assert.equal(P.ctx.wjQueueLookTap('r', 1, tapRad), true);
+    P.run(PERIOD); // tick 1: J4 moves half-step under LAG_CAP, J5 clamps at j5Hi
+    assert.equal(WJ.tap.rem[1], 0, 'J5 clamped at position limit must clear J5 remainder');
+    assert.ok(Math.abs(WJ.tap.rem[0]) > 0.05, `J4 only hit LAG_CAP and must keep its remainder (got ${WJ.tap.rem[0]})`);
   });
 
   for (const r of results) console.log(r);

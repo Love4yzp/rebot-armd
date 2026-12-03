@@ -118,7 +118,7 @@ this.wjEnd = wjEnd;
   ctx.WJ.period = 20;
   ctx.WJ.caps = { linear_mps: 0.3, angular_rps: 1.0 };
   ctx.WJ.lastObsAt = nowMs;
-  ctx.WJ.lib = { KIN_ABI: 3, STATUS: {}, LIMITED: jogWasmLib.LIMITED };
+  ctx.WJ.lib = jogWasmLib;
   ctx.WJ.mod = {
     io: () => ioBuf,
     step() {

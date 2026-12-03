@@ -12,6 +12,7 @@ const assert = require('node:assert/strict');
 
 const ROOT = path.resolve(__dirname, '..');
 const html = require('../src/api/cockpit/assembler/assemble.cjs').assemble();
+const jogWasmLib = require(path.join(ROOT, 'src/api/jog_wasm.js'));
 const armUiSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/shared/arm_ui.js'), 'utf8');
 const wasmJogSrc = fs.readFileSync(process.env.WJ_SRC || path.join(ROOT, 'src/api/cockpit/panels/motion/wasm_jog.js'), 'utf8');
 if (!process.env.WJ_SRC) assert.ok(html.includes(wasmJogSrc.trim()), 'assembled cockpit must contain wasm_jog.js');
@@ -104,7 +105,7 @@ this.callInvalidate = (o) => invalidateControlIntents(o);
       snapshot: { caps: { linear_mps: 0.1, angular_rps: 0.5, view_wmax_rps: 0.8 }, arm_dof: 6, servo_max_lead_rad: 0.2, served_period_s: PERIOD / 1000 } }) };
   };
   Object.assign(ctx.WJ, {
-    lib: { KIN_ABI: 3, STATUS: {} },
+    lib: jogWasmLib,
     mod: { init: () => ({ ok: true, build_id: 'b1' }), io: () => io, step() { n++; for (let i = 0; i < 6; i++) io[40 + i] = 0.0001 * n; for (let i = 48; i < 54; i++) io[i] = 0; io[55] = 0; io[56] = 1; return 0; }, commit() {} },
   });
   P.ctx = ctx;
