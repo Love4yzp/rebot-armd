@@ -1118,16 +1118,13 @@ async fn wrong_generation_frame_does_not_abort() {
     rig.shutdown().await;
 }
 
-/// Test 5 — Spec F §A:
-/// Feetech profiles (`profiles/so_arm101.json`, `config.feetech.is_some()`) refuse WASM jog:
-/// - `kin_model().capability(true)` reports `available == false`, `reason == Some("feetech_unsupported")`,
-///   and `model_rev == None`.
-/// - Jog-tagged WS servo frame receives a tagged `servo_reject` with `code == "JOG_UNSUPPORTED"`.
-/// - RT `consume_target_frame` refuses jog-tagged frames with `JOG_UNSUPPORTED`, and stepping four
-///   scheduled Feetech slots (even/odd/even/odd) leaves `commanded_positions` unchanged and
-///   `obs.jog_echo == None`.
+/// Test 5 — r6 self-describing echo re-enables WASM jog on Feetech profiles (`so_arm101.json`):
+/// - `kin_model().capability(true)` reports `available == true` with a non-empty `model_rev`.
+/// - Jog-tagged WS servo frame is accepted and emits self-describing `obs.jog_echo` with `positions`.
+/// - Scheduled Feetech RT fixture publishes `jog_echo` only on paid full-mask even slots (never on
+///   odd slots) with `positions` equal to the exact submitted batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn feetech_profile_refuses_jog() {
+async fn feetech_profile_enables_wasm_jog() {
     let cfg = so101_cfg();
     assert!(cfg.feetech.is_some(), "so_arm101.json must have feetech config");
 
@@ -1145,27 +1142,14 @@ async fn feetech_profile_refuses_jog() {
             axum::serve(listener, router).await.unwrap();
         });
 
-        // Wait briefly for kin_model worker / capability state to settle.
-        let dl = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < dl {
-            let cap = sup.hub().kin_model().capability(true);
-            if cap.reason.as_deref() == Some("feetech_unsupported")
-                || sup
-                    .hub()
-                    .latest()
-                    .is_some_and(|s| s.obs.model_rev.is_some())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
+        let s_model = wait_snap(&sup, Duration::from_secs(5), |s| s.obs.model_rev.is_some()).await;
+        let model_rev = s_model.obs.model_rev.unwrap().as_str().to_string();
         let cap = sup.hub().kin_model().capability(true);
         assert!(
-            !cap.available
-                && cap.reason.as_deref() == Some("feetech_unsupported")
-                && cap.model_rev.is_none(),
-            "Feetech profile capability must be unavailable with reason feetech_unsupported and model_rev None, got {cap:?}"
+            cap.model_rev.as_deref() == Some(model_rev.as_str())
+                && cap.reason.as_deref() != Some("feetech_unsupported")
+                && (cap.available || cap.reason.as_deref() == Some("no_artifact")),
+            "Feetech profile capability must expose model_rev without feetech_unsupported, got {cap:?}"
         );
 
         let (mut ws, gen) = controller(addr).await;
@@ -1184,7 +1168,6 @@ async fn feetech_profile_refuses_jog() {
         assert_eq!(ack["type"], "command_ack", "torque enable failed: {ack}");
 
         let s_ready = wait_snap(&sup, Duration::from_secs(3), |s| s.obs.is_torqued).await;
-        assert!(s_ready.obs.model_rev.is_none());
         let armed = s_ready.obs.jog_gen;
         let sg = s_ready.obs.stop_generation;
         let mut q = s_ready.obs.commanded_positions.clone();
@@ -1197,25 +1180,28 @@ async fn feetech_profile_refuses_jog() {
                 "generation": gen,
                 "client_id": "test_controller",
                 "epoch_id": s_ready.obs.epoch_id,
-                "sequence_id": next_seq(),
-                "model_rev": "0000000000000001",
+                "model_rev": model_rev,
                 "jog": { "armed": armed, "stop_generation": sg, "seq": 1 },
                 "positions": q,
             }),
         )
         .await;
-        let rej = next_reply_within(&mut ws, &["servo_reject"], Duration::from_millis(500))
-            .await
-            .expect("Feetech WS jog frame must receive servo_reject");
-        assert_eq!(rej["code"].as_str(), Some("JOG_UNSUPPORTED"), "{rej}");
-        assert_eq!(rej["jog"], json!({"armed": armed, "seq": 1}), "{rej}");
+        let echoed = wait_snap(&sup, Duration::from_secs(2), |s| {
+            s.obs
+                .jog_echo
+                .is_some_and(|e| e.lease_generation == gen && e.armed == armed && e.driven_seq == 1)
+        })
+        .await;
+        let echo = echoed.obs.jog_echo.unwrap();
+        assert_eq!(echo.positions().len(), cfg.dof);
+        assert!(echo.positions()[0] > s_ready.obs.commanded_positions[0]);
 
         tokio::task::spawn_blocking(move || handle.stop_and_join())
             .await
             .unwrap();
     }
 
-    // --- Part 2: RT scheduled Feetech fixture (even/odd/even/odd slots) ---
+    // --- Part 2: RT scheduled Feetech fixture (odd slot silent, paid even slot publishes exact batch) ---
     {
         let dof = cfg.dof;
         let all_mask = (1u64 << dof) - 1;
@@ -1245,19 +1231,13 @@ async fn feetech_profile_refuses_jog() {
         core.prewarm_rt_buffers();
         core.prewarm_observation_slots();
         core.bump_motion_config_revision();
+        let hash = core.core.hub().kin_model().active_kin_hash();
+        assert_ne!(hash, 0);
+        core.core.hub().kin_model().set_hash_for_test(hash);
         core.core.authorize_stream(TargetAuthority {
             stream: Some(servo_stream(0)),
             ..TargetAuthority::default()
         });
-
-        let cap = core.core.hub().kin_model().capability(true);
-        assert!(
-            !cap.available
-                && cap.reason.as_deref() == Some("feetech_unsupported")
-                && cap.model_rev.is_none(),
-            "RT fixture Feetech capability must report feetech_unsupported, got {cap:?}"
-        );
-        assert_eq!(core.core.hub().kin_model().active_kin_hash(), 0);
 
         let tick_slot = |c: &mut SupervisorInner, index: u64| {
             let now = Instant::now();
@@ -1269,14 +1249,15 @@ async fn feetech_profile_refuses_jog() {
             c.testing_tick_feetech_release(sched, &mut Instant::now);
         };
 
-        // Idle even slot 0 initializes the Feetech baseline.
+        // Idle even slot 0 initializes the Feetech baseline and switches served_period to 0.04 s.
         tick_slot(&mut core, 0);
+        let sched_hash = core.core.hub().kin_model().active_kin_hash();
+        assert_ne!(sched_hash, 0);
+        core.core.hub().kin_model().set_hash_for_test(sched_hash);
         let obs0 = core.current_observation();
-        let cmd0 = obs0.commanded_positions.clone();
         let armed = obs0.jog_gen;
         assert!(obs0.jog_echo.is_none());
 
-        // Attempt to consume a jog-tagged frame on RT: MUST be refused with JOG_UNSUPPORTED.
         let now = Instant::now();
         let mut q = [0.0f32; MAX_DOF];
         q[0] = 0.05;
@@ -1310,23 +1291,19 @@ async fn feetech_profile_refuses_jog() {
             now,
             stop_generation: 0,
         };
-        let err = core
-            .consume_target_frame(&frame, &ctx)
-            .expect_err("RT consume_target_frame must refuse jog frame on Feetech profile");
-        assert_eq!(err.code, "JOG_UNSUPPORTED");
+        core.consume_target_frame(&frame, &ctx)
+            .expect("RT consume_target_frame must accept jog frame on Feetech profile");
 
-        // Step four scheduled Feetech slots (even, odd, even, odd): commanded_positions unchanged, jog_echo None.
-        for slot_idx in [2u64, 3, 4, 5] {
-            tick_slot(&mut core, slot_idx);
-            let obs = core.current_observation();
-            assert_eq!(
-                obs.commanded_positions, cmd0,
-                "slot {slot_idx}: commanded_positions must stay unchanged"
-            );
-            assert!(
-                obs.jog_echo.is_none(),
-                "slot {slot_idx}: jog_echo must stay None"
-            );
-        }
+        // Odd slot 1 steps working reference without publishing echo.
+        tick_slot(&mut core, 1);
+        assert!(core.current_observation().jog_echo.is_none(), "odd slot must not publish jog_echo");
+
+        // Paid even slot 2 submits full mask and publishes self-describing echo matching submitted batch.
+        tick_slot(&mut core, 2);
+        let obs2 = core.current_observation();
+        let echo2 = obs2.jog_echo.expect("paid even slot must publish jog_echo");
+        assert_eq!((echo2.armed, echo2.driven_seq), (armed, 1));
+        assert_eq!(echo2.positions(), obs2.commanded_positions.as_slice());
+        assert!(echo2.positions()[0] > 0.0);
     }
 }

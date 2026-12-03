@@ -597,10 +597,10 @@ fn older_jog_seq_after_consumption_refused_driven_seq_monotonic() {
         r.fx.core.servo_target.is_none(),
         "older jog_seq refusal must install no new target and release any retained target"
     );
-    assert_eq!(
-        obs8.jog_echo.map(|e| (e.armed, e.driven_seq)),
-        Some((armed, 9)),
-        "jog_echo.driven_seq must remain 9 and never regress to 8"
+    assert!(
+        obs8.jog_echo.is_none(),
+        "jog_echo must be cleared when INVALID_JOG advances jog_gen, got {:?}",
+        obs8.jog_echo
     );
 }
 

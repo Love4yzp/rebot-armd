@@ -464,10 +464,7 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     assert!(obs.jog_gen > armed_before_stop);
     assert_eq!(obs.jog_cause.code.as_str(), "STOPPED");
     assert!(inner.servo_target.is_none());
-    assert_eq!(
-        obs.jog_echo.map(|e| (e.lease_generation, e.armed, e.driven_seq)),
-        Some((gen, armed_before_stop, 14))
-    );
+    assert!(obs.jog_echo.is_none(), "Stop gen bump must clear jog_echo");
 
     COUNTING.store(false, Ordering::Relaxed);
     assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "jog fence RT core paths allocated");
@@ -477,12 +474,7 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
         assert!(snap.obs.jog_gen > armed_step);
         assert!(snap.obs.jog_gen > armed_before_stop);
         assert_eq!(snap.obs.jog_cause.code.as_str(), "STOPPED");
-        assert!(snap.obs.jog_echo.is_some_and(|e| {
-            e.lease_generation == gen
-                && e.armed == armed_before_stop
-                && e.driven_seq == 14
-                && e.armed < snap.obs.jog_gen
-        }));
+        assert!(snap.obs.jog_echo.is_none(), "Stop gen bump must clear published jog_echo");
     }
 
     // 2. Blocked hold release (BLOCKED_HOLD) with ZeroAllocDriver.
@@ -561,8 +553,8 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     assert_eq!(sl_inner.motion_limit.as_ref().map(|m| m.reason), Some(MotionLimitReason::Power));
     assert_eq!((sl_obs.jog_gen, sl_obs.jog_cause.code.as_str()), (armed_sl + 1, "STATIC_LOAD_HOLD"));
 
-    // 4. Feetech profile (`so_arm101.json`) RT `jog_admit` / `consume_target_frame`
-    //    `JOG_UNSUPPORTED` refusal — 0 heap allocs.
+    // 4. Feetech profile (`so_arm101.json`) RT jog consume, step, self-describing `JogEcho`
+    //    publication (`publish_at`), and gen-bump clearing — 0 heap allocs.
     let ft_cfg = ArmConfig::from_profile_file(concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json")).unwrap();
     let ft_dof = ft_cfg.dof;
     assert_eq!(ft_dof, 6);
@@ -579,14 +571,16 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     ft_core.prewarm_rt_buffers();
     ft_core.prewarm_observation_slots();
     ft_core.bump_motion_config_revision();
+    let ft_hash = ft_core.core.hub().kin_model().active_kin_hash();
+    assert_ne!(ft_hash, 0);
+    ft_core.core.hub().kin_model().set_hash_for_test(ft_hash);
     ft_core.core.authorize_stream(TargetAuthority {
         stream: Some(servo_stream(0)),
         ..TargetAuthority::default()
     });
     let mut ft_obs = ArmObservation::blank_rt();
+    let _ = ft_core.publish_at(0.0, 1, false);
     ft_core.fill_observation(0.0, &mut ft_obs);
-    assert_eq!(ft_core.core.hub().kin_model().active_kin_hash(), 0);
-    assert!(ft_core.core.hub().kin_model().is_feetech_unsupported());
     let ft_armed = ft_obs.jog_gen;
     let ft_now = Instant::now();
     let mut q_ft = [0.0f32; MAX_DOF];
@@ -611,7 +605,7 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
         dof: ft_dof as u8,
         q: q_ft,
         replaceable: true,
-        kin_hash: 0xdead_beef,
+        kin_hash: ft_hash,
         jog_armed: ft_armed,
         jog_seq: 1,
     };
@@ -619,13 +613,20 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
 
     ALLOCS.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
-    let err = ft_core
+    ft_core
         .consume_target_frame(&ft_frame, &ft_ctx)
-        .expect_err("Feetech profile must refuse jog frame");
-    assert_eq!(err.code, "JOG_UNSUPPORTED");
+        .expect("Feetech profile must accept jog frame");
+    ft_core.tick_control(0.02);
+    let _ = ft_core.publish_at(0.02, 2, false);
     ft_core.fill_observation(0.02, &mut ft_obs);
-    assert!(ft_obs.jog_echo.is_none());
-    assert!(ft_obs.model_rev.is_none());
+    let ft_echo = ft_obs.jog_echo.expect("Feetech jog step must publish self-describing echo");
+    assert_eq!((ft_echo.armed, ft_echo.driven_seq), (ft_armed, 1));
+    assert_eq!(ft_echo.positions().len(), ft_dof);
+    assert_eq!(ft_echo.positions(), ft_obs.commanded_positions.as_slice());
+    assert!(ft_core.authorized_stop());
+    let _ = ft_core.publish_at(0.04, 3, false);
+    ft_core.fill_observation(0.04, &mut ft_obs);
+    assert!(ft_obs.jog_echo.is_none(), "Feetech gen bump must clear jog_echo");
     COUNTING.store(false, Ordering::Relaxed);
-    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "Feetech JOG_UNSUPPORTED RT refusal allocated");
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "Feetech self-describing jog echo RT path allocated");
 }

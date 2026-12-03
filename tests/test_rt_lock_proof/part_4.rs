@@ -393,25 +393,32 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
             let mut ft_inner = SupervisorInner::new(ft_cfg);
             ft_inner.rt_executor_owned = true;
             ft_inner.lease_enabled = false;
+            ft_inner.tick(0.02);
             ft_inner.is_torqued = true;
+            ft_inner.torque_intent = armd::supervisor::TorqueIntent::On;
             ft_inner.safety.set_torque(true).unwrap();
+            ft_inner.commanded_positions.fill(0.0);
+            ft_inner.measured_positions.fill(0.0);
+            ft_inner.target_positions.fill(0.0);
+            ft_inner.bump_motion_config_revision();
+            let ft_hash = ft_inner.core.hub().kin_model().active_kin_hash();
+            assert_ne!(ft_hash, 0);
+            ft_inner.core.hub().kin_model().set_hash_for_test(ft_hash);
             ft_inner.core.authorize_stream(armd::rt_core::mailbox::TargetAuthority {
                 stream: Some(servo_stream(0)),
                 ..armd::rt_core::mailbox::TargetAuthority::default()
             });
-            let mut ft_frame = mk(
-                10,
-                0xdead_beef,
-                ft_inner.core.hub().jog_fence().current(),
-                1,
-                0,
-                dl,
-            );
+            let _ = ft_inner.publish_at(0.0, 1, false);
+            let ft_armed = ft_inner.core.hub().jog_fence().current();
+            let mut ft_q = [0.0f32; MAX_DOF];
+            ft_q[0] = 0.05;
+            let mut ft_frame = mk(10, ft_hash, ft_armed, 1, 0, dl);
             ft_frame.stream = servo_stream(0);
             ft_frame.authority.lease_generation = 0;
             ft_frame.authority.epoch = ft_inner.safety.epoch_id();
             ft_frame.authority.config_revision = ft_inner.workspace_revision;
             ft_frame.dof = 6;
+            ft_frame.q = ft_q;
 
             let hub = inner.core.hub().clone();
             let read_latest_off_rt = || {
@@ -509,14 +516,20 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
             assert_eq!(snap_stop.obs.jog_gen, a_before_stop + 1);
             assert_eq!(snap_stop.obs.jog_cause.code.as_str(), "STOPPED");
 
-            // r4 Feetech `JOG_UNSUPPORTED` refusal under zero-lock RT guard
-            assert_eq!(
-                ft_inner
-                    .consume_target_frame_with_validity(&ft_frame, PolicyValidityBounds::default(), &ctx0)
-                    .unwrap_err()
-                    .code,
-                "JOG_UNSUPPORTED"
-            );
+            // r6 Feetech self-describing jog echo & lifecycle clearing under zero-lock RT guard
+            assert!(ft_inner
+                .consume_target_frame_with_validity(&ft_frame, PolicyValidityBounds::default(), &ctx0)
+                .is_ok());
+            ft_inner.tick_control(0.02);
+            let _ = ft_inner.publish_at(0.02, 2, false);
+            assert_eq!(thread_rt_lock_attempts(), locks_before);
+            let mut ft_obs = ArmObservation::blank_rt();
+            ft_inner.fill_observation(0.02, &mut ft_obs);
+            assert_eq!(ft_obs.jog_echo.map(|e| (e.armed, e.driven_seq, e.positions().len())), Some((ft_armed, 1, 6)));
+            CoreOps::apply_stop_at(&mut ft_inner, 1, now);
+            let _ = ft_inner.publish_at(0.04, 3, false);
+            ft_inner.fill_observation(0.04, &mut ft_obs);
+            assert!(ft_obs.jog_echo.is_none());
             assert_eq!(thread_rt_lock_attempts(), locks_before);
         }
 
@@ -663,9 +676,7 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
                 sup.hub().latest().is_some_and(|s| {
                     s.obs.jog_gen == armed1
                         && s.obs.jog_cause.code.as_str() == "BACKLOG_FULL"
-                        && s.obs.jog_echo.is_some_and(|e| {
-                            e.armed == armed0 && e.driven_seq == 1 && e.armed < s.obs.jog_gen
-                        })
+                        && s.obs.jog_echo.is_none()
                 })
             });
 
@@ -711,16 +722,14 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
             });
 
             // Trigger Stop while the second jog target is active and verify stop_generation,
-            // jog_gen, STOPPED cause, and stale jog_echo (`armed < jog_gen`) publish without SupervisorLock.
+            // jog_gen, STOPPED cause, and cleared jog_echo publish without SupervisorLock.
             assert_eq!(handle.stop_requests().request(), 1);
             wait_until_deadline(deadline, "RT applies Stop and advances jog_gen", || {
                 sup.hub().latest().is_some_and(|s| {
                     s.obs.stop_generation == 1
                         && s.obs.jog_gen > armed1
                         && s.obs.jog_cause.code.as_str() == "STOPPED"
-                        && s.obs.jog_echo.is_some_and(|e| {
-                            e.armed == armed1 && e.driven_seq == 1 && e.armed < s.obs.jog_gen
-                        })
+                        && s.obs.jog_echo.is_none()
                 })
             });
 
