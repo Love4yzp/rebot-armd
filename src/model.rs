@@ -3706,7 +3706,7 @@ impl ArmConfig {
             speed_cap: None,
             jog_speed_scale_max: None,
             jog_lag: None,
-            jog: None,
+            jog: Some(crate::jog::JogProfileConfig::default()),
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
             backlash_approach: Some(crate::backlash::BacklashApproach::default()),
