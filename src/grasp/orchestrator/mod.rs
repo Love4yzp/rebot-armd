@@ -1143,6 +1143,12 @@ pub(in crate::grasp) async fn run(
 ) {
     use crate::rt_core::requests::actions::{FinishState, HeldUpdate};
     let setup = planned.request.setup.clone();
+    if let Some(st) = planned.selection_telemetry.as_mut() {
+        st.log_once(Some(id));
+        if sup.action_measurement(id).await.is_none() {
+            sup.record_action_measurement(id, st.measurement_value()).await;
+        }
+    }
     let cam = CamModel::assumed(&planned.input.arm, &setup, &planned.input.cam);
     // one mode reading per grasp: the preflight's, else read here
     let mode = match planned.mode.take() {

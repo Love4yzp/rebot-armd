@@ -657,12 +657,24 @@ pub async fn preflight(source: &dyn DetectionSource, planned: &mut PlannedGrasp)
     let selected_chord = planned.adaptive.is_some();
     let is_adaptive = selected_chord || planned.request.planner == Planner::Adaptive;
     let spec = PreflightSpec::from_request(&planned.request);
-    let outcome = run_preflight(source, &spec, selected_chord, PreflightMode::Live).await?;
+    let outcome = match run_preflight(source, &spec, selected_chord, PreflightMode::Live).await {
+        Ok(o) => o,
+        Err(err) => {
+            return Err(match planned.selection_telemetry.take() {
+                Some(st) => st.attach_to_error(err),
+                None => err,
+            });
+        }
+    };
     if outcome.mode.is_some() {
         planned.mode = outcome.mode;
     }
     if let Some(refusal) = outcome.refusal {
-        return Err(refusal.into_arm_error(is_adaptive));
+        let err = refusal.into_arm_error(is_adaptive);
+        return Err(match planned.selection_telemetry.take() {
+            Some(st) => st.attach_to_error(err),
+            None => err,
+        });
     }
     if let Some(pa) = planned.adaptive.as_mut() {
         pa.expected_generation = planned
