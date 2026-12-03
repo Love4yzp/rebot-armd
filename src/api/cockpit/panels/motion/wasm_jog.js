@@ -191,8 +191,8 @@ function wjInstallGate() {
 // The gated command: only inputs whose press edge happened with the gate Open contribute.
 function wjInput() {
   const v = { x: 0, y: 0, z: 0, p: 0, r: 0 };
-  let gv = 0, held = false, lookHeld = false;
-  if (S.mode !== 'cart') return { v, gv, any: false, held, lookHeld };
+  let gv = 0, held = false, lookHeld = false, transHeld = false;
+  if (S.mode !== 'cart') return { v, gv, any: false, held, lookHeld, transHeld };
   const now = wjNow();
   for (const r of WJ.inputs.values()) {
     if (r.dead) continue;
@@ -205,15 +205,15 @@ function wjInput() {
         if (now - r.at >= CFG.cart.holdDelay) { v[r.ax] += r.s; lookHeld = true; }
       } else {
         const m = CART_CODES[r.code];
-        if (m) { v[m[0]] += m[1]; if (m[0] === 'p' || m[0] === 'r') lookHeld = true; }
+        if (m) { v[m[0]] += m[1]; if (m[0] === 'p' || m[0] === 'r') lookHeld = true; else transHeld = true; }
       }
     } else if (r.kind === 'btn') {
-      if (now - r.at >= CFG.cart.holdDelay) { v[r.ax] += r.s; if (r.lookTap) lookHeld = true; } // a non-look tap stays the legacy step (cartStep)
-    } else if (r.pad === 'pad-cxy') { v.x += shape(C.axes.xy[1]); v.y -= shape(C.axes.xy[0]); }
-    else if (r.pad === 'pad-cz') v.z += shape(C.axes.z);
-    else if (r.pad === 'pad-cp') { v.p -= shape(C.axes.p); v.r += shape(C.axes.r); }
-    else if (r.pad === 'pad-sxy') { if (S.poseMode) { v.p -= shape(C.axes.sp); v.r += shape(C.axes.sr); lookHeld = true; } else { v.x += shape(C.axes.sxy[1]); v.y -= shape(C.axes.sxy[0]); } }
-    else if (r.pad === 'pad-sz') v.z += shape(C.axes.sz);
+      if (now - r.at >= CFG.cart.holdDelay) { v[r.ax] += r.s; if (r.ax === 'p' || r.ax === 'r') lookHeld = true; else transHeld = true; } // a non-look tap stays the legacy step (cartStep)
+    } else if (r.pad === 'pad-cxy') { v.x += shape(C.axes.xy[1]); v.y -= shape(C.axes.xy[0]); transHeld = true; }
+    else if (r.pad === 'pad-cz') { v.z += shape(C.axes.z); transHeld = true; }
+    else if (r.pad === 'pad-cp') { v.p -= shape(C.axes.p); v.r += shape(C.axes.r); lookHeld = true; }
+    else if (r.pad === 'pad-sxy') { if (S.poseMode) { v.p -= shape(C.axes.sp); v.r += shape(C.axes.sr); lookHeld = true; } else { v.x += shape(C.axes.sxy[1]); v.y -= shape(C.axes.sxy[0]); transHeld = true; } }
+    else if (r.pad === 'pad-sz') { v.z += shape(C.axes.sz); transHeld = true; }
     else if (r.pad === 'pad-srot') { v.p -= shape(C.axes.sp); v.r += shape(C.axes.sr); lookHeld = true; }
     else if (r.pad === 'pad-sgrip') gv += C.gripJog || 0;
   }
@@ -221,7 +221,7 @@ function wjInput() {
   const n = Math.hypot(v.x, v.y, v.z);
   if (n > 1) { v.x /= n; v.y /= n; v.z /= n; }
   gv = ARM.jaw ? clamp(gv, -1, 1) : 0;
-  return { v, gv, any: !!(v.x || v.y || v.z || v.p || v.r || gv), held, lookHeld };
+  return { v, gv, any: !!(v.x || v.y || v.z || v.p || v.r || gv), held, lookHeld, transHeld };
 }
 
 /* ---------- twist ---------- */
@@ -477,10 +477,11 @@ function wjActiveTick(inp, now) {
     S.gripCmdAt = Date.now();
   }
   const MODES = wjStepModes();
-  const hasTrans = !!(inp.v.x || inp.v.y || inp.v.z);
+  const hasTrans = !!(inp.v.x || inp.v.y || inp.v.z || inp.transHeld);
   const hasLook = !!(inp.v.p || inp.v.r);
-  const useLookJointRate = viewActive() && WJ.armDof >= 5
-    && (!!WJ.tap || hasLook || (!hasTrans && !!inp.lookHeld));
+  const useLookJointRate = WJ.armDof >= 5 && (viewActive()
+    ? (!!WJ.tap || hasLook || (!hasTrans && !!inp.lookHeld))
+    : (!hasTrans && (hasLook || !!inp.lookHeld)));
   let mode = MODES.CARTESIAN, frame = 0, tw;
   let tapDriven = false;
   const periodS = (WJ.body && WJ.body.snapshot && Number.isFinite(WJ.body.snapshot.served_period_s))
