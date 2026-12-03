@@ -409,8 +409,15 @@ mod tests {
 
 #[cfg(test)]
 mod static_tests {
-    use super::{serve_favicon, serve_index};
-    use axum::{body::Body, http::{Request, StatusCode}, routing::get, Router};
+    use super::{serve_favicon, serve_index, serve_jmuxer, serve_jog_wasm_js};
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+        routing::get,
+        Router,
+    };
+    use flate2::read::GzDecoder;
+    use std::io::Read;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -434,5 +441,110 @@ mod static_tests {
             .await
             .unwrap();
         assert_eq!(fav.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn precompressed_routes_serve_plain_and_gzip_and_roundtrip() {
+        let app = Router::new()
+            .route("/", get(serve_index))
+            .route("/assets/jmuxer.min.js", get(serve_jmuxer))
+            .route("/assets/jog_wasm.js", get(serve_jog_wasm_js));
+
+        let cases = [
+            ("/", "text/html; charset=utf-8", "no-cache"),
+            ("/assets/jmuxer.min.js", "application/javascript; charset=utf-8", "public, max-age=31536000, immutable"),
+            ("/assets/jog_wasm.js", "application/javascript; charset=utf-8", "no-cache"),
+        ];
+
+        for (path, want_ct, want_cc) in cases {
+            // Plain (no Accept-Encoding)
+            let r_plain = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r_plain.status(), StatusCode::OK, "{path} plain");
+            assert_eq!(r_plain.headers()[header::CONTENT_TYPE], want_ct, "{path} plain ct");
+            assert!(r_plain.headers().get(header::CONTENT_ENCODING).is_none(), "{path} plain encoding");
+            assert_eq!(r_plain.headers()[header::VARY], "Accept-Encoding", "{path} plain vary");
+            assert_eq!(r_plain.headers()[header::CACHE_CONTROL], want_cc, "{path} plain cc");
+            let etag_plain = r_plain.headers()[header::ETAG].to_str().unwrap().to_string();
+            let plain_bytes = axum::body::to_bytes(r_plain.into_body(), usize::MAX).await.unwrap();
+            assert!(!plain_bytes.is_empty(), "{path} plain non-empty");
+
+            // Explicit gzip;q=0 -> plain
+            let r_q0 = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::ACCEPT_ENCODING, "br, gzip;q=0")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_q0.status(), StatusCode::OK, "{path} q=0");
+            assert!(r_q0.headers().get(header::CONTENT_ENCODING).is_none(), "{path} q=0 encoding");
+            assert_eq!(r_q0.headers()[header::ETAG], etag_plain.as_str(), "{path} q=0 etag");
+            assert_eq!(axum::body::to_bytes(r_q0.into_body(), usize::MAX).await.unwrap(), plain_bytes);
+
+            // Gzip
+            let r_gz = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_gz.status(), StatusCode::OK, "{path} gzip");
+            assert_eq!(r_gz.headers()[header::CONTENT_TYPE], want_ct, "{path} gzip ct");
+            assert_eq!(r_gz.headers()[header::CONTENT_ENCODING], "gzip", "{path} gzip encoding");
+            assert_eq!(r_gz.headers()[header::VARY], "Accept-Encoding", "{path} gzip vary");
+            assert_eq!(r_gz.headers()[header::CACHE_CONTROL], want_cc, "{path} gzip cc");
+            let etag_gz = r_gz.headers()[header::ETAG].to_str().unwrap().to_string();
+            assert_ne!(etag_plain, etag_gz, "{path} etags must differ per encoding");
+            let gz_bytes = axum::body::to_bytes(r_gz.into_body(), usize::MAX).await.unwrap();
+            assert!(gz_bytes.len() < plain_bytes.len(), "{path} gzip ({}) < plain ({})", gz_bytes.len(), plain_bytes.len());
+            // Deterministic RFC 1952 header: magic 1f 8b, method 08, flg 00 (no filename), mtime 0, os 255
+            assert_eq!(&gz_bytes[..8], &[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00], "{path} deterministic gzip header");
+            assert_eq!(gz_bytes[9], 0xff, "{path} deterministic gzip OS byte");
+
+            let mut decoded = Vec::with_capacity(plain_bytes.len());
+            GzDecoder::new(&gz_bytes[..]).read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded, plain_bytes.as_ref(), "{path} gzip round-trip mismatch");
+
+            // Conditional 304 for matching encoding ETag; 200 when ETag is from the other encoding
+            let r_304 = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .header(header::IF_NONE_MATCH, etag_gz.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED, "{path} 304 gzip");
+            assert_eq!(r_304.headers()[header::ETAG], etag_gz.as_str());
+            assert_eq!(r_304.headers()[header::VARY], "Accept-Encoding");
+
+            let r_cross = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .header(header::IF_NONE_MATCH, etag_plain.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_cross.status(), StatusCode::OK, "{path} cross-encoding etag must not 304");
+            assert_eq!(r_cross.headers()[header::CONTENT_ENCODING], "gzip");
+        }
     }
 }

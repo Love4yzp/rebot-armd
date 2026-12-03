@@ -13,6 +13,8 @@
 'use strict';
 
 const fs = require('node:fs');
+const http = require('node:http');
+const crypto = require('node:crypto');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -23,7 +25,7 @@ try { ({ chromium } = require('playwright')); } catch (_) { ({ chromium } = requ
 const ROOT = path.resolve(__dirname, '..');
 const ARMD_BIN = process.env.ARMD_BIN || path.join(ROOT, 'target', 'debug', 'armd');
 const SHOT_DIR = process.env.SHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'armd-wasmjog-shots-'));
-const CASES = new Set((process.env.CASES || 'a4,a5,a7,t12,t16,t17,t18,shots').split(','));
+const CASES = new Set((process.env.CASES || 'a4,a5,a7,a8,t12,t16,t17,t18,shots').split(','));
 const FORBIDDEN_PORTS = new Set([18765, 18001, 18990, 8001, 8090, 8765]);
 const PROFILES = { so: path.join(ROOT, 'profiles', 'so_arm101.json'), dm: path.join(ROOT, 'kits', 'recamera-b601dm', 'profile', 'rebot-b601dm.json') };
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
@@ -616,6 +618,79 @@ async function caseShots(browser) {
   }
 }
 
+/* ---------- A8: pre-gzipped assets, WebAssembly.instantiateStreaming, uncompressed digest ---------- */
+function rawGet(port, reqPath, headers = {}) {
+  return new Promise((res, rej) => {
+    const req = http.get({ hostname: '127.0.0.1', port, path: reqPath, headers }, (r) => {
+      const chunks = [];
+      r.on('data', (c) => chunks.push(c));
+      r.on('end', () => res({ status: r.statusCode, headers: r.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', rej);
+  });
+}
+
+async function caseA8(browser) {
+  const armd = await startArmd(PROFILES.dm);
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'en-US' });
+  const page = await ctx.newPage();
+  const errors = [], seen = {};
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('response', (res) => {
+    const u = new URL(res.url());
+    if (u.hostname === '127.0.0.1' && Number(u.port) === armd.port) {
+      seen[u.pathname] = { status: res.status(), headers: res.headers() };
+    }
+  });
+  try {
+    await page.goto(`http://127.0.0.1:${armd.port}/?ui=expert&cart=wasm`);
+    await page.waitForFunction(() => typeof obsFresh === 'function' && obsFresh() && S.schemaLoaded, null, { timeout: 15000 });
+    await page.waitForFunction(() => WJ.load === 'ready' && WJ.owns, null, { timeout: 15000 });
+
+    const routes = [
+      ['/', 'text/html; charset=utf-8'],
+      ['/assets/jmuxer.min.js', 'application/javascript; charset=utf-8'],
+      ['/assets/jog_wasm.js', 'application/javascript; charset=utf-8'],
+      ['/api/v1/kinematics/jog.wasm', 'application/wasm'],
+    ];
+    const bytes = {};
+    for (const [p, wantCt] of routes) {
+      const plain = await rawGet(armd.port, p, {});
+      const gz = await rawGet(armd.port, p, { 'Accept-Encoding': 'gzip, deflate, br' });
+      bytes[p] = { plain: plain.body.length, gzip: gz.body.length };
+      check(plain.status === 200 && !plain.headers['content-encoding'], `A8 ${p}: plain 200 without Content-Encoding (${plain.body.length} B)`);
+      check(gz.status === 200 && gz.headers['content-encoding'] === 'gzip', `A8 ${p}: gzip 200 with Content-Encoding: gzip (${gz.body.length} B)`);
+      check(gz.headers['vary'] === 'Accept-Encoding' && plain.headers['vary'] === 'Accept-Encoding', `A8 ${p}: Vary: Accept-Encoding on both encodings`);
+      check(gz.headers['etag'] && plain.headers['etag'] && gz.headers['etag'] !== plain.headers['etag'], `A8 ${p}: distinct ETags (${plain.headers['etag']} vs ${gz.headers['etag']})`);
+      check(gz.body.length < plain.body.length, `A8 ${p}: gzip ${gz.body.length} < plain ${plain.body.length}`);
+      if (seen[p]) {
+        check(seen[p].headers['content-encoding'] === 'gzip' && seen[p].headers['content-type'] === wantCt,
+          `A8 browser ${p}: content-encoding=${seen[p].headers['content-encoding']} content-type=${seen[p].headers['content-type']}`);
+      }
+    }
+    check(!!seen['/'] && !!seen['/assets/jog_wasm.js'] && !!seen['/api/v1/kinematics/jog.wasm'],
+      `A8 browser loaded /, /assets/jog_wasm.js, /api/v1/kinematics/jog.wasm directly from armd`);
+
+    // Verify both WebAssembly.instantiateStreaming and fetch()->arrayBuffer() work over gzip and match uncompressed sha256.
+    const plainWasm = await rawGet(armd.port, '/api/v1/kinematics/jog.wasm', {});
+    const expectedSha = crypto.createHash('sha256').update(plainWasm.body).digest('hex');
+    const browserCheck = await page.evaluate(async () => {
+      const r1 = await fetch('/api/v1/kinematics/jog.wasm', { cache: 'no-store' });
+      const streamed = await WebAssembly.instantiateStreaming(r1, {});
+      const abi = streamed.instance.exports.armd_jog_abi();
+      const r2 = await fetch('/api/v1/kinematics/jog.wasm', { cache: 'no-store' });
+      const buf = await r2.arrayBuffer();
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buf)), (b) => b.toString(16).padStart(2, '0')).join('');
+      return { abi, byteLength: buf.byteLength, digest };
+    });
+    check(browserCheck.abi === 1, `A8 WebAssembly.instantiateStreaming over gzip succeeded (abi=${browserCheck.abi})`);
+    check(browserCheck.byteLength === plainWasm.body.length && browserCheck.digest === expectedSha,
+      `A8 browser fetch digest matches uncompressed jog.wasm (${browserCheck.byteLength} B, sha256=${browserCheck.digest.slice(0, 16)}...)`);
+    check(errors.length === 0, `A8: no page errors (${errors.join(' | ')})`);
+    results.metrics.a8_gzip = { routes: bytes, jog_wasm_sha256: expectedSha };
+  } finally { await ctx.close(); await armd.stop(); }
+}
+
 module.exports = { LAUNCH, startArmd, openCockpit, prepare, enable, sleep, waitFor };
 if (require.main === module) (async () => {
   if (!fs.existsSync(ARMD_BIN)) throw new Error(`armd binary missing: ${ARMD_BIN}`);
@@ -628,6 +703,7 @@ if (require.main === module) (async () => {
         try { await fn(browser, prof); } catch (e) { fails++; log(`FAIL ${name} ${prof}: ${e.stack || e.message}`); }
       }
     }
+    if (CASES.has('a8')) { log('== a8'); try { await caseA8(browser); } catch (e) { fails++; log(`FAIL a8: ${e.stack || e.message}`); } }
     if (CASES.has('shots')) { try { await caseShots(browser); } catch (e) { fails++; log(`FAIL shots: ${e.stack || e.message}`); } }
   } finally { await browser.close(); }
   log('METRICS ' + JSON.stringify(results.metrics));

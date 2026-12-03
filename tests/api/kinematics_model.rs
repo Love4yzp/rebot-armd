@@ -209,6 +209,89 @@ async fn jog_wasm_route_serves_the_embedded_artifact_or_404() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jog_wasm_route_negotiates_gzip_and_round_trips_to_uncompressed_bytes() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let (addr, _sup, _h) = serve_with(OperatorAuth::disabled()).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/api/v1/kinematics/jog.wasm");
+    let plain_res = client.get(&url).send().await.unwrap();
+    let gz_res = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip, deflate, br")
+        .send()
+        .await
+        .unwrap();
+    match armd::rt_core::publish::kin_model::artifact::JOG_WASM {
+        Some(expected_plain) => {
+            assert_eq!(plain_res.status(), reqwest::StatusCode::OK);
+            assert_eq!(plain_res.headers()[reqwest::header::CONTENT_TYPE], "application/wasm");
+            assert!(plain_res.headers().get(reqwest::header::CONTENT_ENCODING).is_none());
+            assert_eq!(plain_res.headers()[reqwest::header::VARY], "Accept-Encoding");
+            assert_eq!(plain_res.headers()[reqwest::header::CACHE_CONTROL], "no-store");
+            let etag_plain = plain_res.headers()[reqwest::header::ETAG].to_str().unwrap().to_string();
+            let plain_body = plain_res.bytes().await.unwrap();
+            assert_eq!(plain_body.as_ref(), expected_plain);
+
+            assert_eq!(gz_res.status(), reqwest::StatusCode::OK);
+            assert_eq!(gz_res.headers()[reqwest::header::CONTENT_TYPE], "application/wasm");
+            assert_eq!(gz_res.headers()[reqwest::header::CONTENT_ENCODING], "gzip");
+            assert_eq!(gz_res.headers()[reqwest::header::VARY], "Accept-Encoding");
+            assert_eq!(gz_res.headers()[reqwest::header::CACHE_CONTROL], "no-store");
+            let etag_gz = gz_res.headers()[reqwest::header::ETAG].to_str().unwrap().to_string();
+            assert_ne!(etag_plain, etag_gz);
+            let gz_body = gz_res.bytes().await.unwrap();
+            assert!(gz_body.len() < expected_plain.len());
+            assert_eq!(&gz_body[..8], &[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            assert_eq!(gz_body[9], 0xff);
+
+            let mut decoded = Vec::with_capacity(expected_plain.len());
+            GzDecoder::new(&gz_body[..]).read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded.as_slice(), expected_plain);
+            assert_eq!(
+                armd::gravity::compute_sha256(&decoded),
+                armd::gravity::compute_sha256(expected_plain),
+            );
+
+            // gzip;q=0 falls back to plain
+            let q0_res = client
+                .get(&url)
+                .header(reqwest::header::ACCEPT_ENCODING, "br, gzip;q=0")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(q0_res.status(), reqwest::StatusCode::OK);
+            assert!(q0_res.headers().get(reqwest::header::CONTENT_ENCODING).is_none());
+            assert_eq!(q0_res.bytes().await.unwrap().as_ref(), expected_plain);
+
+            // If-None-Match matches per encoding
+            let nm_gz = client
+                .get(&url)
+                .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+                .header(reqwest::header::IF_NONE_MATCH, etag_gz.as_str())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(nm_gz.status(), reqwest::StatusCode::NOT_MODIFIED);
+            let nm_cross = client
+                .get(&url)
+                .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+                .header(reqwest::header::IF_NONE_MATCH, etag_plain.as_str())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(nm_cross.status(), reqwest::StatusCode::OK);
+            assert_eq!(nm_cross.headers()[reqwest::header::CONTENT_ENCODING], "gzip");
+        }
+        None => {
+            assert_eq!(plain_res.status(), reqwest::StatusCode::NOT_FOUND);
+            assert_eq!(gz_res.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_ws_token_frames_are_rejected_without_mutating_target() {
     use armd::SupervisorInner;
     use serde_json::{json, Value};

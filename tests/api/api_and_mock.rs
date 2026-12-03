@@ -1358,3 +1358,45 @@ async fn test_jog_wasm_loader_served_as_javascript() {
     assert!(ct.starts_with("application/javascript"), "content-type: {ct}");
     assert!(res.text().await.unwrap().contains("root.ArmdJogWasm = factory()"));
 }
+
+#[tokio::test]
+async fn test_static_routes_serve_gzip_and_plain_over_http() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let (addr, _) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let cases = [
+        ("/", "text/html; charset=utf-8"),
+        ("/assets/jmuxer.min.js", "application/javascript; charset=utf-8"),
+        ("/assets/jog_wasm.js", "application/javascript; charset=utf-8"),
+    ];
+    for (path, want_ct) in cases {
+        let plain_res = client.get(format!("http://{addr}{path}")).send().await.unwrap();
+        assert_eq!(plain_res.status(), reqwest::StatusCode::OK, "{path} plain");
+        assert_eq!(plain_res.headers()[reqwest::header::CONTENT_TYPE], want_ct, "{path} plain ct");
+        assert!(plain_res.headers().get(reqwest::header::CONTENT_ENCODING).is_none(), "{path} plain enc");
+        assert_eq!(plain_res.headers()[reqwest::header::VARY], "Accept-Encoding", "{path} plain vary");
+        let etag_plain = plain_res.headers()[reqwest::header::ETAG].to_str().unwrap().to_string();
+        let plain_bytes = plain_res.bytes().await.unwrap();
+
+        let gz_res = client
+            .get(format!("http://{addr}{path}"))
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip, deflate, br")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gz_res.status(), reqwest::StatusCode::OK, "{path} gzip");
+        assert_eq!(gz_res.headers()[reqwest::header::CONTENT_TYPE], want_ct, "{path} gzip ct");
+        assert_eq!(gz_res.headers()[reqwest::header::CONTENT_ENCODING], "gzip", "{path} gzip enc");
+        assert_eq!(gz_res.headers()[reqwest::header::VARY], "Accept-Encoding", "{path} gzip vary");
+        let etag_gz = gz_res.headers()[reqwest::header::ETAG].to_str().unwrap().to_string();
+        assert_ne!(etag_plain, etag_gz, "{path} etags must differ per encoding");
+        let gz_bytes = gz_res.bytes().await.unwrap();
+        assert!(gz_bytes.len() < plain_bytes.len(), "{path} gzip smaller than plain");
+
+        let mut decoded = Vec::with_capacity(plain_bytes.len());
+        GzDecoder::new(&gz_bytes[..]).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, plain_bytes.as_ref(), "{path} gzip round-trips to plain bytes");
+    }
+}

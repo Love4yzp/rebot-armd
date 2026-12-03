@@ -450,4 +450,98 @@ mod tests {
             assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
         }
     }
+
+    #[test]
+    fn accepts_gzip_parses_quality_and_precedence() {
+        let mk = |vals: &[&str]| {
+            let mut h = axum::http::HeaderMap::new();
+            for v in vals {
+                h.append(header::ACCEPT_ENCODING, axum::http::HeaderValue::from_str(v).unwrap());
+            }
+            accepts_gzip(&h)
+        };
+        assert!(!mk(&[]));
+        assert!(!mk(&["identity"]));
+        assert!(!mk(&["br, deflate"]));
+        assert!(!mk(&["gzip;q=0"]));
+        assert!(!mk(&["gzip;q=0, *"]));
+        assert!(!mk(&["*, gzip;q=0.0"]));
+        assert!(!mk(&["br, *;q=0"]));
+        assert!(!mk(&["gzip;q=NaN"]));
+        assert!(mk(&["gzip"]));
+        assert!(mk(&["GZIP"]));
+        assert!(mk(&["deflate, gzip; q=0.5, br"]));
+        assert!(mk(&["br, gzip;Q=0.1"]));
+        assert!(mk(&["*"]));
+        assert!(mk(&["br", "gzip"]));
+    }
+
+    #[tokio::test]
+    async fn serve_precompressed_negotiates_encoding_etag_and_304() {
+        use axum::http::HeaderMap;
+        use flate2::read::GzDecoder;
+        use std::io::{Read, Write};
+
+        let plain = b"hello cockpit asset hello cockpit asset hello cockpit asset";
+        let mut enc = flate2::GzBuilder::new()
+            .mtime(0)
+            .operating_system(255)
+            .write(Vec::new(), flate2::Compression::best());
+        enc.write_all(plain).unwrap();
+        let gz: &'static [u8] = Box::leak(enc.finish().unwrap().into_boxed_slice());
+        let asset = PrecompressedAsset {
+            content_type: "text/plain; charset=utf-8",
+            cache_control: "no-cache",
+            plain,
+            gzip: gz,
+            etag_plain: "\"0123456789abcdef\"",
+            etag_gzip: "\"fedcba9876543210-gzip\"",
+        };
+
+        let r_plain = serve_precompressed(&HeaderMap::new(), &asset);
+        assert_eq!(r_plain.status(), StatusCode::OK);
+        assert_eq!(r_plain.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert!(r_plain.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(r_plain.headers()[header::VARY], "Accept-Encoding");
+        assert_eq!(r_plain.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(r_plain.headers()[header::ETAG], asset.etag_plain);
+        assert_eq!(
+            &axum::body::to_bytes(r_plain.into_body(), usize::MAX).await.unwrap()[..],
+            plain
+        );
+
+        let mut h_gz = HeaderMap::new();
+        h_gz.insert(header::ACCEPT_ENCODING, axum::http::HeaderValue::from_static("gzip, deflate"));
+        let r_gz = serve_precompressed(&h_gz, &asset);
+        assert_eq!(r_gz.status(), StatusCode::OK);
+        assert_eq!(r_gz.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(r_gz.headers()[header::VARY], "Accept-Encoding");
+        assert_eq!(r_gz.headers()[header::ETAG], asset.etag_gzip);
+        assert_ne!(asset.etag_plain, asset.etag_gzip);
+        let wire = axum::body::to_bytes(r_gz.into_body(), usize::MAX).await.unwrap();
+        let mut decoded = Vec::new();
+        GzDecoder::new(&wire[..]).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, plain);
+
+        // If-None-Match matching gzip ETag -> 304; mismatched (plain) ETag with gzip request -> 200.
+        let mut h_304 = h_gz.clone();
+        h_304.insert(header::IF_NONE_MATCH, axum::http::HeaderValue::from_static(asset.etag_gzip));
+        let r_304 = serve_precompressed(&h_304, &asset);
+        assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(r_304.headers()[header::ETAG], asset.etag_gzip);
+        assert_eq!(r_304.headers()[header::VARY], "Accept-Encoding");
+        assert!(axum::body::to_bytes(r_304.into_body(), usize::MAX).await.unwrap().is_empty());
+
+        let mut h_mismatch = h_gz.clone();
+        h_mismatch.insert(header::IF_NONE_MATCH, axum::http::HeaderValue::from_static(asset.etag_plain));
+        let r_200 = serve_precompressed(&h_mismatch, &asset);
+        assert_eq!(r_200.status(), StatusCode::OK);
+        assert_eq!(r_200.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(r_200.headers()[header::ETAG], asset.etag_gzip);
+
+        // Weak ETag match on plain request -> 304.
+        let mut h_weak = HeaderMap::new();
+        h_weak.insert(header::IF_NONE_MATCH, axum::http::HeaderValue::from_static("W/\"0123456789abcdef\""));
+        assert_eq!(serve_precompressed(&h_weak, &asset).status(), StatusCode::NOT_MODIFIED);
+    }
 }
