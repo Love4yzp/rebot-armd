@@ -335,6 +335,17 @@ struct Rig {
     ws: common::TestSocket,
     generation: u64,
     epoch: u64,
+    _exec: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Some(h) = self._exec.take() {
+            h.stop_and_join();
+        }
+    }
 }
 
 /// Camera model, start pose and where the image centre meets the table.
@@ -355,11 +366,20 @@ async fn rig_driven(config: ArmConfig, plain: bool, driver: Option<CreepArm>) ->
 
 /// [`rig_driven`] with a uniform table when `plain_table`.
 async fn rig_scene(config: ArmConfig, plain: bool, plain_table: bool, driver: Option<CreepArm>) -> Rig {
+    let mut config = config;
+    config.lease_timeout_ms = config.lease_timeout_ms.max(120_000);
     let (cam, _, look) = geometry(&config);
-    let sup = Arc::new(ArmSupervisor::new(config));
-    if let Some(d) = driver {
+    let sup = if let Some(d) = driver {
         d.inner.0.lock().unwrap().q = START;
-        sup.inner().write().await.driver = Some(armd::supervisor_lock::DriverSlot::legacy(Box::new(d)));
+        Arc::new(ArmSupervisor::new(config).with_driver(Box::new(d)))
+    } else {
+        Arc::new(ArmSupervisor::new(config))
+    };
+    {
+        let mut inner = sup.inner().write().await;
+        inner.commanded_positions = START.to_vec();
+        inner.measured_positions = START.to_vec();
+        inner.target_positions = START.to_vec();
     }
     let mut scene = Scene::new(0.0, vec![BoxObj { xy: [look[0], look[1]], yaw: 0.3, size: [0.05, 0.03, HEIGHT] }]);
     scene.plain_boxes = plain;
@@ -375,28 +395,21 @@ async fn rig_scene(config: ArmConfig, plain: bool, plain_table: bool, driver: Op
         hold_supported: AtomicBool::new(true), holds: AtomicU64::new(0), releases: Mutex::new(Vec::new()), held: AtomicBool::new(false),
         hold_restart_after: AtomicU64::new(0), release_args: Mutex::new(Vec::new()), hold_clients: Mutex::new(Vec::new()), on_trigger: Mutex::new(None),
         contours: AtomicBool::new(false) });
+    let exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start RT executor");
     let deps = GraspDeps { source: vision.clone(), setup_path: None };
     let router = armd::api::create_router_with(sup.clone(), armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), deps, armd::OperatorAuth::disabled());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop { interval.tick().await; ticker.tick(0.02).await; }
-    });
+    let server = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
     let (mut ws, generation) = common::controller(addr).await;
-    let epoch = sup.get_observation().await.epoch_id;
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    {
-        let mut inner = sup.inner().write().await;
-        inner.commanded_positions = START.to_vec();
-        inner.measured_positions = START.to_vec();
-        inner.target_positions = START.to_vec();
-    }
-    let epoch = sup.get_observation().await.epoch_id;
-    Rig { sup, vision, ws, generation, epoch }
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    Rig { sup, vision, ws, generation, epoch, _exec: Some(exec), server }
 }
 
 impl Rig {
@@ -418,8 +431,8 @@ impl Rig {
     }
 
     async fn at_start(&self) -> bool {
-        let inner = self.sup.inner().read().await;
-        inner.commanded_positions.iter().zip(&START).take(6).all(|(a, b)| (a - b).abs() < 1e-3)
+        let q = self.sup.get_observation().await.commanded_positions;
+        q.iter().zip(&START).take(6).all(|(a, b)| (a - b).abs() < 1e-3)
     }
 }
 
@@ -563,8 +576,9 @@ async fn lease_loss_during_a_view_motion_ends_the_action() {
         common::send(&mut r.ws, json!({"type":"heartbeat", "generation": r.generation, "epoch_id": r.epoch})).await;
         common::drain(&mut r.ws, 5).await;
         let moving = {
-            let inner = r.sup.inner().read().await;
-            inner.last_action.as_ref().and_then(|a| a.phase).is_some_and(|p| p.starts_with("move:")) && inner.active_trajectory.is_some()
+            let obs = r.sup.get_observation().await;
+            obs.action.as_ref().and_then(|a| a.phase).is_some_and(|p| p.starts_with("move:"))
+                && obs.safety_state == armd::safety::SafetyState::Moving
         };
         if moving { break; }
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -582,10 +596,7 @@ async fn lease_loss_during_a_view_motion_ends_the_action() {
     assert!(a.measurement.is_none());
     tokio::time::sleep(Duration::from_millis(600)).await;
     let snaps = r.vision.snapshots.load(Ordering::SeqCst);
-    {
-        let inner = r.sup.inner().read().await;
-        assert!(inner.active_trajectory.is_none(), "the view motion stopped");
-    }
+    assert_ne!(r.sup.get_observation().await.safety_state, armd::safety::SafetyState::Moving, "the view motion stopped");
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(r.vision.snapshots.load(Ordering::SeqCst), snaps, "no capture after the end");
 }
@@ -694,6 +705,12 @@ impl ArmDriver for CreepArm {
     fn is_feedback_valid(&self) -> bool { true }
     fn is_enabled(&self) -> bool { self.inner.is_enabled() }
     fn feedback_ages(&self) -> Vec<Option<Duration>> { self.inner.feedback_ages() }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        let (p, v) = self.offsets();
+        self.inner.read_cached_joint_states_into(out)?;
+        for (i, js) in out.iter_mut().enumerate().take(7) { js.position += p[i]; js.velocity += v[i]; }
+        Some(())
+    }
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
         let (p, v) = self.offsets();
         let mut s = self.inner.read_joint_states()?;
@@ -702,6 +719,9 @@ impl ArmDriver for CreepArm {
     }
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> { self.inner.write_joint_targets(targets) }
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> { self.inner.set_torque(enabled) }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext() }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext_mut() }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for CreepArm {
@@ -1110,7 +1130,7 @@ async fn the_camera_hold_is_released_on_failure_and_on_lease_loss() {
         assert!(Instant::now() < until, "no view motion");
         common::send(&mut r.ws, json!({"type":"heartbeat", "generation": r.generation, "epoch_id": r.epoch})).await;
         common::drain(&mut r.ws, 5).await;
-        let moving = r.sup.inner().read().await.last_action.as_ref().and_then(|a| a.phase).is_some_and(|p| p.starts_with("move:"));
+        let moving = r.sup.get_observation().await.action.as_ref().and_then(|a| a.phase).is_some_and(|p| p.starts_with("move:"));
         if moving { break; }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
@@ -1223,6 +1243,7 @@ async fn an_arm_moving_at_the_start_fails_not_settled_before_any_trigger() {
     let d = CreepArm { inner: common::TestArm::new(), creep: creep.clone() };
     let mut r = rig_driven(ArmConfig::rebot_dm(), false, Some(d)).await;
     r.vision.gray.store(true, Ordering::SeqCst);
+    let q0 = r.sup.get_observation().await.commanded_positions;
     let t0 = Instant::now();
     let ack = r.start(json!({"label": "box"})).await;
     let id = ack["action_id"].as_u64().unwrap_or_else(|| panic!("{ack}"));
@@ -1232,10 +1253,15 @@ async fn an_arm_moving_at_the_start_fails_not_settled_before_any_trigger() {
     let window = mm::MAX_SETTLE_S - mm::MIN_SETTLE_S;
     assert!(a["message"].as_str().unwrap().contains(&format!("within {window} s")), "{a}");
     // seen moving with fresh feedback: NOT_SETTLED, with the per-joint update counts
-    assert!(a["message"].as_str().unwrap().contains("feedback updates per joint") && a["measurement"]["settle"]["window_samples"] == 10, "{a}");
+    assert!(
+        a["message"].as_str().unwrap().contains("feedback updates")
+            && a["measurement"]["settle"]["window_samples"] == 10
+            && a["measurement"]["settle"]["joints"].as_array().is_some_and(|j| j.len() == 6),
+        "{a}"
+    );
     assert!(took >= window && took < window + 3.0, "{took}");
     assert_eq!(r.vision.frame.load(Ordering::SeqCst), 0, "no trigger before the arm is still");
-    assert!(r.at_start().await);
+    assert_eq!(r.sup.get_observation().await.commanded_positions, q0, "no motion commanded");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -826,7 +826,9 @@ async fn grasp_rejects_servo_frames_while_running() {
 struct GraspMockState {
     q: [f32; 7],
     prev_j7: f32,
+    opened: bool,
     torqued: bool,
+    last_rx: Instant,
 }
 
 #[derive(Clone)]
@@ -852,10 +854,21 @@ impl armd::driver::ArmDriver for GraspMockDriver {
     }
     fn is_feedback_valid(&self) -> bool { true }
     fn is_enabled(&self) -> bool { self.state.lock().unwrap().torqued }
-    fn feedback_ages(&self) -> Vec<Option<Duration>> { vec![Some(Duration::from_millis(1)); 7] }
+    fn feedback_ages(&self) -> Vec<Option<Duration>> {
+        let elapsed = self.state.lock().unwrap().last_rx.elapsed();
+        vec![Some(elapsed); 7]
+    }
+    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
+        let rx = self.state.lock().unwrap().last_rx;
+        vec![Some(rx); 7]
+    }
     fn read_cached_joint_states_into(&self, out: &mut Vec<armd::model::JointState>) -> Option<()> {
         let mut s = self.state.lock().unwrap();
-        let (j7_pos, j7_torque) = if self.hold.load(Ordering::SeqCst)
+        if s.q[6] < OBJECT_J7 - 0.3 {
+            s.opened = true;
+        }
+        let (j7_pos, j7_torque) = if s.opened
+            && self.hold.load(Ordering::SeqCst)
             && s.q[6] > OBJECT_J7
             && s.prev_j7 >= OBJECT_J7 - 0.3
         {
@@ -876,6 +889,7 @@ impl armd::driver::ArmDriver for GraspMockDriver {
         Some(())
     }
     fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, armd::driver::ArmDriverError> {
+        self.state.lock().unwrap().last_rx = Instant::now();
         let mut out = Vec::with_capacity(7);
         self.read_cached_joint_states_into(&mut out);
         Ok(out)
@@ -980,7 +994,7 @@ async fn ws_rig_exec_from(
     let (q, start_pose_val) = start;
     let hold = Arc::new(AtomicBool::new(true));
     let drv = GraspMockDriver {
-        state: Arc::new(Mutex::new(GraspMockState { q, prev_j7: q[6], torqued: false })),
+        state: Arc::new(Mutex::new(GraspMockState { q, prev_j7: q[6], opened: false, torqued: false, last_rx: Instant::now() })),
         hold: hold.clone(),
     };
     let sup = Arc::new(ArmSupervisor::new(config).with_driver(Box::new(drv)));
@@ -1183,7 +1197,7 @@ async fn grasp_setup_persists_round_trip() {
         assert!(Instant::now() < until, "the arm did not settle with closed jaws");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let tcp_z = start_pose(&w.rig).await.p[2];
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup",
         json!({"table_z_from_tcp": true, "grip_pixel_norm": [0.42, 0.71], "approach_height_m": 0.17, "camera_tilt_deg": 25.0})).await;
@@ -1580,23 +1594,10 @@ async fn camera_down_stop_during_the_transition() {
 #[tokio::test]
 async fn camera_down_lease_loss_during_the_transition() {
     let (setup, truth, start) = v8_setup();
-    let rig = rig_mounted(setup, truth, 0.0, start, [0.0, 0.0], true).await;
-    let mut w = ws_rig_on(rig, None).await;
+    let mut w = ws_rig_exec_from(setup, truth, 0.0, start, [0.0, 0.0], None).await;
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", tap(&w.rig).await).await;
     let id = ack["action_id"].as_u64().unwrap_or_else(|| panic!("ack {ack}"));
-    // keep the lease alive until the transition move runs
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        assert!(Instant::now() < deadline, "transition not reached: {:?}", w.rig.sup.get_observation().await.action);
-        common::send(&mut w.ws, json!({"type":"heartbeat", "generation":w.generation, "epoch_id":w.epoch})).await;
-        common::drain(&mut w.ws, 2).await;
-        let inner = w.rig.sup.inner().read().await;
-        let a = inner.last_action.as_ref().unwrap();
-        assert!(a.is_running(), "{a:?}");
-        if a.phase.as_deref() == Some("transition") && inner.active_trajectory.as_ref().is_some_and(|t| t.action_id == Some(id)) { break; }
-        drop(inner);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_phase_ws(&mut w, id, "transition", Some(true)).await;
     let reply = common::ws_reply(&mut w.ws, json!({"type":"release_lease", "generation":w.generation}), &["lease_released"]).await;
     assert_eq!(reply["success"], true);
     let a = wait_done(&w.rig.sup, id, 10.0, |_| {}).await;

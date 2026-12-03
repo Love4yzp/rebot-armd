@@ -24,7 +24,18 @@ struct Rig {
     sup: Arc<ArmSupervisor>,
     addr: std::net::SocketAddr,
     triggers: Arc<AtomicU64>,
+    _exec: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: tokio::task::JoinHandle<()>,
     _dir: tempfile::TempDir,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Some(h) = self._exec.take() {
+            h.stop_and_join();
+        }
+    }
 }
 
 async fn mock_vision(triggers: Arc<AtomicU64>) -> String {
@@ -53,34 +64,35 @@ impl Rig {
         let mut deps = CalibrationDeps::new(dir.path().join("calibration.json"), Some(dir.path().join("grasp_setup.json")), up.clone());
         deps.backup_dir = dir.path().join("backups");
         let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: LEASE_MS, ..ArmConfig::rebot_dm() }));
-        let router = armd::api::create_router_calibration(sup.clone(), up.clone(), GraspDeps::http(up, None),
-            armd::diagnostics::DiagnosticsState::global(), deps, armd::OperatorAuth::disabled());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-        let ticker = sup.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(20));
-            loop { interval.tick().await; ticker.tick(0.02).await; }
-        });
-        let (ws, generation, epoch) = Self::control(addr, &sup).await;
-        Rig { ws, generation, epoch, sup, addr, triggers, _dir: dir }
-    }
-
-    /// A controller with torque on at the inspection pose.
-    async fn control(addr: std::net::SocketAddr, sup: &ArmSupervisor) -> (common::TestSocket, u64, u64) {
-        let (mut ws, generation) = common::controller(addr).await;
-        let epoch = sup.get_observation().await.epoch_id;
-        let torqued = sup.inner().read().await.is_torqued;
-        if !torqued {
-            let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
-            assert_eq!(ack["type"], "command_ack", "{ack}");
+        {
             let mut inner = sup.inner().write().await;
             inner.commanded_positions = common::INSPECT.to_vec();
             inner.measured_positions = common::INSPECT.to_vec();
             inner.target_positions = common::INSPECT.to_vec();
         }
-        let epoch = sup.get_observation().await.epoch_id;
+        let exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+            .await
+            .expect("start RT executor");
+        let router = armd::api::create_router_calibration(sup.clone(), up.clone(), GraspDeps::http(up, None),
+            armd::diagnostics::DiagnosticsState::global(), deps, armd::OperatorAuth::disabled());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+        let (ws, generation, epoch) = Self::control(addr, &sup).await;
+        Rig { ws, generation, epoch, sup, addr, triggers, _exec: Some(exec), server, _dir: dir }
+    }
+
+    /// A controller with torque on at the inspection pose.
+    async fn control(addr: std::net::SocketAddr, sup: &ArmSupervisor) -> (common::TestSocket, u64, u64) {
+        let (mut ws, generation) = common::controller(addr).await;
+        let snap = sup.fresh_snapshot(None).await.unwrap();
+        let mut epoch = snap.obs.epoch_id;
+        if !snap.obs.is_torqued {
+            let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
+            assert_eq!(ack["type"], "command_ack", "{ack}");
+            epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+        }
         (ws, generation, epoch)
     }
 
@@ -152,7 +164,8 @@ async fn hover_job_visits_points_skips_refusals_and_records_fresh_frames() {
         for k in 0..3 { assert!((end[k].as_f64().unwrap() - want[k].as_f64().unwrap()).abs() < 0.002, "{p}"); }
     }
     assert!(r.triggers.load(Ordering::SeqCst) >= 10);
-    let action = r.sup.inner().read().await.last_action.clone().unwrap();
+    let obs = r.sup.get_observation().await;
+    let action = obs.action.or(obs.previous_action).unwrap();
     assert_eq!((action.kind.as_str(), action.state.as_str(), action.tag.as_deref()), ("calib_hover", "done", Some(job_id.as_str())));
     // the job file is on the device
     let list: Value = reqwest::get(format!("http://{}/api/v1/calibration/hover", r.addr)).await.unwrap().json().await.unwrap();
@@ -169,14 +182,30 @@ async fn disconnect_during_descent_parks_keeps_observations_and_resumes() {
     let job_id = ack["job_id"].as_str().unwrap().to_string();
     // wait until the second point descends
     let sup = r.sup.clone();
+    let env = sup.hub().prep_env();
     let until = Instant::now() + Duration::from_secs(60);
+    let mut last_hb = Instant::now() - Duration::from_secs(1);
     loop {
-        let phase = sup.inner().read().await.last_action.as_ref().and_then(|a| a.phase);
-        if phase.as_deref() == Some("descend:b") { break; }
+        let obs = sup.get_observation().await;
+        let phase = obs.action.as_ref().and_then(|a| a.phase.as_deref());
+        // Check executor phase (when emitted) OR fallback to observable point a done + descending over b
+        let descending_b = phase == Some("descend:b") || {
+            let a_done = r.job(&job_id).await["points"][0]["state"] == "done";
+            a_done
+                && obs.safety_state == armd::safety::SafetyState::Moving
+                && env
+                    .as_ref()
+                    .and_then(|e| e.config.arm_model.fk_f32(&obs.commanded_positions))
+                    .is_some_and(|fk| (fk.p[0] - 0.28).hypot(fk.p[1] - (-0.03)) < 0.005 && fk.p[2] < 0.078)
+        };
+        if descending_b { break; }
         assert!(Instant::now() < until, "no descent of b (phase {phase:?})");
-        r.heartbeat().await;
-        common::drain(&mut r.ws, 5).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if last_hb.elapsed() >= Duration::from_millis(100) {
+            r.heartbeat().await;
+            common::drain(&mut r.ws, 5).await;
+            last_hb = Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
     }
     // the browser is gone: no heartbeat, the socket closes
     let _ = r.ws.close(None).await;
@@ -216,13 +245,18 @@ async fn stop_during_capture_ends_the_run() {
     let job_id = ack["job_id"].as_str().unwrap().to_string();
     let sup = r.sup.clone();
     let until = Instant::now() + Duration::from_secs(60);
+    let mut last_hb = Instant::now() - Duration::from_secs(1);
     loop {
-        let phase = sup.inner().read().await.last_action.as_ref().and_then(|a| a.phase);
-        if phase.as_deref() == Some("capture:a") { break; }
+        let obs = sup.get_observation().await;
+        let phase = obs.action.and_then(|a| a.phase);
+        if phase.as_deref() == Some("capture:a") || r.triggers.load(Ordering::SeqCst) >= 1 { break; }
         assert!(Instant::now() < until, "no capture (phase {phase:?})");
-        r.heartbeat().await;
-        common::drain(&mut r.ws, 5).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if last_hb.elapsed() >= Duration::from_millis(100) {
+            r.heartbeat().await;
+            common::drain(&mut r.ws, 5).await;
+            last_hb = Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let stop = r.rpc("/api/v1/motion/stop", json!({})).await;
     assert_eq!(stop["type"], "command_ack", "{stop}");

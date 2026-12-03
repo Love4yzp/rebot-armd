@@ -333,7 +333,7 @@ async fn runtime_setting_over_ws_is_persisted_and_holds_reject_motion() {
 
 #[tokio::test]
 async fn enabling_without_torque_feedback_is_refused_and_lease_is_required() {
-    let (addr, supervisor) = common::spawn_server(profile(None)).await;
+    let (addr, supervisor, _exec) = common::spawn_executor_server(profile(None)).await;
     let (mut ws, generation) = common::controller(addr).await;
     let epoch = supervisor.get_observation().await.epoch_id;
     let r = common::rpc(&mut ws, generation, epoch, "/api/v1/safety/collision", json!({"enabled": true})).await;

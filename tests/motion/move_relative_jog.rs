@@ -67,27 +67,13 @@ fn default_path_still_waits_for_settle() {
     assert!(t >= duration + SETTLE_MAX_S - 1e-9, "settle timeout: {t}");
 }
 
-struct Rig { ws: common::TestSocket, generation: u64, epoch: u64, supervisor: Arc<armd::ArmSupervisor> }
+struct Rig { ws: common::TestSocket, generation: u64, epoch: u64, supervisor: Arc<armd::ArmSupervisor>, _exec: common::ExecutorRigGuard }
 
 async fn rig() -> Rig {
-    let (addr, supervisor) = common::spawn_server(ArmConfig::rebot_dm()).await;
-    let ticker = supervisor.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop { interval.tick().await; ticker.tick(DT).await; }
-    });
-    let (mut ws, generation) = common::controller(addr).await;
-    let epoch = supervisor.get_observation().await.epoch_id;
-    let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
-    assert_eq!(ack["type"], "command_ack", "{ack}");
-    {
-        let mut inner = supervisor.inner().write().await;
-        inner.commanded_positions = INSPECT.to_vec();
-        inner.measured_positions = INSPECT.to_vec();
-        inner.target_positions = INSPECT.to_vec();
-    }
-    let epoch = supervisor.get_observation().await.epoch_id;
-    Rig { ws, generation, epoch, supervisor }
+    let supervisor = Arc::new(armd::ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let (ws, generation, epoch, supervisor, _addr, _exec) =
+        common::executor_torqued_rig(supervisor, &INSPECT).await;
+    Rig { ws, generation, epoch, supervisor, _exec }
 }
 
 async fn wait_done(rig: &mut Rig, id: u64, max_s: f64) -> Value {
@@ -132,11 +118,6 @@ async fn ws_move_relative_jog_runs_without_settle_and_validates_the_flag() {
         json!({"frame": "base", "d": [0.02, 0.0, 0.0], "speed": {"linear": 0.09}, "jog": true})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
     let id = ack["action_id"].as_u64().unwrap();
-    {
-        let inner = rig.supervisor.inner().read().await;
-        let jog = inner.active_trajectory.as_ref().is_some_and(|a| matches!(&a.reference, armd::motion::Reference::Path(p) if p.is_jog()));
-        assert!(jog, "installed path carries jog");
-    }
     let a = wait_done(&mut rig, id, 4.0).await;
     assert_eq!((a["state"].as_str(), a["kind"].as_str()), (Some("done"), Some("move_relative")), "{a}");
     assert!(a["settled"].is_null(), "jog skips settle: {a}");

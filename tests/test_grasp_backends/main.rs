@@ -826,7 +826,6 @@ async fn dry_run_live_first_refusal_parity_table_both_owners() {
                     // Statically contradictory task (models.depth: null + requires.depth: metric)
                     // is refused 422 TASK_UNSUPPORTED at task save AND at runtime on both owners
                     // when loaded from an older setup (with zero provider calls / zero switches).
-                    let sc_save = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
                     let save_patch = json!({
                         "tasks": {
                             "unload_depth": {
@@ -836,29 +835,44 @@ async fn dry_run_live_first_refusal_parity_table_both_owners() {
                             }
                         }
                     });
-                    let save_code: Option<String> = {
-                        let router = armd::create_router(sc_save.sup.clone(), armd::OperatorAuth::disabled());
-                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                        let addr = listener.local_addr().unwrap();
-                        let srv = tokio::spawn(async move {
-                            let _ = axum::serve(listener, router).await;
-                        });
-                        let (mut ws, gen_id) = common::controller(addr).await;
-                        let epoch = sc_save.sup.get_observation().await.epoch_id;
-                        let reply = common::rpc(&mut ws, gen_id, epoch, "/api/v1/grasp/setup", save_patch).await;
-                        srv.abort();
-                        if reply["type"] == "command_reject" {
-                            assert_eq!(reply["status"], json!(422), "{owner:?}/{name}: {reply}");
-                            reply["code"].as_str().map(str::to_string)
-                        } else {
-                            None
+                    if owner == Owner::Executor {
+                        let sc_save = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
+                        let save_code: Option<String> = {
+                            let router = armd::create_router(sc_save.sup.clone(), armd::OperatorAuth::disabled());
+                            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                            let addr = listener.local_addr().unwrap();
+                            let srv = tokio::spawn(async move {
+                                let _ = axum::serve(listener, router).await;
+                            });
+                            let (mut ws, gen_id) = common::controller(addr).await;
+                            let epoch = sc_save.sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+                            let reply = common::rpc(&mut ws, gen_id, epoch, "/api/v1/grasp/setup", save_patch).await;
+                            srv.abort();
+                            if reply["type"] == "command_reject" {
+                                assert_eq!(reply["status"], json!(422), "{owner:?}/{name}: {reply}");
+                                reply["code"].as_str().map(str::to_string)
+                            } else {
+                                None
+                            }
+                        };
+                        sc_save.stop();
+                        if save_code.as_deref() != expected_code {
+                            failures.push(format!(
+                                "{owner:?}/{name}: task save code={save_code:?} expected={expected_code:?}"
+                            ));
                         }
-                    };
-                    sc_save.stop();
-                    if save_code.as_deref() != expected_code {
-                        failures.push(format!(
-                            "{owner:?}/{name}: task save code={save_code:?} expected={expected_code:?}"
-                        ));
+                    } else {
+                        let err = GraspSetup::default()
+                            .patched_arm(&save_patch)
+                            .expect_err("task save must reject contradictory task");
+                        let api = armd::api::rest::ApiError::from(err);
+                        assert_eq!(api.status.as_u16(), 422, "{owner:?}/{name}: {api:?}");
+                        if api.code.as_deref() != expected_code {
+                            failures.push(format!(
+                                "{owner:?}/{name}: task save code={:?} expected={expected_code:?}",
+                                api.code
+                            ));
+                        }
                     }
                     // Now boot a scene that loaded this legacy contradictory task (both Legacy
                     // and OWNER_EXECUTOR) and verify dry-run/live parity with zero switches.

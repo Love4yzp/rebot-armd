@@ -868,7 +868,7 @@ async fn zero_check_cancelled_before_persist_finishes_leaves_disk_and_memory_unc
         inner.set_mock_gripper_stall_offset(Some(0.05));
     }
 
-    let addr = spawn_auth_server(sup.clone(), OperatorAuth::disabled()).await;
+    let (addr, _exec_guard) = spawn_executor_auth_server(sup.clone(), OperatorAuth::disabled()).await;
     let mut ws = connect_ws_with_header(addr, "User-Agent", Some("prog")).await;
     let g = acquire(&mut ws, "prog", false).await["generation"].as_u64().unwrap();
     let epoch = sup.get_observation().await.epoch_id;
@@ -887,11 +887,15 @@ async fn zero_check_cancelled_before_persist_finishes_leaves_disk_and_memory_unc
     assert_eq!(z_ack["type"], "command_ack", "{z_ack}");
     let aid = z_ack["action_id"].as_u64().unwrap();
 
-    // Wait until zero_check enters background persist (zero_check_persisting == Some(aid))
+    // Wait until zero_check enters background persist (zero_check_persisting == true)
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         common::send(&mut ws, json!({"type": "heartbeat", "generation": g, "epoch_id": epoch})).await;
-        if sup.inner().read().await.zero_check_persisting == Some(aid) {
+        common::drain(&mut ws, 5).await;
+        let snap = sup.fresh_snapshot(None).await.unwrap();
+        if snap.rt.owner.zero_check_persisting
+            && snap.obs.action.as_ref().is_some_and(|a| a.id == aid)
+        {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "zero_check did not enter persisting state");
@@ -906,7 +910,17 @@ async fn zero_check_cancelled_before_persist_finishes_leaves_disk_and_memory_unc
     tokio::time::sleep(Duration::from_millis(350)).await;
     armd::persist::TEST_WRITE_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
 
-    let act = sup.get_observation().await.action.unwrap();
+    let act_dl = std::time::Instant::now() + Duration::from_secs(5);
+    let act = loop {
+        let obs = sup.get_observation().await;
+        if let Some(a) = obs.action.into_iter().chain(obs.previous_action).find(|a| a.id == aid) {
+            if !a.is_running() || std::time::Instant::now() >= act_dl {
+                break a;
+            }
+        }
+        assert!(std::time::Instant::now() < act_dl, "cancelled zero_check did not reach terminal");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(act.id, aid);
     assert_eq!(act.state, "cancelled", "{act:?}");
 

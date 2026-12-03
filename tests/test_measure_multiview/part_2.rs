@@ -69,8 +69,19 @@ impl ArmDriver for QueuedFeedbackArm {
         }
         Ok(s)
     }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        self.inner.read_cached_joint_states_into(out)?;
+        let step = self.ctrl.lock().unwrap().applied_step;
+        for (i, js) in out.iter_mut().enumerate().take(7) {
+            js.position += step[i];
+        }
+        Some(())
+    }
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> { self.inner.write_joint_targets(targets) }
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> { self.inner.set_torque(enabled) }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext() }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext_mut() }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for QueuedFeedbackArm {
@@ -79,9 +90,16 @@ impl armd::driver::JointModeExt for QueuedFeedbackArm {
 }
 
 async fn rig_with_driver(config: ArmConfig, driver: Box<dyn ArmDriver>) -> Rig {
+    let mut config = config;
+    config.lease_timeout_ms = config.lease_timeout_ms.max(120_000);
     let (cam, _, look) = geometry(&config);
-    let sup = Arc::new(ArmSupervisor::new(config));
-    sup.inner().write().await.driver = Some(armd::supervisor_lock::DriverSlot::legacy(driver));
+    let sup = Arc::new(ArmSupervisor::new(config).with_driver(driver));
+    {
+        let mut inner = sup.inner().write().await;
+        inner.commanded_positions = START.to_vec();
+        inner.measured_positions = START.to_vec();
+        inner.target_positions = START.to_vec();
+    }
     let scene = Scene::new(0.0, vec![BoxObj { xy: [look[0], look[1]], yaw: 0.3, size: [0.05, 0.03, HEIGHT] }]);
     let vision = Arc::new(FakeVision { sup: sup.clone(), cam, scene: Arc::new(scene), hide_after_start: AtomicBool::new(false), frame: AtomicU64::new(0),
         snapshots: AtomicU64::new(0), snapshot_delay_ms: AtomicU64::new(0), trigger_delay_ms: AtomicU64::new(0), freeze_snapshot: AtomicBool::new(false),
@@ -93,22 +111,21 @@ async fn rig_with_driver(config: ArmConfig, driver: Box<dyn ArmDriver>) -> Rig {
         gray_trigger_timeouts: AtomicU64::new(0), on_gray_trigger_timeout: Mutex::new(None),
         hold_supported: AtomicBool::new(true), holds: AtomicU64::new(0), releases: Mutex::new(Vec::new()), held: AtomicBool::new(false),
         hold_restart_after: AtomicU64::new(0), release_args: Mutex::new(Vec::new()), hold_clients: Mutex::new(Vec::new()), on_trigger: Mutex::new(None), contours: AtomicBool::new(false) });
+    let exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start RT executor");
     let deps = GraspDeps { source: vision.clone(), setup_path: None };
     let router = armd::api::create_router_with(sup.clone(), armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), deps, armd::OperatorAuth::disabled());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop { interval.tick().await; ticker.tick(0.02).await; }
-    });
+    let server = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
     let (mut ws, generation) = common::controller(addr).await;
-    let epoch = sup.get_observation().await.epoch_id;
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    let epoch = sup.get_observation().await.epoch_id;
-    Rig { sup, vision, ws, generation, epoch }
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    Rig { sup, vision, ws, generation, epoch, _exec: Some(exec), server }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -319,12 +336,18 @@ impl ArmDriver for FrozenFeedbackArm {
     fn is_enabled(&self) -> bool { self.inner.is_enabled() }
     fn feedback_ages(&self) -> Vec<Option<Duration>> { self.inner.feedback_ages() }
     fn feedback_seqs(&self) -> Vec<u64> { vec![self.seq; 7] }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        self.inner.read_cached_joint_states_into(out)
+    }
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
         if !self.frozen.load(Ordering::SeqCst) { self.seq += 1; }
         self.inner.read_joint_states()
     }
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> { self.inner.write_joint_targets(targets) }
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> { self.inner.set_torque(enabled) }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext() }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext_mut() }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for FrozenFeedbackArm {
@@ -387,7 +410,7 @@ async fn r2_m6_executor_and_legacy_multiview_publish_measurement_before_terminal
     // `action.measurement` (height_m within 3 mm of HEIGHT, method == "motion_stereo")
     // BEFORE the terminal is delivered!
 
-    // 1) Legacy owner
+    // 1) WS /api/v1/action/measure_multiview on Executor owner
     {
         let mut r = rig(ArmConfig::rebot_dm()).await;
         r.sup.start_dispatcher().unwrap();

@@ -346,18 +346,11 @@ async fn test_ws_calibration_write_and_rest_get() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ws_zero_check_e2e() {
     let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
-    let (mut ws, generation, epoch, sup, _addr) = common::torqued_rig(supervisor.clone(), &INSPECT).await;
-
-    // Set mock stall at 0.04
-    sup.set_mock_gripper_stall_offset(Some(0.04)).await;
-
-    // Start near closed for fast test
-    {
-        let mut inner = sup.inner().write().await;
-        inner.measured_positions[6] = -0.15;
-        inner.commanded_positions[6] = -0.15;
-        inner.target_positions[6] = -0.15;
-    }
+    // Set mock stall at 0.04 and start near closed before starting the RT executor.
+    supervisor.set_mock_gripper_stall_offset(Some(0.04)).await;
+    let mut q_start = INSPECT;
+    q_start[6] = -0.15;
+    let (mut ws, generation, epoch, sup, _addr, _exec) = common::executor_torqued_rig(supervisor, &q_start).await;
 
     let req_body = json!({
         "threshold_rad": 0.10,
@@ -378,6 +371,7 @@ async fn test_ws_zero_check_e2e() {
     while Instant::now() < deadline {
         if last_hb.elapsed() > Duration::from_millis(500) {
             common::send(&mut ws, json!({"type": "heartbeat", "generation": generation, "epoch_id": epoch})).await;
+            common::drain(&mut ws, 5).await;
             last_hb = Instant::now();
         }
         let obs = sup.get_observation().await;

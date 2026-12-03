@@ -471,15 +471,11 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop {
-            interval.tick().await;
-            ticker.tick(0.02).await;
-        }
-    });
+    let srv_a = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+    let exec_a = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .expect("start RT executor");
 
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
@@ -498,7 +494,11 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         common::send(&mut ws, json!({"type": "heartbeat", "generation": g, "epoch_id": epoch})).await;
-        if sup.inner().read().await.zero_check_persisting == Some(aid) {
+        common::drain(&mut ws, 5).await;
+        let snap = sup.fresh_snapshot(None).await.unwrap();
+        if snap.rt.owner.zero_check_persisting
+            && snap.obs.action.as_ref().is_some_and(|a| a.id == aid)
+        {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "zero_check did not enter persisting state");
@@ -524,6 +524,9 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
     let disk: Value = serde_json::from_str(&std::fs::read_to_string(&calib_path).unwrap()).unwrap();
     assert!((disk["offset_rad"].as_f64().unwrap() - 0.01).abs() < 1e-6);
     assert_eq!(sup.gripper_calibration_response().await.revision, 1);
+    drop(ws);
+    srv_a.abort();
+    let _ = tokio::task::spawn_blocking(move || exec_a.stop_and_join()).await;
 
     // B. Locking operator session while calibration/apply is running -> OPERATOR_REQUIRED before local disk writes (executor-owned)
     let sup_cal = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));

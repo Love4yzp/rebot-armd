@@ -13,6 +13,18 @@ async fn ticks(sup: &armd::ArmSupervisor, n: usize) -> armd::ArmObservation {
     sup.fresh_snapshot(None).await.unwrap().obs.clone()
 }
 
+async fn wait_position_mode(sup: &armd::ArmSupervisor) -> armd::ArmObservation {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let obs = sup.fresh_snapshot(None).await.unwrap().obs.clone();
+        if obs.control_mode == ControlMode::Position {
+            return obs;
+        }
+        assert!(std::time::Instant::now() < deadline, "did not return to Position mode: {:?}", obs.gravity_comp);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn ws_mode_command_gates_motion_and_keeps_gripper_and_recording() {
     let (addr, sup, _exec) = spawn_executor_server(ArmConfig::rebot_dm()).await;
@@ -78,7 +90,7 @@ async fn ws_mode_command_gates_motion_and_keeps_gripper_and_recording() {
     // exit
     let r = rpc(&mut ws, generation, epoch, "/api/v1/mode/gravity_comp", json!({"enable": false})).await;
     assert_eq!(r["type"], "command_ack", "{r}");
-    let obs = ticks(&sup, 6).await;
+    let obs = wait_position_mode(&sup).await;
     assert_eq!(obs.control_mode, ControlMode::Position);
     assert_eq!(obs.gravity_comp.last_exit.as_ref().unwrap().code, "REQUESTED");
     let res = client.post(format!("http://{addr}/api/v1/dataset/record/save")).send().await.unwrap();
@@ -86,21 +98,27 @@ async fn ws_mode_command_gates_motion_and_keeps_gripper_and_recording() {
 
     // stop and E-stop also exit
     let mut obs = ticks(&sup, 1).await;
+    let mut last_hb = std::time::Instant::now();
     for _ in 0..800 {
         if obs.action.as_ref().is_none_or(|a| a.state != "running") && obs.safety_state == armd::SafetyState::Armed { break; }
+        if last_hb.elapsed() >= std::time::Duration::from_millis(200) {
+            send(&mut ws, json!({"type": "heartbeat", "generation": generation, "epoch_id": obs.epoch_id})).await;
+            drain(&mut ws, 5).await;
+            last_hb = std::time::Instant::now();
+        }
         obs = ticks(&sup, 1).await; // let the gripper action finish
     }
     let r = rpc(&mut ws, generation, obs.epoch_id, "/api/v1/mode/gravity_comp", json!({"enable": true})).await;
     assert_eq!(r["type"], "command_ack", "{r}");
     let r = rpc(&mut ws, generation, obs.epoch_id, "/api/v1/motion/stop", json!({})).await;
     assert_eq!(r["type"], "command_ack");
-    let obs = ticks(&sup, 6).await;
+    let obs = wait_position_mode(&sup).await;
     assert_eq!((obs.control_mode, obs.gravity_comp.last_exit.unwrap().code.as_str()), (ControlMode::Position, "STOPPED"));
     let r = rpc(&mut ws, generation, obs.epoch_id, "/api/v1/mode/gravity_comp", json!({"enable": true})).await;
     assert_eq!(r["type"], "command_ack", "{r}");
     send(&mut ws, json!({"type": "estop"})).await;
     next_of(&mut ws, &["epoch_sync"]).await;
-    let obs = ticks(&sup, 6).await;
+    let obs = wait_position_mode(&sup).await;
     assert_eq!((obs.control_mode, obs.gravity_comp.last_exit.unwrap().code.as_str()), (ControlMode::Position, "ESTOP"));
     assert!(obs.is_torqued);
 }
