@@ -139,7 +139,7 @@ this.wjEnd = wjEnd;
     tick() {
       nowMs += 20;
       ctx.WJ.lastObsAt = nowMs;
-      ctx.wjActiveTick({ v: { x: 0, y: 0, z: 1, p: 0, r: 0 }, gv: 0, any: true }, nowMs);
+      ctx.wjActiveTick({ v: { x: 0, y: 0, z: 1, p: 0, r: 0 }, gv: 0, any: true, held: true }, nowMs);
     },
   };
 }

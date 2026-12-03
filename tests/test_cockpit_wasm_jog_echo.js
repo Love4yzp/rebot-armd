@@ -145,7 +145,7 @@ this.wjInput = wjInput;
     setOut: (arr) => { nextOut = arr.slice(); },
     now: () => nowMs,
     advance: (dt) => { nowMs += dt; ctx.WJ.lastObsAt = nowMs; },
-    activeInput: { v: { x: 1, y: 0, z: 0, p: 0, r: 0 }, gv: 0, any: true },
+    activeInput: { v: { x: 1, y: 0, z: 0, p: 0, r: 0 }, gv: 0, any: true, held: true },
     obsWithEcho: (echo) => ({ ...ctx.S.obs, jog_echo: echo }),
   };
 }

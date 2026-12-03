@@ -5,6 +5,9 @@
 //   session: a new armd boot / socket with a lower jog_gen clears the ended-gesture watermark
 //   confirm: jog_gen above the ended gesture clears wj.e.stop_unconfirmed (the 3-resend rule is unchanged)
 //   torque_off: TORQUE_OFF and unknown jog_cause codes end active moves cleanly and clear stop_unconfirmed
+//   rsign: Expert base R right (+r) yaws about base -z (legacy J5+ turns the camera to -y)
+//   thru_centre: a stick held through its centre keeps the gesture (zero twist), reverses, and ends on release
+//   lift_z: view-frame lift is base +z at the B601-DM inspect pose (base-frame twist from R(tcp rpy) · r_end_cam)
 // WJ_SRC=<file> runs the cases against another wasm_jog.js (fail-before evidence); CASES=fence,... selects.
 'use strict';
 const fs = require('node:fs');
@@ -117,7 +120,13 @@ function obsWith(over, prev) {
   };
 }
 
-const CASES = new Set((process.env.CASES || 'fence,lostptr,grip,session,confirm,torque_off').split(','));
+const CASES = new Set((process.env.CASES || 'fence,lostptr,grip,session,confirm,torque_off,rsign,thru_centre,lift_z').split(','));
+// B601-DM at the inspect pose [0, -1.167, -1.565, 1.435, 0, 0, 0]: snapshot r_end_cam from armd --follower mock
+// (rebot-b601dm.json) and the TCP the jog module reports there (xyz m, rpy rad).
+const DM_R_END_CAM = [[0.0, 0.0, 1.0], [-0.9999999957076562, 9.265358966236544e-05, 0.0], [-9.265358966236544e-05, -0.9999999957076562, 0.0]];
+const DM_INSPECT_TCP = [0.2499855051522936, 4.40799750898594e-7, 0.30020360862617634, -0.00010354535971971736, 1.0369926535783995, -0.000006214116390618279];
+const near = (a, b, tol, msg) => assert.ok(a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) <= tol), `${msg}: got [${a.map((x) => x.toFixed(4))}] want [${b.map((x) => x.toFixed(4))}]`);
+const V = (o) => ({ x: 0, y: 0, z: 0, p: 0, r: 0, ...o });
 const results = [];
 async function run(name, fn) {
   if (!CASES.has(name)) return;
@@ -268,6 +277,74 @@ async function run(name, fn) {
     P.key('keydown', 'KeyW'); const t0 = P.now; P.run(200);
     assert.ok(P.jogFrames(t0).length > 0, 'new press arms immediately after re-enable without manual Stop');
     assert.ok(P.jogFrames(t0).every((x) => x.m.jog.armed === 12));
+  });
+
+  await run('rsign', async () => {
+    const P = makePage(), WJ = P.ctx.WJ;
+    WJ.armDof = 6;
+    const { frame, tw } = P.ctx.wjTwist(V({ r: 1 }), DM_INSPECT_TCP);
+    assert.equal(frame, 0, 'Expert base frame');
+    near(tw, [0, 0, 0, 0, 0, -WJ.caps.angular_rps], 1e-12, 'R right = yaw about base -z');
+    assert.ok(P.ctx.wjTwist(V({ r: -1 }), DM_INSPECT_TCP).tw[5] > 0, 'R left = yaw about base +z');
+  });
+
+  await run('thru_centre', async () => {
+    const P = makePage(), S = P.ctx.S, WJ = P.ctx.WJ, C = P.ctx.C;
+    // record the twist each step receives
+    const tws = [], step0 = WJ.mod.step.bind(WJ.mod);
+    WJ.mod.step = () => { const io = WJ.mod.io(); tws.push({ t: P.now, tw: Array.from(io.subarray(24, 30)) }); return step0(); };
+    const pad = { id: 'pad-cxy', closest: (sel) => (sel === '.cbtn' ? null : pad) };
+    C.axes.xy = [1, 0]; // stick right: strafe right (base -y)
+    // legs stay inside the 500 ms first-echo window (this page publishes no jog_echo)
+    P.ptr('pointerdown', 9, pad);
+    P.run(100);
+    assert.equal(WJ.state, 'Active', 'stick right arms');
+    const armed = WJ.g.armed;
+    assert.ok(tws.at(-1).tw[1] < 0, `right leg strafes to -y (tw ${tws.at(-1).tw})`);
+    C.axes.xy = [0, 0]; // finger still down at the centre
+    let t0 = P.now; P.run(120);
+    assert.equal(WJ.state, 'Active', `held at the centre keeps the gesture (state ${WJ.state}, last end ${WJ.lastEnd && WJ.lastEnd.cause})`);
+    assert.ok(P.jogFrames(t0).length >= 5, `frames keep flowing at the centre (${P.jogFrames(t0).length})`);
+    assert.ok(tws.filter((x) => x.t > t0).every((x) => x.tw.every((c) => c === 0)), 'zero twist while held at the centre');
+    C.axes.xy = [-1, 0]; // through the centre to the left
+    t0 = P.now; P.run(120);
+    assert.equal(WJ.state, 'Active', `left leg in the same gesture (last end ${WJ.lastEnd && WJ.lastEnd.cause})`);
+    assert.equal(WJ.g.armed, armed, 'same armed generation, no re-arm');
+    assert.ok(tws.filter((x) => x.t > t0).every((x) => x.tw[1] > 0), 'left leg strafes to +y');
+    assert.ok(P.jogFrames(t0).length >= 5 && P.jogFrames(t0).every((f) => f.m.jog.armed === armed), 'left leg frames sent');
+    // back to the centre, then the finger lifts: the gesture ends at once
+    C.axes.xy = [0, 0]; P.run(60);
+    assert.equal(WJ.state, 'Active');
+    P.ptr('pointerup', 9);
+    const tUp = P.now;
+    assert.notEqual(WJ.state, 'Active', 'release after the centre ends the gesture');
+    assert.equal(WJ.lastEnd.cause, 'release');
+    P.run(200);
+    assert.equal(P.jogFrames(tUp).length, 0, 'no frame after the release');
+    assert.equal(P.stops.length, 1, 'one Stop');
+    assert.ok(S.ws, 'socket kept');
+  });
+
+  await run('lift_z', async () => {
+    const P = makePage(), WJ = P.ctx.WJ;
+    P.ctx.viewActive = () => true;
+    const L = WJ.caps.linear_mps, A = WJ.caps.angular_rps;
+    // without r_end_cam in the snapshot: unchanged camera-frame twist (lift = image up)
+    WJ.body = { snapshot: {} };
+    let r = P.ctx.wjTwist(V({ z: 1 }), DM_INSPECT_TCP);
+    assert.equal(r.frame, 2, 'no r_end_cam: camera frame');
+    near(r.tw, [0, -L, 0, 0, 0, 0], 1e-12, 'no r_end_cam: lift = -y_cam');
+    WJ.body = { snapshot: { r_end_cam: DM_R_END_CAM } };
+    r = P.ctx.wjTwist(V({ z: 1 }), DM_INSPECT_TCP);
+    assert.equal(r.frame, 0, 'view twist is sent in the base frame');
+    near(r.tw, [0, 0, L, 0, 0, 0], 1e-9, 'lift = base +z');
+    // forward = optical axis (59.4 deg below horizontal at this pose), left = -x_cam (base +y)
+    const p = DM_INSPECT_TCP[4];
+    near(P.ctx.wjTwist(V({ x: 1 }), DM_INSPECT_TCP).tw, [L * Math.cos(p), 0, -L * Math.sin(p), 0, 0, 0], 1e-3, 'forward = +z_cam');
+    near(P.ctx.wjTwist(V({ y: 1 }), DM_INSPECT_TCP).tw, [0, L, 0, 0, 0, 0], 1e-3, 'left = -x_cam');
+    // look: the same rotation as the camera-frame twist (R_cam · [-p, r, 0])
+    near(P.ctx.wjTwist(V({ r: 1 }), DM_INSPECT_TCP).tw, [0, 0, 0, -A * Math.sin(p), 0, -A * Math.cos(p)], 1e-3, 'look right = +y_cam rotation');
+    near(P.ctx.wjTwist(V({ p: 1 }), DM_INSPECT_TCP).tw, [0, 0, 0, 0, A, 0], 1e-3, 'look down = -x_cam rotation = pitch down about base +y');
   });
 
   for (const r of results) console.log(r);

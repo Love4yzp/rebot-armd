@@ -175,7 +175,7 @@ assert.equal(ctx.sendServoFrame(ordinaryTarget, 'joint'), true, 'pre-jog ordinar
 const JOG_COUNT = 1001;
 ctx.wjArm(ctx.S.obs);
 assert.equal(ctx.WJ.state, 'Active');
-const activeInput = { v: { x: 1, y: 0, z: 0, p: 0, r: 0 }, gv: 0, any: true };
+const activeInput = { v: { x: 1, y: 0, z: 0, p: 0, r: 0 }, gv: 0, any: true, held: true };
 for (let i = 1; i <= JOG_COUNT; i++) {
   nowMs += 20;
   ctx.WJ.lastObsAt = nowMs;
