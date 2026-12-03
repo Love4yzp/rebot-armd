@@ -418,8 +418,8 @@ function wjObsIsProtective(o) {
   if (!o) return false;
   if (!canMove() || gcOn() || S.presetRunning) return true;
   if (o.fault || (o.collision && o.collision.active)) return true;
-  if (o.motion_limit && (['blocked', 'torque', 'joint_limit', 'workspace'].includes(o.motion_limit.reason)
-      || (o.motion_limit.reason === 'power' && !!(o.power && o.power.hold)))) return true;
+  const mr = o.motion_limit && o.motion_limit.reason;
+  if (mr && mr !== 'speed' && mr !== 'lead' && !(mr === 'power' && !(o.power && o.power.hold))) return true;
   return false;
 }
 function wjRestartUnsafeObs(o, rs) {
@@ -672,6 +672,7 @@ function wjActiveTick(inp, now) {
     out = Array.from(io.subarray(40, 40 + S.dof));
     if (ARM.jaw) out[GRIP] = gripRad();
     g.tcpNext = Array.from(io.subarray(48, 54)); g.limited = io[55]; g.scale = io[56];
+    if (g.limited & (WJ_LIM.LAG_HOLD | WJ_LIM.POSITION_LIMIT)) g.unsafeObs = true;
     g.wasmBound = wjWasmBound(g.limited);
     g.armdLead = !!(o && o.motion_limit && o.motion_limit.reason === 'lead');
     g.armdLeadEchoSeq = g.armdLead && o.jog_echo && Number.isFinite(o.jog_echo.driven_seq) ? o.jog_echo.driven_seq : null;
@@ -839,7 +840,7 @@ function wjInstall() {
   releaseAll = function (opts) { if (WJ.owns) wjEnd('release_all'); return wjOrigReleaseAll(opts); }; // eslint-disable-line no-func-assign
   invalidateControlIntents = function (opts) { if (WJ.owns) wjEnd('epoch'); return origInvalidate(opts); }; // eslint-disable-line no-func-assign
   api = function (path, body, opts) { // eslint-disable-line no-func-assign
-    if (WJ.owns && path === '/api/v1/motion/stop' && !wjSendingStop) {
+    if (path === '/api/v1/motion/stop' && !wjSendingStop) {
       const ws = S.ws, leaseGen = S.leaseGeneration, epoch = S.epoch;
       WJ.otherStopPending++;
       WJ.restart = null;
