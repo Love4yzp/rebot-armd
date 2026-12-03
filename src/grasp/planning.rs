@@ -200,14 +200,18 @@ fn adaptive_prep_err(phase: &'static str, err: ArmError) -> ArmError {
 }
 
 /// [`adaptive_prep_err`] for failures after the request parsed with `planner == Adaptive`:
-/// tags `details.planner = "adaptive"` so dry-run reports the resolved planner even when `strategy`
-/// was not set on the request body.
-fn adaptive_planner_err(phase: &'static str, err: ArmError) -> ArmError {
+/// tags `details.adaptive_planner = true` (and `details.planner = "adaptive"` only when
+/// task-sourced) so dry-run preserves adaptive error formatting without altering 1.6.3 replies
+/// for requests without an explicit task planner.
+fn adaptive_planner_err(phase: &'static str, source: PlannerSource, err: ArmError) -> ArmError {
     let mut wrapped = adaptive_prep_err(phase, err);
     if let ArmError::Detailed { details, .. } = &mut wrapped {
         if let Some(obj) = details.as_object_mut() {
-            obj.entry("planner".to_string())
-                .or_insert_with(|| serde_json::json!(Planner::Adaptive.name()));
+            obj.insert("adaptive_planner".to_string(), serde_json::json!(true));
+            if source == PlannerSource::Task {
+                obj.entry("planner".to_string())
+                    .or_insert_with(|| serde_json::json!(Planner::Adaptive.name()));
+            }
         }
     }
     wrapped
@@ -225,9 +229,10 @@ pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Pend
         Err(e) => return Err(e),
     };
     let adaptive = pending.request.planner == Planner::Adaptive;
+    let source = pending.request.planner_source;
     let state = shared_inner(inner, &pending, body, adaptive);
     if adaptive {
-        pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", e))?);
+        pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", source, e))?);
     } else {
         pending.shared = Some(state?);
     }
@@ -250,8 +255,9 @@ fn prepare_any(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Pend
         return Err(crate::safety::SafetyError::EpochMismatch { expected: inner.safety.epoch_id(), received: epoch }.into());
     }
     let adaptive = request.planner == Planner::Adaptive;
-    check_availability(&request, &inner.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", e) } else { e })?;
-    let input = inner.plan_input().map_err(|e| if adaptive { adaptive_planner_err("request", e) } else { e })?;
+    let source = request.planner_source;
+    check_availability(&request, &inner.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
+    let input = inner.plan_input().map_err(|e| if adaptive { adaptive_planner_err("request", source, e) } else { e })?;
     Ok(PendingGrasp {
         input,
         request: Box::new(request),
@@ -360,8 +366,9 @@ fn prepare_from_env_parts(
     };
     let request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
     let adaptive = request.planner == Planner::Adaptive;
-    check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", e) } else { e })?;
-    let input = plan_input().map_err(|e| if adaptive { adaptive_planner_err("request", e) } else { e })?;
+    let source = request.planner_source;
+    check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
+    let input = plan_input().map_err(|e| if adaptive { adaptive_planner_err("request", source, e) } else { e })?;
     let mut pending = PendingGrasp {
         input,
         request: Box::new(request),
@@ -372,7 +379,7 @@ fn prepare_from_env_parts(
     };
     let state = shared_env(env, commanded_positions, &pending, body, adaptive);
     if adaptive {
-        pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", e))?);
+        pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", source, e))?);
     } else {
         pending.shared = Some(state?);
     }
@@ -672,14 +679,16 @@ pub async fn dry_run(supervisor: &Arc<ArmSupervisor>, body: &Value) -> (bool, Op
 }
 
 /// [`dry_run`] plus the task check ([`task_verdict_detail`]): one `/api/mode` reading when the
-/// request's task has requirements or models, none otherwise; never a model switch (reports
-/// `needs_model_switch: true` when the task's `models` would change the loaded set).
+/// request's task has requirements or models, or when an adaptive chord route is selected (matching
+/// live `preflight`); never a model switch (reports `needs_model_switch: true` when the task's
+/// `models` would change the loaded set).
 pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn DetectionSource, body: &Value) -> DryRun {
     let DryRunPlanResult {
         mut reachable,
         mut code,
         mut message,
         planner,
+        selected_chord,
         task_refusal,
         request,
         mut adaptive,
@@ -687,12 +696,21 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
     } = dry_run_plan(supervisor, body).await;
     let is_adaptive = adaptive.is_some();
     let mut needs_model_switch = false;
+    let mut chord_provider_err: Option<String> = None;
     let task = if let Some(reason) = task_refusal {
         Some((false, Some(reason)))
     } else {
         match request {
             Some((Some(name), requires, models)) => Some(if requires.is_empty() && models.is_none() {
-                (true, None)
+                if selected_chord {
+                    if let Err(e) = source.mode_info().await {
+                        (false, Some(format!("vision provider unreachable: {e}")))
+                    } else {
+                        (true, None)
+                    }
+                } else {
+                    (true, None)
+                }
             } else {
                 match source.mode_info().await {
                     Ok(m) => {
@@ -704,11 +722,22 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
                     Err(_) => (true, None),
                 }
             }),
+            Some((None, _, _)) if selected_chord => {
+                if let Err(e) = source.mode_info().await {
+                    chord_provider_err = Some(format!("vision provider unreachable: {e}"));
+                }
+                None
+            }
             _ => None,
         }
     };
     if is_adaptive {
-        if let Some((false, ref reason)) = task {
+        let fail_reason = match (&task, &chord_provider_err) {
+            (Some((false, reason)), _) => Some(reason.clone()),
+            (_, Some(err)) => Some(Some(err.clone())),
+            _ => None,
+        };
+        if let Some(reason) = fail_reason {
             let is_unreach = reason.as_deref().is_some_and(|r| r.starts_with("vision provider unreachable:"));
             let err_code = if is_unreach { "DETECTION_UNAVAILABLE" } else { TASK_UNSUPPORTED };
             let phase = if is_unreach { "vision_preflight" } else { "task" };
@@ -720,7 +749,7 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
                     candidate_id: None,
                     phase: phase.to_string(),
                     code: err_code.to_string(),
-                    message: reason.clone().unwrap_or_default(),
+                    message: reason.unwrap_or_default(),
                     value: None,
                     bound: None,
                 };
@@ -743,7 +772,12 @@ struct DryRunPlanResult {
     reachable: bool,
     code: Option<String>,
     message: Option<String>,
+    /// Populated only when a task explicitly selected `planner` (omitted otherwise to keep
+    /// 1.6.3 default / `strategy` dry-run replies byte-identical).
     planner: Option<Planner>,
+    /// True when the adaptive selector chose a chord route (`SelectedRoute::Chord`), matching
+    /// `planned.adaptive.is_some()` in live `preflight`.
+    selected_chord: bool,
     task_refusal: Option<String>,
     request: Option<(Option<String>, TaskRequires, Option<TaskModels>)>,
     adaptive: Option<Value>,
@@ -790,7 +824,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
         };
     match pending_res {
         Ok(mut pending) => {
-            let planner = Some(pending.request.planner);
+            let planner = (pending.request.planner_source == PlannerSource::Task).then_some(pending.request.planner);
             let request = Some((pending.request.task.clone(), pending.request.requires, pending.request.models.clone()));
             let pa = pending.adaptive.take();
             let joined = tokio::task::spawn_blocking(move || {
@@ -815,20 +849,28 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                 Ok((Some(legacy), None)) => {
                     let admission = admission_fields(&legacy);
                     let (reachable, code, message) = match legacy { Ok(_) => (true, None, None), Err(e) => rejected(e) };
-                    DryRunPlanResult { reachable, code, message, planner, task_refusal: None, request, adaptive: None, admission }
+                    DryRunPlanResult {
+                        reachable, code, message, planner, selected_chord: false,
+                        task_refusal: None, request, adaptive: None, admission,
+                    }
                 }
                 Ok((None, Some((snap, sel)))) => {
+                    let selected_chord = matches!(sel.route, Some(crate::grasp_select::SelectedRoute::Chord(_)));
                     let v = sel.to_json(&snap);
                     let reachable = sel.reachable();
                     let code = sel.selection.code;
                     let message = sel.selection.message;
-                    DryRunPlanResult { reachable, code, message, planner, task_refusal: None, request, adaptive: Some(v), admission: None }
+                    DryRunPlanResult {
+                        reachable, code, message, planner, selected_chord,
+                        task_refusal: None, request, adaptive: Some(v), admission: None,
+                    }
                 }
                 Ok(_) => DryRunPlanResult {
                     reachable: false,
                     code: Some("INTERNAL".into()),
                     message: Some("planner returned unexpected variant".into()),
                     planner,
+                    selected_chord: false,
                     task_refusal: None,
                     request,
                     adaptive: None,
@@ -839,6 +881,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     code: Some("INTERNAL".into()),
                     message: Some(format!("planner task failed: {e}")),
                     planner,
+                    selected_chord: false,
                     task_refusal: None,
                     request,
                     adaptive: None,
@@ -847,19 +890,21 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
             }
         }
         Err(e) => {
-            let (failing_phase, existing_refusal, err_planner, task_refusal) = match &e {
+            let (failing_phase, existing_refusal, err_planner, adaptive_tag, task_refusal) = match &e {
                 ArmError::Detailed { details, .. } => {
                     let phase = details.get("failing_phase").and_then(Value::as_str).map(str::to_string);
                     let br = details.get("best_refusal").cloned();
                     let pl = details.get("planner").and_then(Value::as_str).and_then(Planner::from_name);
+                    let tag = details.get("adaptive_planner").and_then(Value::as_bool) == Some(true);
                     let tr = (details.get("task_supported").and_then(Value::as_bool) == Some(false))
                         .then(|| details.get("task_reason").and_then(Value::as_str).map(str::to_string))
                         .flatten();
-                    (phase, br, pl, tr)
+                    (phase, br, pl, tag, tr)
                 }
-                _ => (None, None, None, None),
+                _ => (None, None, None, false, None),
             };
-            let adaptive_err = err_planner == Some(Planner::Adaptive) || body_requests_adaptive(body);
+            let adaptive_err =
+                adaptive_tag || err_planner == Some(Planner::Adaptive) || body_requests_adaptive(body);
             let (reachable, code, message) = rejected(e);
             let adaptive = adaptive_err.then(|| {
                 let phase = failing_phase.as_deref().unwrap_or("request");
@@ -886,6 +931,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                 code,
                 message,
                 planner: err_planner,
+                selected_chord: false,
                 task_refusal,
                 request: None,
                 adaptive,

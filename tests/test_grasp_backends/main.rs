@@ -277,6 +277,7 @@ fn strip_non_deterministic(mut m: Map<String, Value>, strip_task_fields: bool) -
     if strip_task_fields {
         m.remove("task_supported");
         m.remove("task_reason");
+        m.remove("planner");
     }
     if let Some(Value::Object(search)) = m.get_mut("search") {
         search.remove("elapsed_ms");
@@ -335,9 +336,14 @@ async fn default_compatibility_and_setup_round_trip_both_owners() {
         let d_task = grasp::dry_run_task(&sc.sup, &src, &req_task).await.fields();
 
         assert_eq!(d_none["reachable"], json!(true), "{owner:?}: {d_none:?}");
-        assert_eq!(d_none["planner"], json!("top_down"));
-        assert!(!d_none.contains_key("strategy") && !d_none.contains_key("selected_candidate"));
+        assert!(
+            !d_none.contains_key("planner")
+                && !d_none.contains_key("strategy")
+                && !d_none.contains_key("selected_candidate"),
+            "{owner:?}: default dry-run must stay byte-identical to 1.6.3 (no added planner key): {d_none:?}"
+        );
         assert_eq!(d_none, d_legacy, "{owner:?}: default vs strategy=legacy must be byte-identical");
+        assert!(!d_task.contains_key("planner"), "{owner:?}: task omitting planner must omit planner key");
         assert_eq!(d_task["task_supported"], json!(true));
         assert!(d_task["task_reason"].is_null());
         assert_eq!(
@@ -378,13 +384,14 @@ async fn task_planner_selects_adaptive_and_matches_strategy_both_owners() {
 
         assert_eq!(v_task["reachable"], json!(true), "{owner:?}: {v_task:?}");
         assert_eq!(v_task["planner"], json!("adaptive"));
+        assert!(!v_strat.contains_key("planner"), "{owner:?}: strategy-only dry-run keeps 1.6.3 keys");
         assert_eq!(v_task["outcome"], json!("selected"));
         assert_eq!(v_task["task_supported"], json!(true));
         assert!(v_task["task_reason"].is_null());
         assert_eq!(
             strip_non_deterministic(v_task, true),
             strip_non_deterministic(v_strat, false),
-            "{owner:?}: task planner=adaptive must match strategy=adaptive"
+            "{owner:?}: task planner=adaptive must match strategy=adaptive except planner/task/elapsed_ms"
         );
 
         // Live prepare + plan via task alone (no `strategy` field in body).
@@ -418,10 +425,10 @@ async fn alias_match_and_conflict_both_owners() {
         let base_req = sc.request(&poly, 0.035);
 
         // Matching aliases accepted (both dry-run and live prepare).
-        for (task, strat, want) in [
-            ("td_explicit", "legacy", Planner::TopDown),
-            ("ad_explicit", "adaptive", Planner::Adaptive),
-            ("omitted", "adaptive", Planner::Adaptive),
+        for (task, strat, want, expect_planner_key) in [
+            ("td_explicit", "legacy", Planner::TopDown, Some("top_down")),
+            ("ad_explicit", "adaptive", Planner::Adaptive, Some("adaptive")),
+            ("omitted", "adaptive", Planner::Adaptive, None),
         ] {
             let mut body = base_req.clone();
             body["task"] = json!(task);
@@ -430,7 +437,7 @@ async fn alias_match_and_conflict_both_owners() {
             dry_body["dry_run"] = json!(true);
             let dry = grasp::dry_run_task(&sc.sup, &src, &dry_body).await.fields();
             assert_eq!(dry["reachable"], json!(true), "{owner:?} {task}+{strat}: {dry:?}");
-            assert_eq!(dry["planner"], json!(want.name()));
+            assert_eq!(dry.get("planner").and_then(Value::as_str), expect_planner_key);
             let pending = sc.prepare_live(&body).await.expect("matching alias live prepare");
             assert_eq!(pending.request.planner, want);
         }
@@ -621,10 +628,18 @@ async fn zero_dry_run_mutations_and_needs_model_switch_both_owners() {
         let sc = Scene::start_dm(
             owner,
             json!({
+                "plain_ad": {
+                    "planner": "adaptive"
+                },
                 "seg_ad": {
                     "planner": "adaptive",
                     "models": {"detector": "seg"},
                     "requires": {"model_kind": "segment"}
+                },
+                "seg_metric_bad": {
+                    "planner": "adaptive",
+                    "models": {"detector": "seg"},
+                    "requires": {"model_kind": "segment", "depth": "metric"}
                 },
                 "over_ion": {
                     "planner": "adaptive",
@@ -666,14 +681,31 @@ async fn zero_dry_run_mutations_and_needs_model_switch_both_owners() {
         assert!(!dry_same.contains_key("needs_model_switch"));
         assert_eq!(src.set_models_calls.load(Ordering::SeqCst), 0);
 
-        // 3. Over-ION switch refused -> task_supported: false, TASK_UNSUPPORTED, zero switches.
+        // 3. Switching detector while leaving non-metric depth unchanged fails unchanged reqs now.
+        *src.mode.lock().unwrap() = Ok(mode_with_models(Some("det"), "detect", false));
+        req["task"] = json!("seg_metric_bad");
+        let dry_bad_depth = grasp::dry_run_task(&sc.sup, &src, &req).await.fields();
+        assert_eq!(dry_bad_depth["reachable"], json!(false), "{owner:?}: {dry_bad_depth:?}");
+        assert_eq!(dry_bad_depth["code"], json!(TASK_UNSUPPORTED));
+        assert_eq!(dry_bad_depth["task_supported"], json!(false));
+        assert_eq!(dry_bad_depth["needs_model_switch"], json!(true));
+        assert_eq!(src.set_models_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Over-ION switch refused -> task_supported: false, TASK_UNSUPPORTED, still reports needs_model_switch, zero switches.
         req["task"] = json!("over_ion");
         let dry_over = grasp::dry_run_task(&sc.sup, &src, &req).await.fields();
         assert_eq!(dry_over["reachable"], json!(false), "{owner:?}: {dry_over:?}");
         assert_eq!(dry_over["code"], json!(TASK_UNSUPPORTED));
         assert_eq!(dry_over["task_supported"], json!(false));
-        assert!(!dry_over.contains_key("needs_model_switch"));
+        assert_eq!(dry_over["needs_model_switch"], json!(true));
         assert_eq!(src.set_models_calls.load(Ordering::SeqCst), 0);
+
+        // 5. Unreachable provider with adaptive chord task (no requires/models) fails closed in dry-run like live.
+        let offline = RecordingSource::unreachable();
+        req["task"] = json!("plain_ad");
+        let dry_off = grasp::dry_run_task(&sc.sup, &offline, &req).await.fields();
+        assert_eq!(dry_off["reachable"], json!(false), "{owner:?}: {dry_off:?}");
+        assert_eq!(dry_off["code"], json!("DETECTION_UNAVAILABLE"));
         sc.stop();
     }
 }

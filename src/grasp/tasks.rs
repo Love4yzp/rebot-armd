@@ -176,7 +176,7 @@ pub async fn preflight(source: &dyn DetectionSource, planned: &mut PlannedGrasp)
         }
         let verdict = match &mode {
             Ok(m) => request.requires.check(task, m),
-            Err(e) if planned.adaptive.is_some() => {
+            Err(e) if planned.adaptive.is_some() || request.planner == Planner::Adaptive => {
                 return Err(ArmError::Detailed {
                     status: 503,
                     code: "DETECTION_UNAVAILABLE".into(),
@@ -191,7 +191,7 @@ pub async fn preflight(source: &dyn DetectionSource, planned: &mut PlannedGrasp)
         };
         planned.mode = Some(mode);
         verdict.map_err(|why| {
-            if planned.adaptive.is_some() {
+            if planned.adaptive.is_some() || request.planner == Planner::Adaptive {
                 ArmError::Detailed {
                     status: 422,
                     code: TASK_UNSUPPORTED.to_string(),
@@ -286,8 +286,10 @@ async fn switch_models(source: &dyn DetectionSource, body: &Value, task: &str) -
 }
 
 /// The dry-run task verdict on one mode reading (no switch): a budget refusal computed from the
-/// provider's catalogue, else `needs model switch` (supported, `needs_model_switch = true`) when
-/// the resident set differs, else the requirement check on the current set.
+/// provider's catalogue, else requirement checks on any slot the task does not switch, else
+/// `needs model switch` (supported) when the resident set differs, else the requirement check
+/// on the current set. The third tuple element is `needs_model_switch` (true whenever `models`
+/// would change the provider's resident set, regardless of budget/requirement feasibility).
 pub(super) fn task_verdict_detail(
     task: &str,
     requires: &TaskRequires,
@@ -296,10 +298,18 @@ pub(super) fn task_verdict_detail(
 ) -> (bool, Option<String>, bool) {
     if let Some(want) = models.filter(|w| w.switch_body(mode).is_some()) {
         let budget = mode.models.as_ref().and_then(|pm| pm.budget(&want.after(&pm.resident)));
-        return match budget {
-            Some(Err(why)) => (false, Some(format!("task {task}: model switch refused: {why}")), false),
-            _ => (true, Some("needs model switch".into()), true),
+        if let Some(Err(why)) = budget {
+            return (false, Some(format!("task {task}: model switch refused: {why}")), true);
+        }
+        // Any requirement on a slot that `models` leaves unchanged is already decidable now.
+        let unchanged_reqs = TaskRequires {
+            model_kind: want.detector.is_none().then_some(requires.model_kind).flatten(),
+            depth: want.depth.is_none().then_some(requires.depth).flatten(),
         };
+        if let Err(r) = unchanged_reqs.check(task, mode) {
+            return (false, Some(r), true);
+        }
+        return (true, Some("needs model switch".into()), true);
     }
     match requires.check(task, mode) {
         Ok(()) => (true, None, false),
