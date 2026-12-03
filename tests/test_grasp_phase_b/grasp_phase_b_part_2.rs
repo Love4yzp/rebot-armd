@@ -485,14 +485,18 @@ async fn phase_b_revalidation_and_revision_fencing_both_owners() {
             rig.bump_grasp_setup_revision().await;
             let err = rig.start_adaptive(planned).await.expect_err("stale revision must refuse BeginMacro");
             let is_plan_stale = matches!(
-                err,
+                err.unwrapped(),
                 ArmError::Motion(armd::motion::MotionError::PlanStale(_))
             ) || matches!(
-                err,
+                err.unwrapped(),
                 ArmError::Rejected { ref code, .. } | ArmError::Detailed { ref code, .. }
                     if code == "PLAN_STALE"
             );
             assert!(is_plan_stale, "{owner:?}: expected PLAN_STALE, got {err:?}");
+            let sel = armd::grasp::take_selection_summary_from_error(&err)
+                .expect("PLAN_STALE refusal must preserve adaptive grasp_selection");
+            assert_eq!(sel["outcome"], json!("selected"));
+            assert!(matches!(sel["selected_route"].as_str(), Some("top_down" | "chord")));
             rig.shutdown();
         }
 

@@ -997,6 +997,7 @@ fn captured_macro_request_fields_survive_without_a_live_action() {
         action.rt_macro_metadata = InlineMacroMetadata {
             task: task.map(HolderLabel::new),
             orientation_levelled: levelled,
+            admission_request_id: 0,
         };
 
         let record = TerminalCaptureRecord::capture_from(&inner, &action, 1, 0.01);
