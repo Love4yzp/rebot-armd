@@ -1275,13 +1275,25 @@ impl ArmSupervisor {
         let has_tool_io = self.tool_io().is_some();
         #[cfg(target_arch = "wasm32")]
         let has_tool_io = false;
+        let apply_tool_io = |schema: &mut ObservationSchema| {
+            schema.capabilities.tool_io = has_tool_io;
+            if has_tool_io && schema.active_tool.kind == "suction" {
+                if schema.capabilities.grasp_measure {
+                    schema.capabilities.grasp = true;
+                    schema.capabilities.grasp_tasks = true;
+                }
+                if schema.capabilities.cartesian {
+                    schema.capabilities.place = true;
+                }
+            }
+        };
         if self.safety_route().is_some() {
             return self
                 .hub
                 .latest_cached_schema()
                 .map(|schema| {
                     let mut schema = (*schema).clone();
-                    schema.capabilities.tool_io = has_tool_io;
+                    apply_tool_io(&mut schema);
                     schema
                 })
                 .ok_or_else(observation_unavailable);
@@ -1290,7 +1302,7 @@ impl ArmSupervisor {
             let inner = self.inner.read().await;
             if self.check_legacy_under_guard(&inner).is_ok() {
                 let mut schema = inner.schema();
-                schema.capabilities.tool_io = has_tool_io;
+                apply_tool_io(&mut schema);
                 return Ok(schema);
             }
         }
@@ -1298,7 +1310,7 @@ impl ArmSupervisor {
             Fresh::Sample(s) => {
                 if let Some(cached) = self.hub.cached_schema(s.owner.schema_revision) {
                     let mut schema = (*cached).clone();
-                    schema.capabilities.tool_io = has_tool_io;
+                    apply_tool_io(&mut schema);
                     schema.zero_convention = if s.owner.has_zero_reference {
                         serde_json::to_value(s.owner.zero_convention).ok()
                     } else {
@@ -1310,7 +1322,7 @@ impl ArmSupervisor {
             }
             Fresh::Locked(inner) => {
                 let mut schema = inner.schema();
-                schema.capabilities.tool_io = has_tool_io;
+                apply_tool_io(&mut schema);
                 Ok(schema)
             }
         }

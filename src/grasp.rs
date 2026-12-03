@@ -34,6 +34,7 @@ mod orchestrator;
 mod perception;
 mod planning;
 mod setup;
+pub mod suction;
 mod tasks;
 
 pub use admission::{
@@ -77,9 +78,10 @@ use perception::{f, median, refusal_message};
 
 pub(crate) use planning::tilted_pregrasp;
 pub use planning::{
-    dry_run, dry_run_task, expected_duration, legacy_expected_duration, parse_grasp, plan,
-    planned_top_down, prepare, prepare_from_snapshot, transition_estimate, top_down_pose, DryRun,
-    GraspRequest, PendingAdaptive, PendingGrasp, PlannedAdaptive, TopDown, PlannedGrasp,
+    check_suction_tool_io_ready, dry_run, dry_run_task, expected_duration,
+    legacy_expected_duration, parse_grasp, plan, planned_top_down, prepare,
+    prepare_from_snapshot, transition_estimate, top_down_pose, DryRun, GraspRequest,
+    PendingAdaptive, PendingGrasp, PlannedAdaptive, PlannedGrasp, TopDown,
 };
 use planning::{approach_pose, grasp_plane};
 
@@ -90,6 +92,15 @@ pub use setup::{
     AcquireCameraDown, GraspDeps, GraspSetup, HeightProbeMode, HeightSource, LoadOutcome, PreOpen,
     PreparedGraspSetup, WidthSource, YawSource, CALIBRATED_FIELDS, CAMERA_DOWN_AUTO_TILT_DEG,
     DEFAULT_SETUP_PATH,
+};
+pub use suction::{
+    check_suction_lip_workspace, dual_long_axis_yaw_delta, evaluate_eye_in_hand_recheck,
+    select_suction_plan, single_zone_world_shift, solve_pivot_tcp_3d,
+    split_workspace_for_suction_descend, suction_compliant_descent, suction_descend_z_goal,
+    suction_full_envelope, suction_rigid_envelope, suction_verify_action, PivotTcpSolution,
+    SuctionCompliantDescent, SuctionGraspSpec, SuctionVerifyAction, SuctionVerifyMode,
+    SuctionVerifyOutcome, SuctionZonePlan, PIVOT_MIN_SINGULAR_VALUE, VERIFY_TILT_THRESHOLD_DEG,
+    VERIFY_V5_LATERAL_SHIFT_M,
 };
 pub(crate) use setup::log_grasp_width_check;
 use setup::refuse_calibrated_request;

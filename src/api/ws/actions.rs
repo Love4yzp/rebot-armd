@@ -1281,6 +1281,11 @@ pub(super) async fn handle_executor_ws_action(
                 Ok(p) => p,
                 Err(e) => return immediate(off_lock_action_reject(&request_id_val, epoch, e.into())),
             };
+            if pending.suction {
+                if let Err(e) = crate::grasp::check_suction_tool_io_ready(recv_supervisor) {
+                    return immediate(off_lock_action_reject(&request_id_val, epoch, e.into()));
+                }
+            }
             let mut check = spawn_macro_check(
                 request_id_val,
                 PendingMacro::Grasp(pending),
@@ -1299,6 +1304,11 @@ pub(super) async fn handle_executor_ws_action(
                 Ok(p) => p,
                 Err(e) => return immediate(off_lock_action_reject(&request_id_val, epoch, e.into())),
             };
+            if pending.suction.is_some() {
+                if let Err(e) = crate::grasp::check_suction_tool_io_ready(recv_supervisor) {
+                    return immediate(off_lock_action_reject(&request_id_val, epoch, e.into()));
+                }
+            }
             let mut check = spawn_macro_check(
                 request_id_val,
                 PendingMacro::Place(pending),

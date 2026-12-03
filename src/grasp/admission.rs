@@ -76,6 +76,9 @@ pub fn begin_with_stamp(
     source: Arc<dyn DetectionSource>,
     planned: PlannedGrasp,
 ) -> Result<(u64, f64), ArmError> {
+    if planned.suction {
+        super::check_suction_tool_io_ready(supervisor)?;
+    }
     use crate::rt_core::requests::actions::{
         install_begin_macro, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
@@ -130,6 +133,9 @@ pub fn begin_with_stamp(
 /// Begin a planned grasp under the write lock: the action record (with its `task`) and the
 /// orchestrator. Returns (action id, expected duration).
 pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupervisor>, source: Arc<dyn DetectionSource>, planned: PlannedGrasp) -> Result<(u64, f64), ArmError> {
+    if planned.suction {
+        super::check_suction_tool_io_ready(supervisor)?;
+    }
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
     let (inner, proof) = admitted.consume()?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
@@ -178,6 +184,9 @@ pub async fn start(supervisor: &Arc<ArmSupervisor>, stamp: crate::supervisor::Ad
         let inner = supervisor.inner().read().await;
         prepare(&inner, body, stamp.estop_epoch)?
     };
+    if pending.suction {
+        super::check_suction_tool_io_ready(supervisor)?;
+    }
     let mut planned = tokio::task::spawn_blocking(move || plan(pending)).await
         .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))??;
     preflight(source.as_ref(), &mut planned).await?;
@@ -240,6 +249,9 @@ async fn begin_executor_inner(
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::requests::actions::{ActionStamp, DEFAULT_ACTION_DEADLINE};
+    if planned.suction {
+        super::check_suction_tool_io_ready(supervisor)?;
+    }
     let handle = supervisor.executor_handle().ok_or_else(|| ArmError::Rejected {
         status: 503,
         code: "EXECUTOR_UNAVAILABLE".into(),
