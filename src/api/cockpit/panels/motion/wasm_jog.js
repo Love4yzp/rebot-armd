@@ -137,7 +137,7 @@ function wjTryOpen() {
   if (WJ.gate === 'Closed' && !wjAnyDown() && wjNow() - WJ.focusAt >= 300) { WJ.gate = 'Open'; wjNote('gate_open'); }
 }
 // Re-arm tap: opens the gate; inputs still held stay dead until their release. Produces no motion.
-function wjRearm() { if (WJ.gate === 'Closed') { WJ.gate = 'Open'; wjNote('gate_rearm'); } }
+function wjRearm() { if (WJ.gate === 'Closed') { WJ.gate = 'Open'; WJ.restart = null; wjNote('gate_rearm'); } }
 // fence(): gate Closed, held inputs dead, local targets reset explicitly (no cartSync).
 function wjFence(cause) {
   WJ.gate = 'Closed';
@@ -418,8 +418,10 @@ function wjObsIsProtective(o) {
   if (!o) return false;
   if (!canMove() || gcOn() || S.presetRunning) return true;
   if (o.fault || (o.collision && o.collision.active)) return true;
-  const mr = o.motion_limit && o.motion_limit.reason;
-  if (mr && mr !== 'speed' && mr !== 'lead' && !(mr === 'power' && !(o.power && o.power.hold))) return true;
+  if (o.motion_limit != null) {
+    const mr = o.motion_limit.reason;
+    if (mr !== 'speed' && mr !== 'lead' && !(mr === 'power' && !!(o.power && o.power.hold === false))) return true;
+  }
   return false;
 }
 function wjRestartUnsafeObs(o, rs) {
@@ -787,7 +789,11 @@ function wjOnReply(o, ws) {
   if (!WJ.owns || !o || !o.jog || typeof o.jog !== 'object') return false;
   const g = WJ.g;
   if (WJ.state === 'Active' && g && ws === g.ws && o.jog.armed === g.armed) {
-    wjEnd('reply', { msg: o.message || o.reason || o.code || '-' , code: o.code || o.reason || '' });
+    if (o.code === 'JOG_ENDED' && S.obs && S.obs.jog_gen !== g.armed && S.obs.jog_cause && S.obs.jog_cause.code === 'MOTION_TIMEOUT') {
+      wjEnd('jog_gen', { code: 'MOTION_TIMEOUT' });
+    } else {
+      wjEnd('reply', { msg: o.message || o.reason || o.code || '-', code: o.code || o.reason || '' });
+    }
   }
   wjNote('reply', { armed: o.jog.armed, code: o.code || o.reason });
   return o.type === 'servo_reject' && o.code === 'STOPPED'; // an in-flight frame refused after a stop is expected
