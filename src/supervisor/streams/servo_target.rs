@@ -10,6 +10,7 @@ pub(crate) struct JogKey {
     pub(crate) epoch: u64,
     pub(crate) lease: u64,
     pub(crate) rt_owned: bool,
+    pub(crate) torqued: bool,
 }
 
 /// Provenance of the working reference (`commanded_positions`), carried through scheduled Feetech
@@ -27,7 +28,6 @@ pub(crate) struct JogTargetState {
     pub(crate) gen: u64,
     pub(crate) cause: &'static str,
     pub(crate) seen: JogKey,
-    pub(crate) last_torqued: bool,
     pub(crate) exhausted: bool,
     pub(crate) pending_release_cause: Option<&'static str>,
     pub(crate) target_armed: u64,
@@ -53,7 +53,6 @@ impl Default for JogTargetState {
             gen: 1,
             cause: "INIT",
             seen: JogKey::default(),
-            last_torqued: false,
             exhausted: false,
             pending_release_cause: None,
             target_armed: 0,
@@ -82,6 +81,7 @@ impl SupervisorInner {
             epoch: self.safety.epoch_id(),
             lease,
             rt_owned: self.rt_executor_owned,
+            torqued: self.is_torqued,
         }
     }
 
@@ -153,7 +153,6 @@ impl SupervisorInner {
         for (dst, target) in positions[..dof].iter_mut().zip(&self.scratch.targets[..dof]) {
             *dst = target.position;
         }
-        self.jog_rt.last_torqued = true;
         self.jog_rt.echo = Some(crate::model::JogEcho::new(
             tag.lease_generation,
             tag.armed,
@@ -179,7 +178,6 @@ impl SupervisorInner {
         if self.commanded_positions.len() < dof {
             return;
         }
-        self.jog_rt.last_torqued = true;
         self.jog_rt.echo = Some(crate::model::JogEcho::new(
             tag.lease_generation,
             tag.armed,
@@ -215,7 +213,7 @@ impl SupervisorInner {
         }
     }
 
-    /// Reconciles `jog_rt.gen` against `JogKey { stop, epoch, lease, rt_owned }` using a
+    /// Reconciles `jog_rt.gen` against `JogKey { stop, epoch, lease, rt_owned, torqued }` using a
     /// pre-sampled `lease` generation and any matching off-RT abort intent, releasing stale jog
     /// intents before returning `jog_gen`.
     pub(crate) fn jog_gen_now_with_lease(&mut self, lease: u64) -> u64 {
@@ -227,23 +225,28 @@ impl SupervisorInner {
                 0
             };
         }
-        if self.is_torqued != self.jog_rt.last_torqued || !self.is_torqued || !self.rt_executor_owned {
-            self.jog_rt.last_torqued = self.is_torqued;
+        let key = self.current_jog_key_with_lease(lease);
+        if key.torqued != self.jog_rt.seen.torqued || !key.torqued || !key.rt_owned {
             self.clear_jog_echo_rt();
         }
-        let key = self.current_jog_key_with_lease(lease);
         if key != self.jog_rt.seen {
             let cause = if key.stop != self.jog_rt.seen.stop {
-                "STOPPED"
+                Some("STOPPED")
             } else if key.epoch != self.jog_rt.seen.epoch {
-                "EPOCH_CHANGE"
+                Some("EPOCH_CHANGE")
             } else if key.lease != self.jog_rt.seen.lease {
-                "LEASE_CHANGE"
+                Some("LEASE_CHANGE")
+            } else if key.rt_owned != self.jog_rt.seen.rt_owned {
+                Some("OWNER_CHANGE")
+            } else if self.jog_rt.seen.torqued && !key.torqued {
+                Some("TORQUE_OFF")
             } else {
-                "OWNER_CHANGE"
+                None
             };
             self.jog_rt.seen = key;
-            self.bump_jog_gen_rt(cause);
+            if let Some(cause) = cause {
+                self.bump_jog_gen_rt(cause);
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if !self.jog_rt.exhausted {
@@ -256,8 +259,8 @@ impl SupervisorInner {
         self.jog_rt.gen
     }
 
-    /// Reconciles `jog_rt.gen` against `JogKey { stop, epoch, lease, rt_owned }` at `now` and
-    /// any matching off-RT abort intent, releasing stale jog intents before returning `jog_gen`.
+    /// Reconciles `jog_rt.gen` against `JogKey { stop, epoch, lease, rt_owned, torqued }` at `now`
+    /// and any matching off-RT abort intent, releasing stale jog intents before returning `jog_gen`.
     pub(crate) fn jog_gen_now_at(&mut self, now: Instant) -> u64 {
         self.jog_gen_now_with_lease(self.active_lease_gen_at(now))
     }

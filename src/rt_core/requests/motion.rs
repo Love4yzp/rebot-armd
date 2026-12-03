@@ -1361,7 +1361,9 @@ pub(crate) fn commit_park(inner: &mut SupervisorInner, d: &Descriptor, slot: &Pr
         req_id,
     );
     let estop_generation = inner.estop_state.requested_count();
-    let installed = install_park_at(inner, stamp, &bounded, None, Some(d.stamp.authority.epoch), true, ctx.boot, ctx.now)
+    let install_res = install_park_at(inner, stamp, &bounded, None, Some(d.stamp.authority.epoch), true, ctx.boot, ctx.now);
+    let _ = inner.jog_gen_now_at(ctx.now);
+    let installed = install_res
         .map_err(|error| {
             // A deferred MIT park has no prepared trajectory start to compare.
             if bounded.for_mit_deferral {
