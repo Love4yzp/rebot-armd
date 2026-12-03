@@ -889,7 +889,7 @@ pub(super) async fn handle_executor_ws_action(
             body,
             crate::grasp_select::SelectionLogContext {
                 request_id: (!request_id_val.is_null()).then(|| request_id_val.clone()),
-                admission_request_id: None,
+                admission_request_id: Some(stamp.request_id),
                 connection_id: Some(recv_conn_id),
             },
         )
@@ -2348,6 +2348,7 @@ pub(super) async fn complete_pending_replay(
 pub(super) async fn complete_dry_run_grasp(
     request_id: Value,
     body: Value,
+    admission_request_id: u64,
     recv_conn_id: u64,
     recv_supervisor: &Arc<ArmSupervisor>,
     recv_deps: &crate::grasp::GraspDeps,
@@ -2358,7 +2359,7 @@ pub(super) async fn complete_dry_run_grasp(
         &body,
         crate::grasp_select::SelectionLogContext {
             request_id: (!request_id.is_null()).then(|| request_id.clone()),
-            admission_request_id: None,
+            admission_request_id: Some(admission_request_id),
             connection_id: Some(recv_conn_id),
         },
     )
