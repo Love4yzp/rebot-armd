@@ -322,6 +322,29 @@ fn evaluate_post_switch_requirements(
             return Err((format!("task {task}: model switch refused: {why}"), true));
         }
     }
+    // Validate declared catalogue slot kinds independently of `requires` (M1): assigning a depth
+    // model to `detector` or a detector model to `depth` is rejected by the live provider as
+    // `TASK_UNSUPPORTED`, so dry-run and live preflight both refuse it before issuing a swap.
+    if let Some(Some(det_name)) = &want.detector {
+        if let Some(have_kind) = mode.models.as_ref().and_then(|pm| pm.catalogue_kinds.get(det_name)) {
+            if !matches!(have_kind.as_str(), "detect" | "segment" | "obb") {
+                return Err((
+                    format!("task {task}: model switch refused: model \"{det_name}\" has kind {have_kind}, not a detector"),
+                    true,
+                ));
+            }
+        }
+    }
+    if let Some(Some(depth_name)) = &want.depth {
+        if let Some(have_kind) = mode.models.as_ref().and_then(|pm| pm.catalogue_kinds.get(depth_name)) {
+            if have_kind != "depth" {
+                return Err((
+                    format!("task {task}: model switch refused: model \"{depth_name}\" has kind {have_kind}, not depth"),
+                    true,
+                ));
+            }
+        }
+    }
     if let Some(req_kind) = requires.model_kind {
         match &want.detector {
             None => {
@@ -483,6 +506,11 @@ async fn preflight_task_reqs(
             });
         }
         Err(e) => {
+            // Intentional 1.6.3 compatibility (pinned by
+            // `task_requirement_on_a_legacy_provider_and_provider_down` in
+            // `tests/test_grasp/grasp_part_3.rs`): live top-down grasps still admit when
+            // `mode_info()` fails so the orchestrator fails with `DETECTION_UNAVAILABLE` using the
+            // cached `planned.mode`.
             return Ok(PreflightOutcome {
                 mode: Some(Err(e)),
                 task: Some((true, None)),

@@ -7,7 +7,7 @@ use crate::kinematics::{self, Mat3, Pose, Vec3};
 use crate::motion::{self, GoalFrame, MotionError, PlanInput};
 use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
 
-use super::backend::{body_requests_adaptive, check_availability};
+use super::backend::{body_requests_adaptive, check_availability, parse_explicit_strategy};
 use super::{
     box_centre, camera_down_mode, camera_down_pose, check_static_task_requirements, look_down,
     refuse_calibrated_request, run_preflight, CamModel, DetectionSource, GraspSetup,
@@ -221,6 +221,9 @@ fn adaptive_planner_err(phase: &'static str, source: PlannerSource, err: ArmErro
 /// Under the lock: parse and check preconditions for both `top_down` (default / `strategy: "legacy"`)
 /// and `adaptive` (task `planner: "adaptive"` or `strategy: "adaptive"`, phase B live execution).
 pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
+    if body.is_object() {
+        let _ = parse_explicit_strategy(body)?;
+    }
     let req_adaptive = body_requests_adaptive(body);
     let mut pending = match prepare_any(inner, body, epoch) {
         Ok(p) => p,
@@ -234,6 +237,25 @@ pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Pend
     let state = shared_inner(inner, &pending, body, adaptive);
     if adaptive {
         pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", source, e))?);
+    } else {
+        pending.shared = Some(state?);
+    }
+    Ok(pending)
+}
+
+/// Legacy dry-run preparation preserving 1.6.3 task-free error payloads (no `[request]` /
+/// `[snapshot]` prefix on task-free `strategy: "adaptive"` prep errors).
+fn prepare_dry_run_legacy(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
+    let mut pending = prepare_any(inner, body, epoch)?;
+    let adaptive = pending.request.planner == Planner::Adaptive;
+    let source = pending.request.planner_source;
+    let state = shared_inner(inner, &pending, body, adaptive);
+    if adaptive {
+        pending.adaptive = Some(if source == PlannerSource::Task {
+            state.map_err(|e| adaptive_planner_err("snapshot", source, e))?
+        } else {
+            state?
+        });
     } else {
         pending.shared = Some(state?);
     }
@@ -255,11 +277,11 @@ fn prepare_any(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Pend
     if epoch != inner.safety.epoch_id() {
         return Err(crate::safety::SafetyError::EpochMismatch { expected: inner.safety.epoch_id(), received: epoch }.into());
     }
-    let adaptive = request.planner == Planner::Adaptive;
+    let wrap_task_adaptive = request.planner == Planner::Adaptive && request.planner_source == PlannerSource::Task;
     let source = request.planner_source;
-    check_availability(&request, &inner.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
+    check_availability(&request, &inner.config).map_err(|e| if wrap_task_adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
     check_static_task_requirements(&request)?;
-    let input = inner.plan_input().map_err(|e| if adaptive { adaptive_planner_err("request", source, e) } else { e })?;
+    let input = inner.plan_input().map_err(|e| if wrap_task_adaptive { adaptive_planner_err("request", source, e) } else { e })?;
     Ok(PendingGrasp {
         input,
         request: Box::new(request),
@@ -399,6 +421,7 @@ pub fn prepare_from_snapshot(
     if !body.is_object() {
         return Err(MotionError::InvalidCommand("Command body must be an object".into()).into());
     }
+    let _ = parse_explicit_strategy(body)?;
     if epoch != snap.owner.authority.epoch {
         return Err(crate::safety::SafetyError::EpochMismatch {
             expected: snap.owner.authority.epoch,
@@ -632,8 +655,9 @@ pub struct DryRun {
     /// Resolved planner backend (`"top_down"` or `"adaptive"`), when the request parsed.
     pub planner: Option<Planner>,
     /// Requests with a task: whether the arm and provider serve it (true when it has no
-    /// unmet requirements or the provider cannot be read for `top_down`) and why not
-    /// (`needs model switch`, supported, when the task's models differ from the resident ones).
+    /// unmet requirements, false with `DETECTION_UNAVAILABLE` when requirements or models cannot
+    /// be verified against an unreachable provider) and why not (`needs model switch`, supported,
+    /// when the task's models differ from the resident ones).
     pub task: Option<(bool, Option<String>)>,
     /// True when the task's `models` would switch the provider's resident set (dry-run never switches).
     pub needs_model_switch: bool,
@@ -813,6 +837,23 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
         let api = ApiError::from(e);
         (false, api.code.or(Some(api.error)), Some(api.message))
     };
+    // Preserve 1.6.3 validation order: validate `strategy` before body/snapshot checks.
+    if body.is_object() {
+        if let Err(e) = parse_explicit_strategy(body) {
+            let (reachable, code, message) = rejected(e.into());
+            return DryRunPlanResult {
+                reachable,
+                code,
+                message,
+                planner: None,
+                selected_chord: false,
+                task_refusal: None,
+                preflight_spec: None,
+                adaptive: None,
+                admission: None,
+            };
+        }
+    }
     // Adaptive requests carry `legacy` directly from `select_adaptive_route`'s single shared
     // `plan_legacy_top_down` call; top_down requests run `plan(pending)` once.
     let pending_res: Result<PendingGrasp, ArmError> =
@@ -823,7 +864,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
             }
         } else {
             let inner = supervisor.inner().read().await;
-            prepare(&inner, body, inner.safety.epoch_id())
+            prepare_dry_run_legacy(&inner, body, inner.safety.epoch_id())
         };
     match pending_res {
         Ok(mut pending) => {
