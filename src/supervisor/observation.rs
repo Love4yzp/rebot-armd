@@ -1099,6 +1099,8 @@ impl ArmSupervisor {
                     if let Some((pub_cfg, _)) = self.published_config.latest_with_gen_if_available() {
                         schema.kinematics_correction = pub_cfg.config.arm_model.correction().copied();
                         schema.camera_mount = pub_cfg.config.camera_mount.clone();
+                        schema.workspace = pub_cfg.config.workspace.clone();
+                        schema.gripper_policy = pub_cfg.config.gripper_policy.clone();
                     }
                     return Ok(schema);
                 }

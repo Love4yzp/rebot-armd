@@ -432,3 +432,162 @@ async fn run_sequence_pins_lifecycle_test(owner: RtOwner) {
 async fn sequence_pins_enforced_while_running_and_released_before_cleanup_executor() {
     run_sequence_pins_lifecycle_test(RtOwner::Executor).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_schema_reflects_live_floor_keepout_and_gripper_policy() {
+    let (vision_addr, _vision_state, vision_jh) = spawn_mock_vision().await;
+    let rig = Rig::new(RtOwner::Executor, |cfg| {
+        cfg.lease_timeout_ms = 60_000;
+    })
+    .await;
+    let det_up = armd::api::proxy::DetectorUpstream::parse(&format!("http://{vision_addr}")).unwrap();
+    let cal_deps = CalibrationDeps::new(rig.calib_path.clone(), Some(rig.setup_path.clone()), det_up);
+    // Hold the detached legacy write lock across every commit and schema read to prove zero
+    // fallback to `SupervisorInner` on executor.
+    let _detached = rig.sup.inner().write().await;
+
+    let schema0 = rig.sup.schema().await.expect("initial executor schema");
+    let ws0 = schema0.workspace.as_ref().expect("rebot_dm workspace");
+    let floor0 = ws0.floor_z_m;
+    assert!(
+        !ws0.keepout_boxes.iter().any(|b| b.name == "schema_live_box"),
+        "baseline schema must not already contain schema_live_box"
+    );
+    let gp0 = schema0.gripper_policy.as_ref().expect("rebot_dm gripper_policy");
+    assert!(gp0.jaw_opening.as_ref().is_none_or(|j| !j.calibrated));
+
+    // 1. Commit a runtime keep-out box on the executor and verify `schema().workspace` updates.
+    let pub0 = rig.sup.published_config().await.unwrap();
+    let (plan, pb, rb, eb) =
+        keepout_plan(&rig, &pub0, vec![make_box("schema_live_box", 0.3)], 1, 10, rig.lease_gen, true);
+    run_config_commit(&rig.sup, plan, || Ok(()), move |cfg, act| {
+        if let Some(ws) = cfg.config.workspace.as_mut() {
+            ws.keepout_boxes = eb;
+        }
+        cfg.keepout.profile = Some(pb);
+        cfg.keepout.runtime_boxes = rb;
+        cfg.keepout.runtime = true;
+        cfg.keepout.revision = act.revision;
+    })
+    .await
+    .expect("keepout commit");
+    let schema1 = rig.sup.schema().await.expect("schema after keepout commit");
+    assert!(
+        schema1
+            .workspace
+            .as_ref()
+            .expect("workspace after keepout")
+            .keepout_boxes
+            .iter()
+            .any(|b| b.name == "schema_live_box"),
+        "executor schema must expose newly committed keep-out box"
+    );
+
+    // 2. Commit a gripper calibration policy on the executor and verify `schema().gripper_policy` updates.
+    let pub1 = rig.sup.published_config().await.unwrap();
+    let jaw = armd::model::JawOpening {
+        points: vec![[0.0, 0.0], [-5.0, 0.075]],
+        calibrated: true,
+    };
+    let mut next_policy = pub1.config.gripper_policy.clone().expect("base gripper_policy");
+    next_policy.jaw_opening = Some(jaw.clone());
+    next_policy.closed_rad += 0.02;
+    let adm = capture_config_admission(&rig.sup, 10, rig.lease_gen, Some(rig.epoch));
+    let prop = build_config_proposal(
+        &rig.sup,
+        ConfigDomain::GripperCalibration,
+        pub1.gripper_calib_revision,
+        adm,
+        rig.lease_gen,
+        pub1.workspace_revision,
+    );
+    let pol_pub = next_policy.clone();
+    let jaw_pub = jaw.clone();
+    run_config_commit(
+        &rig.sup,
+        ConfigCommitPlan {
+            proposal: prop,
+            auth: ConfigAuthContext {
+                admission: adm,
+                lease_holder: Some((HolderLabel::new(&rig.lease_conn), rig.lease_gen)),
+            },
+            precheck: ReservePrecheck::GripperCalibration {
+                candidate_policy: Some(next_policy.clone()),
+            },
+            candidate: ConfigCandidate::GripperCalibration {
+                offset_rad: Some(0.02),
+                policy: next_policy.clone(),
+                jaw_opening: Some(jaw),
+                clear_stale: true,
+            },
+            write: ConfigWriteOp::from(Some(PendingWrite::new(
+                rig.gripper_calib_path.clone(),
+                serde_json::to_string_pretty(&armd::gripper_calib::GripperCalibFile {
+                    offset_rad: Some(0.02),
+                    jaw_opening: Some(jaw_pub.clone()),
+                    ts: Some(1),
+                    stale: None,
+                    tool_id: Some(pub1.config.active_tool.id.clone()),
+                    tool_config_digest: Some(pub1.config.active_tool.config_digest.clone()),
+                })
+                .unwrap(),
+            ))),
+            expected_workspace_revision: None,
+            expected_poses_revision: None,
+        },
+        || Ok(()),
+        move |cfg, act| {
+            cfg.config.gripper_policy = Some(pol_pub);
+            cfg.gripper_calib_offset = Some(0.02);
+            cfg.gripper_calib_jaw_opening = Some(jaw_pub);
+            cfg.gripper_calib_invalid = false;
+            cfg.gripper_calib_revision = act.revision;
+        },
+    )
+    .await
+    .expect("gripper calibration commit");
+    let schema2 = rig.sup.schema().await.expect("schema after gripper policy commit");
+    let gp2 = schema2.gripper_policy.as_ref().expect("updated gripper_policy");
+    assert!((gp2.closed_rad - next_policy.closed_rad).abs() < 1e-6);
+    assert_eq!(gp2.jaw_opening.as_ref().map(|j| j.calibrated), Some(true));
+    assert_eq!(gp2.jaw_opening.as_ref().map(|j| j.points.as_slice()), Some(next_policy.jaw_opening.as_ref().unwrap().points.as_slice()));
+
+    // 3. Commit a calibration update with a new table_z_m (updating effective floor_z_m) and
+    //    verify `schema().workspace` reflects the new floor while retaining keep-out boxes.
+    let mut cal_body = sample_apply_body(false, false);
+    cal_body["table_z_m"] = json!(0.045);
+    let cal_req = armd::calibration::parse_apply(&cal_body).unwrap();
+    let cal_auth = armd::calibration::ExecutorCalibAuth {
+        admission: capture_config_admission(&rig.sup, 10, rig.lease_gen, Some(rig.epoch)),
+        lease_holder: Some((HolderLabel::new(&rig.lease_conn), rig.lease_gen)),
+        operator_grant: armd::auth::OperatorGrant::unenforced(),
+        auth_check: Arc::new(|| Ok(())),
+        txn_id: None,
+    };
+    let _applied = armd::calibration::apply_executor(&rig.sup, &cal_deps, cal_req, cal_auth)
+        .await
+        .expect("calibration apply updating floor_z_m");
+    let pub_after = rig.sup.published_config().await.unwrap();
+    assert_eq!(pub_after.floor_source, "calibration_camera");
+    let expected_floor = pub_after.config.workspace.as_ref().expect("published workspace").floor_z_m;
+    assert!(
+        (expected_floor - floor0).abs() > 1e-3,
+        "test must move floor_z_m away from baseline ({floor0} -> {expected_floor})"
+    );
+    let schema3 = rig.sup.schema().await.expect("schema after floor commit");
+    let ws3 = schema3.workspace.as_ref().expect("workspace after floor commit");
+    assert!(
+        (ws3.floor_z_m - expected_floor).abs() < 1e-6,
+        "executor schema floor_z_m {} must equal committed effective floor {}",
+        ws3.floor_z_m,
+        expected_floor
+    );
+    assert!(
+        ws3.keepout_boxes.iter().any(|b| b.name == "schema_live_box"),
+        "executor schema must retain committed keep-out box after floor update"
+    );
+
+    drop(_detached);
+    vision_jh.abort();
+    rig.shutdown().await;
+}
