@@ -786,6 +786,11 @@
     "tool_id": "b601dm_gripper",
     "edge_to_low_m": 0.0023
   },
+  "servo_identification": {
+    "axes": [0, 1, 2, 3, 5],
+    "max_amplitude_rad": 0.02,
+    "max_speed_scale": 0.1
+  },
   "ui": {
     "cartesian": "client_ik_b601",
     "calibration": ["inspect", "wizard", "hand_eye"],

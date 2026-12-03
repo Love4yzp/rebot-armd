@@ -1657,17 +1657,15 @@ pub struct ArmConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog_speed_scale_max: Option<f64>,
     /// Optional per-joint servo lag model for the WASM jog speed cap; None uses actuator-family defaults.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jog_lag: Option<Box<crate::jog::JogLagPolicy>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub jog_lag: Option<Box<crate::jog::JogLagPolicy>>,
     /// Optional jog tuning block (e.g. `jog.view.wmax`, default 0.8 rad/s).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jog: Option<crate::jog::JogProfileConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub jog: Option<crate::jog::JogProfileConfig>,
+    /// Qualified servo identification envelope; required on real followers.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub servo_identification: Option<ServoIdentificationProfile>,
     /// Same-side (backlash-free) final approach (`src/backlash.rs`); None = direct motions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backlash_approach: Option<crate::backlash::BacklashApproach>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub backlash_approach: Option<crate::backlash::BacklashApproach>,
     /// Collision guard (`src/collision.rs`); None = defaults, guard off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collision: Option<crate::collision::CollisionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub collision: Option<crate::collision::CollisionPolicy>,
     /// Torque-saturation guard (`src/torque_guard.rs`); None = off. Needs `damiao_ranges`
     /// (the per-joint TMAX) when enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1835,6 +1833,7 @@ impl Default for ArmConfig {
             jog_speed_scale_max: None,
             jog_lag: None,
             jog: None,
+            servo_identification: None,
             backlash_approach: None,
             collision: None,
             torque_guard: None,
@@ -2398,11 +2397,9 @@ impl ArmConfig {
                 "servo_max_lead_rad {} must be positive and below the following-error bound {} rad",
                 self.servo_max_lead_rad, self.following_error.max_error_rad));
         }
+        if let Some(si) = &self.servo_identification { si.validate(self.arm_dof(), self.gripper_index())?; }
         if !self.rest_pose_tolerance_rad.is_finite() || self.rest_pose_tolerance_rad <= 0.0 {
-            return Err(format!(
-                "rest_pose_tolerance_rad {} must be finite and positive",
-                self.rest_pose_tolerance_rad
-            ));
+            return Err(format!("rest_pose_tolerance_rad {} must be finite and positive", self.rest_pose_tolerance_rad));
         }
         let builtin = self.kinematics == Some(KinematicsModel::RebotDevArm) || self.gravity_model == Some(GravityModel::RebotDevArm);
         if builtin && self.uses_urdf() {
@@ -3707,6 +3704,7 @@ impl ArmConfig {
             jog_speed_scale_max: None,
             jog_lag: None,
             jog: Some(crate::jog::JogProfileConfig::default()),
+            servo_identification: Some(ServoIdentificationProfile::b601_dm()),
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
             backlash_approach: Some(crate::backlash::BacklashApproach::default()),
@@ -4186,10 +4184,9 @@ pub struct SchemaField {
 }
 
 mod capabilities;
-pub use capabilities::{
-    Capabilities, GraspBackendCapability, PolicyRuntimeCapabilities, TeachCapabilities,
-    VisionCapabilities, CAPABILITIES_VERSION, TEACH_VERSION, VISION_MODE_ENDPOINT,
-};
+mod servo_id;
+pub use servo_id::ServoIdentificationProfile;
+pub use capabilities::{Capabilities, GraspBackendCapability, PolicyRuntimeCapabilities, TeachCapabilities, VisionCapabilities, CAPABILITIES_VERSION, TEACH_VERSION, VISION_MODE_ENDPOINT};
 
 /// `capabilities.calibration_tools` (also in `GET /api/v1/calibration`). A client renders only
 /// the tools with `supported: true`; an unsupported tool carries `reason`.

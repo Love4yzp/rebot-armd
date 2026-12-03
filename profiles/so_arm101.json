@@ -265,6 +265,11 @@
       { "id": 6, "zero_step": 2048, "protection_current_raw": 250, "overload_torque_raw": 25 }
     ]
   },
+  "servo_identification": {
+    "axes": [0, 1, 2, 3, 4],
+    "max_amplitude_rad": 0.05,
+    "max_speed_scale": 0.3
+  },
   "ui": {
     "cartesian": "move_relative",
     "presets": { "inspect": [0.0, -0.45, 0.45, 0.95, 0.0, 0.0] },
