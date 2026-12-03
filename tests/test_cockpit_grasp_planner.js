@@ -69,9 +69,11 @@ Object.defineProperty(els['gset-task-list'], 'textContent', {
 });
 
 const sent = [];
+const toasts = [];
 const ctx = {
   $: (id) => els[id] || null,
   t: (k) => k,
+  toast: (msg, lvl) => { toasts.push({ msg, lvl }); },
   setText: (el, txt) => { if (el) el.textContent = txt; },
   S: { ui: 'expert', leaseGeneration: 1, caps: { grasp: true } },
   VM: { kind: 'segment', models: { resident: { detector: 'seg' } } },
@@ -117,6 +119,7 @@ vm.createContext(ctx);
 const snippet = [
   sliceFn(graspJs, 'function graspTasks()'),
   sliceFn(graspJs, 'function taskInvalidReason(name)'),
+  sliceFn(graspJs, 'function graspSelectedInvalid()'),
   sliceFn(graspJs, 'function taskUsable(tk, name)'),
   sliceFn(graspJs, 'function graspTaskCur()'),
   sliceFn(graspJs, 'function gsetTasksRender()'),
@@ -159,17 +162,37 @@ vm.runInContext(snippet, ctx);
   assert.equal(sent[2].body.task, 'plain');
   assert.equal('strategy' in sent[2].body, false);
 
-  // 4. Invalid loaded task is listed with its reason, disabled, and excluded from graspTaskCur().
+  // 4. Prototype property names are never misclassified as invalid (Minor 1).
+  ctx.GR.invalidTasks = {};
+  assert.equal(ctx.taskInvalidReason('constructor'), null);
+  assert.equal(ctx.taskInvalidReason('__proto__'), null);
+
+  // 5. Invalid saved task keeps selection, shows reason, disables Go, and NEVER falls back to Default (M3).
   ctx.GR.setup.tasks.bad_legacy = { models: { depth: null }, requires: { depth: 'metric' } };
   ctx.GR.invalidTasks = { bad_legacy: 'grasp task bad_legacy: models.depth unloads depth' };
   ctx.GR.task = 'bad_legacy';
   assert.equal(ctx.graspTaskCur(), null);
+  ctx.renderGrasp();
+  assert.equal(els['grasp-task-name'].textContent, 'bad_legacy — grasp task bad_legacy: models.depth unloads depth');
+  assert.equal(els['grasp-go'].disabled, true, 'Go must stay disabled while invalid task is selected');
+  assert.equal(els['grasp-orient'].disabled, true);
+  await ctx.graspGo();
+  assert.equal(sent.length, 3, 'graspGo must never fall back to standalone strategy for invalid task');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].msg, 'grasp task bad_legacy: models.depth unloads depth');
   ctx.gsetTasksRender();
   const badRow = taskListChildren.find((b) => b.children[0].children[0].textContent === 'bad_legacy');
   assert.ok(badRow, 'invalid task must be listed');
   assert.equal(badRow.disabled, true);
   assert.equal(badRow.attrs['aria-disabled'], 'true');
+  assert.equal(badRow.attrs['aria-checked'], 'true', 'invalid saved task stays highlighted until user switches');
   assert.equal(badRow.children[0].children[1].textContent, 'grasp task bad_legacy: models.depth unloads depth');
 
-  console.log('PASS cockpit grasp planner: strategy omitted with task, shown per task planner, invalid tasks listed with reason');
+  // Selecting Default explicitly re-enables Go and dispatches normally.
+  ctx.GR.task = null;
+  ctx.renderGrasp();
+  assert.equal(els['grasp-go'].disabled, false);
+  assert.equal(els['grasp-task-name'].textContent, 'oc.task.def');
+
+  console.log('PASS cockpit grasp planner: strategy omitted with task, shown per task planner, invalid tasks block Go without fallback');
 })();

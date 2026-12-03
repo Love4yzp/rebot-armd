@@ -208,6 +208,8 @@ function graspDraw(g, rect, fresh) {
 async function graspGo() {
   const s = GR.sel;
   if (!s || GR.sending) return;
+  const inv = graspSelectedInvalid();
+  if (inv) { toast(inv.reason, 'err'); renderGrasp(); return; }
   if (!armUi.allows('grasp')) { armRefusal('grasp', armUi.why('grasp')); renderGrasp(); return; } // the button is hidden too
   if (isLocked()) { toast(lockReason(), 'err'); flashLock(); return; }
   if (leaseModalOrPending()) return;
@@ -246,21 +248,22 @@ function renderGrasp() {
   $('grasp-sub').hidden = !!run || !measOk;
   setText($('meas-sub'), t('oc.meas.sub', { cm: (MS_REQ.baseline_m * 50).toFixed(0) }));
   $('grasp-task').hidden = !!run || !(GR.supported || (S.caps && S.caps.grasp));
-  const tk = graspTaskCur();
+  const inv = graspSelectedInvalid();
+  const tk = inv ? null : graspTaskCur();
   const tkObj = tk ? graspTasks()[tk] : null;
   const orientKey = tk
     ? (tkObj && tkObj.planner === 'adaptive' ? 'oc.orient.adaptive' : 'oc.orient.legacy')
     : (GR.strategy === 'legacy' ? 'oc.orient.legacy' : 'oc.orient.adaptive');
-  setText($('grasp-task-name'), tk || t('oc.task.def'));
+  setText($('grasp-task-name'), inv ? (inv.name + ' — ' + inv.reason) : (tk || t('oc.task.def')));
   $('grasp-orient').hidden = $('grasp-task').hidden;
-  $('grasp-orient').disabled = !!tk;
+  $('grasp-orient').disabled = !!(tk || inv);
   setText($('grasp-orient-name'), t(orientKey));
   bar.querySelector('.grasp-acts').classList.toggle('one', !!run || !measOk || !graspOk);
   $('grasp-prog').hidden = !run;
   $('grasp-go').hidden = !!run || !graspOk;
   $('grasp-cancel').hidden = !!run;
   $('grasp-stop').hidden = !run;
-  $('grasp-go').disabled = GR.sending || !GR.sel || !graspOk;
+  $('grasp-go').disabled = GR.sending || !GR.sel || !graspOk || !!inv;
   const mg = $('meas-go');
   mg.hidden = !!run || !measOk;
   mg.disabled = GR.sending || !GR.sel || MS.state === 'running' || MS.state === 'starting';
@@ -1420,7 +1423,16 @@ GR.task = store('rebot.grasp.task') || null;
 GR.strategy = store('rebot.grasp.strategy') === 'adaptive' ? 'adaptive' : 'legacy';
 function graspTasks() { return (GR.setup && GR.setup.tasks && typeof GR.setup.tasks === 'object') ? GR.setup.tasks : {}; }
 function taskInvalidReason(name) {
-  return (name && GR.invalidTasks && typeof GR.invalidTasks === 'object' && GR.invalidTasks[name]) || null;
+  if (!name || !GR.invalidTasks || typeof GR.invalidTasks !== 'object') return null;
+  if (!Object.prototype.hasOwnProperty.call(GR.invalidTasks, name)) return null;
+  const why = GR.invalidTasks[name];
+  return typeof why === 'string' && why.length ? why : null;
+}
+function graspSelectedInvalid() {
+  const tasks = graspTasks();
+  if (!GR.task || !Object.prototype.hasOwnProperty.call(tasks, GR.task)) return null;
+  const reason = taskInvalidReason(GR.task);
+  return reason ? { name: GR.task, reason } : null;
 }
 function taskUsable(tk, name) {
   if (taskInvalidReason(name)) return false;
@@ -1433,7 +1445,7 @@ function taskUsable(tk, name) {
 }
 function graspTaskCur() {
   const tasks = graspTasks();
-  return GR.task && tasks[GR.task] && taskUsable(tasks[GR.task], GR.task) ? GR.task : null;
+  return GR.task && Object.prototype.hasOwnProperty.call(tasks, GR.task) && taskUsable(tasks[GR.task], GR.task) ? GR.task : null;
 }
 function gsetTasksRender() {
   const box = $('gset-tasks');
@@ -1442,7 +1454,8 @@ function gsetTasksRender() {
   box.hidden = !GR.setup;
   const list = $('gset-task-list');
   list.textContent = '';
-  const cur = graspTaskCur();
+  const invSel = graspSelectedInvalid();
+  const cur = invSel ? invSel.name : graspTaskCur();
   const add = (name, title, desc, invalidReason) => {
     const b = document.createElement('button');
     b.type = 'button'; b.className = invalidReason ? 'gset-task is-invalid' : 'gset-task';
