@@ -3,16 +3,11 @@
 // T16 (no change without the flag), T17 (blur with the Stop dropped).
 //
 // Server fields of phase B1 (observation `stop_generation`, `jog_gen`, `jog_cause`, `jog_echo`; replies tagged
-// `jog {armed, seq}`): when the observation has no `jog_gen`, the WebSocket proxy of this test emulates them
-// (STUB mode: jog_gen advances on an acknowledged Stop, an epoch or lease change and 200 ms without a jog frame;
-// jog frames naming an old `armed` / `stop_generation` are refused by the proxy; `jog_echo` names the last
-// forwarded frame). Assertions that depend on that emulation are logged `PENDING-B1` in addition to ok / FAIL.
-// SO-ARM101 on mock armd publishes no model (self_test:served_period, mock serves 20 ms, the snapshot 40 ms): the
-// test serves the so_arm101_stock snapshot of target/jog-wasm/vectors.json as the model and strips `model_rev`
-// from forwarded frames (also PENDING-B1 / phase A).
+// `jog {armed, seq}`) and the live SO-ARM101 / B601-DM kinematics models come directly from real `armd`.
+// The WebSocket proxy is a passive recorder with explicit fault-injection switches (`dropStop` for T12/T17,
+// `modelRev` for A5 model-change fence).
 //
-// Needs: armd built with ARMD_JOG_WASM (scripts/build_jog_wasm.sh), the parity vectors
-// (ARMD_JOG_VECTORS_OUT=target/jog-wasm/vectors.json cargo test --features testing --test test_jog parity).
+// Needs: armd built with ARMD_JOG_WASM (scripts/build_jog_wasm.sh).
 // Run: node tests/test_cockpit_wasm_jog_playwright.js   (SHOT_DIR=<dir> keeps screenshots, CASES=a4,a5,... selects)
 'use strict';
 
@@ -26,18 +21,15 @@ try { ({ chromium } = require('playwright')); } catch (_) { ({ chromium } = requ
 
 const ROOT = path.resolve(__dirname, '..');
 const ARMD_BIN = process.env.ARMD_BIN || path.join(ROOT, 'target', 'debug', 'armd');
-const VECTORS = process.env.JOG_VECTORS || path.join(ROOT, 'target', 'jog-wasm', 'vectors.json');
 const SHOT_DIR = process.env.SHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'armd-wasmjog-shots-'));
 const CASES = new Set((process.env.CASES || 'a4,a5,a7,t12,t16,t17,shots').split(','));
 const FORBIDDEN_PORTS = new Set([18765, 18001, 18990, 8001, 8090, 8765]);
 const PROFILES = { so: path.join(ROOT, 'profiles', 'so_arm101.json'), dm: path.join(ROOT, 'kits', 'recamera-b601dm', 'profile', 'rebot-b601dm.json') };
-const SO_STUB_REV = 'stub-so-0000000000000000-1-00000000';
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
-let fails = 0, pendings = 0;
-const results = { metrics: {}, pending: [], consoleErrors: [] };
-const check = (ok, msg, { pending = false } = {}) => {
-  if (pending) { pendings++; results.pending.push(msg); }
-  log(`${ok ? 'ok  ' : 'FAIL'} ${pending ? '[PENDING-B1] ' : ''}${msg}`);
+let fails = 0;
+const results = { metrics: {}, consoleErrors: [] };
+const check = (ok, msg) => {
+  log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`);
   if (!ok) fails++;
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -66,59 +58,35 @@ async function startArmd(config) {
   return { port, pid, stop, out };
 }
 
-/* ---------- WebSocket proxy with the B1 field emulation ---------- */
-function makeProxy(prof) {
-  const px = { stub: null, jogGen: 1, stopGen: 0, cause: { gen: 1, code: 'boot' }, last: null, leaseGen: null, epoch: null,
-    dropStop: false, dropJogFrames: false, modelRev: null, stripModelRev: false, soStub: false,
-    frames: [], sentAll: [], obs: [], stops: [], pendingStops: new Set(), rejects: [], client: null };
-  px.advance = (code) => { px.jogGen++; px.cause = { gen: px.jogGen, code }; };
-  px.timer = setInterval(() => {
-    if (px.stub && px.last && px.last.armed === px.jogGen && Date.now() - px.last.at > 200) px.advance('frame_timeout');
-  }, 10);
+/* ---------- WebSocket proxy: passive recorder + explicit fault injection ---------- */
+function makeProxy() {
+  const px = {
+    dropStop: false, modelRev: null,
+    frames: [], sentAll: [], obs: [], stops: [], serverRejects: [], client: null,
+  };
   px.fromClient = (raw, server) => {
     let m; try { m = JSON.parse(String(raw)); } catch (_) { server.send(raw); return; }
     const now = Date.now();
     px.sentAll.push({ t: now, type: m.type, path: m.path, jog: !!m.jog, rev: m.model_rev !== undefined });
     if (m.type === 'servo') {
       px.frames.push({ t: now, jog: m.jog || null, model_rev: m.model_rev, positions: m.positions, generation: m.generation });
-      if (m.jog && px.stub !== false) {
-        const bad = m.jog.armed !== px.jogGen ? 'JOG_ENDED' : m.jog.stop_generation !== px.stopGen ? 'STOPPED' : '';
-        if (bad) { const rej = { type: 'servo_reject', code: bad, reason: bad.toLowerCase(), message: 'stub ' + bad, jog: { armed: m.jog.armed, seq: m.jog.seq } }; px.rejects.push(rej); px.client.send(JSON.stringify(rej)); return; }
-        px.last = { armed: m.jog.armed, seq: m.jog.seq, at: now, gen: m.generation, positions: m.positions };
-        if (px.dropJogFrames) return;
-        const fwd = { ...m }; delete fwd.jog; if (px.stripModelRev) delete fwd.model_rev;
-        server.send(JSON.stringify(fwd)); return;
-      }
     }
     if (m.type === 'command' && m.path === '/api/v1/motion/stop') {
       px.stops.push({ t: now, request_id: m.request_id });
       if (px.dropStop) return;
-      px.pendingStops.add(m.request_id);
     }
     server.send(raw);
   };
   px.fromServer = (raw) => {
     let o; try { o = JSON.parse(String(raw)); } catch (_) { px.client.send(raw); return; }
-    if (o.type === 'command_ack' && px.pendingStops.has(o.request_id)) {
-      px.pendingStops.delete(o.request_id);
-      if (px.stub) { px.stopGen++; px.advance('stop'); if (o.stop_generation === undefined) o.stop_generation = px.stopGen; }
-    } else if (o.type === 'command_reject' && px.pendingStops.has(o.request_id)) px.pendingStops.delete(o.request_id);
-    if (o.type === 'servo_reject' || o.type === 'command_reject') { px.serverRejects = px.serverRejects || []; px.serverRejects.push(o); }
-    if (o.type === 'lease_granted') { if (px.stub && px.leaseGen != null && o.generation !== px.leaseGen) px.advance('lease'); px.leaseGen = o.generation; }
-    if (o.type === 'lease_lost' || o.type === 'lease_released') { if (px.stub) px.advance('lease'); }
+    if (o.type === 'servo_reject' || o.type === 'command_reject') { px.serverRejects.push(o); }
+    let rewrite = false;
     if (!o.type && Array.isArray(o.positions) && o.safety_state !== undefined) {
-      if (px.stub === null) px.stub = !Object.prototype.hasOwnProperty.call(o, 'jog_gen');
-      if (px.stub) {
-        if (px.epoch != null && o.epoch_id !== px.epoch) px.advance('epoch');
-        px.epoch = o.epoch_id;
-        o.stop_generation = px.stopGen; o.jog_gen = px.jogGen; o.jog_cause = px.cause;
-        if (px.last) o.jog_echo = { lease_generation: px.last.gen, armed: px.last.armed, driven_seq: px.last.seq, positions: px.last.positions };
-      }
-      if (px.modelRev) o.model_rev = px.modelRev;
-      px.obs.push({ t: Date.now(), ts: o.timestamp, tcp: o.tcp, positions: o.positions, commanded: o.commanded_positions, jog_gen: o.jog_gen, velocities: o.velocities });
+      if (px.modelRev) { o.model_rev = px.modelRev; rewrite = true; }
+      px.obs.push({ t: Date.now(), ts: o.timestamp, tcp: o.tcp, positions: o.positions, commanded: o.commanded_positions, jog_gen: o.jog_gen, stop_generation: o.stop_generation, jog_cause: o.jog_cause, jog_echo: o.jog_echo, velocities: o.velocities });
       if (px.obs.length > 4000) px.obs.splice(0, 1000);
     }
-    px.client.send(JSON.stringify(o));
+    px.client.send(rewrite ? JSON.stringify(o) : raw);
   };
   return px;
 }
@@ -128,15 +96,6 @@ function makeProxy(prof) {
 const LAUNCH = { args: ['--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessChecksWebSockets,BlockInsecurePrivateNetworkRequests'] };
 let CURRENT_PAGE = null;
 const currentPage = () => (CURRENT_PAGE ||= require(path.join(ROOT, 'src/api/cockpit/assembler/assemble.cjs')).assemble(path.join(ROOT, 'src/api')));
-let SO_SNAPSHOT = null;
-function soSnapshot() {
-  if (!SO_SNAPSHOT) {
-    const v = JSON.parse(fs.readFileSync(VECTORS, 'utf8'));
-    const p = v.profiles.find((x) => x.name === 'so_arm101_stock');
-    SO_SNAPSHOT = typeof p.snapshot === 'string' ? JSON.parse(p.snapshot) : p.snapshot;
-  }
-  return SO_SNAPSHOT;
-}
 
 async function openCockpit(browser, armd, prof, { query = '?ui=expert&cart=wasm&wj_trace=1', lang = 'en', width = 1280, height = 900, model = null, wasm404 = false, page: oldPage = null } = {}) {
   const ctx = await browser.newContext({ viewport: { width, height }, locale: lang === 'zh' ? 'zh-CN' : 'en-US' });
@@ -153,7 +112,7 @@ async function openCockpit(browser, armd, prof, { query = '?ui=expert&cart=wasm&
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
   page.on('request', (r) => { const u = new URL(r.url()); if (r.method() === 'POST') http.push({ t: Date.now(), path: u.pathname }); });
-  const px = makeProxy(prof);
+  const px = makeProxy();
   const port = armd.port;
   await page.route('**/*', async (route) => {
     const u = new URL(route.request().url());
@@ -165,18 +124,10 @@ async function openCockpit(browser, armd, prof, { query = '?ui=expert&cart=wasm&
     if (!process.env.EMBEDDED && u.pathname === '/assets/jog_wasm.js') return route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: fs.readFileSync(path.join(ROOT, 'src/api/jog_wasm.js'), 'utf8') });
     if (u.pathname.startsWith('/api/v1/detection/') || u.pathname.startsWith('/api/v1/vision/')) return route.fulfill({ status: 200, contentType: 'application/json', body: '{"enabled":false,"mode":"off","available":{}}' });
     if (u.pathname === '/api/v1/kinematics/jog.wasm' && wasm404) return route.fulfill({ status: 404, contentType: 'application/json', body: '{"code":"NOT_FOUND"}' });
-    if (u.pathname === '/api/v1/kinematics/model') {
+    if (u.pathname === '/api/v1/kinematics/model' && model) {
       const res = await route.fetch();
-      let body = await res.json();
-      if (prof === 'so' && res.status() === 503) {
-        px.modelRev = SO_STUB_REV;
-        px.stripModelRev = true;
-        px.soStub = true;
-        const cap = { ...body.wasm_jog, available: true, model_rev: SO_STUB_REV, reason: null };
-        body = { snapshot: soSnapshot(), model_rev: SO_STUB_REV, build_id: cap.build_id, kin_abi: cap.kin_abi, self_test: { ok: true }, wasm_jog: cap };
-      }
-      if (model) body = model(body);
-      return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'cache-control': 'no-store' }, body: JSON.stringify(body) });
+      const body = model(await res.json());
+      return route.fulfill({ status: res.status(), contentType: 'application/json', headers: { 'cache-control': 'no-store' }, body: JSON.stringify(body) });
     }
     return route.continue();
   });
@@ -243,8 +194,7 @@ async function dumpLog(c) {
   try { log('WJ.log ' + JSON.stringify(await c.page.evaluate(() => WJ.log.slice(-60)))); log('trace limited ' + JSON.stringify(await c.page.evaluate(() => { const h = {}; for (const x of WJ.trace) h[x.limited + '/' + x.st] = (h[x.limited + '/' + x.st] || 0) + 1; return h; })));
     log('server rejects ' + JSON.stringify((c.px.serverRejects || []).slice(-5)));
     const fr = c.px.frames.filter((f) => f.jog); const ob = c.px.obs.slice(-1)[0];
-    log('last frame ' + JSON.stringify(fr.slice(-1)[0]) + ' obs ' + JSON.stringify(ob && { p: ob.positions, c: ob.commanded, tcp: ob.tcp }));
-    log('rejects ' + JSON.stringify(c.px.rejects.slice(-10)) + ' jogGen ' + c.px.jogGen + ' cause ' + JSON.stringify(c.px.cause)); } catch (_) {}
+    log('last frame ' + JSON.stringify(fr.slice(-1)[0]) + ' obs ' + JSON.stringify(ob && { p: ob.positions, c: ob.commanded, tcp: ob.tcp, jog_gen: ob.jog_gen, jog_cause: ob.jog_cause })); } catch (_) {}
 }
 /* ---------- A4 ---------- */
 async function caseA4(browser, prof) {
@@ -284,8 +234,8 @@ async function caseA4(browser, prof) {
     const stop = (await c.page.evaluate(() => WJ.log.filter((e) => e.ev === 'stop_sent'))).find((e) => e.t >= rel);
     check(!!stop && stop.t - rel <= 50, `A4 ${prof}: Stop request ${stop ? (stop.t - rel).toFixed(1) : '-'} ms after the release (<= 50 ms)`);
     const ends = (await c.page.evaluate(() => WJ.log.filter((e) => e.ev === 'first_echo').map((e) => e.ms)));
-    results.metrics[`a4_${prof}`] = { period_ms: period, speed_mm_s: +(v * 1000).toFixed(2), want_mm_s: +(vWant * 1000).toFixed(2), frames: trace.length, max_gap_ms: +maxGap.toFixed(1), stop_after_release_ms: stop ? +(stop.t - rel).toFixed(1) : null, first_echo_ms: ends, echo_source: c.px.stub ? 'stub (proxy)' : 'armd' };
-    check(ends.length > 0, `A4 ${prof}: first frame -> first matching echo ${ends.map((x) => x + ' ms').join(', ')} (${c.px.stub ? 'proxy-emulated jog_echo' : 'armd jog_echo'})`, { pending: c.px.stub });
+    results.metrics[`a4_${prof}`] = { period_ms: period, speed_mm_s: +(v * 1000).toFixed(2), want_mm_s: +(vWant * 1000).toFixed(2), frames: trace.length, max_gap_ms: +maxGap.toFixed(1), stop_after_release_ms: stop ? +(stop.t - rel).toFixed(1) : null, first_echo_ms: ends, echo_source: 'armd' };
+    check(ends.length > 0, `A4 ${prof}: first frame -> first matching echo ${ends.map((x) => x + ' ms').join(', ')} (armd jog_echo)`);
     // pitch-only hold (Q = pitch down) for 3 s, from the start pose
     await toStart(c, prof);
     await waitArmable(c.page);
@@ -310,7 +260,7 @@ async function caseA4(browser, prof) {
     Object.assign(results.metrics[`a4_${prof}`], { pitch_rate: +pitchRate.toFixed(4), pitch_want: wWant, pitch_drift_mm: +(drift * 1000).toFixed(3), target_pitch_drift_mm: +(tdrift * 1000).toFixed(3) });
     check(c.errors.length === 0, `A4 ${prof}: no page errors (${c.errors.join(' | ')})`);
     results.consoleErrors.push(...c.consoleErrors.map((e) => `a4_${prof}: ${e}`));
-  } finally { await dumpLog(c); await c.ctx.close(); await armd.stop(); clearInterval(c.px.timer); }
+  } finally { await dumpLog(c); await c.ctx.close(); await armd.stop(); }
 }
 
 /* ---------- A5: fences end the gesture; restart needs a press edge with the gate open ---------- */
@@ -333,7 +283,8 @@ async function caseA5(browser, prof) {
   };
   try {
     await prepare(c, prof);
-    check(true, `A5 ${prof}: re-arming after each end relies on jog_gen advancing (${c.px.stub ? 'proxy-emulated' : 'armd'})`, { pending: !!c.px.stub });
+    const oInit = c.px.obs[c.px.obs.length - 1];
+    check(typeof oInit?.jog_gen === 'number' && typeof oInit?.stop_generation === 'number', `A5 ${prof}: armd publishes jog_gen (${oInit?.jog_gen}) and stop_generation (${oInit?.stop_generation})`);
     const events = [
       ['blur', async () => { await P.evaluate(() => window.dispatchEvent(new Event('blur'))); }, async () => { await P.evaluate(() => window.dispatchEvent(new Event('focus'))); }],
       ['hide', async () => { await P.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }); },
@@ -342,7 +293,7 @@ async function caseA5(browser, prof) {
       ['epoch change (E-stop)', async () => { await P.evaluate(() => eStop()); await waitFor(() => P.evaluate(() => S.state === 'EStop'), 3000, 'EStop'); },
         async (key) => { await P.evaluate(() => clearFault({ directLease: true })); await waitFor(() => P.evaluate(() => S.state !== 'EStop'), 5000, 'cleared'); await P.keyboard.up(key); await sleep(300); if (await P.evaluate(() => S.state !== 'Armed' || S.leaseGeneration == null)) await enable(P); await P.evaluate(() => setMode('cart')); await P.keyboard.down(key); }],
       ['model change', async () => { c.px.modelRev = 'changed-model-rev'; },
-        async () => { c.px.modelRev = c.px.soStub ? SO_STUB_REV : null; await sleep(300); }],
+        async () => { c.px.modelRev = null; await sleep(300); }],
       ['lease takeover', async () => {
         const ws = new WebSocket(`ws://127.0.0.1:${armd.port}/api/v1/ws`);
         await new Promise((r) => { ws.onopen = r; });
@@ -374,7 +325,7 @@ async function caseA5(browser, prof) {
     }
     check(c.errors.length === 0, `A5 ${prof}: no page errors (${c.errors.join(' | ')})`);
     results.consoleErrors.push(...c.consoleErrors.map((e) => `a5_${prof}: ${e}`));
-  } finally { await c.ctx.close(); await armd.stop(); clearInterval(c.px.timer); }
+  } finally { await c.ctx.close(); await armd.stop(); }
 }
 
 /* ---------- T12: input gate ---------- */
@@ -390,7 +341,8 @@ async function caseT12(browser, prof) {
   };
   try {
     await prepare(c, prof);
-    check(true, `T12 ${prof}: STOPPED / JOG_ENDED refusals and jog_gen advances come from ${c.px.stub ? 'the proxy emulation' : 'armd'}`, { pending: !!c.px.stub });
+    const oInit = c.px.obs[c.px.obs.length - 1];
+    check(typeof oInit?.jog_gen === 'number' && typeof oInit?.stop_generation === 'number', `T12 ${prof}: armd publishes jog_gen (${oInit?.jog_gen}) and stop_generation (${oInit?.stop_generation})`);
     // E-stop + Clear with the key held
     await waitArmable(P); await holdUntilActive(P, 'KeyW');
     await P.evaluate(() => eStop()); await waitFor(() => P.evaluate(() => S.state === 'EStop'), 3000, 'EStop');
@@ -464,7 +416,7 @@ async function caseT12(browser, prof) {
     check(c.px.frames.slice(fl).every((f) => !f.jog && f.model_rev === undefined), `T12 ${prof}: fallback frames carry no jog tag or model_rev (${c.px.frames.length - fl} frames at the proxy)`);
     check(c.errors.length === 0, `T12 ${prof}: no page errors (${c.errors.join(' | ')})`);
     results.consoleErrors.push(...c.consoleErrors.map((e) => `t12_${prof}: ${e}`));
-  } finally { await c.ctx.close(); await armd.stop(); clearInterval(c.px.timer); }
+  } finally { await c.ctx.close(); await armd.stop(); }
 }
 
 /* ---------- T17: blur with the Stop dropped ---------- */
@@ -497,12 +449,12 @@ async function caseT17(browser, prof) {
     const dt = stopAt ? stopAt.t - last.t : NaN;
     check(c.px.stops.length > 0 && c.px.dropStop, `T17 ${prof}: the blur sent a Stop and the proxy dropped it (${c.px.stops.length})`);
     check(dt <= 400 + period + 60, `T17 ${prof}: arm still ${dt} ms after the last frame's receipt (<= 400 + ${period} ms, +60 ms observation slack), travel ${(travel * 1000).toFixed(2)} mm`);
-    check(true, `T17 ${prof}: injected delay between the RT TTL check and servo_slice_rt is a B1 Rust test`, { pending: true });
+    // Injected delay between the RT TTL check and servo_slice_rt is covered by the Rust RT tests (tests/test_jog_fence_rt.rs).
     results.metrics[`t17_${prof}`] = { stop_after_last_frame_ms: dt, travel_mm: +(travel * 1000).toFixed(3), period_ms: period };
     c.px.dropStop = false;
     await P.keyboard.up('KeyW');
     results.consoleErrors.push(...c.consoleErrors.map((e) => `t17_${prof}: ${e}`));
-  } finally { await c.ctx.close(); await armd.stop(); clearInterval(c.px.timer); }
+  } finally { await c.ctx.close(); await armd.stop(); }
 }
 
 /* ---------- A7: fallback ---------- */
@@ -539,7 +491,7 @@ async function caseA7(browser, prof) {
         }
         check(c.errors.length === 0, `A7 ${prof} ${label}: no page errors (${c.errors.join(' | ')})`);
         results.consoleErrors.push(...c.consoleErrors.map((e) => `a7_${prof}_${label}: ${e}`));
-      } finally { await c.ctx.close(); clearInterval(c.px.timer); await armd.stop(); }
+      } finally { await c.ctx.close(); await armd.stop(); }
     }
   }
 }
@@ -560,7 +512,7 @@ async function legacyRun(browser, prof, oldPage) {
     const collapse = (a) => a.filter((x, i) => i === 0 || x !== a[i - 1]);
     const posts = c.http.slice(h0).map((h) => h.path);
     return { seq: collapse(seq), servo: sent.filter((m) => m.type === 'servo').length, posts: collapse(posts), errors: c.errors.slice(), wjDefined: await P.evaluate(() => typeof WJ !== 'undefined' ? WJ.owns : 'absent') };
-  } finally { await c.ctx.close(); clearInterval(c.px.timer); await armd.stop(); }
+  } finally { await c.ctx.close(); await armd.stop(); }
 }
 async function caseT16(browser, prof) {
   const oldDir = path.join(tmp, 'old-api');
@@ -605,7 +557,7 @@ async function caseShots(browser) {
         check(!over, `shots ${lang} ${w}: status line does not overflow`);
         await c.page.keyboard.up('KeyW');
         results.consoleErrors.push(...c.consoleErrors.map((e) => `shots_${lang}_${w}: ${e}`));
-      } finally { await c.ctx.close(); clearInterval(c.px.timer); await armd.stop(); }
+      } finally { await c.ctx.close(); await armd.stop(); }
     }
   }
 }
@@ -613,7 +565,6 @@ async function caseShots(browser) {
 module.exports = { LAUNCH, startArmd, openCockpit, prepare, enable, sleep, waitFor };
 if (require.main === module) (async () => {
   if (!fs.existsSync(ARMD_BIN)) throw new Error(`armd binary missing: ${ARMD_BIN}`);
-  if (!fs.existsSync(VECTORS)) throw new Error(`parity vectors missing: ${VECTORS}`);
   const browser = await chromium.launch(LAUNCH);
   try {
     for (const prof of ['so', 'dm']) {
@@ -628,6 +579,6 @@ if (require.main === module) (async () => {
   log('METRICS ' + JSON.stringify(results.metrics));
   log('CONSOLE_ERRORS ' + JSON.stringify(results.consoleErrors));
   log(`screenshots in ${SHOT_DIR}`);
-  log(fails ? `FAILED ${fails} check(s), ${pendings} pending on B1` : `PASS (${pendings} checks marked PENDING-B1)`);
+  log(fails ? `FAILED ${fails} check(s)` : 'PASS');
   process.exit(fails ? 1 : 0);
 })();
