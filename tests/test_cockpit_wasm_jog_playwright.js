@@ -1,7 +1,7 @@
 // Cockpit opt-in WASM Cartesian jog (`?cart=wasm`, wasm-jog-spec r10 §3) against real `armd --follower mock`,
 // SO-ARM101 and B601-DM: A4 (speed, cadence, pitch hold, release), A5 (fences), A7 (fallback), T12 (input gate),
 // T16 (no change without the flag), T17 (blur with the Stop dropped), T18 (Idle fence on a mode switch, button
-// lostpointercapture).
+// lostpointercapture), U1 (model load after the operator unlock without a page reload).
 //
 // Server fields of phase B1 (observation `stop_generation`, `jog_gen`, `jog_cause`, `jog_echo`; replies tagged
 // `jog {armed, seq}`) and the live SO-ARM101 / B601-DM kinematics models come directly from real `armd`.
@@ -25,7 +25,7 @@ try { ({ chromium } = require('playwright')); } catch (_) { ({ chromium } = requ
 const ROOT = path.resolve(__dirname, '..');
 const ARMD_BIN = process.env.ARMD_BIN || path.join(ROOT, 'target', 'debug', 'armd');
 const SHOT_DIR = process.env.SHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'armd-wasmjog-shots-'));
-const CASES = new Set((process.env.CASES || 'a4,a5,a7,a8,t12,t16,t17,t18,shots').split(','));
+const CASES = new Set((process.env.CASES || 'a4,a5,a7,a8,t12,t16,t17,t18,u1,shots').split(','));
 const FORBIDDEN_PORTS = new Set([18765, 18001, 18990, 8001, 8090, 8765]);
 const PROFILES = { so: path.join(ROOT, 'profiles', 'so_arm101.json'), dm: path.join(ROOT, 'kits', 'recamera-b601dm', 'profile', 'rebot-b601dm.json') };
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
@@ -48,9 +48,9 @@ async function freePort() {
 }
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-wasmjog-'));
 
-async function startArmd(config) {
+async function startArmd(config, { operatorPin = null } = {}) {
   const port = await freePort();
-  const child = spawn(ARMD_BIN, ['--follower', 'mock', '--config', config, '--port', String(port), '--no-operator-auth', '--log-dir', 'off', '--blackbox-dir', 'off', '--episodes-dir', 'off'], {
+  const child = spawn(ARMD_BIN, ['--follower', 'mock', '--config', config, '--port', String(port), ...(operatorPin ? ['--operator-pin', operatorPin] : ['--no-operator-auth']), '--log-dir', 'off', '--blackbox-dir', 'off', '--episodes-dir', 'off'], {
     cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, RUST_LOG: 'warn', ARMD_APP_CONFIG: 'off', ARMD_POSES: path.join(tmp, `poses-${port}.json`), ARMD_SEQUENCES: path.join(tmp, `seq-${port}.json`) },
   });
@@ -181,7 +181,7 @@ async function prepare(c, prof, { wasm = true } = {}) {
 // window.__sent records only what reaches the server socket (Playwright's connectToServer copy), so it is not used here.
 const jogSent = (c, from = 0) => c.px.frames.filter((f) => f.t >= from);
 const pnow = () => Date.now();
-const wj = (page) => page.evaluate(() => ({ state: WJ.state, gate: WJ.gate, owns: WJ.owns, load: WJ.load, reason: WJ.reason, endedAt: WJ.endedAt, lastEnd: WJ.lastEnd, fallbackPending: WJ.fallbackPending, inputs: [...WJ.inputs.keys()] }));
+const wj = (page) => page.evaluate(() => ({ vars: WJ.reasonVars, state: WJ.state, gate: WJ.gate, owns: WJ.owns, load: WJ.load, reason: WJ.reason, endedAt: WJ.endedAt, lastEnd: WJ.lastEnd, fallbackPending: WJ.fallbackPending, inputs: [...WJ.inputs.keys()] }));
 async function waitIdle(page) { await waitFor(() => page.evaluate(() => WJ.state === 'Idle' && !wjStopOutstanding()), 4000, 'WASM Idle'); }
 async function waitArmable(page) {
   await waitFor(() => page.evaluate(() => WJ.state === 'Idle' && !wjStopOutstanding() && WJ.gate === 'Open' && !wjGuard(S.obs)), 6000, 'armable')
@@ -548,6 +548,57 @@ async function caseA7(browser, prof) {
   }
 }
 
+/* ---------- U1: operator unlock loads the WASM jog without a page reload ---------- */
+// armd enforces a PIN: the page opened before the unlock falls back (wj.r.operator). Unlock through the dialog, no
+// reload: the model loads, the WASM path owns Cartesian input again and the next press sends jog-tagged frames.
+// Variant held: KeyW held across the unlock stays with the profile family; no WASM frame until a fresh press.
+async function caseU1(browser, prof) {
+  for (const held of [false, true]) {
+    const label = held ? 'held key' : 'plain';
+    const armd = await startArmd(PROFILES[prof], { operatorPin: '2468' });
+    const c = await openCockpit(browser, armd, prof);
+    const P = c.page;
+    try {
+      await P.evaluate(() => { window.__noReload = 1; });
+      await prepare(c, prof, { wasm: false });
+      await waitFor(() => P.evaluate(() => WJ.load === 'failed' && WJ.reason === 'wj.r.operator' && !WJ.owns), 8000, label + ' operator fallback');
+      check(true, `U1 ${prof} ${label}: before the unlock the profile family is active (wj.r.operator)`);
+      if (held) { await P.keyboard.down('KeyW'); await sleep(300); }
+      await P.click('#btn-op');
+      await P.fill('#op-pin', '2468');
+      await P.click('#op-unlock');
+      await waitFor(() => P.evaluate(() => S.auth.role === 'operator'), 5000, 'unlocked');
+      const tU = pnow();
+      await waitFor(() => P.evaluate(() => WJ.load === 'ready'), 8000, label + ' model ready after unlock')
+        .catch(async (e) => { throw new Error(e.message + ' ' + JSON.stringify(await wj(P))); });
+      check(await P.evaluate(() => window.__noReload === 1), `U1 ${prof} ${label}: no page reload`);
+      if (held) {
+        await sleep(500);
+        const st = await wj(P);
+        const jf = jogSent(c, tU).filter((f) => f.jog).length;
+        check(!st.owns && jf === 0, `U1 ${prof} ${label}: key held across the unlock: no WASM ownership, no jog frame (owns ${st.owns}, ${jf} jog frames)`);
+        const line = await P.evaluate(() => document.querySelector('#wj-line .wj-msg')?.textContent || '');
+        check(/WASM jog loaded/.test(line), `U1 ${prof} ${label}: status says WASM jog loaded: "${line}"`);
+        await P.keyboard.up('KeyW');
+      }
+      await waitFor(() => P.evaluate(() => WJ.owns), 4000, label + ' owns after the gate');
+      const tO = pnow();
+      await sleep(300);
+      check(jogSent(c, held ? tU : tO).filter((f) => f.jog).length === 0, `U1 ${prof} ${label}: no jog frame before a fresh press`);
+      const badge = await P.evaluate(() => document.querySelector('#wj-line .wj-badge')?.textContent || '');
+      check(true, `U1 ${prof} ${label}: status badge "${badge}"`);
+      await waitArmable(P);
+      const t0 = pnow();
+      await holdUntilActive(P, 'KeyW'); await sleep(300); await P.keyboard.up('KeyW');
+      const jf = jogSent(c, t0).filter((f) => f.jog);
+      check(jf.length > 0 && jf.every((f) => typeof f.model_rev === 'string' && Number.isSafeInteger(f.jog.armed)), `U1 ${prof} ${label}: fresh press sends WASM jog frames (${jf.length}, armed ${jf[0] && jf[0].jog.armed})`);
+      await waitIdle(P);
+      check(c.errors.length === 0, `U1 ${prof} ${label}: no page errors (${c.errors.join(' | ')})`);
+      results.consoleErrors.push(...c.consoleErrors.map((e) => `u1_${prof}_${label}: ${e}`));
+    } finally { await dumpLog(c); await c.ctx.close(); await armd.stop(); }
+  }
+}
+
 /* ---------- T16: no change without the flag ---------- */
 async function legacyRun(browser, prof, oldPage, query = '?ui=expert') {
   const armd = await startArmd(PROFILES[prof]);
@@ -700,7 +751,7 @@ if (require.main === module) (async () => {
   const browser = await chromium.launch(LAUNCH);
   try {
     for (const prof of ['so', 'dm']) {
-      for (const [name, fn] of [['a4', caseA4], ['a5', caseA5], ['t12', caseT12], ['t17', caseT17], ['t18', caseT18], ['a7', caseA7], ['t16', caseT16]]) {
+      for (const [name, fn] of [['a4', caseA4], ['a5', caseA5], ['t12', caseT12], ['t17', caseT17], ['t18', caseT18], ['a7', caseA7], ['t16', caseT16], ['u1', caseU1]]) {
         if (!CASES.has(name)) continue;
         log(`== ${name} ${prof}`);
         try { await fn(browser, prof); } catch (e) { fails++; log(`FAIL ${name} ${prof}: ${e.stack || e.message}`); }
