@@ -436,6 +436,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (config, loaded_profile_path) =
         resolve_follower_config_with_path(follower, cli.config.as_deref())?;
     let mut config = apply_cli_tool(config, cli.tool.as_deref())?;
+    let tool_io_cfg = resolve_tool_io_config(&config, cli.tool_url.as_deref())?;
+    let active_tool_is_suction = config.active_tool.kind == "suction";
+    let active_tool_id = config.active_tool.id.clone();
     let resolved_owner = armd::rt_core::executor::resolve_startup_owner_with_feetech_qualification(
         cli.owner.as_deref(),
         env_rt_owner.as_deref(),
@@ -841,6 +844,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let executor_handle = started?;
     armd::gripper_calib::spawn_baseline_persister(supervisor.clone());
+    // Start external end-effector I/O adapter + lossless safety interlock off the RT control thread.
+    let tool_io: Option<Arc<armd::tool_io::ToolIoRuntime>> = tool_io_cfg.map(|cfg| {
+        info!(
+            "Starting Electronic-Sucker WS adapter + BoundedRetention safety interlock (off-RT) -> {}",
+            cfg.control_ws_url(false)
+        );
+        let ee: armd::tool_io::EndEffectorHandle =
+            Arc::new(armd::tool_io::ElectronicSuckerWsAdapter::spawn(cfg));
+        let rt = armd::tool_io::ToolIoRuntime::new(ee, armd::tool_io::ToolIoSafetyConfig::default());
+        supervisor.set_tool_io(rt.clone());
+        rt.spawn_interlock(supervisor.clone());
+        rt
+    });
+    if tool_io.is_none() && active_tool_is_suction {
+        warn!(
+            "Active tool '{}' has kind='suction' without --tool-url / ARMD_TOOL_URL; external suction controller is not attached",
+            active_tool_id
+        );
+    }
     let mut server_handle = match early_server {
         Some(server) => server,
         None => start_server.expect("pending API startup")(),
@@ -904,7 +926,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    finalize_shutdown_with_hook_until(
+    let shutdown_res = finalize_shutdown_with_hook_until(
         &supervisor,
         &mut server_handle,
         executor_handle,
@@ -912,8 +934,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_deadline,
         || async {},
     )
-    .await
-    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    .await;
+    if let Some(rt) = tool_io {
+        let ee = rt.handle();
+        if ee.state().is_holding_output() {
+            if shutdown_res.is_ok() {
+                info!("Releasing suction end-effector (vent pulse) after safe shutdown park");
+                if let Err(e) = armd::tool_io::release_and_wait_vent(
+                    ee.as_ref(),
+                    armd::tool_io::EndEffectorZone::All,
+                    rt.config().vent_ms,
+                )
+                .await
+                {
+                    warn!("Suction release on shutdown failed ({e}); issuing emergency_cut fallback");
+                    let _ = ee.emergency_cut().await;
+                }
+            } else {
+                // Abnormal shutdown (arm may not be parked): never skip cleanup, stop keepalive
+                // and let firmware safety timeout govern instead of abrupt mid-air drop.
+                ee.set_keepalive_enabled(false);
+                warn!("Arm shutdown returned error while suction active; disabled keepalive before exit");
+            }
+        }
+        rt.shutdown().await;
+    }
+    shutdown_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     Ok(())
 }
 
@@ -1062,6 +1108,50 @@ mod shutdown_tests {
         fn supports_rt_executor(&self) -> Result<(), &'static str> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn cli_tool_url_args_and_shipped_electronic_sucker_pack() {
+        let cli = parse_cli_args_from([
+            "--tool",
+            "kits/recamera-b601dm/tools/electronic-sucker/tool.json",
+            "--tool-url",
+            "ws://10.8.0.137/ws",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.tool.as_deref(),
+            Some("kits/recamera-b601dm/tools/electronic-sucker/tool.json")
+        );
+        assert_eq!(cli.tool_url.as_deref(), Some("ws://10.8.0.137/ws"));
+        assert!(parse_cli_args_from(["--tool-url"]).is_err());
+        assert!(parse_cli_args_from(["--tool-url", "   "]).is_err());
+
+        // Reject --tool-url when active tool is stock gripper.
+        let stock = ArmConfig::rebot_dm();
+        assert!(resolve_tool_io_config_with_env(&stock, Some("ws://10.8.0.137/ws"), None).is_err());
+
+        // Accept shipped Electronic-Sucker tool pack + --tool-url, preserving GraspSetup.
+        let pack_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/kits/recamera-b601dm/tools/electronic-sucker/tool.json"
+        );
+        let applied = apply_cli_tool_with_env(stock, Some(pack_path), None).unwrap();
+        assert_eq!(applied.active_tool.id, "electronic_sucker");
+        assert_eq!(applied.active_tool.kind, "suction");
+        assert!(applied.gripper_policy.is_none());
+        assert!(applied.grasp.is_some());
+        assert!(!applied.dynamics_qualified);
+
+        let resolved =
+            resolve_tool_io_config_with_env(&applied, Some("ws://10.8.0.137/ws"), None)
+                .unwrap()
+                .expect("suction tool url must resolve");
+        assert_eq!(resolved.host, "10.8.0.137");
+        assert_eq!(
+            resolved.control_ws_url(false),
+            "ws://10.8.0.137/ws?role=control"
+        );
     }
 
     include!("shutdown_tests.rs");

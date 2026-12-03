@@ -966,6 +966,27 @@ impl ArmSupervisor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_tool_io(&self, rt: Arc<crate::tool_io::ToolIoRuntime>) {
+        if let Ok(mut guard) = self.tool_io.write() {
+            *guard = Some(rt);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn tool_io(&self) -> Option<Arc<crate::tool_io::ToolIoRuntime>> {
+        self.tool_io.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Overlay the off-RT external end-effector state onto an observation snapshot.
+    /// Zero-cost when no external end-effector is attached; NEVER called on `armd-control`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_tool_io_off_rt(&self, obs: &mut ArmObservation) {
+        if let Some(rt) = self.tool_io() {
+            obs.tool_io = Some(rt.observation());
+        }
+    }
+
     /// The current observation, without the supervisor lock while the control loop runs
     /// (`GET /api/v1/observation`).
     pub async fn observation(&self) -> Result<ArmObservation, ArmError> {
@@ -974,6 +995,8 @@ impl ArmSupervisor {
             Fresh::Locked(inner) => inner.current_observation(),
         };
         self.apply_observation_overlays_off_rt(&mut obs);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.attach_tool_io_off_rt(&mut obs);
         Ok(obs)
     }
 
@@ -1248,20 +1271,34 @@ impl ArmSupervisor {
     /// executor mode when no fresh snapshot or matching cached schema is available, and overlays
     /// live `zero_convention` from `OwnerStateSnapshot` without RT allocations).
     pub async fn schema(&self) -> Result<ObservationSchema, ArmError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_tool_io = self.tool_io().is_some();
+        #[cfg(target_arch = "wasm32")]
+        let has_tool_io = false;
         if self.safety_route().is_some() {
-            return self.hub.latest_cached_schema().map(|schema| (*schema).clone())
+            return self
+                .hub
+                .latest_cached_schema()
+                .map(|schema| {
+                    let mut schema = (*schema).clone();
+                    schema.capabilities.tool_io = has_tool_io;
+                    schema
+                })
                 .ok_or_else(observation_unavailable);
         }
         if self.owner_mode() == OWNER_LEGACY {
             let inner = self.inner.read().await;
             if self.check_legacy_under_guard(&inner).is_ok() {
-                return Ok(inner.schema());
+                let mut schema = inner.schema();
+                schema.capabilities.tool_io = has_tool_io;
+                return Ok(schema);
             }
         }
         match self.fresh_min_gen(false, None).await? {
             Fresh::Sample(s) => {
                 if let Some(cached) = self.hub.cached_schema(s.owner.schema_revision) {
                     let mut schema = (*cached).clone();
+                    schema.capabilities.tool_io = has_tool_io;
                     schema.zero_convention = if s.owner.has_zero_reference {
                         serde_json::to_value(s.owner.zero_convention).ok()
                     } else {
@@ -1271,7 +1308,11 @@ impl ArmSupervisor {
                 }
                 Err(observation_unavailable())
             }
-            Fresh::Locked(inner) => Ok(inner.schema()),
+            Fresh::Locked(inner) => {
+                let mut schema = inner.schema();
+                schema.capabilities.tool_io = has_tool_io;
+                Ok(schema)
+            }
         }
     }
 

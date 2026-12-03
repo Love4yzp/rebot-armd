@@ -451,6 +451,11 @@ impl ArmSupervisor {
         inner.is_at_safe_resting_pose()
     }
 
+    /// Non-blocking position-only rest check; `false` when the lock is contended (callers poll).
+    pub fn try_is_at_rest_position(&self) -> bool {
+        self.inner.try_read().map(|inner| inner.is_at_rest_position()).unwrap_or(false)
+    }
+
     #[cfg(test)]
     pub(super) async fn await_estop_waiter(
         &self,
