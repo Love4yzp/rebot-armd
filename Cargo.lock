@@ -84,6 +84,7 @@ dependencies = [
  "arrow",
  "axum",
  "chrono",
+ "flate2",
  "futures-util",
  "jpeg-encoder",
  "libc",

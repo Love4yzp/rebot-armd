@@ -71,10 +71,14 @@ field_reassign_with_default = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
 
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio-tungstenite = "0.29"
 reqwest = { version = "0.12", features = ["json"] }
 jpeg-encoder = "0.6"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [workspace]
 members = ["crates/mview-stereo"]
