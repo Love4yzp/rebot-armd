@@ -113,6 +113,9 @@ impl DetectionSource for RecordingSource {
                 Some(name) => {
                     pm.resident.depth = Some(name.to_string());
                     m.depth_available = true;
+                    if let Some(metric) = pm.catalogue_metric.get(name).copied() {
+                        m.depth_metric = metric;
+                    }
                 }
                 None => {
                     pm.resident.depth = None;
@@ -821,9 +824,9 @@ async fn dry_run_live_first_refusal_parity_table_both_owners() {
             let (sc, src, task_name) = match row {
                 Row::UnloadRequiredSlot => {
                     // Statically contradictory task (models.depth: null + requires.depth: metric)
-                    // is refused 422 TASK_UNSUPPORTED already at task save on both owners; on
-                    // Legacy we also bypass validation to verify runtime shared-preflight parity.
-                    let sc = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
+                    // is refused 422 TASK_UNSUPPORTED at task save AND at runtime on both owners
+                    // when loaded from an older setup (with zero provider calls / zero switches).
+                    let sc_save = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
                     let save_patch = json!({
                         "tasks": {
                             "unload_depth": {
@@ -834,18 +837,14 @@ async fn dry_run_live_first_refusal_parity_table_both_owners() {
                         }
                     });
                     let save_code: Option<String> = {
-                        let router = armd::create_router(sc.sup.clone(), armd::OperatorAuth::disabled());
+                        let router = armd::create_router(sc_save.sup.clone(), armd::OperatorAuth::disabled());
                         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         let addr = listener.local_addr().unwrap();
                         let srv = tokio::spawn(async move {
                             let _ = axum::serve(listener, router).await;
                         });
-                        {
-                            let mut inner = sc.sup.inner().write().await;
-                            inner.lease_enabled = true;
-                        }
                         let (mut ws, gen_id) = common::controller(addr).await;
-                        let epoch = sc.sup.get_observation().await.epoch_id;
+                        let epoch = sc_save.sup.get_observation().await.epoch_id;
                         let reply = common::rpc(&mut ws, gen_id, epoch, "/api/v1/grasp/setup", save_patch).await;
                         srv.abort();
                         if reply["type"] == "command_reject" {
@@ -855,32 +854,27 @@ async fn dry_run_live_first_refusal_parity_table_both_owners() {
                             None
                         }
                     };
+                    sc_save.stop();
                     if save_code.as_deref() != expected_code {
                         failures.push(format!(
                             "{owner:?}/{name}: task save code={save_code:?} expected={expected_code:?}"
                         ));
                     }
-                    if owner == Owner::Executor {
-                        sc.stop();
-                        continue;
-                    }
-                    // Legacy defense-in-depth: bypass save validation via set_grasp_setup and
-                    // confirm dry-run and live shared preflight both refuse with zero switches.
-                    let mut setup = sc.setup.clone();
-                    setup.tasks.insert(
-                        "unload_depth".into(),
-                        serde_json::from_value(json!({
-                            "planner": "adaptive",
-                            "models": {"depth": null},
-                            "requires": {"depth": "metric"}
-                        }))
-                        .unwrap(),
-                    );
-                    {
-                        let mut inner = sc.sup.inner().write().await;
-                        inner.lease_enabled = false;
-                        inner.set_grasp_setup(setup);
-                    }
+                    // Now boot a scene that loaded this legacy contradictory task (both Legacy
+                    // and OWNER_EXECUTOR) and verify dry-run/live parity with zero switches.
+                    let sc = Scene::start_dm(
+                        owner,
+                        json!({
+                            "unload_depth": {
+                                "planner": "adaptive",
+                                "models": {"depth": null},
+                                "requires": {"depth": "metric"}
+                            }
+                        }),
+                        vec![],
+                        [0.42, 0.0, 0.26],
+                    )
+                    .await;
                     let mut m = mode_with_models(Some("seg"), "segment", true);
                     m.models.as_mut().unwrap().resident.depth = Some("zd".into());
                     (sc, RecordingSource::ok(m), "unload_depth")
@@ -1050,4 +1044,254 @@ fn task_save_refuses_unloading_required_slot_with_task_unsupported() {
     assert!(base
         .patched_arm(&json!({"tasks": {"ok": {"models": {"depth": null}, "requires": {"model_kind": "segment"}}}}))
         .is_ok());
+}
+
+/// Major 5: a persisted 1.6.3-style `grasp_setup.json` containing one contradictory task plus
+/// unrelated settings and valid tasks loads cleanly; `GET /api/v1/grasp/setup` lists the invalid
+/// task with its reason; only that task refuses `TASK_UNSUPPORTED` while other settings/tasks work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_legacy_setup_with_contradictory_task_loads_and_refuses_only_that_task_both_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grasp_setup.json");
+    std::fs::write(
+        &path,
+        json!({
+            "table_z_m": 0.015,
+            "grasp_height_m": 0.025,
+            "tasks": {
+                "bad_legacy": {
+                    "planner": "adaptive",
+                    "models": {"depth": null},
+                    "requires": {"depth": "metric"}
+                },
+                "ok_ad": {
+                    "planner": "adaptive",
+                    "requires": {"model_kind": "segment"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for owner in Owner::BOTH {
+        let (cfg, base_setup) = mounted_dm();
+        let (loaded, outcome) = grasp::load_setup(&path, &base_setup);
+        assert_eq!(outcome, grasp::LoadOutcome::Loaded, "{owner:?}: file must not be discarded");
+        assert!((loaded.table_z_m - 0.015).abs() < 1e-9);
+        assert!((loaded.grasp_height_m - 0.025).abs() < 1e-9);
+        let invalid = loaded.invalid_tasks();
+        assert_eq!(invalid.len(), 1, "{invalid:?}");
+        assert!(invalid.contains_key("bad_legacy"));
+        assert!(!invalid.contains_key("ok_ad"));
+
+        let q6 = solve_camera_down(&cfg, &loaded, [0.42, 0.0, 0.26]);
+        let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q6[i] as f32 } else { 0.0 }).collect();
+        let sc = Scene::start(owner, cfg, loaded, q7).await;
+
+        // `GET /api/v1/grasp/setup` reports `invalid_tasks.bad_legacy` and keeps custom settings.
+        let router = armd::create_router(sc.sup.clone(), armd::OperatorAuth::disabled());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let resp: Value = reqwest::get(format!("http://{addr}/api/v1/grasp/setup"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        srv.abort();
+        assert!((resp["setup"]["table_z_m"].as_f64().unwrap() - 0.015).abs() < 1e-9, "{resp}");
+        assert!(resp["invalid_tasks"]["bad_legacy"].as_str().is_some_and(|s| s.contains("models.depth")), "{resp}");
+        assert!(resp["invalid_tasks"].get("ok_ad").is_none(), "{resp}");
+
+        let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
+        let src = RecordingSource::ok(mode_with_models(Some("seg"), "segment", true));
+
+        // Contradictory task refuses TASK_UNSUPPORTED in both dry-run and live (0 provider calls).
+        let mut bad_req = sc.request(&poly, 0.035);
+        bad_req["task"] = json!("bad_legacy");
+        let mut bad_dry = bad_req.clone();
+        bad_dry["dry_run"] = json!(true);
+        let dry = grasp::dry_run_task(&sc.sup, &src, &bad_dry).await.fields();
+        assert_eq!(dry["reachable"], json!(false), "{owner:?}: {dry:?}");
+        assert_eq!(dry["code"], json!(TASK_UNSUPPORTED));
+        assert_eq!(dry["task_supported"], json!(false));
+        let live_err = sc.prepare_live(&bad_req).await.err().expect("live prepare refuses");
+        let api = armd::api::rest::ApiError::from(live_err);
+        assert_eq!(api.status.as_u16(), 422);
+        assert_eq!(api.code.as_deref(), Some(TASK_UNSUPPORTED));
+        assert_eq!(src.mode_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(src.set_models_calls.load(Ordering::SeqCst), 0);
+
+        // Valid sibling task works in both dry-run and live preflight.
+        let mut ok_req = sc.request(&poly, 0.035);
+        ok_req["task"] = json!("ok_ad");
+        let mut ok_dry = ok_req.clone();
+        ok_dry["dry_run"] = json!(true);
+        let dry_ok = grasp::dry_run_task(&sc.sup, &src, &ok_dry).await.fields();
+        assert_eq!(dry_ok["reachable"], json!(true), "{owner:?}: {dry_ok:?}");
+        assert_eq!(dry_ok["task_supported"], json!(true));
+        let pending = sc.prepare_live(&ok_req).await.unwrap();
+        let mut planned = grasp::plan(pending).unwrap();
+        grasp::preflight(&src, &mut planned).await.unwrap();
+
+        sc.stop();
+    }
+}
+
+/// Major 2 & Minor 1: task-free `strategy: "adaptive"` dry-run keeps 1.6.3 behavior and does not
+/// probe the vision provider even when offline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strategy_only_adaptive_dry_run_skips_provider_when_offline_both_owners() {
+    for owner in Owner::BOTH {
+        let sc = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
+        let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
+        let offline = RecordingSource::unreachable();
+        let mut req = sc.request(&poly, 0.035);
+        req["strategy"] = json!("adaptive");
+        req["dry_run"] = json!(true);
+        let dry = grasp::dry_run_task(&sc.sup, &offline, &req).await.fields();
+        assert_eq!(dry["reachable"], json!(true), "{owner:?}: {dry:?}");
+        assert!(dry["code"].is_null(), "{owner:?}: {dry:?}");
+        assert!(!dry.contains_key("planner"), "{owner:?}: 1.6.3 strategy dry-run omits planner");
+        assert_eq!(offline.mode_calls.load(Ordering::SeqCst), 0, "{owner:?}: must not probe provider");
+        sc.stop();
+    }
+}
+
+/// Major 1: projected `requires.depth: metric` uses catalogue `metric` and retained resident
+/// `depth_metric` before switching; undeclared switched depth models emit
+/// `requirement_unverified: "depth_metric"` instead of passing silently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projected_depth_metric_catalogue_retained_and_unverified_both_owners() {
+    let make_mode = |resident_det: &str, resident_depth: Option<&str>, depth_metric: bool, catalogue: Value| {
+        ModeInfo::parse(Some(&json!({
+            "mode": "yolo",
+            "available": {"yolo": true, "depth": resident_depth.is_some()},
+            "model": {"kind": if resident_det == "seg" { "segment" } else { "detect" }},
+            "depth_model": resident_depth.map(|n| json!({"name": n, "metric": depth_metric})),
+            "models": {
+                "generation": 2,
+                "swap": {"state": "idle", "generation": 2},
+                "resident": {"detector": resident_det, "depth": resident_depth},
+                "catalogue": catalogue,
+            },
+            "ion": {"base_mb": 20.0, "used_mb": 30.0, "total_mb": 100.0, "reserve_mb": 8.0}
+        })))
+    };
+
+    for owner in Owner::BOTH {
+        let sc = Scene::start_dm(
+            owner,
+            json!({
+                "sw_rel": {"planner": "adaptive", "models": {"depth": "zd_rel"}, "requires": {"depth": "metric"}},
+                "sw_met": {"planner": "adaptive", "models": {"depth": "zd_met"}, "requires": {"depth": "metric"}},
+                "keep_rel": {"planner": "adaptive", "models": {"detector": "seg", "depth": "zd_rel"}, "requires": {"depth": "metric"}},
+                "sw_unk": {"planner": "adaptive", "models": {"depth": "zd_unk"}, "requires": {"depth": "metric"}}
+            }),
+            vec![],
+            [0.42, 0.0, 0.26],
+        )
+        .await;
+        let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
+
+        // 1. Catalogue declares metric: false -> both dry-run and live refuse TASK_UNSUPPORTED with 0 switches.
+        let cat_declared = json!([
+            {"name": "det", "kind": "detect", "ion_mb": 8.0},
+            {"name": "seg", "kind": "segment", "ion_mb": 12.0},
+            {"name": "zd_rel", "kind": "depth", "ion_mb": 15.0, "metric": false},
+            {"name": "zd_met", "kind": "depth", "ion_mb": 15.0, "metric": true}
+        ]);
+        let src1 = RecordingSource::ok(make_mode("seg", None, false, cat_declared.clone()));
+        let mut req1 = sc.request(&poly, 0.035);
+        req1["task"] = json!("sw_rel");
+        let mut dry1 = req1.clone();
+        dry1["dry_run"] = json!(true);
+        let d1 = grasp::dry_run_task(&sc.sup, &src1, &dry1).await.fields();
+        assert_eq!(d1["reachable"], json!(false), "{owner:?}: {d1:?}");
+        assert_eq!(d1["code"], json!(TASK_UNSUPPORTED));
+        let p1 = sc.prepare_live(&req1).await.unwrap();
+        let mut pl1 = grasp::plan(p1).unwrap();
+        let e1 = grasp::preflight(&src1, &mut pl1).await.expect_err("live refuses non-metric catalogue depth");
+        assert_eq!(armd::api::rest::ApiError::from(e1).code.as_deref(), Some(TASK_UNSUPPORTED));
+        assert_eq!(src1.set_models_calls.load(Ordering::SeqCst), 0, "{owner:?}: must not switch before refusing");
+
+        // 2. Catalogue declares metric: true -> dry-run accepts without requirement_unverified; live switches and passes.
+        let src2 = RecordingSource::ok(make_mode("seg", None, false, cat_declared));
+        let mut req2 = sc.request(&poly, 0.035);
+        req2["task"] = json!("sw_met");
+        let mut dry2 = req2.clone();
+        dry2["dry_run"] = json!(true);
+        let d2 = grasp::dry_run_task(&sc.sup, &src2, &dry2).await.fields();
+        assert_eq!(d2["reachable"], json!(true), "{owner:?}: {d2:?}");
+        assert_eq!(d2["needs_model_switch"], json!(true));
+        assert!(!d2.contains_key("requirement_unverified"), "{owner:?}: {d2:?}");
+        let p2 = sc.prepare_live(&req2).await.unwrap();
+        let mut pl2 = grasp::plan(p2).unwrap();
+        grasp::preflight(&src2, &mut pl2).await.unwrap();
+        assert_eq!(src2.set_models_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Switching detector while explicitly retaining resident non-metric depth (no catalogue metric) -> 0 switches.
+        let cat_no_metric = json!([
+            {"name": "det", "kind": "detect", "ion_mb": 8.0},
+            {"name": "seg", "kind": "segment", "ion_mb": 12.0},
+            {"name": "zd_rel", "kind": "depth", "ion_mb": 15.0},
+            {"name": "zd_unk", "kind": "depth", "ion_mb": 15.0}
+        ]);
+        let src3 = RecordingSource::ok(make_mode("det", Some("zd_rel"), false, cat_no_metric.clone()));
+        let mut req3 = sc.request(&poly, 0.035);
+        req3["task"] = json!("keep_rel");
+        let mut dry3 = req3.clone();
+        dry3["dry_run"] = json!(true);
+        let d3 = grasp::dry_run_task(&sc.sup, &src3, &dry3).await.fields();
+        assert_eq!(d3["reachable"], json!(false), "{owner:?}: {d3:?}");
+        assert_eq!(d3["code"], json!(TASK_UNSUPPORTED));
+        let p3 = sc.prepare_live(&req3).await.unwrap();
+        let mut pl3 = grasp::plan(p3).unwrap();
+        let e3 = grasp::preflight(&src3, &mut pl3).await.expect_err("live refuses retained non-metric depth");
+        assert_eq!(armd::api::rest::ApiError::from(e3).code.as_deref(), Some(TASK_UNSUPPORTED));
+        assert_eq!(src3.set_models_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Undeclared non-resident depth model -> dry-run emits needs_model_switch + requirement_unverified: "depth_metric".
+        let src4 = RecordingSource::ok(make_mode("seg", None, false, cat_no_metric));
+        let mut req4 = sc.request(&poly, 0.035);
+        req4["task"] = json!("sw_unk");
+        req4["dry_run"] = json!(true);
+        let d4 = grasp::dry_run_task(&sc.sup, &src4, &req4).await.fields();
+        assert_eq!(d4["reachable"], json!(true), "{owner:?}: {d4:?}");
+        assert_eq!(d4["task_supported"], json!(true));
+        assert_eq!(d4["needs_model_switch"], json!(true));
+        assert_eq!(d4["requirement_unverified"], json!("depth_metric"));
+        assert_eq!(src4.set_models_calls.load(Ordering::SeqCst), 0);
+
+        sc.stop();
+    }
+}
+
+/// Major 3: top-down task with static requirements + offline provider returns DETECTION_UNAVAILABLE
+/// (not `task_supported: true`) in dry-run on both owners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn top_down_task_with_requirements_offline_provider_returns_detection_unavailable_both_owners() {
+    for owner in Owner::BOTH {
+        let sc = Scene::start_dm(
+            owner,
+            json!({"td_seg": {"requires": {"model_kind": "segment"}}}),
+            vec![],
+            [0.30, 0.0, 0.26],
+        )
+        .await;
+        let poly = banana([0.30, 0.0], 0.12, 30.0, 0.034, 90.0);
+        let offline = RecordingSource::unreachable();
+        let mut req = sc.request(&poly, 0.035);
+        req["task"] = json!("td_seg");
+        req["dry_run"] = json!(true);
+        let dry = grasp::dry_run_task(&sc.sup, &offline, &req).await.fields();
+        assert_eq!(dry["reachable"], json!(false), "{owner:?}: {dry:?}");
+        assert_eq!(dry["code"], json!("DETECTION_UNAVAILABLE"), "{owner:?}: {dry:?}");
+        assert_eq!(dry["task_supported"], json!(false), "{owner:?}: {dry:?}");
+        sc.stop();
+    }
 }

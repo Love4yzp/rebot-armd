@@ -41,12 +41,32 @@ const mkEl = (id) => {
   els[id] = el;
   return el;
 };
+const taskListChildren = [];
+const mkTaskEl = (tag) => ({
+  tagName: tag.toUpperCase(),
+  type: '',
+  className: '',
+  disabled: false,
+  textContent: '',
+  attrs: {},
+  children: [],
+  setAttribute(k, v) { this.attrs[k] = v; },
+  append(...kids) { this.children.push(...kids); },
+  appendChild(kid) { this.children.push(kid); },
+  addEventListener() {},
+});
 for (const id of [
   'grasp-bar', 'grasp-pick', 'btn-gset', 'grasp-info', 'grasp-label', 'grasp-score',
   'grasp-src', 'grasp-sub', 'meas-sub', 'grasp-task', 'grasp-task-name',
   'grasp-orient', 'grasp-orient-name', 'grasp-prog', 'grasp-go', 'grasp-cancel',
   'grasp-stop', 'meas-go', 'grasp-phase', 'grasp-fill',
+  'gset-tasks', 'gset-task-list', 'gset-tasks-note',
 ]) mkEl(id);
+els['gset-task-list'].appendChild = (kid) => taskListChildren.push(kid);
+Object.defineProperty(els['gset-task-list'], 'textContent', {
+  set() { taskListChildren.length = 0; },
+  get() { return ''; },
+});
 
 const sent = [];
 const ctx = {
@@ -65,6 +85,7 @@ const ctx = {
     supported: true,
     strategy: 'legacy',
     task: null,
+    invalidTasks: {},
     setup: {
       tasks: {
         plain: { overrides: {} },
@@ -72,6 +93,9 @@ const ctx = {
       },
     },
   },
+  document: { createElement: (tag) => mkTaskEl(tag) },
+  cwEl: (tag, cls, txt) => { const e = mkTaskEl(tag); e.className = cls; e.textContent = txt; return e; },
+  store() {},
   armUi: { allows: () => true, why: () => '' },
   armRefusal() {},
   isLocked: () => false,
@@ -92,8 +116,10 @@ const ctx = {
 vm.createContext(ctx);
 const snippet = [
   sliceFn(graspJs, 'function graspTasks()'),
-  sliceFn(graspJs, 'function taskUsable(tk)'),
+  sliceFn(graspJs, 'function taskInvalidReason(name)'),
+  sliceFn(graspJs, 'function taskUsable(tk, name)'),
   sliceFn(graspJs, 'function graspTaskCur()'),
+  sliceFn(graspJs, 'function gsetTasksRender()'),
   sliceFn(graspJs, 'async function graspGo()'),
   sliceFn(graspJs, 'function renderGrasp()'),
 ].join('\n\n');
@@ -133,5 +159,17 @@ vm.runInContext(snippet, ctx);
   assert.equal(sent[2].body.task, 'plain');
   assert.equal('strategy' in sent[2].body, false);
 
-  console.log('PASS cockpit grasp planner: strategy omitted with task, shown per task planner');
+  // 4. Invalid loaded task is listed with its reason, disabled, and excluded from graspTaskCur().
+  ctx.GR.setup.tasks.bad_legacy = { models: { depth: null }, requires: { depth: 'metric' } };
+  ctx.GR.invalidTasks = { bad_legacy: 'grasp task bad_legacy: models.depth unloads depth' };
+  ctx.GR.task = 'bad_legacy';
+  assert.equal(ctx.graspTaskCur(), null);
+  ctx.gsetTasksRender();
+  const badRow = taskListChildren.find((b) => b.children[0].children[0].textContent === 'bad_legacy');
+  assert.ok(badRow, 'invalid task must be listed');
+  assert.equal(badRow.disabled, true);
+  assert.equal(badRow.attrs['aria-disabled'], 'true');
+  assert.equal(badRow.children[0].children[1].textContent, 'grasp task bad_legacy: models.depth unloads depth');
+
+  console.log('PASS cockpit grasp planner: strategy omitted with task, shown per task planner, invalid tasks listed with reason');
 })();
