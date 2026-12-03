@@ -218,10 +218,12 @@ fn quantize(q: f64, quantum: f64) -> f64 {
 }
 
 impl MockServoModel {
-    /// Parse `ARMD_MOCK_SERVO_MODEL` from the process environment.
-    pub fn from_env(arm_dof: usize, initial_positions: &[f32]) -> Result<Option<Self>, String> {
+    /// Parse `ARMD_MOCK_SERVO_MODEL` from the process environment (boxed so callers like
+    /// `SupervisorInner::new_inner` keep the inline delay rings off their own stack frame).
+    #[inline(never)]
+    pub fn from_env(arm_dof: usize, initial_positions: &[f32]) -> Result<Option<Box<Self>>, String> {
         match std::env::var(MOCK_SERVO_ENV) {
-            Ok(raw) => Self::parse(&raw, arm_dof, initial_positions),
+            Ok(raw) => Self::parse(&raw, arm_dof, initial_positions).map(|m| m.map(Box::new)),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => {
                 Err(format!("{MOCK_SERVO_ENV} must be valid UTF-8"))

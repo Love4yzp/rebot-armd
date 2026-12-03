@@ -72,7 +72,7 @@ impl SupervisorInner {
         let profile_grasp = config.grasp.clone();
         let mock_gripper_stall_offset = std::env::var("ARMD_MOCK_GRIPPER_STALL_OFFSET").ok().and_then(|s| s.parse::<f32>().ok());
         let mock_servo = match mock_servo::MockServoModel::from_env(config.arm_dof(), &positions) {
-            Ok(m) => m.map(Box::new),
+            Ok(m) => m,
             Err(e) => {
                 tracing::error!("Ignoring invalid {}: {e}", mock_servo::MOCK_SERVO_ENV);
                 None
