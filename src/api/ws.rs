@@ -51,8 +51,9 @@ mod writer;
 #[allow(unused_imports)]
 use writer::InFlightUrgentGuard;
 use writer::{
-    extract_lease_loss_gen, extract_lease_loss_gen_value, flush_urgent_then_fatal_and_close,
-    write_ws_frame_bounded, FatalClose, WriteErr, WsWriterHandle,
+    channel_depth, extract_lease_loss_gen, extract_lease_loss_gen_value,
+    flush_urgent_then_fatal_and_close, value_frame_kind, write_ws_frame_bounded, BoundedWriteErr,
+    FatalClose, WsWriterHandle,
 };
 use dispatch::{
     AdmissionClass, AuthRequirement, DispatchHandler, ExecutorWsRoute, FrameKind, LeaseFreeCtx,
@@ -1078,6 +1079,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
     // replies BEFORE fatal error + Close), and bounded write timeout.
     let writer_connection = connection.clone();
     let writer_supervisor = supervisor.clone();
+    let writer_client_label = client_label.clone();
+    let writer_generation = connection_generation.clone();
     let writer_fatal_triggered = fatal_triggered.clone();
     let writer_fatal_notify = fatal_notify.clone();
     let writer_estop_admitted = estop_admitted_count.clone();
@@ -1097,6 +1100,37 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
         let mut pending_latest_telemetry: Option<crate::model::ArmObservation> = None;
         let (mut rev_closed, mut estop_closed, mut stop_closed, mut auth_closed, mut ord_closed) =
             (false, false, false, false, false);
+        macro_rules! flush_fatal {
+            ($fatal:expr) => {{
+                let client_id = writer_client_label
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let lease_generation = match writer_generation.load(Ordering::SeqCst) {
+                    0 => None,
+                    g => Some(g),
+                };
+                flush_urgent_then_fatal_and_close(
+                    &writer_connection,
+                    &mut sender,
+                    $fatal,
+                    client_id.as_deref(),
+                    lease_generation,
+                    &writer_fatal_triggered,
+                    &writer_fatal_notify,
+                    &mut last_wire_epoch,
+                    &mut estop_out_rx,
+                    &mut stop_out_rx,
+                    &writer_estop_admitted,
+                    &mut estop_replies_delivered,
+                    &writer_in_flight_estops,
+                    &writer_in_flight_stops,
+                    &writer_urgent_notify,
+                    &mut refusal_log,
+                )
+                .await;
+            }};
+        }
         loop {
             if rev_closed && estop_closed && stop_closed && auth_closed && ord_closed {
                 break;
@@ -1108,35 +1142,19 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         if let Some(loss_gen) = extract_lease_loss_gen(&msg).filter(|&g| g > max_granted_gen) {
                             // Causal order: hold any lease_lost until its lease_granted is written.
                             if deferred_losses.len() >= ORDINARY_OUT_CAPACITY {
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection,
-                                    &mut sender,
-                                    &FatalClose::outbound_queue_full(),
-                                    &writer_fatal_triggered,
-                                    &writer_fatal_notify,
-                                    &mut last_wire_epoch,
-                                    &mut estop_out_rx,
-                                    &mut stop_out_rx,
-                                    &writer_estop_admitted,
-                                    &mut estop_replies_delivered,
-                                    &writer_in_flight_estops,
-                                    &writer_in_flight_stops,
-                                    &writer_urgent_notify,
-                                    &mut refusal_log,
-                                )
-                                .await;
+                                let fatal = FatalClose::outbound_queue_full_for_message(
+                                    deferred_losses.len(),
+                                    "lease_lost",
+                                    &msg,
+                                );
+                                flush_fatal!(&fatal);
                                 break;
                             }
                             deferred_losses.push_back((loss_gen, msg));
-                        } else if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, msg, ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                            if e == WriteErr::Timeout {
-                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                    &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                    &mut estop_replies_delivered, &writer_in_flight_estops,
-                                    &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                ).await;
+                        } else if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, msg, "lease_lost", ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                            if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                flush_fatal!(&fatal);
                             }
                             break;
                         }
@@ -1147,17 +1165,13 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     Some(mut val) => {
                         enforce_monotonic_epoch(&mut last_wire_epoch, &mut val);
                         refusal_log.note(&writer_connection, &val);
-                        match write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                        let kind = value_frame_kind(&val);
+                        match write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), kind.as_ref(), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
                             Ok(()) => { estop_replies_delivered += 1; }
                             Err(e) => {
-                                if e == WriteErr::Timeout {
-                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                    flush_urgent_then_fatal_and_close(
-                                        &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                        &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                        &mut estop_replies_delivered, &writer_in_flight_estops,
-                                        &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                    ).await;
+                                if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                    flush_fatal!(&fatal);
                                 }
                                 break;
                             }
@@ -1169,15 +1183,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     Some(mut val) => {
                         enforce_monotonic_epoch(&mut last_wire_epoch, &mut val);
                         refusal_log.note(&writer_connection, &val);
-                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                            if e == WriteErr::Timeout {
-                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                    &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                    &mut estop_replies_delivered, &writer_in_flight_estops,
-                                    &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                ).await;
+                        let kind = value_frame_kind(&val);
+                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), kind.as_ref(), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                            if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                flush_fatal!(&fatal);
                             }
                             break;
                         }
@@ -1186,38 +1196,18 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 },
                 fatal = fatal_rx.recv() => match fatal {
                     Some(fatal) => {
-                        flush_urgent_then_fatal_and_close(
-                            &writer_connection,
-                            &mut sender,
-                            &fatal,
-                            &writer_fatal_triggered,
-                            &writer_fatal_notify,
-                            &mut last_wire_epoch,
-                            &mut estop_out_rx,
-                            &mut stop_out_rx,
-                            &writer_estop_admitted,
-                            &mut estop_replies_delivered,
-                            &writer_in_flight_estops,
-                            &writer_in_flight_stops,
-                            &writer_urgent_notify,
-                            &mut refusal_log,
-                        )
-                        .await;
+                        flush_fatal!(&fatal);
                         break;
                     }
                     None => break,
                 },
                 reply = auth_out_rx.recv(), if !auth_closed => match reply {
                     Some(val) => {
-                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                            if e == WriteErr::Timeout {
-                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                    &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                    &mut estop_replies_delivered, &writer_in_flight_estops,
-                                    &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                ).await;
+                        let kind = value_frame_kind(&val);
+                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), kind.as_ref(), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                            if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                flush_fatal!(&fatal);
                             }
                             break;
                         }
@@ -1230,23 +1220,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         // worker_task follow the exact same causal rule as revocation_rx.
                         if let Some(loss_gen) = extract_lease_loss_gen_value(&val).filter(|&g| g > max_granted_gen) {
                             if deferred_losses.len() >= ORDINARY_OUT_CAPACITY {
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection,
-                                    &mut sender,
-                                    &FatalClose::outbound_queue_full(),
-                                    &writer_fatal_triggered,
-                                    &writer_fatal_notify,
-                                    &mut last_wire_epoch,
-                                    &mut estop_out_rx,
-                                    &mut stop_out_rx,
-                                    &writer_estop_admitted,
-                                    &mut estop_replies_delivered,
-                                    &writer_in_flight_estops,
-                                    &writer_in_flight_stops,
-                                    &writer_urgent_notify,
-                                    &mut refusal_log,
-                                )
-                                .await;
+                                let fatal = FatalClose::outbound_queue_full_for_value(
+                                    deferred_losses.len(),
+                                    &val,
+                                );
+                                flush_fatal!(&fatal);
                                 break;
                             }
                             deferred_losses.push_back((loss_gen, Message::Text(val.to_string().into())));
@@ -1267,15 +1245,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             enforce_monotonic_epoch(&mut last_wire_epoch, &mut val);
                             refusal_log.note(&writer_connection, &val);
                         }
-                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                            if e == WriteErr::Timeout {
-                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                    &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                    &mut estop_replies_delivered, &writer_in_flight_estops,
-                                    &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                ).await;
+                        let kind = value_frame_kind(&val);
+                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), kind.as_ref(), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                            if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                flush_fatal!(&fatal);
                             }
                             break;
                         }
@@ -1290,7 +1264,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             for _ in 0..n {
                                 if let Some((lg, lmsg)) = deferred_losses.pop_front() {
                                     if lg <= max_granted_gen {
-                                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, lmsg, ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, lmsg, "lease_lost", ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
                                             write_failed = Some(e);
                                             break;
                                         }
@@ -1300,14 +1274,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 }
                             }
                             if let Some(e) = write_failed {
-                                if e == WriteErr::Timeout {
-                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                    flush_urgent_then_fatal_and_close(
-                                        &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                        &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                        &mut estop_replies_delivered, &writer_in_flight_estops,
-                                        &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                    ).await;
+                                if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                    flush_fatal!(&fatal);
                                 }
                                 break;
                             }
@@ -1347,15 +1316,10 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             writer_supervisor.owner_mode() == crate::supervisor::OWNER_EXECUTOR,
                         );
                         if let Some(text) = boot::observation_text(&obs) {
-                            if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(text.into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                                if e == WriteErr::Timeout {
-                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                    flush_urgent_then_fatal_and_close(
-                                        &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                        &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                        &mut estop_replies_delivered, &writer_in_flight_estops,
-                                        &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                    ).await;
+                            if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(text.into()), "observation", ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                                if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                    flush_fatal!(&fatal);
                                 }
                                 break;
                             }
@@ -1493,8 +1457,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             if admission == AdmissionClass::Auth {
                 match reader_auth_in_tx.try_send(value) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        reader_writer.trigger_fatal(FatalClose::outbound_queue_full());
+                    Err(mpsc::error::TrySendError::Full(value)) => {
+                        reader_writer.trigger_fatal(FatalClose::outbound_queue_full_for_value(
+                            channel_depth(&reader_auth_in_tx),
+                            &value,
+                        ));
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         // Never exit reader just because auth_task stopped on reply-queue capacity;

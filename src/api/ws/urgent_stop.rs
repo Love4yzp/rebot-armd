@@ -136,9 +136,7 @@ async fn deliver_urgent_stop_batch(
         match waiter.permit {
             Some(permit) => { permit.send(reply); }
             None => {
-                if !writer.try_send_stop_best_effort(reply) {
-                    writer.trigger_fatal(FatalClose::urgent_queue_full());
-                }
+                writer.try_send_stop_or_fatal(reply);
             }
         }
     }
@@ -155,7 +153,11 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
         Ok(p) => Some(p),
         Err(mpsc::error::TrySendError::Full(())) => {
             ctx.reader_writer
-                .trigger_fatal(FatalClose::urgent_queue_full());
+                .trigger_fatal(FatalClose::urgent_queue_full_raw(
+                    ctx.reader_writer.stop_queue_depth(),
+                    "urgent_stop",
+                    None,
+                ));
             None
         }
         Err(mpsc::error::TrySendError::Closed(())) => return true,
@@ -384,9 +386,7 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
                             permit.send(reply);
                         }
                         None => {
-                            if !ctx.reader_writer.try_send_stop_best_effort(reply) {
-                                ctx.reader_writer.trigger_fatal(FatalClose::urgent_queue_full());
-                            }
+                            ctx.reader_writer.try_send_stop_or_fatal(reply);
                         }
                     }
                 }

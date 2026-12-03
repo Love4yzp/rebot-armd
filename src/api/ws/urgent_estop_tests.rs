@@ -237,6 +237,8 @@ async fn safe_hold_ws_stop_saturation_flushes_reply_and_closes_connection() {
                 "stop-saturation-test",
                 &mut sender,
                 &fatal,
+                None,
+                None,
                 &reader.writer.fatal_triggered,
                 &reader.writer.fatal_notify,
                 &mut None,

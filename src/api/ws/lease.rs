@@ -720,9 +720,12 @@ pub(super) fn notify_evicted(evicted_conn: &str, evicted_gen: u64) {
             "generation": evicted_gen,
             "reason": "preempted"
         });
-        match sender.try_send(Message::Text(lost.to_string().into())) {
+        let payload = lost.to_string();
+        let payload_bytes = payload.len();
+        match sender.try_send(Message::Text(payload.into())) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
+                let queue_depth = sender.max_capacity().saturating_sub(sender.capacity());
                 tracing::warn!(
                     "Urgent revocation queue full for {}; closing evicted connection",
                     evicted_conn
@@ -730,7 +733,11 @@ pub(super) fn notify_evicted(evicted_conn: &str, evicted_gen: u64) {
                 if let Some((closer, fatal_flag, notify)) = closer_opt {
                     fatal_flag.store(true, Ordering::Release);
                     notify.notify_waiters();
-                    let _ = closer.try_send(FatalClose::urgent_queue_full());
+                    let _ = closer.try_send(FatalClose::urgent_queue_full_raw(
+                        queue_depth,
+                        "lease_lost",
+                        Some(payload_bytes),
+                    ));
                 }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
