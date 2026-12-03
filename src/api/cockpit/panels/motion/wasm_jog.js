@@ -10,9 +10,6 @@
    ================================================================= */
 // `?cart=legacy` wins over `?cart=wasm` in any order (QS.get would read only the first value)
 const WJ_CART = QS.getAll('cart');
-function wjEmptyTap() {
-  return { rem: [0, 0], src: [null, null], stallSince: 0, waitSeq: 0, waitTarget: null, waitSince: 0 };
-}
 const WJ = {
   flag: WJ_CART.includes('wasm'),
   owns: WJ_CART.includes('wasm'), // the WASM path owns Cartesian held input; false after the fallback switch
@@ -20,7 +17,7 @@ const WJ = {
   reason: '', reasonVars: null,    // why the WASM path is not used (fallback) or a guard refused
   lib: null, mod: null, body: null, modelRev: null, period: 0, caps: null, armDof: 0, timer: null, loadAt: -Infinity,
   state: 'Idle',                   // Idle | Active | Stopping
-  gate: 'Open', focusAt: -Infinity, inputs: new Map(), tap: wjEmptyTap(),
+  gate: 'Open', focusAt: -Infinity, inputs: new Map(), tap: null,
   g: null, endedAt: null, endedBoot: null, endedWs: null, lastEnd: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
   fallbackPending: false, reclaim: false, needReseed: true, obsSeen: null, obsIntervalMs: 20, lastObsAt: 0,
   stepNote: '', log: [],           // recent gesture events (tests, diagnostics)
@@ -58,14 +55,15 @@ function wjLegacyMayMove() { return !WJ.owns || (WJ.state === 'Idle' && WJ.gate 
 function wjAnyDown() { return WJ.inputs.size > 0; }
 const wjIoMode = () => (WJ.lib && WJ.lib.IO ? WJ.lib.IO.MODE : 34);
 const wjStepModes = () => (WJ.lib && WJ.lib.STEP_MODE) || { CARTESIAN: 0, JOINT_RATE: 1 };
-function wjClearTap() { WJ.tap = wjEmptyTap(); }
-function wjClearTapWait() { WJ.tap.waitSeq = 0; WJ.tap.waitTarget = null; WJ.tap.waitSince = 0; }
-function wjTapHasRem() { return Math.abs(WJ.tap.rem[0]) > 1e-6 || Math.abs(WJ.tap.rem[1]) > 1e-6; }
-function wjTapActive() { return wjTapHasRem() || WJ.tap.waitSeq > 0; }
+function wjClearTap() { WJ.tap = null; }
+function wjTapHasRem() { return !!(WJ.tap && Math.abs(WJ.tap.rem) > 1e-6); }
+function wjTapActive() { return !!(WJ.tap && (Math.abs(WJ.tap.rem) > 1e-6 || WJ.tap.waitSeq > 0)); }
+function wjTapSrcDown() { const r = WJ.tap && WJ.tap.src ? WJ.inputs.get(WJ.tap.src) : null; return !!(r && !r.dead); }
 function wjTapEchoConfirmed(g) {
-  return WJ.tap.waitSeq > 0 && g && g.echoSeq >= WJ.tap.waitSeq && Array.isArray(g.echoPos)
-    && Math.abs(g.echoPos[3] - WJ.tap.waitTarget[0]) <= 1e-3
-    && Math.abs(g.echoPos[4] - WJ.tap.waitTarget[1]) <= 1e-3;
+  const t = WJ.tap;
+  return !!(t && t.waitSeq > 0 && g && g.echoSeq >= t.waitSeq && Array.isArray(g.echoPos)
+    && Math.abs(g.echoPos[3] - t.waitTarget[0]) <= 1e-3
+    && Math.abs(g.echoPos[4] - t.waitTarget[1]) <= 1e-3);
 }
 function wjLookTapRad() {
   const steps = CFG && CFG.cart && Array.isArray(CFG.cart.steps) ? CFG.cart.steps : [1, 5, 10];
@@ -82,46 +80,47 @@ function wjViewJointSign(j) {
   const s = map && map[j] && map[j].sign;
   return Number.isFinite(s) && s !== 0 ? s : 1;
 }
-// Queue a view-frame J4/J5 tap step (< 350 ms) onto the WASM joint-rate path so taps and holds
-// move the same joints with identical lag/limit/echo guards and JogEcho frames.
+function wjCancelTap() {
+  if (!WJ.tap) return;
+  if (WJ.state === 'Active') wjEnd('release');
+  else wjFence('release');
+}
+// Single-flight view-frame J4/J5 tap (< 350 ms) on MODE_JOINT_RATE: starts only in Idle with no
+// other live gated input held and no tap running; otherwise ignored (no queue).
 function wjQueueLookTap(ax, s, rad, srcId = null) {
   if (!WJ.owns || WJ.load !== 'ready' || WJ.gate !== 'Open' || S.mode !== 'cart') return false;
-  if (!viewActive() || (ax !== 'p' && ax !== 'r') || !Number.isFinite(rad) || rad <= 0) return false;
-  const k = ax === 'p' ? 0 : 1;
-  WJ.tap.rem[k] += s * rad;
-  WJ.tap.src[k] = srcId;
-  WJ.tap.stallSince = 0;
-  wjClearTapWait();
-  return true;
-}
-function wjReleaseTapSource(id, cancel) {
-  let changed = false;
-  for (let k = 0; k < 2; k++) {
-    if (WJ.tap.src[k] !== id) continue;
-    WJ.tap.src[k] = null;
-    if (cancel) { WJ.tap.rem[k] = 0; changed = true; }
+  if (WJ.state !== 'Idle' || WJ.tap) return false;
+  if (!viewActive() || (ax !== 'p' && ax !== 'r') || !Number.isFinite(s) || s === 0 || !Number.isFinite(rad) || rad <= 0) return false;
+  for (const [id, r] of WJ.inputs) {
+    if (id === srcId) { if (r.dead) return false; }
+    else if (!r.dead) return false;
   }
-  if (cancel && changed && !wjTapHasRem()) { WJ.tap.stallSince = 0; wjClearTapWait(); }
+  WJ.tap = { ax, k: ax === 'p' ? 0 : 1, rem: s * rad, src: srcId, stallSince: 0, waitSeq: 0, waitTarget: null, waitSince: 0 };
+  return true;
 }
 function wjPress(id, rec) {
   if (WJ.inputs.has(id)) return; // a repeat never creates an edge
   // a press outside Cartesian mode (a joint jog key) never becomes a Cartesian command after a mode switch
   rec.at = wjNow(); rec.dead = WJ.gate !== 'Open' || S.mode !== 'cart';
   WJ.inputs.set(id, rec);
+  if (WJ.owns && WJ.tap && !rec.dead) wjCancelTap();
 }
-// A release event that leaves no gated input held (and no queued look tap) ends the gesture at once. A stick
+// A release event that leaves no gated input held (and no active look tap) ends the gesture at once. A stick
 // still held at its centre keeps the gesture (zero twist), so it can cross the centre without a new press.
 function wjReleased() { if (WJ.owns && WJ.state === 'Active' && !wjInput().held && !wjTapActive()) wjEnd('release'); wjTryOpen(); }
-function wjRelease(id) { if (WJ.inputs.delete(id)) { wjReleaseTapSource(id, false); wjReleased(); } }
+function wjRelease(id) { if (WJ.inputs.delete(id)) wjReleased(); }
 function wjReleasePointer(pid, cancel = false) {
-  let hit = false;
+  let hit = false, cancelTap = false;
   for (const [id, r] of WJ.inputs) {
     if (r.pid === pid) {
-      wjReleaseTapSource(id, cancel);
-      if (cancel && r.lookTap && !wjTapHasRem()) wjClearTapWait();
+      if (cancel && WJ.tap && WJ.tap.src === id) cancelTap = true;
       WJ.inputs.delete(id);
       hit = true;
     }
+  }
+  if (cancelTap) {
+    if (WJ.state === 'Active') wjEnd('release');
+    else wjClearTap();
   }
   if (hit) wjReleased();
 }
@@ -197,21 +196,19 @@ function wjInput() {
   const now = wjNow();
   for (const r of WJ.inputs.values()) {
     if (r.dead) continue;
-    // a live gated input is physically held; a non-look button only once its hold began (a view look tap
-    // already owns the WASM gesture so holding past holdDelay continues in the same gesture without fencing)
-    if (r.kind !== 'btn' || r.lookTap || now - r.at >= CFG.cart.holdDelay) held = true;
+    // a live gated input is physically held; buttons and view look keys wait until holdDelay (a running
+    // look tap owns the gesture via WJ.tap and promotes seamlessly into hold at holdDelay)
+    if ((r.kind !== 'btn' && !r.lookTap) || now - r.at >= CFG.cart.holdDelay) held = true;
     if (r.kind === 'key') {
       if (r.code === 'KeyZ') gv += 1; else if (r.code === 'KeyX') gv -= 1;
       else if (r.lookTap) {
-        lookHeld = true;
-        if (now - r.at >= CFG.cart.holdDelay) v[r.ax] += r.s;
+        if (now - r.at >= CFG.cart.holdDelay) { v[r.ax] += r.s; lookHeld = true; }
       } else {
         const m = CART_CODES[r.code];
         if (m) { v[m[0]] += m[1]; if (m[0] === 'p' || m[0] === 'r') lookHeld = true; }
       }
     } else if (r.kind === 'btn') {
-      if (r.lookTap) lookHeld = true;
-      if (now - r.at >= CFG.cart.holdDelay) v[r.ax] += r.s; // a non-look tap stays the legacy step (cartStep)
+      if (now - r.at >= CFG.cart.holdDelay) { v[r.ax] += r.s; if (r.lookTap) lookHeld = true; } // a non-look tap stays the legacy step (cartStep)
     } else if (r.pad === 'pad-cxy') { v.x += shape(C.axes.xy[1]); v.y -= shape(C.axes.xy[0]); }
     else if (r.pad === 'pad-cz') v.z += shape(C.axes.z);
     else if (r.pad === 'pad-cp') { v.p -= shape(C.axes.p); v.r += shape(C.axes.r); }
@@ -434,7 +431,7 @@ function wjOnObs(o, now) {
   if (!g.firstEchoAt) { g.firstEchoAt = now; g.firstEchoMs = now - g.firstSentAt; wjNote('first_echo', { ms: Math.round(g.firstEchoMs) }); }
   if (advanced) { g.echoSeq = e.driven_seq; g.echoPos = pos; g.staleEchoSince = g.seq > g.echoSeq ? now : 0; }
   g.echo = pos;
-  if (wjTapEchoConfirmed(g)) wjClearTapWait();
+  if (wjTapEchoConfirmed(g)) { WJ.tap.waitSeq = 0; WJ.tap.waitTarget = null; WJ.tap.waitSince = 0; }
   let d = 0;
   for (let i = 0; i < WJ.armDof; i++) d = Math.max(d, Math.abs(pos[i] - r.q[i]));
   g.divSince10 = d > 0.10 ? (g.divSince10 || now) : 0;
@@ -448,18 +445,19 @@ function wjActiveTick(inp, now) {
   if (S.epoch !== g.epoch) return wjEnd('epoch');
   if (S.mode !== 'cart' || !armUi.allows('cart_mode') || (typeof CWZ !== 'undefined' && CWZ.running)) return wjEnd('mode');
   if (!canMove() || gcOn()) return wjEnd('stopped');
-  if (WJ.tap.waitSeq > 0) {
-    if (inp.held || wjTapHasRem()) {
-      wjClearTapWait();
-    } else {
+  if (WJ.tap) {
+    const otherAxis = WJ.tap.k === 0 ? inp.v.r : inp.v.p;
+    if (!viewActive() || inp.v.x || inp.v.y || inp.v.z || inp.gv || otherAxis) return wjEnd('release');
+    const ownAxis = WJ.tap.k === 0 ? inp.v.p : inp.v.r;
+    if (ownAxis) {
+      wjClearTap();
+    } else if (!wjTapHasRem() && !wjTapSrcDown()) {
       const waitMax = Math.min(500, Math.max(250, 3 * WJ.obsIntervalMs));
-      if (wjTapEchoConfirmed(g) || now - WJ.tap.waitSince >= waitMax) {
-        wjClearTap();
-        return wjEnd('release');
-      }
+      if (!WJ.tap.waitSeq || wjTapEchoConfirmed(g)) { wjClearTap(); return wjEnd('release'); }
+      if (now - WJ.tap.waitSince >= waitMax) { wjClearTap(); return wjEnd('no_echo'); }
     }
   }
-  if (!inp.held && !wjTapActive()) return wjEnd('release'); // held at zero (stick through centre): zero twist, echoes keep flowing
+  if (!inp.held && !WJ.tap) return wjEnd('release'); // held at zero (stick through centre): zero twist, echoes keep flowing
   if (now - WJ.lastObsAt > 250) return wjEnd('no_obs');
   const echoWait = Math.max(500, 3 * WJ.obsIntervalMs);
   if (g.firstSentAt && !g.firstEchoAt && now - g.firstSentAt > echoWait) return wjEnd('no_echo');
@@ -481,14 +479,10 @@ function wjActiveTick(inp, now) {
   const MODES = wjStepModes();
   const hasTrans = !!(inp.v.x || inp.v.y || inp.v.z);
   const hasLook = !!(inp.v.p || inp.v.r);
-  const hasTap = wjTapHasRem();
-  // View-frame arbitration: wrist look (J4/J5) always stays on MODE_JOINT_RATE and never degrades
-  // to whole-arm Cartesian rotation or drops an accepted tap; translation runs in FRAME_CAMERA
-  // whenever look rate and tap remainder are idle, holding the updated wrist orientation.
   const useLookJointRate = viewActive() && WJ.armDof >= 5
-    && (hasLook || hasTap || (!hasTrans && (!!inp.lookHeld || WJ.tap.waitSeq > 0)));
+    && (!!WJ.tap || hasLook || (!hasTrans && !!inp.lookHeld));
   let mode = MODES.CARTESIAN, frame = 0, tw;
-  const tapDriven = [false, false];
+  let tapDriven = false;
   const periodS = (WJ.body && WJ.body.snapshot && Number.isFinite(WJ.body.snapshot.served_period_s))
     ? WJ.body.snapshot.served_period_s : (WJ.period / 1000);
   const dtEff = Math.min(dt, 1.5 * periodS);
@@ -496,27 +490,23 @@ function wjActiveTick(inp, now) {
     mode = MODES.JOINT_RATE;
     frame = 0;
     const W = wjViewWmax();
-    let wp = inp.v.p, wr = inp.v.r;
-    const wn = Math.hypot(wp, wr);
-    if (wn > 1) { wp /= wn; wr /= wn; }
-    const want = [wp, wr];
     const rates = [0, 0, 0, 0, 0, 0];
-    for (let k = 0; k < 2; k++) {
-      const sign = wjViewJointSign(3 + k);
-      if (want[k] !== 0) {
-        WJ.tap.rem[k] = 0; WJ.tap.src[k] = null; WJ.tap.stallSince = 0; wjClearTapWait();
-        rates[3 + k] = (want[k] * W) / sign;
-      } else if (Math.abs(WJ.tap.rem[k]) > 1e-6) {
-        tapDriven[k] = true;
-        const rModel = (scale > 0 && dtEff > 0) ? clamp(WJ.tap.rem[k] / (scale * dtEff), -W, W) : 0;
-        rates[3 + k] = rModel / sign;
+    if (WJ.tap) {
+      if (wjTapHasRem()) {
+        tapDriven = true;
+        const rModel = (scale > 0 && dtEff > 0) ? clamp(WJ.tap.rem / (scale * dtEff), -W, W) : 0;
+        rates[3 + WJ.tap.k] = rModel / wjViewJointSign(3 + WJ.tap.k);
       }
+    } else {
+      let wp = inp.v.p, wr = inp.v.r;
+      const wn = Math.hypot(wp, wr);
+      if (wn > 1) { wp /= wn; wr /= wn; }
+      rates[3] = (wp * W) / wjViewJointSign(3);
+      rates[4] = (wr * W) / wjViewJointSign(4);
+      const rn = Math.hypot(rates[3], rates[4]);
+      if (rn > W) { rates[3] *= W / rn; rates[4] *= W / rn; }
     }
-    const rn = Math.hypot(rates[3], rates[4]);
-    if (rn > W) { rates[3] *= W / rn; rates[4] *= W / rn; }
     tw = rates;
-  } else {
-    ({ frame, tw } = wjTwist(inp.v, g.tcp));
   }
   let st, out;
   try {
@@ -525,6 +515,19 @@ function wjActiveTick(inp, now) {
     for (let i = 0; i < 8; i++) {
       io[8 + i] = i < pos.length ? pos[i] : 0;
       io[16 + i] = i < g.echo.length ? g.echo[i] : 0;
+    }
+    if (!useLookJointRate) {
+      // Frame 1: when commanded seed differs from observed positions, obtain the seed TCP pose
+      // via a zero-twist reseed step so browser twist projection matches Rust's seed orientation.
+      if (g.seq === 0 && ((viewActive() && inp.v.z !== 0) || (!viewActive() && (inp.v.p !== 0 || inp.v.r !== 0)))
+          && (!o.tcp || !Array.isArray(o.tcp.rpy_rad) || g.seed.slice(0, WJ.armDof).some((x, i) => x !== pos[i]))) {
+        for (let i = 0; i < 6; i++) io[24 + i] = 0;
+        io[30] = 0; io[31] = periodS > 0 ? periodS : 0.02; io[32] = 1; io[wjIoMode()] = MODES.CARTESIAN;
+        const pst = WJ.mod.step();
+        if (pst >= 4) throw new Error(WJ.lib.STATUS[pst] || 'status ' + pst);
+        if (pst === 0) g.tcp = Array.from(io.subarray(48, 54));
+      }
+      ({ frame, tw } = wjTwist(inp.v, g.tcp));
     }
     for (let i = 0; i < 6; i++) io[24 + i] = tw[i];
     io[30] = frame; io[31] = dt; io[32] = scale; io[wjIoMode()] = mode;
@@ -552,36 +555,25 @@ function wjActiveTick(inp, now) {
   WJ.mod.commit();
   const prevQ = g.q;
   g.q = out.slice();
-  if (useLookJointRate && (tapDriven[0] || tapDriven[1])) {
-    let moved = false;
-    for (let k = 0; k < 2; k++) {
-      if (!tapDriven[k]) continue;
-      const dqJ = out[3 + k] - prevQ[3 + k];
-      if (Math.abs(dqJ) > 1e-6) moved = true;
-      // Per-joint position-limit check: compare out against the unclamped scaled step for this joint
-      // so a uniform LAG_CAP on J4 + POSITION_LIMIT on J5 only clears J5's tap remainder.
-      const unclamped = prevQ[3 + k] + g.scale * tw[3 + k] * scale * dtEff;
-      const hitPosLimit = (g.limited & WJ_LIM.POSITION_LIMIT) !== 0 && Math.abs(out[3 + k] - unclamped) > 1e-9;
-      if (st >= 2 || hitPosLimit) { WJ.tap.rem[k] = 0; WJ.tap.src[k] = null; continue; }
-      const dqModel = dqJ * wjViewJointSign(3 + k);
-      const rem = WJ.tap.rem[k] - dqModel;
-      if (Math.abs(rem) < 1e-6 || rem * WJ.tap.rem[k] <= 0) {
-        WJ.tap.rem[k] = 0; WJ.tap.src[k] = null;
-      } else {
-        WJ.tap.rem[k] = rem;
-      }
+  let tapStalled = false;
+  if (tapDriven && WJ.tap) {
+    const j = 3 + WJ.tap.k;
+    const dqJ = out[j] - prevQ[j];
+    const moved = Math.abs(dqJ) > 1e-6;
+    if (moved) {
+      WJ.tap.waitSeq = seq;
+      WJ.tap.waitTarget = [out[3], out[4]];
+      WJ.tap.waitSince = now;
     }
-    if (!wjTapHasRem()) {
+    const unclamped = prevQ[j] + g.scale * tw[j] * scale * dtEff;
+    const hitPosLimit = (g.limited & WJ_LIM.POSITION_LIMIT) !== 0 && Math.abs(out[j] - unclamped) > 1e-9;
+    if (st >= 2 || hitPosLimit) {
+      WJ.tap.rem = 0;
       WJ.tap.stallSince = 0;
-      if (moved) {
-        WJ.tap.waitSeq = seq;
-        WJ.tap.waitTarget = [out[3], out[4]];
-        WJ.tap.waitSince = now;
-      } else {
-        wjClearTapWait();
-      }
-    } else if (!inp.held) {
-      if (moved) {
+    } else {
+      const rem = WJ.tap.rem - dqJ * wjViewJointSign(j);
+      WJ.tap.rem = (Math.abs(rem) < 1e-6 || rem * WJ.tap.rem <= 0) ? 0 : rem;
+      if (!wjTapHasRem() || moved || wjTapSrcDown()) {
         WJ.tap.stallSince = 0;
       } else {
         const hardHold = (g.limited & (WJ_LIM.LAG_HOLD | WJ_LIM.ECHO_HOLD)) !== 0;
@@ -589,10 +581,9 @@ function wjActiveTick(inp, now) {
         if (hardHold || now - WJ.tap.stallSince >= 250) {
           wjClearTap();
           wjNote('tap_stalled', { limited: g.limited });
+          tapStalled = true;
         }
       }
-    } else {
-      WJ.tap.stallSince = 0;
     }
   }
   g.seq = seq; g.ring[seq % WJ_RING] = { seq, q: out }; g.tcp = g.tcpNext;
@@ -600,6 +591,7 @@ function wjActiveTick(inp, now) {
   if (g.firstEchoAt && g.seq > g.echoSeq && !g.staleEchoSince) g.staleEchoSince = now;
   S.lastIntentAt = Date.now();
   if (WJ.trace && WJ.trace.length < 5000) WJ.trace.push({ t: now, seq, armed: g.armed, mode, st, limited: g.limited, limit_bound: g.limitBound, wasm_bound: g.wasmBound, obs_armd_lead: g.armdLead, obs_echo_seq: g.armdLeadEchoSeq, scale: g.scale, tcp: g.tcp });
+  if (tapStalled) return wjEnd('release');
 }
 function wjTick() {
   if (!WJ.owns) { wjMaybeReclaim(); return; }
