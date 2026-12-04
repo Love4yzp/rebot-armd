@@ -1,7 +1,7 @@
 //! One Cartesian jog step (design `wasm-jog-spec` §1.2). Pure and alloc-free: every buffer is
 //! a fixed-size stack array, so the same code runs in armd and in the cockpit's WASM module.
 
-use super::snapshot::{JogModel, JOG_MAX_DOF};
+use super::snapshot::{JogLimitMode, JogModel, JOG_MAX_DOF};
 use crate::kinematics::{self as k, Mat3, Vec3, PAR};
 
 /// Step status (`io[54]`).
@@ -55,6 +55,13 @@ pub const MAX_ITERS: usize = 2;
 /// has any axis > 0, non-zero input is raised so the dominant moving joint reaches at least
 /// `dead_band_rad[j] / DEAD_BAND_BREAK_S`, capped at the existing cap at the current speed.
 pub const DEAD_BAND_BREAK_S: f64 = 0.25;
+/// Distance to a joint position limit inside which approach speed tapers linearly down to
+/// [`LIMIT_TAPER_MIN`] of the nominal step (rad; 1.6.5 A4).
+pub const LIMIT_TAPER_RAD: f64 = 0.10;
+/// Minimum speed-taper factor inside [`LIMIT_TAPER_RAD`].
+pub const LIMIT_TAPER_MIN: f64 = 0.10;
+/// Sub-nanoradian joint step noise ignored by directional joint-limit bounds (rad).
+const DQ_LIMIT_EPS: f64 = 1e-9;
 
 const TRANS_MIN_M: f64 = 0.05e-3;
 const COS_MIN: f64 = 0.95;
@@ -369,8 +376,21 @@ fn apply_joint_rate_dead_band_floor(m: &JogModel, mut rate: [f64; 2], w_cap: f64
     rate
 }
 
+/// Clear `POSITION_LIMIT` (and orphan joint bits) when floor bisection stops strictly short of
+/// the candidate step that had reached a joint limit.
+fn clear_position_limit_if_short(bound_lim: &mut u32, t_f: f64) {
+    const OTHER_JOINT_FLAGS: u32 =
+        limited::VELOCITY | limited::LAG_CAP | limited::ECHO_HOLD | limited::LAG_HOLD;
+    if t_f < 1.0 - 1e-12 && (*bound_lim & limited::POSITION_LIMIT) != 0 {
+        *bound_lim &= !limited::POSITION_LIMIT;
+        if (*bound_lim & OTHER_JOINT_FLAGS) == 0 {
+            *bound_lim &= !0xFF;
+        }
+    }
+}
+
 /// Uniformly scale a proposed joint increment `dq` against per-joint velocity, `LAG_CAP`,
-/// unfiltered `LAG_HOLD`, `ECHO_HOLD`, and clamp to joint limits.
+/// joint-limit approach taper, unfiltered `LAG_HOLD`, `ECHO_HOLD`, and directional `POSITION_LIMIT`.
 fn clamp_joint_step(
     m: &JogModel,
     q_ref: &[f64; JOG_MAX_DOF],
@@ -429,8 +449,32 @@ fn clamp_joint_step(
             apply_bound(step_max / dq[j].abs(), j, flag, &mut scale, &mut scale_lim);
         }
     }
+    // Speed taper inside LIMIT_TAPER_RAD (0.10 rad) when moving toward a joint limit.
+    let JogLimitMode::Stop = m.limit_mode;
+    let mut limit_taper = 1.0f64;
+    for j in 0..n {
+        if dq[j].abs() <= DQ_LIMIT_EPS {
+            continue;
+        }
+        let room = if dq[j] > 0.0 {
+            (m.hi[j] - q_ref[j]).max(0.0)
+        } else {
+            (q_ref[j] - m.lo[j]).max(0.0)
+        };
+        if room < LIMIT_TAPER_RAD {
+            let t = (room / LIMIT_TAPER_RAD).max(LIMIT_TAPER_MIN);
+            if t < limit_taper {
+                limit_taper = t;
+            }
+        }
+    }
+    if limit_taper < 1.0 {
+        scale *= limit_taper;
+        scale_lim = 0;
+    }
     // Directional bounds: unfiltered measured-lag hard hold at L (preserving recovery toward
-    // q_meas from outside the envelope while bounding crossover on the far side), and echo hold.
+    // q_meas from outside the envelope while bounding crossover on the far side), echo hold,
+    // and directional joint-limit stop (`scale <= room_j / |dq_j|`).
     let hold_rad = super::lag::LAG_HOLD_FRAC * m.lead;
     for j in 0..n {
         if dq[j] == 0.0 {
@@ -458,18 +502,27 @@ fn clamp_joint_step(
             }
         }
     }
-    let mut lim = scale_lim;
+    for j in 0..n {
+        if dq[j].abs() <= DQ_LIMIT_EPS {
+            continue;
+        }
+        let room = if dq[j] > 0.0 {
+            (m.hi[j] - q_ref[j]).max(0.0)
+        } else {
+            (q_ref[j] - m.lo[j]).max(0.0)
+        };
+        if room <= 0.0 || room <= dq[j].abs() * scale + BOUND_TIE_EPS * dq[j].abs() {
+            apply_bound(room / dq[j].abs(), j, limited::POSITION_LIMIT, &mut scale, &mut scale_lim);
+        }
+    }
     let mut q_c = *q_ref;
     for j in 0..n {
         let lo = m.lo[j].min(q_ref[j]);
         let hi = m.hi[j].max(q_ref[j]);
-        let v = q_ref[j] + scale * dq[j];
-        q_c[j] = v.clamp(lo, hi);
-        if q_c[j] != v {
-            lim |= limited::POSITION_LIMIT | (1 << j);
-        }
+        // Pure floating-point / sub-DQ_LIMIT_EPS rounding safeguard; POSITION_LIMIT is set above.
+        q_c[j] = (q_ref[j] + scale * dq[j]).clamp(lo, hi);
     }
-    (q_c, scale, lim)
+    (q_c, scale, scale_lim)
 }
 
 #[derive(Clone, Copy)]
@@ -703,7 +756,7 @@ impl JogState {
                 self.q_cand = q_ref;
                 return self.output(m, &q_ref, status::OK, lim, 1.0, 0.0, &inp.q_meas);
             }
-            let (mut q_c, mut scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
+            let (mut q_c, mut scale, mut bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
             if !all_finite(&q_c[..n]) {
                 return self.reject(m, status::BRANCH, lim | bound_lim, inp);
             }
@@ -712,6 +765,7 @@ impl JogState {
                 if clamped {
                     q_c = q_f;
                     scale *= t_f;
+                    clear_position_limit_if_short(&mut bound_lim, t_f);
                     lim |= limited::FLOOR;
                 }
             }
@@ -844,6 +898,7 @@ impl JogState {
                     if clamped {
                         cand.q_c = q_f;
                         cand.scale *= t_f;
+                        clear_position_limit_if_short(&mut cand.bound_lim, t_f);
                         lim |= limited::FLOOR;
                     }
                 }

@@ -1666,6 +1666,9 @@ pub struct ArmConfig {
     /// None defaults to 0.010 m on Feetech arms and 0.005 m otherwise (DM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog_floor_margin_m: Option<f64>,
+    /// Joint-limit behaviour in the WASM jog step ("stop" only for now; None defaults to "stop").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jog_limit_mode: Option<crate::jog::JogLimitMode>,
     /// Same-side (backlash-free) final approach (`src/backlash.rs`); None = direct motions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlash_approach: Option<crate::backlash::BacklashApproach>,
@@ -1840,6 +1843,7 @@ impl Default for ArmConfig {
             jog_lag: None,
             jog: None,
             jog_floor_margin_m: None,
+            jog_limit_mode: None,
             backlash_approach: None,
             collision: None,
             torque_guard: None,
@@ -3714,6 +3718,7 @@ impl ArmConfig {
             jog_lag: None,
             jog: Some(crate::jog::JogProfileConfig::default()),
             jog_floor_margin_m: None,
+            jog_limit_mode: None,
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
             backlash_approach: Some(crate::backlash::BacklashApproach::default()),

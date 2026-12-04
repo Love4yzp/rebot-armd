@@ -137,6 +137,8 @@ pub fn kin_content_hash(
         }
         Err(()) => h.write_u8(0),
     }
+    let super::snapshot::JogLimitMode::Stop = super::snapshot::resolve_jog_limit_mode(cfg);
+    h.write_u8(0);
     h.finish().max(1)
 }
 
