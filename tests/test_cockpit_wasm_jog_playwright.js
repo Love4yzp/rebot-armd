@@ -25,7 +25,7 @@ try { ({ chromium } = require('playwright')); } catch (_) { ({ chromium } = requ
 const ROOT = path.resolve(__dirname, '..');
 const ARMD_BIN = process.env.ARMD_BIN || path.join(ROOT, 'target', 'debug', 'armd');
 const SHOT_DIR = process.env.SHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'armd-wasmjog-shots-'));
-const CASES = new Set((process.env.CASES || 'a4,a5,a7,a8,floor,t12,t16,t17,t18,u1,shots').split(','));
+const CASES = new Set((process.env.CASES || 'a4,a5,a7,a8,floor,limits,t12,t16,t17,t18,u1,shots').split(','));
 const FORBIDDEN_PORTS = new Set([18765, 18001, 18990, 8001, 8090, 8765]);
 const PROFILES = { so: path.join(ROOT, 'profiles', 'so_arm101.json'), dm: path.join(ROOT, 'kits', 'recamera-b601dm', 'profile', 'rebot-b601dm.json') };
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
@@ -867,6 +867,163 @@ async function caseFloor(browser, prof) {
   } finally { await dumpLog(c); await c.ctx.close(); await armd.stop(); }
 }
 
+/* ---------- Joint limits (1.6.5 A4): "stop" mode, 0.10 rad taper, joint-named UI text, immediate escape ---------- */
+async function caseLimits(browser, prof) {
+  const armd = await startArmd(PROFILES[prof]);
+  const c = await openCockpit(browser, armd, prof, { lang: 'en', width: 1280, height: 900 });
+  const P = c.page;
+  const cases = prof === 'dm'
+    ? [
+      { name: 'J1', j: 0, upper: true, ui: 'simple', frame: null, q0: [3.14159 - 0.14, -1.167, -1.565, 1.435, 0, 0, 0], toward: 'KeyA', away: 'KeyD', shot: 'j1-turn' },
+      { name: 'J2', j: 1, upper: false, ui: 'expert', frame: 'base', q0: [0, -2.0944 + 0.12, -2.10, 1.40, 0, 0, 0], toward: 'KeyW', away: 'KeyS', shot: null },
+      { name: 'J3', j: 2, upper: false, ui: 'expert', frame: 'base', q0: [0, -0.80, -2.61799 + 0.12, 1.50, 0, 0, 0], toward: 'ArrowUp', away: 'ArrowDown', shot: null },
+      { name: 'J4', j: 3, upper: true, ui: 'expert', frame: null, q0: [0, -1.167, -1.565, 3.14159 - 0.14, 0, 0, 0], toward: 'KeyQ', away: 'KeyE', shot: null },
+      { name: 'J5', j: 4, upper: true, ui: 'expert', frame: null, q0: [0, -1.167, -1.565, 1.435, 2.0944 - 0.14, 0, 0], toward: 'ArrowRight', away: 'ArrowLeft', shot: 'j5' },
+    ]
+    : [
+      { name: 'J1', j: 0, upper: true, ui: 'simple', frame: null, q0: [1.91986 - 0.14, -0.45, 0.45, 0.95, 0, 0], toward: 'KeyD', away: 'KeyA', shot: 'j1-turn' },
+      { name: 'J2', j: 1, upper: false, ui: 'expert', frame: 'base', q0: [0, -2.10 + 0.12, 1.40, 0.50, 0, 0], toward: 'KeyS', away: 'KeyW', shot: null },
+      { name: 'J3', j: 2, upper: true, ui: 'expert', frame: 'base', q0: [0, -1.55, 1.80 - 0.12, 0.20, 0, 0], toward: 'ArrowDown', away: 'ArrowUp', shot: null },
+      { name: 'J4', j: 3, upper: true, ui: 'expert', frame: null, q0: [0, -0.45, 0.45, 1.65806 - 0.14, 0, 0], toward: 'KeyQ', away: 'KeyE', shot: null },
+      { name: 'J5', j: 4, upper: true, ui: 'expert', frame: null, q0: [0, -0.45, 0.45, 0.95, 2.74 - 0.14, 0], toward: 'ArrowRight', away: 'ArrowLeft', shot: 'j5' },
+    ];
+  const rows = [];
+  const shots = [];
+  try {
+    await prepare(c, prof);
+    const limitMode = await P.evaluate(() => WJ.body && WJ.body.snapshot && WJ.body.snapshot.jog_limit_mode);
+    check(limitMode === 'stop', `Limits ${prof}: snapshot jog_limit_mode=${limitMode} (want stop)`);
+    const snapLimits = await P.evaluate(() => WJ.body.snapshot.position_limits);
+
+    for (const tc of cases) {
+      const limVal = snapLimits[tc.j][tc.upper ? 1 : 0];
+      // Wait for residual velocity from previous escape to settle before planned staging jog.
+      await waitFor(() => P.evaluate(() => (S.obs.velocities || []).every((v) => Math.abs(v) < 0.02)), 3000, `${prof} ${tc.name} pre-stage zero velocity`);
+      // Stage pose in joint mode.
+      await P.evaluate(() => { setUi('expert'); setMode('joint'); });
+      await P.evaluate((q) => api('/api/v1/motion/jog', { target_positions: q, epoch_id: S.epoch }), tc.q0);
+      await waitFor(() => P.evaluate((q) => S.obs.positions.every((x, i) => Math.abs(x - q[i]) < 0.02) && S.obs.action?.state !== 'running', tc.q0), 15000, `${prof} ${tc.name} stage pose`);
+      await waitFor(() => P.evaluate(() => (S.obs.velocities || []).every((v) => Math.abs(v) < 0.02)), 3000, `${prof} ${tc.name} settled`);
+
+      await P.evaluate(({ ui, frame }) => {
+        setUi(ui);
+        if (ui === 'expert') {
+          setMode('cart');
+          if (frame) { if (typeof setCartFrame === 'function') setCartFrame(frame); else C.frame = frame; }
+        }
+        setSpeed(2);
+      }, { ui: tc.ui, frame: tc.frame });
+      await sleep(250);
+      await waitArmable(P);
+
+      // Hold toward joint limit until POSITION_LIMIT | joint binds with scale == 0.
+      const tr0 = await P.evaluate(() => WJ.trace.length);
+      const bitJ = 1 << tc.j;
+      await holdUntilActive(P, tc.toward);
+      await waitFor(() => P.evaluate(({ i0, bj }) => WJ.trace.slice(i0).some((x) => (x.limited & (1 << 13)) !== 0 && (x.limited & bj) !== 0 && x.scale < 1e-6), { i0: tr0, bj: bitJ }), 10000, `${prof} ${tc.name} reach limit`);
+      await sleep(400);
+
+      const lineSel = tc.ui === 'simple' ? '#s-wj-line' : '#wj-line';
+      const atLim = await P.evaluate(({ sel, j }) => ({
+        state: WJ.state,
+        stepNote: WJ.stepNote,
+        stepNoteVars: WJ.stepNoteVars,
+        msg: document.querySelector(sel + ' .wj-msg')?.textContent || '',
+        badgeCls: document.querySelector(sel + ' .wj-badge')?.className || '',
+        qMeas: S.obs.positions[j],
+        qCmd: (S.obs.commanded_positions || S.obs.positions)[j],
+      }), { sel: lineSel, j: tc.j });
+      const trace = await P.evaluate((i0) => WJ.trace.slice(i0), tr0);
+      const refusedCount = trace.filter((x) => x.st === 2 || x.st === 3).length;
+      const lagHoldCount = trace.filter((x) => (x.limited & (1 << 14)) !== 0).length;
+      const posLimFrames = trace.filter((x) => (x.limited & (1 << 13)) !== 0 && (x.limited & bitJ) !== 0).length;
+
+      let msgZh = '';
+      if (tc.shot) {
+        const enShot = path.join(SHOT_DIR, `wasm-jog-limit-${prof}-${tc.shot}-en.png`);
+        if (tc.ui === 'simple') {
+          await P.locator('#s-wj-line').waitFor({ state: 'visible', timeout: 5000 });
+          await P.screenshot({ path: enShot });
+        } else {
+          const boxLoc = P.locator('#cart-zone');
+          await boxLoc.scrollIntoViewIfNeeded();
+          await boxLoc.screenshot({ path: enShot });
+        }
+        shots.push(enShot);
+        log('shot', enShot);
+        if (tc.shot === 'j5') {
+          await P.evaluate(() => { setLang('zh'); wjRender(); });
+          await sleep(150);
+          msgZh = await P.evaluate((sel) => document.querySelector(sel + ' .wj-msg')?.textContent || '', lineSel);
+          const zhShot = path.join(SHOT_DIR, `wasm-jog-limit-${prof}-${tc.shot}-zh.png`);
+          await P.locator('#cart-zone').screenshot({ path: zhShot });
+          shots.push(zhShot);
+          log('shot', zhShot);
+          await P.evaluate(() => { setLang('en'); wjRender(); });
+          await sleep(100);
+        }
+      }
+
+      await P.keyboard.up(tc.toward);
+      await waitIdle(P);
+
+      const distMeas = Math.abs(atLim.qMeas - limVal);
+      const distCmd = Math.abs(atLim.qCmd - limVal);
+      const wantEn = `${tc.name} at its limit. Move in another direction.`;
+      const wantZh = `${tc.name} 已到限位，请换个方向移动。`;
+      check(atLim.state === 'Active', `Limits ${prof} ${tc.name}: stayed Active at limit (state=${atLim.state})`);
+      check(atLim.stepNote === 'wj.st.limit' && atLim.stepNoteVars?.j === tc.name && atLim.msg === wantEn,
+        `Limits ${prof} ${tc.name}: EN message "${atLim.msg}" (want "${wantEn}")`);
+      check(atLim.badgeCls.includes('is-warn'), `Limits ${prof} ${tc.name}: warning badge (${atLim.badgeCls})`);
+      if (tc.shot === 'j5') {
+        check(msgZh === wantZh, `Limits ${prof} ${tc.name}: ZH message "${msgZh}" (want "${wantZh}")`);
+      }
+      check(distMeas <= 0.01 && distCmd <= 0.01,
+        `Limits ${prof} ${tc.name}: stop dist meas=${distMeas.toFixed(5)} rad cmd=${distCmd.toFixed(5)} rad (<= 0.01 rad; lim=${limVal.toFixed(5)})`);
+      check(refusedCount === 0 && lagHoldCount === 0 && posLimFrames > 0,
+        `Limits ${prof} ${tc.name}: refused=${refusedCount}, lag_hold=${lagHoldCount}, pos_limit_frames=${posLimFrames}`);
+
+      // Moving away works immediately with zero POSITION_LIMIT frames.
+      await waitArmable(P);
+      const trAway0 = await P.evaluate(() => WJ.trace.length);
+      const qBeforeAway = await P.evaluate((j) => S.obs.positions[j], tc.j);
+      await holdUntilActive(P, tc.away);
+      await sleep(500);
+      const awayState = await P.evaluate(() => WJ.state);
+      const qAfterAway = await P.evaluate((j) => S.obs.positions[j], tc.j);
+      const awayTrace = await P.evaluate((i0) => WJ.trace.slice(i0), trAway0);
+      await P.keyboard.up(tc.away);
+      await waitIdle(P);
+      const awayDelta = tc.upper ? (qBeforeAway - qAfterAway) : (qAfterAway - qBeforeAway);
+      const awayPosLim = awayTrace.filter((x) => (x.limited & (1 << 13)) !== 0).length;
+      check(awayState === 'Active' && awayDelta >= 0.02 && awayPosLim === 0,
+        `Limits ${prof} ${tc.name}: immediate escape moved ${awayDelta.toFixed(4)} rad (state=${awayState}, pos_lim=${awayPosLim})`);
+
+      rows.push({
+        joint: tc.name,
+        ui: tc.ui,
+        limit_rad: +limVal.toFixed(5),
+        stop_meas_rad: +atLim.qMeas.toFixed(5),
+        stop_cmd_rad: +atLim.qCmd.toFixed(5),
+        dist_meas_rad: +distMeas.toFixed(5),
+        dist_cmd_rad: +distCmd.toFixed(5),
+        refused_frames: refusedCount,
+        lag_hold_frames: lagHoldCount,
+        pos_limit_frames: posLimFrames,
+        escape_delta_rad: +awayDelta.toFixed(4),
+        msg_en: atLim.msg,
+        ...(msgZh ? { msg_zh: msgZh } : {}),
+      });
+    }
+
+    const unexpectedRejects = c.px.serverRejects.filter((r) => r.code !== 'STOPPED');
+    check(unexpectedRejects.length === 0, `Limits ${prof}: zero unexpected server rejects (${unexpectedRejects.length})`);
+    check(c.errors.length === 0, `Limits ${prof}: no page errors (${c.errors.join(' | ')})`);
+    results.metrics[`limits_${prof}`] = { jog_limit_mode: limitMode, joints: rows, screenshots: shots };
+    results.consoleErrors.push(...c.consoleErrors.map((e) => `limits_${prof}: ${e}`));
+  } finally { await dumpLog(c); await c.ctx.close(); await armd.stop(); }
+}
+
 /* ---------- A8: pre-gzipped assets, WebAssembly.instantiateStreaming, uncompressed digest ---------- */
 function rawGet(port, reqPath, headers = {}) {
   return new Promise((res, rej) => {
@@ -946,7 +1103,7 @@ if (require.main === module) (async () => {
   const browser = await chromium.launch(LAUNCH);
   try {
     for (const prof of ['so', 'dm']) {
-      for (const [name, fn] of [['a4', caseA4], ['a5', caseA5], ['floor', caseFloor], ['t12', caseT12], ['t17', caseT17], ['t18', caseT18], ['a7', caseA7], ['t16', caseT16], ['u1', caseU1]]) {
+      for (const [name, fn] of [['a4', caseA4], ['a5', caseA5], ['floor', caseFloor], ['limits', caseLimits], ['t12', caseT12], ['t17', caseT17], ['t18', caseT18], ['a7', caseA7], ['t16', caseT16], ['u1', caseU1]]) {
         if (!CASES.has(name)) continue;
         log(`== ${name} ${prof}`);
         try { await fn(browser, prof); } catch (e) { fails++; log(`FAIL ${name} ${prof}: ${e.stack || e.message}`); }

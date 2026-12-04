@@ -397,9 +397,11 @@ fn velocity_cap_lag_cap_and_hard_hold_limit_the_step() {
 }
 
 #[test]
-fn joint_limit_clamp_is_refused_by_the_residual() {
+fn joint_limit_stop_preserves_direction_and_sets_position_limit() {
+    use armd::jog::step::limited;
+
     // 1) FRAME_CAMERA (full 6-DOF orientation hold): J1 pinned at upper limit -> sideways move
-    //    (-x_cam = base +Y) must be refused by the residual check.
+    //    (-x_cam = base +Y) scales uniformly to 0, passes residual, and reports POSITION_LIMIT | J1.
     let mut cfg = b601();
     cfg.limits[0].min_position = -0.001;
     cfg.limits[0].max_position = 0.0;
@@ -407,18 +409,29 @@ fn joint_limit_clamp_is_refused_by_the_residual() {
     let mut st = JogState::default();
     st.reseed(&m, &B601_INSPECT);
     let out = st.step(&m, &input(&B601_INSPECT, [-0.1, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_CAMERA));
-    assert_eq!(out.status, status::REFUSED, "{out:?}");
-    assert_eq!(st.q_cand(), st.q_ref());
+    assert_eq!(out.status, status::OK, "{out:?}");
+    assert_eq!(out.scale, 0.0);
+    assert_eq!(out.limited, limited::POSITION_LIMIT | (1 << 0));
+    assert_eq!(out.q_target, B601_INSPECT);
 
-    // 2) FRAME_BASE (6-DOF free yaw): J1 and J5 both pinned -> sideways move (+Y) cannot satisfy
-    //    the translation residual and must be refused.
+    // Moving away from the pinned upper limit (+x_cam = base -Y) works immediately.
+    let out_away = st.step(&m, &input(&B601_INSPECT, [0.1, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_CAMERA));
+    assert_eq!(out_away.status, status::OK, "{out_away:?}");
+    assert_eq!(out_away.limited & limited::POSITION_LIMIT, 0);
+    assert!(out_away.q_target[0] < 0.0);
+
+    // 2) FRAME_BASE (6-DOF free yaw): J1 and J5 both pinned -> sideways move (+Y) stops cleanly
+    //    with POSITION_LIMIT | J1 rather than status::REFUSED.
     cfg.limits[4].min_position = 0.0;
     cfg.limits[4].max_position = 0.001;
     let m_base = model(&cfg);
     st.reseed(&m_base, &B601_INSPECT);
     let out = st.step(&m_base, &input(&B601_INSPECT, [0.0, 0.1, 0.0, 0.0, 0.0, 0.0], FRAME_BASE));
-    assert_eq!(out.status, status::REFUSED, "{out:?}");
-    assert_eq!(st.q_cand(), st.q_ref());
+    assert_eq!(out.status, status::OK, "{out:?}");
+    assert_eq!(out.scale, 0.0);
+    assert_ne!(out.limited & limited::POSITION_LIMIT, 0);
+    assert_ne!(out.limited & (1 << 0), 0);
+    assert_eq!(out.q_target, B601_INSPECT);
 }
 
 #[test]
@@ -532,7 +545,12 @@ fn parity_vectors() -> Value {
         let mut stretched = [0.0; 8];
         stretched[1] = 1e-3;
         starts.push(stretched);
-        for q0 in starts {
+        // near J5 upper limit: exercises A4 speed taper inside 0.10 rad, stop on limit, and escape
+        let mut near_j5 = start_pose(&cfg);
+        near_j5[4] = f64::from(cfg.limits[4].max_position) - 0.012;
+        starts.push(near_j5);
+        for (start_idx, q0) in starts.into_iter().enumerate() {
+            let is_near_j5 = !fast && start_idx == 5;
             let mut st = JogState::default();
             st.reseed(&m, &q0);
             let mut q = q0;
@@ -547,7 +565,17 @@ fn parity_vectors() -> Value {
                 // Deterministically exercise LAG_CAP, reversal unwind (toward q_meas), LAG_HOLD
                 // (both moving away at >= L and crossing q_meas), and MODE_JOINT_RATE (J4/J5 look)
                 // in the parity vectors.
-                if !fast && i == 10 {
+                if is_near_j5 {
+                    // Deterministically exercise A4 joint-limit taper, hard stop (POSITION_LIMIT | J5),
+                    // and immediate escape in MODE_JOINT_RATE.
+                    mode = MODE_JOINT_RATE;
+                    frame = FRAME_BASE;
+                    twist = if i < 32 {
+                        [0.0, 0.0, 0.0, 0.0, 0.8, 0.0]
+                    } else {
+                        [0.0, 0.0, 0.0, 0.0, -0.8, 0.0]
+                    };
+                } else if !fast && i == 10 {
                     frame = FRAME_BASE;
                     twist = [0.0, 0.25, 0.0, 0.0, 0.0, 0.0];
                 } else if !fast && i == 11 {
@@ -724,6 +752,7 @@ fn parity_vectors_are_deterministic_and_exercise_statuses() {
         ("VELOCITY", armd::jog::step::limited::VELOCITY),
         ("LAG_CAP", armd::jog::step::limited::LAG_CAP),
         ("LAG_HOLD", armd::jog::step::limited::LAG_HOLD),
+        ("POSITION_LIMIT", armd::jog::step::limited::POSITION_LIMIT),
         ("FLOOR", armd::jog::step::limited::FLOOR),
     ] {
         assert_ne!(seen_limited & bit, 0, "limited flag {name} missing from parity vectors ({seen_limited:#b})");

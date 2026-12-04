@@ -919,3 +919,7 @@ impl JogState {
 #[cfg(test)]
 #[path = "step_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "limit_tests.rs"]
+mod limit_tests;
