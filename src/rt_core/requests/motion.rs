@@ -108,6 +108,7 @@ pub struct MotionConfigSnapshot {
     pub power_budget: Option<PowerBudget>,
     pub power_budget_hash: u64,
     pub driver_present: bool,
+    pub doc_based_unqualified: bool,
     pub driver_caps: DriverCapabilities,
     pub workspace_revision: u64,
     pub motion_config_revision: u64,
@@ -123,6 +124,7 @@ impl MotionConfigSnapshot {
             power_budget,
             power_budget_hash,
             driver_present: inner.driver.is_some(),
+            doc_based_unqualified: inner.is_doc_based_unqualified(),
             driver_caps: inner.driver_caps,
             workspace_revision: inner.workspace_revision,
             motion_config_revision: inner.motion_config_revision,
@@ -136,6 +138,7 @@ impl MotionConfigSnapshot {
         self.workspace_revision == inner.workspace_revision
             && self.motion_config_revision == inner.motion_config_revision
             && self.driver_present == inner.driver.is_some()
+            && self.doc_based_unqualified == inner.is_doc_based_unqualified()
             && self.driver_caps == inner.driver_caps
             && self.power_budget_hash == power_budget_fingerprint(inner.power_budget())
             && self.config.tcp_offset == inner.config.tcp_offset
@@ -351,7 +354,7 @@ pub struct PreparedMotionPlan {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionInstallError {
-    InvalidCommand, SpeedScaleRange, CommissioningRequired, GripperCloseTorqueFeedback,
+    InvalidCommand, SpeedScaleRange, AdapterUnqualified, CommissioningRequired, GripperCloseTorqueFeedback,
     UnsupportedUnload, ConfigBusy, MotionBusy, CollisionHold, HandoverSettling,
     EStopActive, FaultActive, NotArmed, WrongTarget, DeadlineExpired,
     EpochMismatch, LeaseLost, Stopped, StampReused, TerminalsBusy,
@@ -364,6 +367,7 @@ impl MotionInstallError {
     pub fn code(self) -> &'static str {
         match self {
             Self::InvalidCommand | Self::SpeedScaleRange => "INVALID_COMMAND",
+            Self::AdapterUnqualified => crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE,
             Self::CommissioningRequired => "COMMISSIONING_REQUIRED",
             Self::GripperCloseTorqueFeedback | Self::UnsupportedUnload => "UNSUPPORTED",
             Self::ConfigBusy => "CONFIG_BUSY",
@@ -395,6 +399,7 @@ impl MotionInstallError {
         match self {
             Self::InvalidCommand => MotionError::InvalidCommand("invalid motion target or dimensions".into()).into(),
             Self::SpeedScaleRange => MotionError::InvalidCommand("speed_scale must be in [0.05, 1.0]".into()).into(),
+            Self::AdapterUnqualified => crate::supervisor::bench_gate::adapter_unqualified_arm_error(kind),
             Self::CommissioningRequired => SafetyError::CommissioningRequired(
                 if kind == "home" { "home".into() } else { format!("{kind} (requires speed_scale <= 0.2)") },
             ).into(),
@@ -460,6 +465,29 @@ fn map_admission_err(e: SafetyError) -> MotionInstallError {
     }
 }
 
+/// Zero-allocation bench-only mode gate for `doc_based_unqualified` adapters:
+/// refuses Home/Park and restricts Jog to single-joint, `speed_scale <= 0.1`, `|delta| <= 0.1 rad`.
+fn check_bench_only_motion(
+    unqualified: bool,
+    kind: MotionKind,
+    speed_scale: Option<f64>,
+    target: &[f32],
+    commanded: &[f32],
+) -> Result<(), MotionInstallError> {
+    if !unqualified {
+        return Ok(());
+    }
+    match kind {
+        MotionKind::Home | MotionKind::Park => Err(MotionInstallError::AdapterUnqualified),
+        MotionKind::Jog => crate::supervisor::bench_gate::check_bench_only_joint_jog(
+            commanded,
+            target,
+            speed_scale,
+        )
+        .map_err(|_| MotionInstallError::AdapterUnqualified),
+    }
+}
+
 /// Shared zero-allocation speed_scale + commissioning + gripper-close torque-feedback gate.
 fn check_commissioning(
     arm_cfg: &ArmConfig,
@@ -502,6 +530,11 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
         MotionKind::Home => &arm_cfg.home_positions,
         MotionKind::Park => arm_cfg.resting_positions(),
     };
+    if let Err(MotionInstallError::AdapterUnqualified) =
+        check_bench_only_motion(cfg.doc_based_unqualified, req.kind, req.speed_scale, raw_target, &snap.commanded_positions)
+    {
+        return Err(crate::supervisor::bench_gate::adapter_unqualified_arm_error(req.action_kind));
+    }
     if let Err(err) = check_commissioning(arm_cfg, cfg.driver_present, cfg.driver_caps, req.kind, req.speed_scale, raw_target, &snap.commanded_positions) {
         return Err(match err {
             MotionInstallError::SpeedScaleRange => MotionError::InvalidCommand("speed_scale must be in [0.05, 1.0]".into()).into(),
@@ -775,6 +808,7 @@ fn check_common_blockers(inner: &SupervisorInner) -> Result<(), MotionInstallErr
 
 /// Zero-allocation, side-effect-free authority & safety validation for jog/home/park commits.
 pub fn verify_motion_authority(inner: &SupervisorInner, kind: MotionKind, speed_scale: Option<f64>, target: &[f32], expected_epoch: Option<u64>, require_fresh_feedback: bool) -> Result<(), MotionInstallError> {
+    check_bench_only_motion(inner.is_doc_based_unqualified(), kind, speed_scale, target, &inner.commanded_positions)?;
     check_commissioning(&inner.config, inner.driver.is_some(), inner.driver_caps, kind, speed_scale, target, &inner.commanded_positions)?;
     inner.check_terminal_fifo_for_new_action().map_err(map_admission_err)?;
     check_common_blockers(inner)?;

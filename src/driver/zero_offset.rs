@@ -413,6 +413,9 @@ impl ArmDriver for ZeroOffsetDriver {
     fn driver_clock(&self) -> Option<std::sync::Arc<dyn crate::transport::DriverClock>> {
         self.inner.driver_clock()
     }
+    fn is_doc_based_unqualified(&self) -> bool {
+        self.inner.is_doc_based_unqualified()
+    }
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.inner.rt_ext().map(|_| self as &dyn rt_contract::RtDriverExt)
     }

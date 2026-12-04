@@ -885,11 +885,10 @@ pub(super) async fn handle_executor_ws_action(
     }
 
     if !body.is_object() {
-        return immediate(off_lock_action_reject(
-            &request_id_val,
-            epoch,
-            invalid_command("Command body must be an object"),
-        ));
+        return immediate(off_lock_action_reject(&request_id_val, epoch, invalid_command("Command body must be an object")));
+    }
+    if recv_supervisor.published_config().await.is_ok_and(|c| c.doc_based_unqualified) {
+        return immediate(off_lock_action_reject(&request_id_val, epoch, crate::supervisor::bench_gate::adapter_unqualified_arm_error(path).into()));
     }
 
     // 5. Capture original connection admission stamp (preserving single-use A1 `stamp.request_id`).

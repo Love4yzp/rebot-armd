@@ -2,6 +2,7 @@
 #![allow(clippy::duplicate_mod)]
 
 mod api_and_mock;
+mod bench_only_mode;
 mod capabilities;
 mod commissioning_scan;
 mod diagnostics;

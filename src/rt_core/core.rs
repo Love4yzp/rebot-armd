@@ -104,6 +104,8 @@ pub struct ArmCore {
     /// Interlock latched by a failed motor identity scan (wrong model, ambiguous/late reply, or
     /// hard bus RX error); blocks torque enable until a clean rescan passes.
     scan_admission_blocked: bool,
+    /// True when the attached motor driver is `doc_based_unqualified` (enforces bench-only mode).
+    doc_based_unqualified: bool,
 }
 
 /// How a macro action ended, kept after its action record is finished or replaced, so the
@@ -138,6 +140,7 @@ impl ArmCore {
             adapter_release: None,
             last_macro: None,
             scan_admission_blocked: false,
+            doc_based_unqualified: false,
         }
     }
 
@@ -417,6 +420,15 @@ impl ArmCore {
     /// Sets or clears the motor-scan admission interlock.
     pub fn set_scan_admission_blocked(&mut self, blocked: bool) {
         self.scan_admission_blocked = blocked;
+    }
+
+    /// True when the attached motor driver is `doc_based_unqualified` (bench-only mode).
+    #[inline]
+    pub fn doc_based_unqualified(&self) -> bool { self.doc_based_unqualified }
+
+    /// Records whether the attached motor driver is `doc_based_unqualified`.
+    pub fn set_doc_based_unqualified(&mut self, unqualified: bool) {
+        self.doc_based_unqualified = unqualified;
     }
 
     // -- target streams -------------------------------------------------------------------

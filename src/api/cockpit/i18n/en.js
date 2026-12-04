@@ -905,4 +905,6 @@ Object.assign(I18N.en, {
   'ms.cap.wd.unavail_fallback': 'Startup watchdog restore is disabled until hardware verification is complete (or unsupported by this driver).',
   'ms.cap.telem.label': 'Motor telemetry',
   'ms.cap.telem.avail': 'Available: cached or live readings received.',
+  'err.adapter_unqualified': 'Blocked in bench-only mode (ADAPTER_UNQUALIFIED): this motor adapter is doc_based_unqualified. Only enable/disable, stop/E-stop, motor scan, and single-joint joint-space jog (speed_scale <= 0.1, step <= 0.1 rad) are permitted. Complete hardware bench and assembled-arm qualification evidence (causal torque feedback, fault/status bit verification, and bring-up checklist Stage 6) to lift this restriction.',
+  'err.motion_admission_blocked': 'Enable refused (MOTION_ADMISSION_BLOCKED): the last motor identity scan observed a model mismatch, ambiguous/late reply, or bus RX error. Run a clean motor scan before enabling torque.',
 });

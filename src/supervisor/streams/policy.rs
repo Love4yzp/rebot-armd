@@ -197,6 +197,9 @@ impl SupervisorInner {
     ) -> Result<(), ArmError> {
         use crate::policy_runtime::PolicyMode;
 
+        if self.is_doc_based_unqualified() {
+            return Err(crate::supervisor::bench_gate::adapter_unqualified_arm_error("policy/start"));
+        }
         self.check_commissioning_for_ordinary_motion("policy/start")?;
         if self.estop_pending() {
             return Err(SafetyError::EStopActive.into());

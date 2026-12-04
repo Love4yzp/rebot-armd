@@ -185,6 +185,7 @@ pub struct PublishedConfig {
     pub feetech_qualification: bool,
     pub operator_auth_enforced: bool,
     pub has_driver: bool,
+    pub doc_based_unqualified: bool,
     pub driver_supports_nonblocking_mode_switch: bool,
     pub driver_torque_feedback: bool,
     pub driver_temperature_feedback: bool,

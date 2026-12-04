@@ -769,6 +769,12 @@ pub trait ArmDriver: Send {
     /// Fixed device-side velocity ceiling, when the active output mode has one.
     fn max_command_velocity(&self, _joint: usize) -> Option<f32> { None }
 
+    /// True when this driver is implemented from vendor documentation without hardware
+    /// qualification (`doc_based_unqualified`), restricting admission to bench-only mode.
+    fn is_doc_based_unqualified(&self) -> bool {
+        self.rt_ext().is_some_and(|rt| rt.doc_based_unqualified())
+    }
+
     /// Device-side position limits (min, max) in radians, when the hardware derives them.
     fn position_limits(&self, _joint: usize) -> Option<(f32, f32)> { None }
 

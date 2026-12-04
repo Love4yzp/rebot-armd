@@ -714,6 +714,10 @@ function rpcError(response) {
     message = formatMotorTimeoutUnset(response);
   } else if (response.code === 'MOTOR_NO_REPLY') {
     message = formatMotorNoReply(response);
+  } else if (response.code === 'ADAPTER_UNQUALIFIED') {
+    message = t('err.adapter_unqualified');
+  } else if (response.code === 'MOTION_ADMISSION_BLOCKED') {
+    message = t('err.motion_admission_blocked');
   } else {
     message = response.message || response.error || t('err.rejected');
   }

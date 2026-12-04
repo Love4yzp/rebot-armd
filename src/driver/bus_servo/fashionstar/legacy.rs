@@ -302,6 +302,10 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         }
     }
 
+    fn is_doc_based_unqualified(&self) -> bool {
+        true
+    }
+
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }

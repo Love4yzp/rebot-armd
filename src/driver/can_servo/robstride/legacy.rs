@@ -709,10 +709,10 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         }
     }
 
+    fn is_doc_based_unqualified(&self) -> bool { true }
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }
-
     fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }

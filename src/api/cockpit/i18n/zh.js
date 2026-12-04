@@ -912,4 +912,6 @@ Object.assign(I18N.zh, {
   'ms.cap.wd.unavail_fallback': '在完成实机硬件验证前已禁用启动看门狗恢复（或当前驱动不支持）。',
   'ms.cap.telem.label': '电机遥测数据',
   'ms.cap.telem.avail': '可用：已读取到缓存或实时遥测数据。',
+  'err.adapter_unqualified': '台架模式已拒绝（ADAPTER_UNQUALIFIED）：当前电机适配器处于 doc_based_unqualified 未实机认证状态，仅允许上电/断电、停止/急停、电机身份扫描及单关节慢速小步距点动（speed_scale <= 0.1，单步 <= 0.1 rad）。需完成实机台架与整臂验证证据（因果力矩反馈、故障/状态位核实及首通电手册阶段 6 证据归档）后方可解除限制。',
+  'err.motion_admission_blocked': '禁止上电（MOTION_ADMISSION_BLOCKED）：上次电机身份扫描检测到型号不匹配、应答冲突/迟到或总线接收错误，请先重新执行一次干净的电机扫描通过后再上电。',
 });

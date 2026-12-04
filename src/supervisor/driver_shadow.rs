@@ -429,6 +429,8 @@ impl SupervisorInner {
             self.torque_shadow.drain_from_driver(&mut *driver);
             self.torque_shadow.flush_deferred_steps();
         }
+        self.core
+            .set_doc_based_unqualified(driver.is_doc_based_unqualified());
         self.driver = Some(crate::supervisor_lock::DriverSlot::legacy_with_counter(
             driver,
             Arc::clone(&self.driver_lock_attempts),
