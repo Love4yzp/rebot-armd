@@ -84,6 +84,7 @@ impl SupervisorInner {
                     } else {
                         None
                     };
+                    let prev_dispatched_mask = drv.disable_dispatched_mask();
                     let poll_res = {
                         let mut guard = RequestedDisableContextGuard::install(drv, poll_ctx);
                         guard
@@ -109,7 +110,13 @@ impl SupervisorInner {
                     let frames_dispatched = drv.disable_frames_dispatched();
                     let dispatched_mask = drv.disable_dispatched_mask();
                     #[cfg(not(target_arch = "wasm32"))]
-                    shadow_rt.drain_from_driver(drv);
+                    shadow_rt.tap_driver_torque_progress_post_call(
+                        drv,
+                        crate::torque::WriteKind::DisableRequested,
+                        prev_dispatched_mask,
+                        &poll_res,
+                        dof,
+                    );
                     BgPollStep::Polled {
                         poll_res,
                         rx,
@@ -785,6 +792,7 @@ impl SupervisorInner {
                         } else {
                             None
                         };
+                        let prev_dispatched_mask = drv.disable_dispatched_mask();
                         let r = {
                             let mut guard = RequestedDisableContextGuard::install(drv, poll_ctx);
                             let drv = guard.driver_mut();
@@ -815,7 +823,13 @@ impl SupervisorInner {
                             &mut bounds_buf,
                         );
                         #[cfg(not(target_arch = "wasm32"))]
-                        shadow_rt.drain_from_driver(drv);
+                        shadow_rt.tap_driver_torque_progress_post_call(
+                            drv,
+                            crate::torque::WriteKind::DisableRequested,
+                            prev_dispatched_mask,
+                            &r,
+                            dof,
+                        );
                         DisablePollOutcome::Ran(
                             drv_now,
                             r,

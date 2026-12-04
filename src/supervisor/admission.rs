@@ -946,6 +946,7 @@ impl SupervisorInner {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let inner = &mut *admitted.inner;
+            inner.sync_shadow_fault_latches();
             let dof = inner.config.dof.min(crate::torque::MAX_CHANNELS) as u8;
             let live_refusal = match &verify_res {
                 Ok(_) => None,

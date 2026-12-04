@@ -433,5 +433,7 @@ impl SupervisorInner {
         } else {
             self.tracking.invalidate();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.shadow_tap_tick_output(tick_output);
     }
 }

@@ -34,6 +34,7 @@ pub(super) struct ReleaseState {
     protective_attempts: u16,
     ordinary_output_requested: bool,
     next_motion_axis: usize,
+    pub(super) last_target_sent_mask: u64,
     debt: Vec<Option<Instant>>,
     held_this_release: u64,
     hold_stop_stamp: (u64, u64),
@@ -108,6 +109,7 @@ impl ReleaseState {
             protective_attempts: 0,
             ordinary_output_requested: false,
             next_motion_axis: 0,
+            last_target_sent_mask: 0,
             debt: vec![None; dof],
             held_this_release: 0,
             hold_stop_stamp: (0, 0),
@@ -323,6 +325,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         targets: &[JointTarget],
     ) -> Result<TxBatchOutcome, ArmDriverError> {
         self.rt_check_targets(targets)?;
+        self.rt.last_target_sent_mask = 0;
         let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
         self.rt.ordinary_output_requested = true;
@@ -346,6 +349,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 return Ok(TxBatchOutcome::Deferred {
                     pending: targets.len() - axis,
                 });
+            }
+            if axis < 64 {
+                self.rt.last_target_sent_mask |= 1u64 << axis;
             }
             self.rt.next_motion_axis = axis + 1;
             self.rt.hold_pose[axis] = None;
@@ -773,6 +779,7 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
         }
         self.rt_sync_hold_stamp(stamp);
         self.rt.held_this_release = 0;
+        self.rt.last_target_sent_mask = 0;
         self.rt.release_stop_stamp = stamp;
         self.rt.used = ReleaseIoUsed {
             rx: 0,

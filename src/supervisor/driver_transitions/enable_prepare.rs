@@ -617,6 +617,7 @@ impl SupervisorInner {
         self.enable_lifecycle = EnableLifecycle::Enabling;
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.sync_shadow_fault_latches();
             let live_op_id = self.torque_shadow.alloc_live_op_id();
             self.shadow_enable_op_id = live_op_id;
             self.torque_shadow
@@ -684,7 +685,13 @@ impl SupervisorInner {
                     &mut bounds_buf,
                 );
                 #[cfg(not(target_arch = "wasm32"))]
-                shadow_rt.drain_from_driver(drv);
+                shadow_rt.tap_driver_torque_progress_post_call(
+                    drv,
+                    crate::torque::WriteKind::Enable,
+                    0,
+                    &started,
+                    dof,
+                );
                 let timeout_readbacks = drv.take_enable_timeout_readbacks();
                 (started, enable_fb, drv_now, snap, timeout_readbacks)
             };

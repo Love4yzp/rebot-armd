@@ -914,16 +914,32 @@ fn install_end_policy(
             // Race-free `StopRequests` advancement: if a concurrent general Stop incremented
             // `stops` before our `request()` (i.e. `next - 1 != stops.applied()`), apply full
             // `authorized_stop()` before advancing `applied` so no unrelated active move survives.
+            let has_active_policy = inner.policy_run.is_some()
+                || inner.policy_load_reservation.is_some()
+                || inner.policy_loading;
             if let Some(stops) = inner.stop_requests.clone() {
                 let next = stops.request();
                 let prev = next.saturating_sub(1);
                 if prev != stops.applied() {
                     inner.authorized_stop();
+                } else if has_active_policy {
+                    let lg = inner.shadow_current_lease_gen();
+                    inner.shadow_record_user_stop_for(
+                        crate::torque::shadow::ShadowStopCause::PolicyStop,
+                        lg,
+                    );
                 }
                 inner.sync_stop_generation(next);
                 stops.mark_applied(next);
             } else {
                 inner.advance_stop_generation();
+                if has_active_policy {
+                    let lg = inner.shadow_current_lease_gen();
+                    inner.shadow_record_user_stop_for(
+                        crate::torque::shadow::ShadowStopCause::PolicyStop,
+                        lg,
+                    );
+                }
             }
             let had_loading = inner.policy_load_reservation.take().is_some() || inner.policy_loading;
             if had_loading {
