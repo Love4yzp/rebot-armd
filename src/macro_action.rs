@@ -1430,8 +1430,34 @@ impl MacroCtx {
         workspace_rev_override: Option<u64>,
         calibration_rev: Option<u64>,
     ) -> Result<SubDone, (Stop, bool)> {
+        self.install_joint_child_scoped_timed(
+            phase,
+            target,
+            limits,
+            scope,
+            check_workspace_rev,
+            workspace_rev_override,
+            calibration_rev,
+        )
+        .await
+        .map(|(done, _, _)| done)
+    }
+
+    /// Same as [`Self::install_joint_child_scoped`], also returning `(plan_ms, travel_ms)`:
+    /// wall-clock time spent planning/installing the joint child vs waiting for travel to finish.
+    pub async fn install_joint_child_scoped_timed(
+        &self,
+        phase: &str,
+        target: Vec<f32>,
+        limits: Vec<crate::model::JointLimit>,
+        scope: Option<crate::model::PlanningScope>,
+        check_workspace_rev: bool,
+        workspace_rev_override: Option<u64>,
+        calibration_rev: Option<u64>,
+    ) -> Result<(SubDone, f64, f64), (Stop, bool)> {
         Box::pin(async {
         use crate::rt_core::requests::actions as req;
+        let t_plan = Instant::now();
         let before = |s: Stop| (s, false);
         if !self.alive().await {
             return Err(before(Stop::Cancelled));
@@ -1611,7 +1637,11 @@ impl MacroCtx {
                 }
             }
         };
-        self.wait_child(ticket).await.map_err(|s| (s, true))
+        let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+        let t_travel = Instant::now();
+        let done = self.wait_child(ticket).await.map_err(|s| (s, true))?;
+        let travel_ms = t_travel.elapsed().as_secs_f64() * 1000.0;
+        Ok((done, plan_ms, travel_ms))
         }).await
     }
 

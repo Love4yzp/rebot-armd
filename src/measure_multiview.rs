@@ -1015,11 +1015,53 @@ async fn sample_fresh_after(
     }
 }
 
+/// Detailed settle timing returned by [`settle`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SettleTiming {
+    total_s: f64,
+    dwell_ms: f64,
+    stillness_gate_ms: f64,
+    feedback_cadence_hz: Option<f64>,
+    feedback_sample_period_ms: Option<f64>,
+}
+
+/// Compute observed hardware/RT feedback cadence across all arm joints over `[t_first, t_last]`.
+/// Uses the minimum sequence advance across arm joints (the bottleneck joint for `feedback_advanced`).
+pub fn feedback_cadence(
+    first_seqs: Option<&[u64]>,
+    cur_seqs: &[u64],
+    t_first: Option<Instant>,
+    t_last: Option<Instant>,
+) -> (Option<f64>, Option<f64>) {
+    let (Some(first), Some(t0), Some(t1)) = (first_seqs, t_first, t_last) else {
+        return (None, None);
+    };
+    if first.is_empty() || first.len() != cur_seqs.len() {
+        return (None, None);
+    }
+    let span_s = t1.saturating_duration_since(t0).as_secs_f64();
+    if !(span_s.is_finite() && span_s > 1e-6) {
+        return (None, None);
+    }
+    let min_updates = first
+        .iter()
+        .zip(cur_seqs.iter())
+        .map(|(&f, &c)| c.wrapping_sub(f))
+        .min()
+        .unwrap_or(0);
+    if min_updates == 0 {
+        return (None, None);
+    }
+    let hz = min_updates as f64 / span_s;
+    let period_ms = 1000.0 / hz;
+    (Some(hz), Some(period_ms))
+}
+
 /// Wait until the arm is still (see [`STILL_WINDOW`]): `min_s`, then sliding windows until
-/// `min_s` + ([`MAX_SETTLE_S`] - [`MIN_SETTLE_S`]). Returns the seconds it took. The start view
+/// `min_s` + ([`MAX_SETTLE_S`] - [`MIN_SETTLE_S`]). Returns the settle phase breakdown. The start view
 /// passes 0 (the arm stood at the start pose before the action; the still windows and the
-/// bracket check still apply), the view poses the request's `settle_min_s` (default [`MIN_SETTLE_S`]).
-async fn settle(ctx: &MacroCtx, plan: &Plan, min_s: f64) -> Result<f64, Stop> {
+/// bracket check still apply), the view poses the request's `settle_dwell_s` / `settle_min_s` (default [`MIN_SETTLE_S`]).
+async fn settle(ctx: &MacroCtx, plan: &Plan, min_s: f64) -> Result<SettleTiming, Stop> {
     let t0 = Instant::now();
     let until = t0 + Duration::from_secs_f64(min_s);
     let max_s = max_settle_s(min_s);
@@ -1027,6 +1069,8 @@ async fn settle(ctx: &MacroCtx, plan: &Plan, min_s: f64) -> Result<f64, Stop> {
         ctx.check().await?;
         tokio::time::sleep(POLL).await;
     }
+    let dwell_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t_rule = Instant::now();
     recheck(ctx, plan).await?;
     let arm = arm_joint_indices_ctx(ctx).await;
     let mut win: std::collections::VecDeque<(Vec<f32>, Vec<f32>)> = std::collections::VecDeque::new();
@@ -1035,10 +1079,11 @@ async fn settle(ctx: &MacroCtx, plan: &Plan, min_s: f64) -> Result<f64, Stop> {
     // window holds STILL_WINDOW distinct samples, never re-reads of a cached one
     let mut last_seqs: Option<Vec<u64>> = None;
     // per arm joint: the sequence counter at the start of the still rule and the largest feedback
-    // age seen (for the failure's diagnostics)
-    let t_rule = Instant::now();
+    // age seen (for the failure's diagnostics and cadence measurement)
     let mut first_seqs: Option<Vec<u64>> = None;
+    let mut t_first_seqs: Option<Instant> = None;
     let mut cur_seqs: Vec<u64> = Vec::new();
+    let mut t_last_seqs: Option<Instant> = None;
     let mut max_age_ms: Vec<f64> = vec![0.0; arm.len()];
     loop {
         ctx.check().await?;
@@ -1064,14 +1109,32 @@ async fn settle(ctx: &MacroCtx, plan: &Plan, min_s: f64) -> Result<f64, Stop> {
             let age = t.map_or(f64::INFINITY, |t| now.saturating_duration_since(t).as_secs_f64() * 1000.0);
             *m = m.max(age);
         }
-        if first_seqs.is_none() { first_seqs = Some(seqs.clone()); }
-        cur_seqs.clone_from(&seqs);
+        if first_seqs.is_none() && !seqs.is_empty() {
+            first_seqs = Some(seqs.clone());
+            t_first_seqs = Some(now);
+        }
+        if !seqs.is_empty() {
+            cur_seqs.clone_from(&seqs);
+            t_last_seqs = Some(now);
+        }
         if last_seqs.as_deref().is_some_and(|prev| feedback_advanced(prev, &seqs)) {
             win.push_back((pos, vel));
             if win.len() > STILL_WINDOW { win.pop_front(); }
         }
         if last_seqs.as_deref().is_none_or(|prev| feedback_advanced(prev, &seqs)) { last_seqs = Some(seqs); }
-        if win.len() == STILL_WINDOW && is_still(&win, &arm) { return Ok(t0.elapsed().as_secs_f64()); }
+        if win.len() == STILL_WINDOW && is_still(&win, &arm) {
+            let total_s = t0.elapsed().as_secs_f64();
+            let stillness_gate_ms = t_rule.elapsed().as_secs_f64() * 1000.0;
+            let (feedback_cadence_hz, feedback_sample_period_ms) =
+                feedback_cadence(first_seqs.as_deref(), &cur_seqs, t_first_seqs, t_last_seqs);
+            return Ok(SettleTiming {
+                total_s,
+                dwell_ms,
+                stillness_gate_ms,
+                feedback_cadence_hz,
+                feedback_sample_period_ms,
+            });
+        }
         if t0.elapsed().as_secs_f64() > max_s {
             let span_s = t_rule.elapsed().as_secs_f64();
             let first = first_seqs.clone().unwrap_or_default();
@@ -1178,25 +1241,55 @@ fn tracked_spread(a: &[f32], between: &[Vec<f32>], b: &[f32], arm: &[usize]) -> 
     bracket_range(&all, arm)
 }
 
-/// Wall-clock phases of one view (ms), `views[].timing`: the view motion including its planning
-/// and refused fallback plans (0 for the start view), the settle wait, the time inside detection
-/// triggers and inside frame fetches (gray frame, or the snapshot before the trigger plus the wait
-/// for the refreshed one), all tries summed, and the capture from the end of the settle wait to the
-/// accepted frame (triggers, fetches, bracket samples, retry gaps, decode).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Wall-clock phases of one view (ms), `views[].timing` and `measurement.timings.views[]`: the
+/// view motion (`motion_ms`, decomposed into `ik_plan_ms` including refused fallback plans and
+/// `travel_ms`, all 0 for the start view), the settle wait (`settle_ms`, decomposed into
+/// `dwell_ms` and `stillness_gate_ms`, plus `feedback_cadence_hz` / `feedback_sample_period_ms`),
+/// the accepted frame's exposure age at use (`frame_exposure_age_ms`), the time inside detection
+/// triggers (`trigger_ms` / `detection_ms`) and inside frame fetches (`fetch_ms`: gray frame, or
+/// the snapshot before the trigger plus the wait for the refreshed one), all tries summed, the
+/// capture from the end of the settle wait to the accepted frame (`capture_ms`: triggers, fetches,
+/// bracket samples, retry gaps, decode), and capture retries (`retry_count`, `retry_reasons`).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ViewTiming {
     pub motion_ms: f64,
+    pub ik_plan_ms: f64,
+    pub travel_ms: f64,
     pub settle_ms: f64,
+    pub dwell_ms: f64,
+    pub stillness_gate_ms: f64,
+    pub feedback_cadence_hz: Option<f64>,
+    pub feedback_sample_period_ms: Option<f64>,
+    pub frame_exposure_age_ms: Option<f64>,
     pub trigger_ms: f64,
+    pub detection_ms: f64,
     pub fetch_ms: f64,
     pub capture_ms: f64,
+    pub retry_count: usize,
+    pub retry_reasons: Vec<String>,
 }
 
 impl ViewTiming {
     pub fn to_json(&self) -> Value {
         let r1 = |x: f64| (x * 10.0).round() / 10.0;
-        json!({"motion_ms": r1(self.motion_ms), "settle_ms": r1(self.settle_ms), "trigger_ms": r1(self.trigger_ms),
-            "fetch_ms": r1(self.fetch_ms), "capture_ms": r1(self.capture_ms)})
+        let r2 = |x: f64| (x * 100.0).round() / 100.0;
+        json!({
+            "motion_ms": r1(self.motion_ms),
+            "ik_plan_ms": r1(self.ik_plan_ms),
+            "travel_ms": r1(self.travel_ms),
+            "settle_ms": r1(self.settle_ms),
+            "dwell_ms": r1(self.dwell_ms),
+            "stillness_gate_ms": r1(self.stillness_gate_ms),
+            "feedback_cadence_hz": self.feedback_cadence_hz.map(r1),
+            "feedback_sample_period_ms": self.feedback_sample_period_ms.map(r2),
+            "frame_exposure_age_ms": self.frame_exposure_age_ms.map(r1),
+            "trigger_ms": r1(self.trigger_ms),
+            "detection_ms": r1(self.detection_ms),
+            "fetch_ms": r1(self.fetch_ms),
+            "capture_ms": r1(self.capture_ms),
+            "retry_count": self.retry_count,
+            "retry_reasons": self.retry_reasons,
+        })
     }
 }
 
@@ -1229,13 +1322,36 @@ pub fn overlap_ms(a: (Instant, Instant), b: (Instant, Instant)) -> f64 {
 pub fn timing_value(run: &RunTiming, views: &[ViewTiming]) -> Value {
     let r1 = |x: f64| (x * 10.0).round() / 10.0;
     let sum = |f: fn(&ViewTiming) -> f64| r1(views.iter().map(f).sum::<f64>());
+    let retry_count: usize = views.iter().map(|v| v.retry_count).sum();
     json!({
-        "negotiate_ms": r1(run.negotiate_ms), "detect_ms": r1(run.detect_ms), "views_ms": r1(run.views_ms),
-        "motion_ms": sum(|v| v.motion_ms), "settle_ms": sum(|v| v.settle_ms), "trigger_ms": sum(|v| v.trigger_ms),
-        "fetch_ms": sum(|v| v.fetch_ms), "capture_ms": sum(|v| v.capture_ms),
-        "return_ms": r1(run.return_ms), "compute_ms": r1(run.compute_ms), "compute_return_overlap_ms": r1(run.overlap_ms),
+        "negotiate_ms": r1(run.negotiate_ms),
+        "detect_ms": r1(run.detect_ms),
+        "views_ms": r1(run.views_ms),
+        "motion_ms": sum(|v| v.motion_ms),
+        "ik_plan_ms": sum(|v| v.ik_plan_ms),
+        "travel_ms": sum(|v| v.travel_ms),
+        "settle_ms": sum(|v| v.settle_ms),
+        "dwell_ms": sum(|v| v.dwell_ms),
+        "stillness_gate_ms": sum(|v| v.stillness_gate_ms),
+        "trigger_ms": sum(|v| v.trigger_ms),
+        "detection_ms": sum(|v| v.detection_ms),
+        "fetch_ms": sum(|v| v.fetch_ms),
+        "capture_ms": sum(|v| v.capture_ms),
+        "retry_count": retry_count,
+        "return_ms": r1(run.return_ms),
+        "compute_ms": r1(run.compute_ms),
+        "compute_return_overlap_ms": r1(run.overlap_ms),
         "total_ms": r1(run.total_ms),
     })
+}
+
+/// `measurement.timings`: structured action timing summary plus per-view timing breakdown (`views`).
+pub fn timings_value(run: &RunTiming, views: &[ViewTiming]) -> Value {
+    let mut doc = timing_value(run, views);
+    if let Some(o) = doc.as_object_mut() {
+        o.insert("views".into(), json!(views.iter().map(ViewTiming::to_json).collect::<Vec<_>>()));
+    }
+    doc
 }
 
 /// One view's capture.
@@ -1335,7 +1451,8 @@ async fn capture_gray(
     markers: bool,
     min_settle_s: f64,
 ) -> Result<Capture, Stop> {
-    let settle_s = settle(ctx, plan, min_settle_s).await?;
+    let settle_timing = settle(ctx, plan, min_settle_s).await?;
+    let settle_s = settle_timing.total_s;
     let t_cap = Instant::now();
     let (mut trig_total_ms, mut fetch_total_ms) = (0.0, 0.0);
     let arm = arm_joint_indices_ctx(ctx).await;
@@ -1367,6 +1484,7 @@ async fn capture_gray(
                 trig = Some((r, t_a, a, track, age_a_ms, call_ms));
                 break;
             }
+            retry_reasons.push("trigger_timeout".into());
         }
         let (trig, t_a, a, track, age_a_ms, trigger_ms) =
             trig.ok_or_else(|| fail("DETECTION_UNAVAILABLE", format!("no detection frame in {TRIGGERS} triggers")))?;
@@ -1432,14 +1550,15 @@ async fn capture_gray(
         tries.push((spread, joint));
         if spread <= bracket_limit {
             let mean: Vec<f32> = a.iter().zip(&b).map(|(x, y)| 0.5 * (x + y)).collect();
-            got = Some((gray, instance_id, mean, a, b, trig, trigger_ms, frame_fetch_ms, bracket_duration_ms, feedback_wait_b_ms, age_a_ms, age_b_ms));
+            let frame_exposure_age_ms = Some(t_b.saturating_duration_since(trig.frame.captured_at).as_secs_f64() * 1000.0);
+            got = Some((gray, instance_id, mean, a, b, trig, trigger_ms, frame_fetch_ms, bracket_duration_ms, feedback_wait_b_ms, age_a_ms, age_b_ms, frame_exposure_age_ms));
             break;
         }
         retry_reasons.push("moved".into());
         last_acq_err = None;
     }
 
-    let Some((gray, instance_id, joints, bracket_a, bracket_b, mut trig, trigger_ms, frame_fetch_ms, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms)) = got else {
+    let Some((gray, instance_id, joints, bracket_a, bracket_b, mut trig, trigger_ms, frame_fetch_ms, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms, frame_exposure_age_ms)) = got else {
         if let Some(err) = last_acq_err {
             return Err(fail("DETECTION_UNAVAILABLE", err));
         }
@@ -1452,6 +1571,24 @@ async fn capture_gray(
         .ok_or_else(|| fail("INTERNAL", "no FK pose for the measured joints"))?;
     rescale_markers_and_frame(plan, &mut trig.frame, &mut trig.markers);
     let convert_ms = trig.gray_ms.or(Some(gray.convert_ms));
+    let retry_count = retry_reasons.len();
+    let timing = ViewTiming {
+        motion_ms: 0.0,
+        ik_plan_ms: 0.0,
+        travel_ms: 0.0,
+        settle_ms: settle_s * 1000.0,
+        dwell_ms: settle_timing.dwell_ms,
+        stillness_gate_ms: settle_timing.stillness_gate_ms,
+        feedback_cadence_hz: settle_timing.feedback_cadence_hz,
+        feedback_sample_period_ms: settle_timing.feedback_sample_period_ms,
+        frame_exposure_age_ms,
+        trigger_ms: trig_total_ms,
+        detection_ms: trig_total_ms,
+        fetch_ms: fetch_total_ms,
+        capture_ms: t_cap.elapsed().as_secs_f64() * 1000.0,
+        retry_count,
+        retry_reasons: retry_reasons.clone(),
+    };
     Ok(Capture {
         offset, pose, img: gray.img, frame_source: FrameSource::Gray, instance_id: Some(instance_id),
         frame_id: trig.frame.frame_id, detections: trig.frame.detections, decode_ms: 0.0,
@@ -1459,8 +1596,7 @@ async fn capture_gray(
         joints, bracket: [bracket_a, bracket_b], snapshot_tries: tries.iter().map(|t| t.0).collect(),
         retry_reasons, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms,
         settle_s, trigger_ms, snapshot_wait_ms: 0.0, snapshot_polls: 0, jpeg: None, markers: trig.markers, selected: None,
-        timing: ViewTiming { motion_ms: 0.0, settle_ms: settle_s * 1000.0, trigger_ms: trig_total_ms, fetch_ms: fetch_total_ms,
-            capture_ms: t_cap.elapsed().as_secs_f64() * 1000.0 },
+        timing,
     })
 }
 
@@ -1475,7 +1611,8 @@ async fn capture_snapshot(
     markers: bool,
     min_settle_s: f64,
 ) -> Result<Capture, Stop> {
-    let settle_s = settle(ctx, plan, min_settle_s).await?;
+    let settle_timing = settle(ctx, plan, min_settle_s).await?;
+    let settle_s = settle_timing.total_s;
     let t_cap = Instant::now();
     let snap = || async { src.snapshot_jpeg().await.map_err(|e| source_fail(format!("snapshot: {e}"))) };
     // possibly a frame from before the motion settled (the idle camera runs at 1 fps)
@@ -1503,6 +1640,7 @@ async fn capture_snapshot(
                 frame = Some((f, t_a, a, track, age_a_ms, t_reply, (t_reply - t_trigger).as_secs_f64() * 1000.0));
                 break;
             }
+            retry_reasons.push("trigger_timeout".into());
         }
         let (frame, t_a, a, track, age_a_ms, t_reply, trigger_ms) =
             frame.ok_or_else(|| fail("DETECTION_UNAVAILABLE", format!("no detection frame in {TRIGGERS} triggers")))?;
@@ -1532,13 +1670,14 @@ async fn capture_snapshot(
         tries.push((spread, joint));
         if spread <= bracket_limit {
             let mean: Vec<f32> = a.iter().zip(&b).map(|(x, y)| 0.5 * (x + y)).collect();
-            got = Some((jpeg, mean, a, b, frame, trigger_ms, wait_ms, polls, bracket_duration_ms, feedback_wait_b_ms, age_a_ms, age_b_ms));
+            let frame_exposure_age_ms = Some(t_b.saturating_duration_since(frame.0.captured_at).as_secs_f64() * 1000.0);
+            got = Some((jpeg, mean, a, b, frame, trigger_ms, wait_ms, polls, bracket_duration_ms, feedback_wait_b_ms, age_a_ms, age_b_ms, frame_exposure_age_ms));
             break;
         }
         retry_reasons.push("moved".into());
         s0 = jpeg;
     }
-    let Some((jpeg, joints, bracket_a, bracket_b, (mut frame, mut marks), trigger_ms, snapshot_wait_ms, snapshot_polls, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms)) = got else {
+    let Some((jpeg, joints, bracket_a, bracket_b, (mut frame, mut marks), trigger_ms, snapshot_wait_ms, snapshot_polls, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms, frame_exposure_age_ms)) = got else {
         let mrad: Vec<String> = tries.iter().map(|(t, j)| format!("J{} {:.1}", j + 1, t * 1000.0)).collect();
         return Err(fail("MOVED", format!("the arm moved during {SNAPSHOT_TRIES} snapshots (largest joint change across each trigger and snapshot: {} mrad, limit {:.1})", mrad.join(", "), bracket_limit * 1000.0)));
     };
@@ -1553,6 +1692,24 @@ async fn capture_snapshot(
     let (img, decode_ms) = tokio::task::spawn_blocking(move || { let t0 = Instant::now(); let r = decode_frame(&jpeg, size); (r, t0.elapsed().as_secs_f64() * 1000.0) }).await
         .map_err(|e| fail("INTERNAL", format!("decode task failed: {e}")))?;
     let img = img.map_err(|e| fail("DETECTION_UNAVAILABLE", e))?;
+    let retry_count = retry_reasons.len();
+    let timing = ViewTiming {
+        motion_ms: 0.0,
+        ik_plan_ms: 0.0,
+        travel_ms: 0.0,
+        settle_ms: settle_s * 1000.0,
+        dwell_ms: settle_timing.dwell_ms,
+        stillness_gate_ms: settle_timing.stillness_gate_ms,
+        feedback_cadence_hz: settle_timing.feedback_cadence_hz,
+        feedback_sample_period_ms: settle_timing.feedback_sample_period_ms,
+        frame_exposure_age_ms,
+        trigger_ms: trig_total_ms,
+        detection_ms: trig_total_ms,
+        fetch_ms: fetch_total_ms,
+        capture_ms: t_cap.elapsed().as_secs_f64() * 1000.0,
+        retry_count,
+        retry_reasons: retry_reasons.clone(),
+    };
     Ok(Capture {
         offset, pose, img, frame_source: FrameSource::Snapshot, instance_id: None,
         frame_id: frame.frame_id, detections: frame.detections, decode_ms, frame_fetch_ms: 0.0,
@@ -1560,8 +1717,7 @@ async fn capture_snapshot(
         bracket: [bracket_a, bracket_b], snapshot_tries: tries.iter().map(|t| t.0).collect(),
         retry_reasons, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms,
         settle_s, trigger_ms, snapshot_wait_ms, snapshot_polls, jpeg: Some(keep), markers: marks, selected: None,
-        timing: ViewTiming { motion_ms: 0.0, settle_ms: settle_s * 1000.0, trigger_ms: trig_total_ms, fetch_ms: fetch_total_ms,
-            capture_ms: t_cap.elapsed().as_secs_f64() * 1000.0 },
+        timing,
     })
 }
 
@@ -1592,9 +1748,10 @@ fn pick_view_index(target: &Detection, min_score: f64, dets: &[Detection], shift
         .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i)| i)
 }
 
-/// Plan and run the joint-space move to the arm joints solving `goal`. The `bool` of the error
-/// is true when the motion was installed (a failure after the arm moved).
-async fn move_to_goal(ctx: &MacroCtx, plan: &Plan, phase: &str, goal: Pose) -> Result<(), (Stop, bool)> {
+/// Plan and run the joint-space move to the arm joints solving `goal`. Returns `(ik_plan_ms, travel_ms)`.
+/// The `bool` of the error is true when the motion was installed (a failure after the arm moved).
+async fn move_to_goal(ctx: &MacroCtx, plan: &Plan, phase: &str, goal: Pose) -> Result<(f64, f64), (Stop, bool)> {
+    let t_ik = Instant::now();
     let before = |s: Stop| (s, false);
     if !ctx.alive().await {
         return Err(before(Stop::Cancelled));
@@ -1611,7 +1768,9 @@ async fn move_to_goal(ctx: &MacroCtx, plan: &Plan, phase: &str, goal: Pose) -> R
     let q = tokio::task::spawn_blocking(move || motion::solve_goal_joints(&input, &goal, opts, &seeds)).await
         .map_err(|e| before(fail("INTERNAL", format!("IK task failed: {e}"))))?
         .map_err(|e| before(arm_fail(e.into())))?;
-    move_joints(ctx, plan, phase, &q).await
+    let ik_ms = t_ik.elapsed().as_secs_f64() * 1000.0;
+    let (plan_ms, travel_ms) = move_joints(ctx, plan, phase, &q).await?;
+    Ok((ik_ms + plan_ms, travel_ms))
 }
 
 async fn set_phase(ctx: &MacroCtx, phase: &str, progress: f32) {
@@ -1622,8 +1781,9 @@ async fn set_phase(ctx: &MacroCtx, phase: &str, progress: f32) {
     }
 }
 
-/// Joint-space quintic sub-motion to the arm joints `q` (gripper kept).
-async fn move_joints(ctx: &MacroCtx, plan: &Plan, phase: &str, q: &[f64; 6]) -> Result<(), (Stop, bool)> {
+/// Joint-space quintic sub-motion to the arm joints `q` (gripper kept). Returns `(plan_ms, travel_ms)`.
+async fn move_joints(ctx: &MacroCtx, plan: &Plan, phase: &str, q: &[f64; 6]) -> Result<(f64, f64), (Stop, bool)> {
+    let t_prep = Instant::now();
     let before = |s: Stop| (s, false);
     if !ctx.alive().await {
         return Err(before(Stop::Cancelled));
@@ -1638,17 +1798,19 @@ async fn move_joints(ctx: &MacroCtx, plan: &Plan, phase: &str, q: &[f64; 6]) -> 
     let limits = snap.env.planning_limits(Some(plan.request.speed_scale));
     set_phase(ctx, phase, 0.0).await;
     let scope = Some(crate::model::PlanningScope::arm_only(&snap.env.config));
-    ctx.install_joint_child_scoped(
-        phase,
-        target,
-        limits,
-        scope,
-        true,
-        Some(plan.workspace_revision),
-        Some(plan.calibration_revision),
-    )
-    .await
-    .map(|_| ())
+    let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+    let (_, child_plan_ms, travel_ms) = ctx
+        .install_joint_child_scoped_timed(
+            phase,
+            target,
+            limits,
+            scope,
+            true,
+            Some(plan.workspace_revision),
+            Some(plan.calibration_revision),
+        )
+        .await?;
+    Ok((prep_ms + child_plan_ms, travel_ms))
 }
 
 fn is_refusal(s: &Stop) -> bool { matches!(s, Stop::Fail(code, _) if PLAN_REFUSALS.contains(&code.as_str())) }
@@ -1782,6 +1944,7 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
         if is_start(&o) { continue; } // the start capture
         set_phase(ctx, &format!("view:{k}"), k as f32 / (total + 1.0)).await;
         let t_view = Instant::now();
+        let mut ik_plan_ms = 0.0;
         let mut candidates = vec![o];
         let mut tried = 0;
         let mut last_refusal: Option<Stop> = None;
@@ -1789,6 +1952,7 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
         while tried < candidates.len() {
             let c = candidates[tried];
             tried += 1;
+            let t_cand = Instant::now();
             recheck(ctx, plan).await.map_err(|s| (s, true))?;
             let goal = view_pose(&pose0, &cam0.c, pivot, &axes, c, plan.request.motion);
             let (shift, margin) = frame_prediction(&plan.cam, &goal, pivot, start_px, box_px);
@@ -1798,8 +1962,9 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
                 move_to_goal(ctx, plan, &format!("move:{k}"), goal).await
             };
             match moved {
-                Ok(()) => {
+                Ok((cand_ik_plan_ms, travel_ms)) => {
                     let motion_ms = t_view.elapsed().as_secs_f64() * 1000.0;
+                    ik_plan_ms += cand_ik_plan_ms;
                     if c != o {
                         fallbacks.push(json!({"offset_m": o.map(r4), "used_offset_m": c.map(r4), "code": last_refusal.as_ref().map(|s| match s { Stop::Fail(c, _) => c.clone(), Stop::Cancelled => String::new() })}));
                         used.retain(|u| dist2(u, &o) > 1e-9);
@@ -1808,6 +1973,8 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
                     set_phase(ctx, &format!("capture:{k}"), k as f32 / (total + 1.0)).await;
                     let mut cap = capture(ctx, plan, src, frame_source, negotiated_gray, c, shift, margin, markers, plan.request.settle_min_s).await.map_err(|s| (s, true))?;
                     cap.timing.motion_ms = motion_ms;
+                    cap.timing.ik_plan_ms = ik_plan_ms;
+                    cap.timing.travel_ms = travel_ms;
                     // where the look-at point is in the captured view (measured joints)
                     let seen = camera_at(&plan.cam, &cap.pose).project(pivot).map_or(shift, |q| [q[0] - start_px[0], q[1] - start_px[1]]);
                     cap.selected = pick_view_index(target, plan.request.min_score, &cap.detections, plan.cam.to_norm(seen));
@@ -1819,6 +1986,7 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
                     break;
                 }
                 Err((s, false)) if is_refusal(&s) => {
+                    ik_plan_ms += t_cand.elapsed().as_secs_f64() * 1000.0;
                     if let Stop::Fail(code, msg) = &s { tracing::info!("measure_multiview {}: view offset [{:+.3}, {:+.3}] m refused ({code}: {msg})", ctx.id, c[0], c[1]); }
                     if tried == 1 { candidates.extend(fallback_offsets(o, &used)); }
                     last_refusal = Some(s);
@@ -2542,7 +2710,7 @@ async fn back_to_start(ctx: &MacroCtx, plan: &Plan) -> Result<(), Stop> {
     if !plan.request.return_to_start { return Ok(()); }
     recheck(ctx, plan).await?;
     let q = kinematics::q6(&plan.start[..plan.arm_dof.min(plan.start.len())]);
-    move_joints(ctx, plan, "return", &q).await.map_err(|(s, _)| s)
+    move_joints(ctx, plan, "return", &q).await.map(|_| ()).map_err(|(s, _)| s)
 }
 
 /// The silhouette inputs of the captures (detections, target, colour snapshot; gray frames are
@@ -2679,8 +2847,9 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     value["outcomes"] = outcome_counts(&c.rec, ref_box_px);
     value["table_plane"] = plane_value(&c.plane);
     timing.total_ms = t_run.elapsed().as_secs_f64() * 1000.0;
-    let view_timing: Vec<ViewTiming> = caps.iter().map(|c| c.timing).collect();
+    let view_timing: Vec<ViewTiming> = caps.iter().map(|c| c.timing.clone()).collect();
     value["timing"] = timing_value(&timing, &view_timing);
+    value["timings"] = timings_value(&timing, &view_timing);
     value["camera_hold"] = json!(camera_hold);
     let (mut pose, per_view) = pose_value(mode, &c.pose);
     pose["markers_requested"] = json!(markers);
@@ -2946,12 +3115,52 @@ mod tests {
         assert!((overlap_ms((ms(0), ms(800)), (ms(300), ms(2300))) - 500.0).abs() < 1e-6);
         assert_eq!(overlap_ms((ms(0), ms(100)), (ms(200), ms(300))), 0.0);
         assert!((overlap_ms((ms(100), ms(200)), (ms(0), ms(300))) - 100.0).abs() < 1e-6);
-        let v = |m: f64, s: f64| ViewTiming { motion_ms: m, settle_ms: s, trigger_ms: 100.0, fetch_ms: 20.0, capture_ms: 150.0 };
+        let v = |m: f64, s: f64| ViewTiming {
+            motion_ms: m,
+            ik_plan_ms: if m > 0.0 { 12.0 } else { 0.0 },
+            travel_ms: (m - 12.0).max(0.0),
+            settle_ms: s,
+            dwell_ms: if s >= 1000.0 { 1000.0 } else { 0.0 },
+            stillness_gate_ms: (s - 1000.0).max(200.0),
+            feedback_cadence_hz: Some(50.0),
+            feedback_sample_period_ms: Some(20.0),
+            frame_exposure_age_ms: Some(15.5),
+            trigger_ms: 100.0,
+            detection_ms: 100.0,
+            fetch_ms: 20.0,
+            capture_ms: 150.0,
+            retry_count: 1,
+            retry_reasons: vec!["moved".into()],
+        };
         let run = RunTiming { negotiate_ms: 5.0, detect_ms: 2400.0, views_ms: 9000.0, return_ms: 3000.0, compute_ms: 800.0, overlap_ms: 500.0, total_ms: 14800.0 };
-        let j = timing_value(&run, &[v(0.0, 2200.0), v(3000.0, 2200.0), v(3500.0, 2200.0)]);
+        let views = [v(0.0, 2200.0), v(3000.0, 2200.0), v(3500.0, 2200.0)];
+        let j = timing_value(&run, &views);
         assert_eq!((j["motion_ms"].as_f64(), j["settle_ms"].as_f64(), j["trigger_ms"].as_f64(), j["fetch_ms"].as_f64()), (Some(6500.0), Some(6600.0), Some(300.0), Some(60.0)), "{j}");
+        assert_eq!((j["ik_plan_ms"].as_f64(), j["travel_ms"].as_f64(), j["dwell_ms"].as_f64(), j["stillness_gate_ms"].as_f64()), (Some(24.0), Some(6476.0), Some(3000.0), Some(3600.0)), "{j}");
+        assert_eq!((j["detection_ms"].as_f64(), j["retry_count"].as_u64(), j["return_ms"].as_f64(), j["compute_ms"].as_f64()), (Some(300.0), Some(3), Some(3000.0), Some(800.0)), "{j}");
         assert_eq!((j["compute_return_overlap_ms"].as_f64(), j["total_ms"].as_f64(), j["detect_ms"].as_f64()), (Some(500.0), Some(14800.0), Some(2400.0)), "{j}");
+        let ts = timings_value(&run, &views);
+        assert_eq!(ts["return_ms"], json!(3000.0));
+        assert_eq!(ts["compute_ms"], json!(800.0));
+        assert_eq!(ts["views"].as_array().unwrap().len(), 3);
+        let v1_json = &ts["views"][1];
+        for key in [
+            "motion_ms", "ik_plan_ms", "travel_ms", "settle_ms", "dwell_ms", "stillness_gate_ms",
+            "feedback_cadence_hz", "feedback_sample_period_ms", "frame_exposure_age_ms",
+            "trigger_ms", "detection_ms", "fetch_ms", "capture_ms", "retry_count", "retry_reasons",
+        ] {
+            assert!(v1_json.get(key).is_some(), "missing {key} in {v1_json}");
+        }
+        assert_eq!(v1_json["retry_count"], json!(1));
+        assert_eq!(v1_json["retry_reasons"], json!(["moved"]));
+        assert_eq!(v1_json["feedback_cadence_hz"], json!(50.0));
+        assert_eq!(v1_json["feedback_sample_period_ms"], json!(20.0));
+        assert_eq!(v1_json["frame_exposure_age_ms"], json!(15.5));
         assert_eq!(v(1.0, 2.0).to_json()["settle_ms"], 2.0);
+        // feedback_cadence helper: bottleneck joint updates over elapsed span
+        let (hz, period) = feedback_cadence(Some(&[10, 20, 30]), &[20, 35, 40], Some(ms(0)), Some(ms(200)));
+        assert!((hz.unwrap() - 50.0).abs() < 1e-6 && (period.unwrap() - 20.0).abs() < 1e-6, "{hz:?} {period:?}");
+        assert_eq!(feedback_cadence(Some(&[10, 20]), &[10, 25], Some(ms(0)), Some(ms(200))), (None, None));
     }
 
     #[test]
@@ -3275,7 +3484,7 @@ mod tests {
             snapshot_polls: 1,
             jpeg: None,
             markers: Vec::new(),
-            selected: None, timing: ViewTiming { motion_ms: 1000.0, settle_ms: 2000.0, trigger_ms: 100.0, fetch_ms: 10.0, capture_ms: 150.0 },
+            selected: None, timing: ViewTiming { motion_ms: 1000.0, settle_ms: 2000.0, trigger_ms: 100.0, detection_ms: 100.0, fetch_ms: 10.0, capture_ms: 150.0, ..ViewTiming::default() },
         }).collect();
         let det = Detection {
             label: "box".into(),
