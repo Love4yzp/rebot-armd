@@ -620,18 +620,10 @@ impl SupervisorInner {
             self.sync_shadow_fault_latches();
             let live_op_id = self.torque_shadow.alloc_live_op_id();
             self.shadow_enable_op_id = live_op_id;
-            let enable_window_us = self
-                .driver
-                .as_ref()
-                .and_then(|d| {
-                    d.try_with_ref_recover(|drv| drv.shadow().shadow_enable_window())
-                        .flatten()
-                })
-                .map(|w| w.as_micros().min(u64::MAX as u128) as u64);
             self.torque_shadow
                 .enqueue(crate::torque::shadow::ShadowInputKind::EnableStart {
                     live_op_id,
-                    enable_window_us,
+                    enable_window_us: None,
                     live_refusal: None,
                     live_intent: self.shadow_live_intent(),
                     live_is_torqued: self.is_torqued,

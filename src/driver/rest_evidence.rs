@@ -224,8 +224,6 @@ pub(crate) struct WholeArmRestWindow {
     round_newest_rx: Option<Instant>,
     round_offset_ns: Option<i128>,
     last_agree_rx: [Option<Instant>; crate::rt_core::mailbox::MAX_DOF],
-    #[cfg(not(target_arch = "wasm32"))]
-    last_verdict: Option<crate::torque::RestEnvelopeVerdict>,
 }
 
 impl Default for WholeArmRestWindow {
@@ -237,8 +235,6 @@ impl Default for WholeArmRestWindow {
             round_newest_rx: None,
             round_offset_ns: None,
             last_agree_rx: [None; crate::rt_core::mailbox::MAX_DOF],
-            #[cfg(not(target_arch = "wasm32"))]
-            last_verdict: None,
         }
     }
 }
@@ -249,16 +245,6 @@ impl WholeArmRestWindow {
         self.window.reset();
         self.clear_round();
         self.last_agree_rx = [None; crate::rt_core::mailbox::MAX_DOF];
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.last_verdict = None;
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub(crate) fn last_verdict(&self) -> Option<crate::torque::RestEnvelopeVerdict> {
-        self.last_verdict
     }
 
     #[inline]
@@ -398,10 +384,6 @@ impl WholeArmRestWindow {
         };
         if env.check_joint(joint, st, caps, None).is_err() {
             self.reset();
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.last_verdict = Some(crate::torque::RestEnvelopeVerdict::NotAtRest);
-            }
             return WindowRecord::Accepted;
         }
         if (self.round_seen_mask != 0 && Self::offset_drifted(self.round_offset_ns, decode_offset_ns))
@@ -433,24 +415,12 @@ impl WholeArmRestWindow {
                     );
                     if rec == WindowRecord::OffsetDrifted {
                         self.reset();
-                    } else {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            self.last_verdict = self
-                                .window
-                                .is_confirmed(rx_at, env.feedback_max_age)
-                                .then_some(crate::torque::RestEnvelopeVerdict::AtRest);
-                        }
                     }
                     return rec;
                 }
                 Ok(None) => return WindowRecord::Accepted,
                 Err(()) => {
                     self.reset();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        self.last_verdict = Some(crate::torque::RestEnvelopeVerdict::NotAtRest);
-                    }
                     return WindowRecord::Accepted;
                 }
             }
@@ -496,10 +466,6 @@ impl WholeArmRestWindow {
             }
             Err(()) => {
                 self.reset();
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.last_verdict = Some(crate::torque::RestEnvelopeVerdict::NotAtRest);
-                }
                 return WindowRecord::Accepted;
             }
         };
@@ -512,16 +478,7 @@ impl WholeArmRestWindow {
                 let min_keep = self.window.last_rx().unwrap_or(rx_at);
                 self.prune_round_older_than(env, pose_feedback_instant, min_keep);
             }
-            WindowRecord::Accepted => {
-                self.clear_round();
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.last_verdict = self
-                        .window
-                        .is_confirmed(rx_at, env.feedback_max_age)
-                        .then_some(crate::torque::RestEnvelopeVerdict::AtRest);
-                }
-            }
+            WindowRecord::Accepted => self.clear_round(),
         }
         rec
     }

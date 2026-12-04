@@ -899,11 +899,6 @@ impl<C: CanTransport> ShadowExt for RobStrideArmDriver<C> {
         }
         (copied, cur_seen, dropped)
     }
-
-    fn shadow_rest_envelope_verdict(&self) -> Option<crate::torque::RestEnvelopeVerdict> {
-        self.rest_envelope?;
-        self.whole_arm_rest_window.last_verdict()
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -915,7 +910,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         kind: crate::driver::ShadowRxRejectKind,
         at: Instant,
     ) {
-        if axis >= crate::torque::MAX_CHANNELS {
+        if !self.shadow_staging.is_enabled() || axis >= crate::torque::MAX_CHANNELS {
             return;
         }
         let seq = self.rx_reject_seq.wrapping_add(1).max(1);

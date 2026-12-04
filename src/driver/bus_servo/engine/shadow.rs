@@ -104,19 +104,6 @@ impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
             0
         }
     }
-
-    fn shadow_rest_envelope_verdict(&self) -> Option<crate::torque::RestEnvelopeVerdict> {
-        self.scheduled_rest_envelope?;
-        self.rest_evidence.last_verdict
-    }
-
-    fn shadow_enable_window(&self) -> Option<std::time::Duration> {
-        Some(if self.feetech_qualification {
-            std::time::Duration::from_millis(750)
-        } else {
-            std::time::Duration::from_millis(500)
-        })
-    }
 }
 
 #[cfg(any(test, feature = "testing"))]

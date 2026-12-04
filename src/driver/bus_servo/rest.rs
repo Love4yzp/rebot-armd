@@ -23,8 +23,6 @@ pub(super) struct RestEvidence {
     queued_veto: [Option<(Instant, RestEnvelopeViolation)>; MAX_DOF],
     seen: u32,
     rounds: CausalWindow,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) last_verdict: Option<crate::torque::RestEnvelopeVerdict>,
 }
 
 impl RestEvidence {
@@ -35,10 +33,6 @@ impl RestEvidence {
     pub(super) fn invalidate(&mut self) {
         self.start_round();
         self.rounds.reset();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.last_verdict = None;
-        }
     }
 
     fn check(
@@ -249,20 +243,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             load,
         });
         match evidence.check(&env, caps, now) {
-            Err(_) => {
-                evidence.invalidate();
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    evidence.last_verdict = Some(crate::torque::RestEnvelopeVerdict::NotAtRest);
-                }
-            }
-            Ok(_) if !valid => {
-                evidence.invalidate();
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    evidence.last_verdict = Some(crate::torque::RestEnvelopeVerdict::Unqualified);
-                }
-            }
+            Err(_) => evidence.invalidate(),
+            Ok(_) if !valid => evidence.invalidate(),
             Ok(oldest) => {
                 evidence.seen |= 1 << axis;
                 if let Some(oldest) = oldest.filter(|_| evidence.seen == env.arm_mask()) {
@@ -270,14 +252,6 @@ impl<T: Transport> FeetechArmDriver<T> {
                         .rounds
                         .record_agree(oldest, release, env.feedback_max_age, None);
                     evidence.seen = 0;
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    evidence.last_verdict = if evidence.rounds.is_confirmed(now, env.feedback_max_age) {
-                        Some(crate::torque::RestEnvelopeVerdict::AtRest)
-                    } else {
-                        None
-                    };
                 }
             }
         }

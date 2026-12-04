@@ -59,7 +59,6 @@ pub struct ReleaseTapBuffer {
     seen_enable_dispatched_mask: u64,
     last_inhibit_mask: u64,
     last_isolated_mask: u64,
-    last_envelope_verdict: Option<crate::torque::RestEnvelopeVerdict>,
 }
 
 impl ReleaseTapBuffer {
@@ -78,7 +77,6 @@ impl ReleaseTapBuffer {
             seen_enable_dispatched_mask: 0,
             last_inhibit_mask: 0,
             last_isolated_mask: 0,
-            last_envelope_verdict: None,
         }
     }
 
@@ -107,7 +105,6 @@ impl ReleaseTapBuffer {
         self.seen_enable_dispatched_mask = 0;
         self.last_inhibit_mask = 0;
         self.last_isolated_mask = 0;
-        self.last_envelope_verdict = None;
         self.len = 0;
         self.dropped = 0;
         self.buf = [None; RELEASE_TAP_BUF_CAP];
@@ -368,28 +365,6 @@ impl ReleaseTapBuffer {
         );
     }
 
-    fn pull_driver_rest_envelope_with_seq(
-        &mut self,
-        drv: &dyn ArmDriver,
-        at: Instant,
-        order_seq: &mut u64,
-    ) {
-        let verdict = drv.shadow().shadow_rest_envelope_verdict();
-        if verdict == self.last_envelope_verdict {
-            return;
-        }
-        self.last_envelope_verdict = verdict;
-        if let Some(v) = verdict {
-            let seq = bump_order_seq(order_seq);
-            self.push(
-                at,
-                ORDER_RANK_NORMAL,
-                seq,
-                ShadowInputKind::RestEnvelopeUpdate { verdict: v },
-            );
-        }
-    }
-
     /// Pull any newly recorded wire disable dispatches from pure read-only driver getter
     /// (captures Feetech post-output and scheduled-shutdown torque-off writes).
     /// Returns the bitmask of newly dispatched axes emitted.
@@ -526,7 +501,6 @@ impl ReleaseTapBuffer {
         self.pull_driver_rx_rejects_with_seq(drv, states, order_seq);
         if let Some(at) = latest_at {
             self.pull_driver_axis_fences_with_seq(drv, at, order_seq);
-            self.pull_driver_rest_envelope_with_seq(drv, at, order_seq);
         }
         self.pull_driver_quarantines_with_seq(drv, order_seq);
     }

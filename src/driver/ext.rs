@@ -926,18 +926,6 @@ pub trait ShadowExt {
     fn enable_dispatched_mask(&self) -> u64 {
         0
     }
-
-    /// Pure read-only cached `RestPoseEnvelope` verdict already computed by live feedback intake
-    /// (MUST NOT call the clock or re-evaluate the envelope).
-    fn shadow_rest_envelope_verdict(&self) -> Option<crate::torque::RestEnvelopeVerdict> {
-        None
-    }
-
-    /// Pure read-only effective enable handshake window for the next/active enable attempt
-    /// (e.g. Feetech 750 ms qualification vs 500 ms non-qualification; 0 clock reads).
-    fn shadow_enable_window(&self) -> Option<Duration> {
-        None
-    }
 }
 
 /// Joint zero offsets applied at the driver boundary (`ZeroOffsetDriver`).
