@@ -1,5 +1,5 @@
 {
-  "_note": "FashionStar / Star ARM102 (--follower fashionstar or --follower star-arm102), 6 arm joints. Status: doc_based_unqualified — NOT VERIFIED ON HARDWARE. Currently AdapterStatus::Pending in armd until bounded Linux serial transport qualification is complete. All limits, signs, zeros, clearance, URDF geometry, and serial parameters below are placeholders that must be measured before motion.",
+  "_note": "FashionStar / Star ARM102 (--follower fashionstar or --follower star-arm102), 6 arm joints. Status: doc_based_unqualified — NOT VERIFIED ON HARDWARE. Admitted on Linux for bench bring-up with doc_based_unqualified notice. All limits, signs, zeros, clearance, URDF geometry, and serial parameters below are placeholders that must be measured before motion.",
   "_qualification_status": "doc_based_unqualified",
   "_urdf_placeholder": "../kits/fashionstar/profile/star_arm102.placeholder.urdf",
   "_measure_before_motion": {
@@ -137,6 +137,95 @@
       }
     }
   ],
+  "fashionstar": {
+    "port": "/dev/ttyUSB0",
+    "baud_rate": 115200,
+    "joints": [
+      {
+        "servo_id": 1,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 2,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 3,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 4,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 5,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 6,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      }
+    ],
+    "half_duplex": {
+      "tx_fifo_allowance": null,
+      "rx_fifo_drain_allowance": {
+        "secs": 0,
+        "nanos": 2000000
+      },
+      "reply_wire_window": {
+        "secs": 0,
+        "nanos": 5000000
+      },
+      "device_parser_reset_quiet": {
+        "secs": 0,
+        "nanos": 10000000
+      },
+      "rx_to_tx_turnaround": {
+        "secs": 0,
+        "nanos": 200000
+      },
+      "local_echo": false,
+      "expect_reply_on_set_commands": false
+    },
+    "status_poll": {
+      "poll_interval": null,
+      "telemetry_max_age": {
+        "secs": 1,
+        "nanos": 0
+      },
+      "status_bits": {
+        "fault_mask": 0,
+        "overvoltage_mask": 0,
+        "undervoltage_mask": 0,
+        "overtemp_mask": 0,
+        "overcurrent_mask": 0,
+        "stall_mask": 0,
+        "power_reset_mask": 0,
+        "brownout_voltage_v": null,
+        "measure_note": "measure on hardware — status bit masks stay 0 until verified on target servo firmware"
+      },
+      "measure_note": "measure on hardware — keep poll_interval null until bus budget is verified"
+    },
+    "model_check": null
+  },
   "hardware": {
     "physical_estop": false,
     "notes": [

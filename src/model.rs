@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 mod motion_limit;
+mod rsfs_config;
 mod servo_limits;
 pub use motion_limit::{MotionLimit, MotionLimitReason};
 
@@ -1703,6 +1704,14 @@ pub struct ArmConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg(not(target_arch = "wasm32"))]
     pub feetech: Option<crate::protocol::feetech::FeetechConfig>,
+    /// RobStride CAN actuator configuration (host_id, per-axis motor_id/model/limits, watchdog).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub robstride: Option<crate::protocol::robstride::RobStrideDriverConfig>,
+    /// FashionStar UART/RS-485 bus servo configuration (port, baud_rate, joints, half_duplex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fashionstar: Option<crate::protocol::fashionstar::FashionStarDriverConfig>,
     /// Documentation of the zero pose (every motor at 0) for the motor zero tool; None = no
     /// description (the 3D view still renders the pose).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1846,6 +1855,8 @@ impl Default for ArmConfig {
             model_offsets_rad: None,
             gripper_joint: None,
             #[cfg(not(target_arch = "wasm32"))] feetech: None,
+            #[cfg(not(target_arch = "wasm32"))] robstride: None,
+            #[cfg(not(target_arch = "wasm32"))] fashionstar: None,
             zero_pose: None,
             zero_reference: None,
             calibration_tool: None,
@@ -2614,6 +2625,7 @@ impl ArmConfig {
                 }
             }
         }
+        self.validate_rsfs_profile_sections()?;
         for (i, lim) in self.limits.iter().enumerate() {
             if !lim.min_position.is_finite() || !lim.max_position.is_finite() || lim.min_position >= lim.max_position {
                 return Err(format!("Joint {} min position >= max position", i));
@@ -2820,8 +2832,11 @@ impl ArmConfig {
         {
             return Some(VendorBinding::Damiao);
         }
-        if self.profile_id.as_deref() == Some("rebot_b601_rs") {
+        if self.has_robstride_config() || self.profile_id.as_deref() == Some("rebot_b601_rs") {
             return Some(VendorBinding::RobStride);
+        }
+        if self.has_fashionstar_config() || self.profile_id.as_deref() == Some("star_arm102") {
+            return Some(VendorBinding::FashionStar);
         }
         None
     }
@@ -2838,6 +2853,12 @@ impl ArmConfig {
             return Err(format!(
                 "vendor '{vendor}' conflicts with feetech section in profile"
             ));
+        }
+        if vendor != VendorBinding::RobStride && self.has_robstride_config() {
+            return Err(format!("vendor '{vendor}' conflicts with robstride section in profile"));
+        }
+        if vendor != VendorBinding::FashionStar && self.has_fashionstar_config() {
+            return Err(format!("vendor '{vendor}' conflicts with fashionstar section in profile"));
         }
         Ok(())
     }
@@ -2861,11 +2882,7 @@ impl ArmConfig {
                         |r| (r.p_max, r.v_max, r.t_max),
                     ),
             ),
-            VendorBinding::RobStride => Some((
-                crate::motor_mode::ROBSTRIDE_DEFAULT_P_MAX,
-                crate::motor_mode::ROBSTRIDE_DEFAULT_V_MAX,
-                crate::motor_mode::ROBSTRIDE_DEFAULT_T_MAX,
-            )),
+            VendorBinding::RobStride => Some(self.robstride_wire_range(joint)),
             VendorBinding::Feetech | VendorBinding::FashionStar => None,
         }
     }
@@ -3399,18 +3416,21 @@ impl ArmConfig {
             ),
             VendorBinding::RobStride => (
                 MotorControlMode::Impedance,
-                ModeLimits::Impedance(ImpedanceLimits::robstride_default()),
+                ModeLimits::Impedance(self.robstride_joint_impedance_limits(joint)),
                 Vec::new(),
             ),
-            VendorBinding::FashionStar => (
-                MotorControlMode::Position,
-                ModeLimits::Position(PositionLimits {
-                    interval_ms: Some(crate::motor_mode::FASHIONSTAR_DEFAULT_INTERVAL_MS),
-                    power_limit: Some(crate::motor_mode::FASHIONSTAR_DEFAULT_POWER),
-                    ..PositionLimits::default()
-                }),
-                Vec::new(),
-            ),
+            VendorBinding::FashionStar => {
+                let (interval_ms, power_limit) = self.fashionstar_joint_output_params(joint);
+                (
+                    MotorControlMode::Position,
+                    ModeLimits::Position(PositionLimits {
+                        interval_ms: Some(interval_ms),
+                        power_limit: Some(power_limit),
+                        ..PositionLimits::default()
+                    }),
+                    Vec::new(),
+                )
+            }
         };
         let runtime_impedance_limits =
             self.runtime_impedance_limits_for(vendor, joint, &runtime_modes);
@@ -3470,15 +3490,10 @@ impl ArmConfig {
                         ModeLimits::Position(merged)
                     }
                     (Some(ModeLimits::Position(p)), VendorBinding::FashionStar) => {
+                        let (def_interval, def_power) = self.fashionstar_joint_output_params(i);
                         let mut merged = p.clone();
-                        if merged.interval_ms.is_none() {
-                            merged.interval_ms =
-                                Some(crate::motor_mode::FASHIONSTAR_DEFAULT_INTERVAL_MS);
-                        }
-                        if merged.power_limit.is_none() {
-                            merged.power_limit =
-                                Some(crate::motor_mode::FASHIONSTAR_DEFAULT_POWER);
-                        }
+                        if merged.interval_ms.is_none() { merged.interval_ms = Some(def_interval); }
+                        if merged.power_limit.is_none() { merged.power_limit = Some(def_power); }
                         ModeLimits::Position(merged)
                     }
                     (Some(l), _) => l.clone(),
@@ -3488,14 +3503,9 @@ impl ArmConfig {
                             ..PositionLimits::default()
                         })
                     }
-                    (None, VendorBinding::FashionStar)
-                        if entry.mode == MotorControlMode::Position =>
-                    {
-                        ModeLimits::Position(PositionLimits {
-                            interval_ms: Some(crate::motor_mode::FASHIONSTAR_DEFAULT_INTERVAL_MS),
-                            power_limit: Some(crate::motor_mode::FASHIONSTAR_DEFAULT_POWER),
-                            ..PositionLimits::default()
-                        })
+                    (None, VendorBinding::FashionStar) if entry.mode == MotorControlMode::Position => {
+                        let (interval_ms, power_limit) = self.fashionstar_joint_output_params(i);
+                        ModeLimits::Position(PositionLimits { interval_ms: Some(interval_ms), power_limit: Some(power_limit), ..PositionLimits::default() })
                     }
                     (None, _) if entry.mode == MotorControlMode::Position => {
                         ModeLimits::Position(PositionLimits::default())
@@ -3738,6 +3748,8 @@ impl ArmConfig {
             model_offsets_rad: Some(crate::kinematics::B601DM_MODEL_OFFSETS_RAD.to_vec()),
             gripper_joint: None,
             #[cfg(not(target_arch = "wasm32"))] feetech: None,
+            #[cfg(not(target_arch = "wasm32"))] robstride: None,
+            #[cfg(not(target_arch = "wasm32"))] fashionstar: None,
             zero_pose: Some(ZeroPoseDoc::rebot_b601()),
             zero_reference: Some(zero_reference),
             calibration_tool: Some(CalibrationToolSpec::b601dm_gripper()),
@@ -4583,42 +4595,4 @@ impl ObservationSchema {
 }
 
 #[cfg(test)]
-mod in_memory_model_tests {
-    use super::*;
-
-    #[test]
-    fn built_in_in_memory_model_uses_motor_offsets() {
-        let mut config = ArmConfig::rebot_dm();
-        config.model_offsets_rad = None;
-        config.init_arm_model_in_memory(None).unwrap();
-        let map = config.arm_model.joint_map();
-        assert_eq!(map[5].offset_rad, 0.0);
-        let default_pose = ArmConfig::rebot_dm().arm_model.fk(&[0.0; 6]);
-        assert_eq!(config.arm_model.fk(&[0.0; 6]), default_pose);
-    }
-
-    #[test]
-    fn urdf_in_memory_validates_checksum_and_preserves_model_on_failure() {
-        let mut config: ArmConfig = serde_json::from_str(include_str!("../profiles/so_arm101.json")).unwrap();
-        let xml = include_str!("../assets/so101_new_calib.urdf");
-        config.init_arm_model_in_memory(Some(xml)).unwrap();
-        assert_eq!(config.arm_dof(), 5);
-        let before = config.arm_model.fk(&[0.0; 6]);
-        config.urdf_sha256 = Some("0".repeat(64));
-        assert!(config.init_arm_model_in_memory(Some(xml)).unwrap_err().contains("sha256"));
-        assert_eq!(config.arm_model.fk(&[0.0; 6]), before);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn native_and_in_memory_profile_models_are_identical() {
-        let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/so_arm101.json");
-        let native = ArmConfig::from_profile_file(profile).unwrap();
-        let mut memory: ArmConfig = serde_json::from_str(include_str!("../profiles/so_arm101.json")).unwrap();
-        memory.init_arm_model_in_memory(Some(include_str!("../assets/so101_new_calib.urdf"))).unwrap();
-        assert_eq!(native.arm_model.joint_map(), memory.arm_model.joint_map());
-        assert_eq!(native.arm_model.chain(), memory.arm_model.chain());
-        assert_eq!(native.arm_model.fk(&[0.2, -0.3, 0.4, 0.1, -0.2, 0.0]),
-            memory.arm_model.fk(&[0.2, -0.3, 0.4, 0.1, -0.2, 0.0]));
-    }
-}
+mod in_memory_model_tests;
