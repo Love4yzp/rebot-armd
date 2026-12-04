@@ -130,6 +130,13 @@ pub fn kin_content_hash(
             }
         }
     }
+    match super::snapshot::resolve_jog_floor_margin_inline(cfg) {
+        Ok(margin) => {
+            h.write_u8(1);
+            h.write_u64(margin.to_bits());
+        }
+        Err(()) => h.write_u8(0),
+    }
     h.finish().max(1)
 }
 

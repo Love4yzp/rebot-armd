@@ -31,6 +31,8 @@ pub mod limited {
     pub const POSITION_LIMIT: u32 = 1 << 13;
     /// Unfiltered measured-lag hard hold at `servo_max_lead_rad` bound the step.
     pub const LAG_HOLD: u32 = 1 << 14;
+    /// Workspace table floor + `jog_floor_margin_m` clamped or stopped the step.
+    pub const FLOOR: u32 = 1 << 15;
 }
 
 /// Jog frames of the twist (`io[30]`).
@@ -263,6 +265,38 @@ fn dls_solve(
         dq[j] = (0..6).map(|r| jac[j][r] * y[r]).sum();
     }
     Some((dq, smin))
+}
+
+fn solve_cartesian_ik(
+    m: &JogModel,
+    q_ref: &[f64; JOG_MAX_DOF],
+    p_g: &Vec3,
+    r_g: &Mat3,
+    yaw: &YawRule,
+    task_rows: usize,
+) -> Option<([f64; JOG_MAX_DOF], bool)> {
+    let n = m.arm_dof;
+    let wr = m.tuning.rot_weight;
+    let mut q = *q_ref;
+    let mut singular = false;
+    for it in 0..MAX_ITERS {
+        let (jac, tcp) = task_jacobian(m, &q, wr, yaw.z_weight);
+        let r_eff = yaw.align(r_g, &tcp.r);
+        let dp = k::sub(p_g, &tcp.p);
+        let dr = k::log_v(&k::mul_t(&r_eff, &tcp.r));
+        let e = [dp[0], dp[1], dp[2], wr * dr[0], wr * dr[1], wr * yaw.z_weight * dr[2]];
+        if it > 0 && k::norm(&dp) <= PAR.tol_pos / 10.0 && k::norm(&yaw.weigh(&dr)) <= PAR.tol_rot / 10.0 {
+            break;
+        }
+        let (dq_it, smin) = dls_solve(&jac, task_rows, n, m.tuning.sigma0, &e)?;
+        if it == 0 && smin < m.tuning.sigma0 {
+            singular = true;
+        }
+        for j in 0..n {
+            q[j] += dq_it[j];
+        }
+    }
+    Some((q, singular))
 }
 
 /// Scale a non-zero base-frame translation twist up to the dead-band floor so the dominant
@@ -554,9 +588,17 @@ impl JogState {
                 self.q_cand = q_ref;
                 return self.output(m, &q_ref, status::OK, lim, 1.0, 0.0, &inp.q_meas);
             }
-            let (q_c, scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
+            let (mut q_c, mut scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
             if !all_finite(&q_c[..n]) {
                 return self.reject(m, status::BRANCH, lim | bound_lim, inp);
+            }
+            if let Some(fl) = super::floor::FloorLimits::compute(m, &m.frames(&q_ref).end) {
+                let (q_f, t_f, clamped) = fl.bisect_to_floor(m, &q_ref, &q_c);
+                if clamped {
+                    q_c = q_f;
+                    scale *= t_f;
+                    lim |= limited::FLOOR;
+                }
             }
             self.q_cand = q_c;
             return self.output(m, &q_c, status::OK, lim | bound_lim, scale, 0.0, &inp.q_meas);
@@ -584,7 +626,8 @@ impl JogState {
             FRAME_CAMERA => k::mat_mul(&tcp_ref.r, &m.r_end_cam),
             _ => return self.reject(m, status::INVALID_INPUT, 0, inp),
         };
-        let v_b = k::mat_vec(&rot, &v);
+        let floor_limits = super::floor::FloorLimits::compute(m, &f_ref.end);
+        let mut v_b = k::mat_vec(&rot, &v);
         let mut w_b = k::mat_vec(&rot, &w);
         if n == 5 {
             // yaw is coupled on 5-DOF arms: the user rotates in pitch and roll only
@@ -594,7 +637,16 @@ impl JogState {
             self.q_cand = q_ref;
             return self.output(m, &q_ref, status::OK, lim, 1.0, 0.0, &inp.q_meas);
         }
-        let v_b = apply_translation_dead_band_floor(
+        if let Some(fl) = &floor_limits {
+            if fl.clamp_downward_velocity(&mut v_b, dt, false) {
+                lim |= limited::FLOOR;
+                if k::norm(&v_b) == 0.0 && k::norm(&w_b) == 0.0 {
+                    self.q_cand = q_ref;
+                    return self.output(m, &q_ref, status::OK, lim, 0.0, 0.0, &inp.q_meas);
+                }
+            }
+        }
+        let mut v_b = apply_translation_dead_band_floor(
             m,
             &q_ref,
             &tcp_ref,
@@ -603,6 +655,11 @@ impl JogState {
             w_b[2],
             m.caps.linear_mps * s_in,
         );
+        if let Some(fl) = &floor_limits {
+            if fl.clamp_downward_velocity(&mut v_b, dt, true) {
+                lim |= limited::FLOOR;
+            }
+        }
         // 3. goal
         let dp_i = scale3(&v_b, dt);
         let dr_i = scale3(&w_b, dt);
@@ -610,30 +667,11 @@ impl JogState {
         let r_g = k::mat_mul(&k::exp_r(&dr_i), &tcp_ref.r);
         let yaw = YawRule::new(n, inp.frame, w_b[2], &r_g, &p_g);
         let task_rows = if yaw.z_weight == 0.0 { 5 } else { 6 };
-        let wr = m.tuning.rot_weight;
         // 4.-5. damped least squares, ≤ MAX_ITERS iterations
-        let mut q = q_ref;
-        let mut singular = false;
-        for it in 0..MAX_ITERS {
-            let (jac, tcp) = task_jacobian(m, &q, wr, yaw.z_weight);
-            let r_eff = yaw.align(&r_g, &tcp.r);
-            let dp = k::sub(&p_g, &tcp.p);
-            let dr = k::log_v(&k::mul_t(&r_eff, &tcp.r));
-            let e = [dp[0], dp[1], dp[2], wr * dr[0], wr * dr[1], wr * yaw.z_weight * dr[2]];
-            if it > 0 && k::norm(&dp) <= PAR.tol_pos / 10.0 && k::norm(&yaw.weigh(&dr)) <= PAR.tol_rot / 10.0 {
-                break;
-            }
-            let Some((dq_it, smin)) = dls_solve(&jac, task_rows, n, m.tuning.sigma0, &e) else {
-                return self.reject(m, status::BRANCH, lim, inp);
-            };
-            if it == 0 && smin < m.tuning.sigma0 {
-                singular = true;
-            }
-            for j in 0..n {
-                q[j] += dq_it[j];
-            }
-        }
-        // 6.-7. branch check on the raw solve, then uniform velocity / lag / echo / limit bounds
+        let Some((q, singular)) = solve_cartesian_ik(m, &q_ref, &p_g, &r_g, &yaw, task_rows) else {
+            return self.reject(m, status::BRANCH, lim, inp);
+        };
+        // 6.-7. branch check on the raw solve, then uniform velocity / lag / echo / limit / floor bounds
         let mut dq = [0.0f64; JOG_MAX_DOF];
         for j in 0..n {
             dq[j] = q[j] - q_ref[j];
@@ -641,7 +679,43 @@ impl JogState {
                 return self.reject(m, status::BRANCH, lim, inp);
             }
         }
-        let (q_c, scale, bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
+        let (mut q_c, mut scale, mut bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
+        if let Some(fl) = &floor_limits {
+            let intr = fl.intrusion(m, &m.frames(&q_c).end);
+            if intr > super::floor::FLOOR_EPS_M {
+                // Compensate tiny downward FK/scaling bowing on pure lateral motion at the floor.
+                let has_lateral = v_b[0] * v_b[0] + v_b[1] * v_b[1] > 0.0;
+                if has_lateral && v_b[2] >= 0.0 && intr <= super::floor::MAX_LATERAL_BOW_COMP_M && scale > 1e-6 {
+                    let lift = (intr / scale.max(0.25)).min(super::floor::MAX_LATERAL_BOW_COMP_M);
+                    let p_g_comp = [p_g[0], p_g[1], p_g[2] + lift];
+                    if let Some((q_sol_c, _)) = solve_cartesian_ik(m, &q_ref, &p_g_comp, &r_g, &yaw, task_rows) {
+                        let mut dq_c = [0.0f64; JOG_MAX_DOF];
+                        let mut ok_c = true;
+                        for j in 0..n {
+                            dq_c[j] = q_sol_c[j] - q_ref[j];
+                            if !dq_c[j].is_finite() || dq_c[j].abs() > BRANCH_RAD {
+                                ok_c = false;
+                                break;
+                            }
+                        }
+                        if ok_c {
+                            let (qc2, sc2, bl2) = clamp_joint_step(m, &q_ref, &dq_c, inp, dt);
+                            if all_finite(&qc2[..n]) && fl.intrusion(m, &m.frames(&qc2).end) <= super::floor::FLOOR_EPS_M {
+                                q_c = qc2;
+                                scale = sc2;
+                                bound_lim = bl2;
+                            }
+                        }
+                    }
+                }
+                let (q_f, t_f, clamped) = fl.bisect_to_floor(m, &q_ref, &q_c);
+                if clamped {
+                    q_c = q_f;
+                    scale *= t_f;
+                    lim |= limited::FLOOR;
+                }
+            }
+        }
         lim |= bound_lim;
         // 8. residual after all scaling
         let f_c = m.frames(&q_c);

@@ -194,6 +194,26 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> R
     if !lag_match {
         return fail("jog_lag", format!("live {want_lag:?}, snapshot {:?}", back.jog_lag));
     }
+    let want_margin = super::snapshot::resolve_jog_floor_margin_m(cfg)
+        .map_err(|e| SelfTestFailure { check: "floor", detail: e })?;
+    if !f64_close(back.jog_floor_margin_m, want_margin) {
+        return fail("floor", format!("jog_floor_margin_m live {want_margin}, snapshot {}", back.jog_floor_margin_m));
+    }
+    let ws_match = match (&cfg.workspace, &back.workspace) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.floor_z_m.to_bits() == b.floor_z_m.to_bits()
+                && a.check_points_end_m.len() == b.check_points_end_m.len()
+                && a.check_points_end_m
+                    .iter()
+                    .zip(&b.check_points_end_m)
+                    .all(|(p, q)| (0..3).all(|i| p[i].to_bits() == q[i].to_bits()))
+        }
+        _ => false,
+    };
+    if !ws_match {
+        return fail("floor", "workspace floor_z_m or check_points_end_m differ");
+    }
     Ok(())
 }
 
