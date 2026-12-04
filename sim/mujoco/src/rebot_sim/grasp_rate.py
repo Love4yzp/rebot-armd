@@ -69,7 +69,7 @@ SHAPE_REACH_MARGIN_M: dict[str, float] = {
     "banana": 0.010,
 }
 RUN_TYPES: tuple[str, ...] = ("top_down", "adaptive", "chord_only")
-VARIANTS: tuple[str, ...] = ("single_view", "oracle_height")
+VARIANTS: tuple[str, ...] = ("single_view", "oracle_height", "multiview")
 ORACLE_HEIGHT_HALF_WINDOW_M = 0.005
 PLACEMENT_X_MIN_M = 0.22
 PLACEMENT_Y_HALF_M = 0.14
@@ -117,6 +117,9 @@ class TrialResult:
     variant: str = "single_view"
     height_evidence_m: list[float] | None = None
     opening_reserve_m: float | None = None
+    measurement_ref: str | None = None
+    evidence_from: str | None = None
+    multiview_fallback_reason: str | None = None
 
 
 _PORT_LOCK = threading.Lock()
@@ -434,18 +437,15 @@ class SimRig:
 
         profile = json.loads(PROFILE.read_text())
         profile["camera_mount"].update({k: m[k] for k in ("offset_m", "rot_deg", "tilt_deg")})
+        profile.setdefault("grasp", {}).update({"fx_px": float(self.cam["fx_px"]), "fy_px": float(self.cam["fx_px"])})
         profile_path = self.tmp_path / "profile.json"
         profile_path.write_text(json.dumps(profile))
-
         armd_env = dict(
             os.environ,
-            ARMD_POSES=str(self.tmp_path / "poses.json"),
-            ARMD_KEEPOUT=str(self.tmp_path / "keepout.json"),
-            ARMD_GRASP_SETUP=str(self.tmp_path / "grasp.json"),
-            ARMD_GRIPPER_CALIB=str(self.tmp_path / "gripper_calib.json"),
-            ARMD_CALIBRATION=str(self.tmp_path / "calibration.json"),
-            ARMD_DETECTOR_URL=self.sim_base,
-            RUST_LOG="armd=warn",
+            ARMD_POSES=str(self.tmp_path / "poses.json"), ARMD_KEEPOUT=str(self.tmp_path / "keepout.json"),
+            ARMD_GRASP_SETUP=str(self.tmp_path / "grasp.json"), ARMD_GRIPPER_CALIB=str(self.tmp_path / "gripper_calib.json"),
+            ARMD_CALIBRATION=str(self.tmp_path / "calibration.json"), ARMD_DETECTOR_URL=self.sim_base,
+            ARMD_SNAPSHOT_PORT=str(video), RUST_LOG="armd=warn",
         )
         if self.chord_only:
             armd_env["ARMD_SIM_CHORD_ONLY"] = "1"
@@ -907,46 +907,37 @@ def run_single_trial(
             )
         time.sleep(0.2)
 
-    # Single-view detection trigger through armd proxy.
-    det_frame = None
-    det_match = None
-    for _ in range(3):
-        status, det = http_json(
-            rig.client.base + "/api/v1/detection/trigger?wait_ms=2000",
-            {"pipelines": ["yolo"]},
-            timeout=10.0,
-        )
-        if status == 200:
-            det_frame = det
-            matches = [d for d in det.get("detections") or [] if d.get("class_name") == label]
-            if matches:
-                det_match = max(matches, key=lambda item: item.get("pixels", 0))
-                break
-        time.sleep(0.1)
-
+    from rebot_sim.grasp_rate_mview import acquire_multiview_evidence, det_to_box_norm, trigger_detection
+    det_frame, det_match = trigger_detection(rig.client.base, label, retries=3)
     if det_match is None or det_frame is None:
         return TrialResult(
             run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
             object_xy=[round(obj_xy[0], 5), round(obj_xy[1], 5)], object_yaw_rad=round(obj_yaw, 5),
-            route_selected="none", outcome_code="NOT_DETECTED",
-            success=False, holding=False, dry_run_reachable=False,
-            dry_run_code="NOT_DETECTED", selected_candidate_id=None,
+            route_selected="none", outcome_code="NOT_DETECTED", success=False, holding=False,
+            dry_run_reachable=False, dry_run_code="NOT_DETECTED", selected_candidate_id=None,
             approach_class=None, tilt_deg=None, rejection_codes={"detection:NOT_DETECTED": 1},
-            min_lifted_m=None, hold_ok_samples=0, hold_samples=0,
-            armd_state=None, armd_holding=None, elapsed_s=round(time.monotonic() - t_start, 3),
-            note=f"no detection for label {label!r}",
+            min_lifted_m=None, hold_ok_samples=0, hold_samples=0, armd_state=None, armd_holding=None,
+            elapsed_s=round(time.monotonic() - t_start, 3), note=f"no detection for label {label!r}",
             variant=variant, height_evidence_m=height_ev,
         )
 
-    box = [
-        min(1.0, max(0.0, float(v)))
-        for v in (
-            det_match["x"] - det_match["w"] / 2.0,
-            det_match["y"] - det_match["h"] / 2.0,
-            det_match["x"] + det_match["w"] / 2.0,
-            det_match["y"] + det_match["h"] / 2.0,
-        )
-    ]
+    box = det_to_box_norm(det_match)
+    measurement_ref: str | None = None
+    if variant == "multiview":
+        measurement_ref, det_frame, det_match, mv_code, mv_note = acquire_multiview_evidence(rig, label, det_frame, box)
+        if mv_code is not None or det_frame is None or det_match is None:
+            return TrialResult(
+                run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
+                object_xy=[round(obj_xy[0], 5), round(obj_xy[1], 5)], object_yaw_rad=round(obj_yaw, 5),
+                route_selected="none", outcome_code=mv_code or "MVIEW_FAILED", success=False, holding=False,
+                dry_run_reachable=False, dry_run_code=mv_code, selected_candidate_id=None,
+                approach_class=None, tilt_deg=None, rejection_codes={f"multiview:{mv_code}": 1},
+                min_lifted_m=None, hold_ok_samples=0, hold_samples=0, armd_state=None, armd_holding=None,
+                elapsed_s=round(time.monotonic() - t_start, 3), note=mv_note, variant=variant,
+                measurement_ref=measurement_ref,
+            )
+        box = det_to_box_norm(det_match)
+
     evidence: dict[str, Any] = {}
     if det_match.get("contour"):
         evidence["contour"] = det_match["contour"]
@@ -957,82 +948,70 @@ def run_single_trial(
     if height_ev is not None:
         evidence["height_m"] = height_ev
 
-    overrides: dict[str, Any] = {
-        "fx_px": rig.cam["fx_px"],
-        "fy_px": rig.cam["fx_px"],
-    }
     request: dict[str, Any] = {
-        "label": label,
-        "box_norm": box,
-        "frame_id": det_frame["frame_id"],
-        "overrides": overrides,
+        "label": label, "box_norm": box, "frame_id": det_frame["frame_id"],
+        "overrides": {"fx_px": rig.cam["fx_px"], "fy_px": rig.cam["fx_px"]},
         "strategy": "legacy" if run_type == "top_down" else "adaptive",
     }
     if evidence:
         request["evidence"] = evidence
+    if measurement_ref is not None:
+        request["measurement_ref"] = measurement_ref
 
-    # Dry-run at the exact settled observation pose to capture route & rejection counts.
     _, dry = http_json(rig.client.base + "/api/v1/action/grasp", {**request, "dry_run": True}, timeout=15.0)
     route_selected, cand_id, approach_class, tilt_deg = classify_dry_run_route(run_type, dry)
     rejection_codes = extract_rejection_codes(run_type, dry)
-    dry_reachable = bool(dry.get("reachable"))
-    dry_code = dry.get("code")
+    dry_reachable, dry_code = bool(dry.get("reachable")), dry.get("code")
+    evidence_from = dry.get("evidence_from") if isinstance(dry.get("evidence_from"), str) else None
+    mv_fallback = dry.get("multiview_fallback_reason") if isinstance(dry.get("multiview_fallback_reason"), str) else None
     margins_obj = dry.get("margins") if isinstance(dry.get("margins"), dict) else {}
     raw_reserve = margins_obj.get("opening_reserve_m")
     opening_reserve_m = round(float(raw_reserve), 5) if isinstance(raw_reserve, (int, float)) else None
 
-    # Live grasp through normal admission.
     reply = rig.client.send_command("/api/v1/action/grasp", request, timeout=15.0)
     if reply["type"] == "command_reject":
         code = str(reply.get("code") or dry_code or "REJECTED")
         return TrialResult(
             run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
             object_xy=[round(obj_xy[0], 5), round(obj_xy[1], 5)], object_yaw_rad=round(obj_yaw, 5),
-            route_selected=route_selected, outcome_code=code,
-            success=False, holding=False, dry_run_reachable=dry_reachable,
-            dry_run_code=dry_code, selected_candidate_id=cand_id,
-            approach_class=approach_class, tilt_deg=tilt_deg,
-            rejection_codes=rejection_codes, min_lifted_m=None,
-            hold_ok_samples=0, hold_samples=0, armd_state="rejected",
-            armd_holding=False, elapsed_s=round(time.monotonic() - t_start, 3),
-            note=reply.get("message"),
-            variant=variant, height_evidence_m=height_ev, opening_reserve_m=opening_reserve_m,
+            route_selected=route_selected, outcome_code=code, success=False, holding=False,
+            dry_run_reachable=dry_reachable, dry_run_code=dry_code, selected_candidate_id=cand_id,
+            approach_class=approach_class, tilt_deg=tilt_deg, rejection_codes=rejection_codes,
+            min_lifted_m=None, hold_ok_samples=0, hold_samples=0, armd_state="rejected", armd_holding=False,
+            elapsed_s=round(time.monotonic() - t_start, 3), note=reply.get("message"), variant=variant,
+            height_evidence_m=height_ev, opening_reserve_m=opening_reserve_m,
+            measurement_ref=measurement_ref, evidence_from=evidence_from, multiview_fallback_reason=mv_fallback,
         )
 
     rec = rig.client.wait_action(reply["action_id"], timeout=120.0)
-    armd_state = rec.get("state")
-    armd_holding = rec.get("holding")
+    armd_state, armd_holding = rec.get("state"), rec.get("holding")
     if armd_state != "done":
         code = str(rec.get("code") or armd_state or "FAILED")
         return TrialResult(
             run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
             object_xy=[round(obj_xy[0], 5), round(obj_xy[1], 5)], object_yaw_rad=round(obj_yaw, 5),
-            route_selected=route_selected, outcome_code=code,
-            success=False, holding=False, dry_run_reachable=dry_reachable,
-            dry_run_code=dry_code, selected_candidate_id=cand_id,
-            approach_class=approach_class, tilt_deg=tilt_deg,
-            rejection_codes=rejection_codes, min_lifted_m=None,
-            hold_ok_samples=0, hold_samples=0, armd_state=armd_state,
-            armd_holding=armd_holding, elapsed_s=round(time.monotonic() - t_start, 3),
-            note=rec.get("message"),
-            variant=variant, height_evidence_m=height_ev, opening_reserve_m=opening_reserve_m,
+            route_selected=route_selected, outcome_code=code, success=False, holding=False,
+            dry_run_reachable=dry_reachable, dry_run_code=dry_code, selected_candidate_id=cand_id,
+            approach_class=approach_class, tilt_deg=tilt_deg, rejection_codes=rejection_codes,
+            min_lifted_m=None, hold_ok_samples=0, hold_samples=0, armd_state=armd_state, armd_holding=armd_holding,
+            elapsed_s=round(time.monotonic() - t_start, 3), note=rec.get("message"), variant=variant,
+            height_evidence_m=height_ev, opening_reserve_m=opening_reserve_m,
+            measurement_ref=measurement_ref, evidence_from=evidence_from, multiview_fallback_reason=mv_fallback,
         )
 
     ok, hold_code, min_lifted, ok_samples, total_samples = verify_hold_1s(rig.sim_base, scene_kind)
     return TrialResult(
         run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
         object_xy=[round(obj_xy[0], 5), round(obj_xy[1], 5)], object_yaw_rad=round(obj_yaw, 5),
-        route_selected=route_selected, outcome_code=hold_code,
-        success=ok, holding=ok, dry_run_reachable=dry_reachable,
-        dry_run_code=dry_code, selected_candidate_id=cand_id,
-        approach_class=approach_class, tilt_deg=tilt_deg,
-        rejection_codes=rejection_codes,
+        route_selected=route_selected, outcome_code=hold_code, success=ok, holding=ok,
+        dry_run_reachable=dry_reachable, dry_run_code=dry_code, selected_candidate_id=cand_id,
+        approach_class=approach_class, tilt_deg=tilt_deg, rejection_codes=rejection_codes,
         min_lifted_m=None if min_lifted is None else round(min_lifted, 5),
-        hold_ok_samples=ok_samples, hold_samples=total_samples,
-        armd_state=armd_state, armd_holding=armd_holding,
+        hold_ok_samples=ok_samples, hold_samples=total_samples, armd_state=armd_state, armd_holding=armd_holding,
         elapsed_s=round(time.monotonic() - t_start, 3),
         note=None if ok else f"armd done (holding={armd_holding}) but sim hold failed ({hold_code}, min_lifted={min_lifted})",
         variant=variant, height_evidence_m=height_ev, opening_reserve_m=opening_reserve_m,
+        measurement_ref=measurement_ref, evidence_from=evidence_from, multiview_fallback_reason=mv_fallback,
     )
 
 
@@ -1547,7 +1526,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed-start", type=int, default=0, help="first seed integer (default: 0)")
     ap.add_argument("--shapes", default=",".join(BENCHMARK_SHAPES), help="comma-separated shapes")
     ap.add_argument("--runs", default=",".join(RUN_TYPES), help="comma-separated runs")
-    ap.add_argument("--variants", default=",".join(VARIANTS), help="comma-separated variants (single_view,oracle_height)")
+    ap.add_argument("--variants", default="single_view,oracle_height", help="comma-separated variants (single_view,oracle_height,multiview)")
+    ap.add_argument("--regions-from", type=Path, default=None, help="load reachable_regions JSON from baseline run")
     ap.add_argument("--workers", type=int, default=6, help="parallel workers (default: 6)")
     ap.add_argument("--armd-bin", type=Path, default=None, help="path to armd binary")
     ap.add_argument("--out", type=Path, default=Path("grasp_rate_results.json"), help="JSON output path")
@@ -1560,19 +1540,12 @@ def main(argv: list[str] | None = None) -> int:
     shapes = [s.strip() for s in args.shapes.split(",") if s.strip()]
     runs = [r.strip() for r in args.runs.split(",") if r.strip()]
     variants = [v.strip() for v in args.variants.split(",") if v.strip()]
+    from rebot_sim.grasp_rate_mview import load_regions_from_json
     payload = run_benchmark(
-        shapes=shapes,
-        runs=runs,
-        num_seeds=args.seeds,
-        seed_start=args.seed_start,
-        variants=variants,
-        armd_bin=args.armd_bin,
-        out_path=args.out,
-        use_mesa=not args.no_mesa,
-        workers=args.workers,
-        resume=not args.no_resume,
-        reachable_sampling=not args.legacy_sampling,
-        verbose=not args.quiet,
+        shapes=shapes, runs=runs, num_seeds=args.seeds, seed_start=args.seed_start, variants=variants,
+        armd_bin=args.armd_bin, out_path=args.out, use_mesa=not args.no_mesa, workers=args.workers,
+        resume=not args.no_resume, reachable_sampling=not args.legacy_sampling,
+        reachable_regions=load_regions_from_json(args.regions_from), verbose=not args.quiet,
     )
     print("\n" + payload["summary_table"])
     print("\n" + payload["chord_rejection_table"])
