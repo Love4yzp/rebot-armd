@@ -1302,7 +1302,6 @@ class Perception:
             model_name, model_path = "rebot-sim-callable", None
         body = {
             "api_version": API_VERSION,
-            "instance_id": self.instance_id,
             "mode": self.mode,
             "modes": list(MODES),
             "detector_mode": self.detector_mode,

@@ -883,7 +883,7 @@ async fn m3_depth_measure_emits_distinct_end_pose_and_tcp() {
                     image_size_px: [640.0, 360.0],
                     detections: vec![],
                     depth: None,
-                    model_generation: None,
+                    model_generation: None, instance_id: None
                 }))
             })
         }

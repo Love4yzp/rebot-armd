@@ -86,7 +86,7 @@ impl DetectionSource for GrayOnlyVision {
             Ok(Some(GrayTriggerResult {
                 frame: DetectionFrame {
                     frame_id: id, captured_at: Instant::now(), policy_captured_at: None,
-                    image_size_px: self.cam.size, detections, depth: None, model_generation: None,
+                    image_size_px: self.cam.size, detections, depth: None, model_generation: None, instance_id: None
                 },
                 markers: Vec::new(),
                 instance_id: Some("rv-bundle-1".into()),

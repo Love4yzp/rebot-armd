@@ -174,7 +174,7 @@ fn depth_angle_fields_parse_and_rescale_like_the_mask_angle() {
     };
     let frame = |d: Detection| {
         let now = Instant::now();
-        DetectionFrame { frame_id: 1, captured_at: now, policy_captured_at: Some(now), image_size_px: [1280.0, 540.0], detections: vec![d], depth: None, model_generation: None }
+        DetectionFrame { frame_id: 1, captured_at: now, policy_captured_at: Some(now), image_size_px: [1280.0, 540.0], detections: vec![d], depth: None, model_generation: None , instance_id: None}
     };
     let (mut fm, mut fd) = (frame(mk(true)), frame(mk(false)));
     rescale_frame_to_cam(&mut fm, &cam);

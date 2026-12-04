@@ -518,7 +518,7 @@ impl DetectionSource for FlexCamera {
                 image_size_px: self.cam.size,
                 detections: vec![det],
                 depth: None,
-                model_generation: None,
+                model_generation: None, instance_id: None
             }))
         })
     }
@@ -550,7 +550,7 @@ impl DetectionSource for FlexCamera {
                 image_size_px: self.cam.size,
                 detections: vec![det],
                 depth: None,
-                model_generation: None,
+                model_generation: None, instance_id: None
             }))
         })
     }

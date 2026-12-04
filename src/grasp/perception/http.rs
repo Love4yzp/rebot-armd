@@ -205,7 +205,13 @@ impl HttpDetectionSource {
         });
         let detections = parse_detections(v.get("detections").unwrap_or(&Value::Null), size);
         let model_generation = v.get("model_generation").and_then(Value::as_u64);
-        Some(DetectionFrame { frame_id, captured_at, policy_captured_at, image_size_px: size, detections, depth, model_generation })
+        let instance_id = v
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(DetectionFrame { frame_id, captured_at, policy_captured_at, image_size_px: size, detections, depth, model_generation, instance_id })
     }
 }
 
@@ -744,6 +750,7 @@ mod tests {
             }],
             depth: None,
             model_generation: None,
+            instance_id: None,
         };
         let cam_aniso = CamModel {
             rec: crate::kinematics::IDENTITY,

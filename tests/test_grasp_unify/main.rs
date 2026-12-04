@@ -755,7 +755,7 @@ impl DetectionSource for LiveMockSource {
                     depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None,
                 }],
                 depth: None,
-                model_generation: None,
+                model_generation: None, instance_id: None
             }))
         })
     }

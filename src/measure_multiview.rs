@@ -1154,6 +1154,7 @@ struct Capture {
     img: Gray,
     frame_source: FrameSource,
     instance_id: Option<String>,
+    model_generation: Option<u64>,
     frame_id: u64,
     detections: Vec<Detection>,
     decode_ms: f64,
@@ -1384,6 +1385,7 @@ async fn capture_gray(
     };
     Ok(Capture {
         offset, pose, img: gray.img, frame_source: FrameSource::Gray, instance_id: Some(instance_id),
+        model_generation: trig.frame.model_generation,
         frame_id: trig.frame.frame_id, detections: trig.frame.detections, decode_ms: 0.0,
         frame_fetch_ms, gray_convert_ms: convert_ms, parse_ms: gray.parse_ms, shift_px, margin_px,
         joints, bracket: [bracket_a, bracket_b], snapshot_tries: tries.iter().map(|t| t.0).collect(),
@@ -1475,7 +1477,8 @@ async fn capture_snapshot(
         return Err(fail("MOVED", format!("the arm moved during {SNAPSHOT_TRIES} snapshots (largest joint change across each trigger and snapshot: {} mrad, limit {:.1})", mrad.join(", "), bracket_limit * 1000.0)));
     };
     recheck(ctx, plan).await?;
-    let instance_id = src.mode_info().await.ok().and_then(|m| m.instance_id);
+    let instance_id = frame.instance_id.clone();
+    let model_generation = frame.model_generation;
     let pose = fk_pose_ctx(ctx, &joints)
         .await
         .ok_or_else(|| fail("INTERNAL", "no FK pose for the measured joints"))?;
@@ -1505,7 +1508,7 @@ async fn capture_snapshot(
         retry_reasons: retry_reasons.clone(),
     };
     Ok(Capture {
-        offset, pose, img, frame_source: FrameSource::Snapshot, instance_id,
+        offset, pose, img, frame_source: FrameSource::Snapshot, instance_id, model_generation,
         frame_id: frame.frame_id, detections: frame.detections, decode_ms, frame_fetch_ms: 0.0,
         gray_convert_ms: None, parse_ms: 0.0, shift_px, margin_px, joints,
         bracket: [bracket_a, bracket_b], snapshot_tries: tries.iter().map(|t| t.0).collect(),
@@ -2364,31 +2367,21 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
         evidence_store::view_association_is_unique(&cap.detections, cap.selected, &ref_det.label, plan.request.min_score)
     });
     let provider_instance_id = evidence_store::uniform_provider_instance_id(caps.iter().map(|c| c.instance_id.as_deref()));
+    let model_generation = evidence_store::uniform_model_generation(caps.iter().map(|c| c.model_generation));
     let (measurement_ref, measurement_ref_reason) = evidence_store::maybe_publish(
         ctx.sup.multiview_evidence(),
         evidence_store::PublishInput {
             action_id: ctx.id, boot_id: plan.boot_id, lease_generation: plan.lease_generation, epoch: plan.epoch,
             workspace_revision: plan.workspace_revision, calibration_revision: plan.calibration_revision, poses_revision: plan.poses_revision,
             grasp_setup_revision: plan.grasp_setup_revision, gripper_calib_revision: plan.gripper_calib_revision, power_budget_revision: plan.power_budget_revision,
-            provider_instance_id,
-            return_to_start: plan.request.return_to_start,
-            return_ok,
-            start_joints: &plan.start,
-            return_joints: &return_joints,
-            return_pose,
-            arm_dof: plan.arm_dof,
-            cam: plan.cam.clone(),
-            table_z_m: table_z,
-            orig_box_norm: plan.request.target_box,
-            orig_frame_id: plan.request.target_frame_id,
-            ref_det: &ref_det,
-            ref_frame_id: caps[reference].frame_id,
-            reference_joints: &caps[reference].joints,
-            unique_same_label_all_views: unique_same_label,
-            views_used: caps.len(),
-            object: c.object.as_ref(),
-            table_plane: c.plane.as_ref(),
-            table_check: &c.table,
+            provider_instance_id, model_generation,
+            return_to_start: plan.request.return_to_start, return_ok,
+            start_joints: &plan.start, return_joints: &return_joints, return_pose,
+            arm_dof: plan.arm_dof, cam: plan.cam.clone(), table_z_m: table_z,
+            orig_box_norm: plan.request.target_box, orig_frame_id: plan.request.target_frame_id,
+            ref_det: &ref_det, ref_frame_id: caps[reference].frame_id, reference_joints: &caps[reference].joints,
+            unique_same_label_all_views: unique_same_label, views_used: caps.len(),
+            object: c.object.as_ref(), table_plane: c.plane.as_ref(), table_check: &c.table,
         },
     );
     value["measurement_ref"] = json!(measurement_ref);
@@ -2948,7 +2941,7 @@ mod tests {
             pose: Pose::new(r, [ox, 0.0, 0.40]),
             img: Gray { w: 0, h: 0, px: Vec::new() },
             frame_source: FrameSource::Snapshot,
-            instance_id: None,
+            instance_id: None, model_generation: None,
             frame_id: i as u64 + 1,
             detections: Vec::new(),
             decode_ms: if i == 0 { 1.236 } else { 1.0 },

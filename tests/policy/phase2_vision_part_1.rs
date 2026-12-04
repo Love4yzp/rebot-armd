@@ -273,7 +273,7 @@
                     make_detection("cube", 0.50, [0.1, 0.1, 0.2, 0.2]),
                     make_detection("cube", 0.90, [0.2, 0.3, 0.6, 0.5]),
                 ],
-                model_generation: Some(7),
+                model_generation: Some(7), instance_id: None
             }))
         });
 
@@ -368,7 +368,7 @@
                         image_size_px: [640.0, 360.0],
                         detections: vec![make_detection("cube", 0.9, [0.2, 0.3, 0.6, 0.5])],
                         depth: None,
-                        model_generation: Some(1),
+                        model_generation: Some(1), instance_id: None
                     }))
                 })
             }
@@ -532,7 +532,7 @@
                     frame_id: 1,
                     captured_at: Some(Instant::now() - Duration::from_millis(250)),
                     detections: vec![make_detection("cube", 0.9, [0.2, 0.2, 0.4, 0.4])],
-                    model_generation: Some(1),
+                    model_generation: Some(1), instance_id: None
                 }))
             });
             let runner = spawn_policy_runner(sup.clone(), action_id, prepared, 25.0, None, Some(src), None);
@@ -581,7 +581,7 @@
                     frame_id: 2,
                     captured_at: None,
                     detections: vec![make_detection("cube", 0.9, [0.2, 0.2, 0.4, 0.4])],
-                    model_generation: Some(1),
+                    model_generation: Some(1), instance_id: None
                 }))
             });
             let runner = spawn_policy_runner(sup.clone(), action_id, prepared, 25.0, None, Some(src), None);
@@ -629,7 +629,7 @@
                     frame_id: 3,
                     captured_at: Some(Instant::now() - Duration::from_millis(90)),
                     detections: vec![make_detection("cube", 0.9, [0.2, 0.2, 0.4, 0.4])],
-                    model_generation: Some(1),
+                    model_generation: Some(1), instance_id: None
                 }))
             });
             let runner = spawn_policy_runner(sup.clone(), action_id, prepared, 25.0, None, Some(src), None);
@@ -701,7 +701,7 @@
                     frame_id: fid,
                     captured_at: Some(Instant::now()),
                     detections: vec![make_detection("cube", 0.9, [0.2, 0.2, 0.4, 0.4])],
-                    model_generation: Some(gen_c.load(Ordering::SeqCst) as u64),
+                    model_generation: Some(gen_c.load(Ordering::SeqCst) as u64), instance_id: None
                 }))
             })
         });
@@ -759,7 +759,7 @@
                 frame_id: 1,
                 captured_at: Some(Instant::now()),
                 detections: vec![make_detection("cube", 0.9, [0.2, 0.2, 0.4, 0.4])],
-                model_generation: None,
+                model_generation: None, instance_id: None
             }))
         });
         let runner_m = spawn_policy_runner(sup_m.clone(), id_m, prepared_missing, 25.0, None, Some(src_m), None);
@@ -788,7 +788,7 @@
                         frame_id: after + 1,
                         captured_at: Some(Instant::now()),
                         detections: vec![make_detection("wrong_label", 0.95, [0.2, 0.2, 0.4, 0.4])],
-                        model_generation: Some(1),
+                        model_generation: Some(1), instance_id: None
                     }))
                 })
             })

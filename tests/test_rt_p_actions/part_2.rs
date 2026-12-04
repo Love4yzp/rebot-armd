@@ -1364,6 +1364,7 @@ impl armd::grasp::DetectionSource for DetachedMockVision {
                 image_size_px: [640.0, 480.0],
                 depth: None,
                 model_generation: Some(1),
+                instance_id: None,
                 detections: vec![armd::grasp::Detection {
                     label: "cube".into(),
                     score: 0.95,

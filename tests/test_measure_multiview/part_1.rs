@@ -188,7 +188,7 @@ impl FakeVision {
         if !self.freeze_snapshot.load(Ordering::SeqCst) { *self.snapshot.lock().unwrap() = Some(shot); }
         ((DetectionFrame {
             frame_id, captured_at: Instant::now(), policy_captured_at: None,
-            image_size_px: self.cam.size, detections, depth: None, model_generation: None,
+            image_size_px: self.cam.size, detections, depth: None, model_generation: None, instance_id: None
         }, markers), ran_gray)
     }
 }

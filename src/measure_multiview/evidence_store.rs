@@ -44,6 +44,8 @@ pub struct MultiviewEvidenceRecord {
     pub gripper_calib_revision: u64,
     pub power_budget_revision: u64,
     pub provider_instance_id: Option<String>,
+    /// Provider `model_generation` reported uniformly across all measurement views, when present.
+    pub model_generation: Option<u64>,
     pub label: String,
     pub orig_box_norm: Option<[f64; 4]>,
     pub orig_frame_id: Option<u64>,
@@ -241,6 +243,21 @@ pub fn uniform_provider_instance_id<'a>(
     (count > 0).then(|| expected.map(str::to_string)).flatten()
 }
 
+/// Check that `model_generation` is consistent across all views that report it.
+/// Returns `Ok(Some(g))` when every view reports the same generation, `Ok(None)` when no view
+/// reports one, or `Err(())` when views disagree or mix present/absent generations.
+pub fn uniform_model_generation(gens: impl IntoIterator<Item = Option<u64>>) -> Result<Option<u64>, ()> {
+    let mut first: Option<Option<u64>> = None;
+    for g in gens {
+        match first {
+            None => first = Some(g),
+            Some(prev) if prev == g => {}
+            Some(_) => return Err(()),
+        }
+    }
+    Ok(first.flatten())
+}
+
 /// Inputs bundled from a completed `measure_multiview` run to decide whether to publish a
 /// server-held `measurement_ref`.
 pub struct PublishInput<'a> {
@@ -255,6 +272,7 @@ pub struct PublishInput<'a> {
     pub gripper_calib_revision: u64,
     pub power_budget_revision: u64,
     pub provider_instance_id: Option<String>,
+    pub model_generation: Result<Option<u64>, ()>,
     pub return_to_start: bool,
     pub return_ok: bool,
     pub start_joints: &'a [f32],
@@ -301,6 +319,9 @@ pub fn maybe_publish(
     else {
         return (None, Some("provider_instance_missing_or_inconsistent"));
     };
+    let Ok(model_generation) = input.model_generation else {
+        return (None, Some("model_generation_inconsistent"));
+    };
     let Some(return_pose) = input.return_pose else {
         return (None, Some("return_pose_unavailable"));
     };
@@ -345,6 +366,7 @@ pub fn maybe_publish(
         gripper_calib_revision: input.gripper_calib_revision,
         power_budget_revision: input.power_budget_revision,
         provider_instance_id: Some(provider_instance_id),
+        model_generation,
         label: input.ref_det.label.clone(),
         orig_box_norm: input.orig_box_norm,
         orig_frame_id: input.orig_frame_id,
