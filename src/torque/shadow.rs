@@ -2240,9 +2240,10 @@ impl ShadowRuntime {
                 };
                 let gen = self.state_ref().groups[0].stop_generation;
                 let recipients = self.state_ref().config.groups[0].recipients;
-                let rest_gap = (self.vendor == VendorKind::Feetech
-                    && matches!(self.state_ref().groups[0].envelope_rest_verdict, None | Some(super::pr3_model::RestEnvelopeVerdict::Unobserved)))
-                    .then_some(CoverageGapKind::RestGateUnobserved);
+                let feetech_internal_gate = self.vendor == VendorKind::Feetech
+                    && !explicit_release_authorized
+                    && live_refusal.is_none();
+                let rest_gap = feetech_internal_gate.then_some(CoverageGapKind::RestGateUnobserved);
                 self.emit_record(
                     seq,
                     now_us,
@@ -2250,7 +2251,7 @@ impl ShadowRuntime {
                     Some(event),
                     rt_actions,
                     LiveDecisionSummary {
-                        comparable: true,
+                        comparable: !feetech_internal_gate,
                         live_intent,
                         live_is_torqued,
                         live_stopped,
@@ -3022,8 +3023,15 @@ impl ShadowRuntime {
                     && !sent_or_ambig.is_empty()
                     && sent_or_ambig != target_mask;
                 let live_intent = self.state_ref().groups[0].torque_intent;
-                let is_comparable = live_disable_kind.is_some()
-                    || matches!(kind, WriteKind::Enable | WriteKind::Motion | WriteKind::Hold);
+                let feetech_internal_defer = self.vendor == VendorKind::Feetech
+                    && kind == WriteKind::DisableRequested
+                    && sent_or_ambig.is_empty();
+                let is_comparable = !feetech_internal_defer
+                    && (live_disable_kind.is_some()
+                        || matches!(kind, WriteKind::Enable | WriteKind::Motion | WriteKind::Hold));
+                let write_gap = ambiguous_gap
+                    .then_some(CoverageGapKind::AmbiguousWriteOutcomeUnavailable)
+                    .or_else(|| feetech_internal_defer.then_some(CoverageGapKind::RestGateUnobserved));
 
                 self.emit_record(
                     seq,
@@ -3049,7 +3057,7 @@ impl ShadowRuntime {
                         recipient_mask: target_mask,
                         unmatched_live_write: unmatched && !sent_or_ambig.is_empty(),
                     },
-                    ambiguous_gap.then_some(CoverageGapKind::AmbiguousWriteOutcomeUnavailable),
+                    write_gap,
                     None,
                 );
             }
@@ -3816,6 +3824,35 @@ impl TorqueShadowConsumer {
             }
         }
 
+        // Reconcile zero-sent all-deferred disable retirement before the comparability gate
+        // (Feetech internal-gate deferral is non-comparable `RestGateUnobserved`, never `Agrees`).
+        if let Some(Event::WriteResult(wr)) = rec.event {
+            if matches!(wr.kind, WriteKind::DisableRequested | WriteKind::DisableProtective)
+                && rec.live.live_disable_recipients.is_empty()
+            {
+                let all_deferred = wr.target_mask.iter().all(|c| {
+                    matches!(
+                        wr.outcomes[c as usize],
+                        MotorWriteOutcome::Deferred
+                            | MotorWriteOutcome::LockContended
+                            | MotorWriteOutcome::NotTargeted
+                    )
+                });
+                let reducer_retired = self.state.as_ref().is_some_and(|st| {
+                    st.groups[0].pending_disable_dispatch.is_none_or(|p| p.dispatch_id != wr.dispatch_id)
+                        && st.groups[0].torque_intent == TorqueIntent::On
+                });
+                if all_deferred
+                    && reducer_retired
+                    && self.pending_disable.is_some_and(|exp| {
+                        exp.dispatch_id == wr.dispatch_id && exp.remaining_recipients == exp.expected_recipients
+                    })
+                {
+                    self.pending_disable = None;
+                }
+            }
+        }
+
         // 5. Compare reducer prediction against live decision when comparable (count once).
         if !rec.live.comparable {
             return;
@@ -3863,40 +3900,11 @@ impl TorqueShadowConsumer {
             return;
         }
 
-        // 5b. Reconcile live disable WriteResult against pending predicted disable obligations.
+        // 5b. Zero-sent disable attempt already reconciled before the comparability gate.
         if let Some(Event::WriteResult(wr)) = rec.event {
-            if matches!(
-                wr.kind,
-                WriteKind::DisableRequested | WriteKind::DisableProtective
-            ) && live.live_disable_recipients.is_empty()
+            if matches!(wr.kind, WriteKind::DisableRequested | WriteKind::DisableProtective)
+                && live.live_disable_recipients.is_empty()
             {
-                // All-Deferred / zero-sent disable attempt (e.g. Feetech `begin_disable_torque`
-                // returning `Pending` before `service_post_output()` writes on wire): clear
-                // `pending_disable` ONLY when zero recipients were sent AND the reducer itself has
-                // retired `pending_disable_dispatch` for every recipient (never on partial retry).
-                let any_non_deferred = wr.target_mask.iter().any(|c| {
-                    !matches!(
-                        wr.outcomes[c as usize],
-                        MotorWriteOutcome::Deferred
-                            | MotorWriteOutcome::LockContended
-                            | MotorWriteOutcome::NotTargeted
-                    )
-                });
-                let reducer_retired_zero_write = self.state.as_ref().is_some_and(|st| {
-                    st.groups[0]
-                        .pending_disable_dispatch
-                        .is_none_or(|p| p.dispatch_id != wr.dispatch_id)
-                        && st.groups[0].torque_intent == TorqueIntent::On
-                });
-                if !any_non_deferred
-                    && reducer_retired_zero_write
-                    && self.pending_disable.is_some_and(|exp| {
-                        exp.dispatch_id == wr.dispatch_id
-                            && exp.remaining_recipients == exp.expected_recipients
-                    })
-                {
-                    self.pending_disable = None;
-                }
                 return;
             }
         }
