@@ -8,7 +8,7 @@ use super::geometry::{self as g, V2};
 use crate::grasp::{self, CamModel, GraspSetup, PendingGrasp};
 use crate::kinematics::{self, Pose, Vec3};
 use crate::motion::{GoalFrame, MotionError, PlanInput};
-use crate::supervisor::{ArmError, SupervisorInner};
+use crate::supervisor::ArmError;
 
 /// Evidence of the target beyond the request's `box_norm`, from the request's `evidence`
 /// object (fields of the same detection as `box_norm`, rebot-vision names).
@@ -251,36 +251,6 @@ pub fn parse_budget(body: &Value) -> Result<u64, String> {
 
 fn invalid(m: String) -> ArmError { MotionError::InvalidCommand(m).into() }
 
-/// Under the lock: bind the parsed request (`pending`) and the request's evidence to the
-/// supervisor state.
-pub fn capture(inner: &SupervisorInner, pending: &PendingGrasp, body: &Value) -> Result<Snapshot, ArmError> {
-    capture_mode(inner, pending, body, true)
-}
-
-/// [`capture`] with `strict` = the adaptive rules (6-DOF only, malformed `evidence`,
-/// `pose_preferences` or `budget_ms` refused). Legacy requests (`strict` false) capture on any
-/// arm and ignore those adaptive-only fields when malformed.
-pub fn capture_mode(inner: &SupervisorInner, pending: &PendingGrasp, body: &Value, strict: bool) -> Result<Snapshot, ArmError> {
-    let policy = inner.config.gripper_policy.clone()
-        .ok_or_else(|| ArmError::from(MotionError::Unsupported("Grasp needs a gripper policy".into())))?;
-    let accept_ctx = super::margin::AcceptanceContext {
-        camera_mount: &inner.config.camera_mount,
-        joint_zero_offsets: &inner.joint_zero_offsets,
-        active_tool: &inner.config.active_tool,
-    };
-    capture_from_parts(
-        pending,
-        body,
-        &policy,
-        inner.requires_real_jaw_curve(),
-        inner.config.gravity_comp.as_ref(),
-        inner.config.damiao_ranges.as_deref(),
-        inner.calibration.as_ref(),
-        &accept_ctx,
-        strict,
-    )
-}
-
 /// Zero-lock capture from a published [`crate::rt_core::requests::actions::ActionPrepEnv`]
 /// (used by both live `ActionSnapshot` and lease-free `ReadOnlySnapshot` on `OWNER_EXECUTOR`).
 pub fn capture_from_env(
@@ -291,7 +261,9 @@ pub fn capture_from_env(
     capture_from_env_mode(env, pending, body, true)
 }
 
-/// [`capture_from_env`] with the `strict` rules of [`capture_mode`].
+/// [`capture_from_env`] with `strict` = the adaptive rules (6-DOF only, malformed `evidence`,
+/// `pose_preferences` or `budget_ms` refused). Legacy requests (`strict` false) capture on any
+/// arm and ignore those adaptive-only fields when malformed.
 pub fn capture_from_env_mode(
     env: &crate::rt_core::requests::actions::ActionPrepEnv,
     pending: &PendingGrasp,

@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::api::rest::ApiError;
 use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
 
-use super::{expected_duration, plan, preflight, prepare, run, DetectionSource, PlannedGrasp};
+use super::{expected_duration, plan, preflight, prepare_from_snapshot, run, DetectionSource, PlannedGrasp};
 
 /// Build the A7 [`BeginMacroSpec`] for a planned `grasp` macro (shared by Legacy and RT Executor).
 /// For `strategy: "adaptive"`, builds P's [`crate::grasp_select::SelectedGraspMacro`] directly
@@ -127,57 +127,18 @@ pub fn begin_with_stamp(
     Ok((id, duration))
 }
 
-/// Begin a planned grasp under the write lock: the action record (with its `task`) and the
-/// orchestrator. Returns (action id, expected duration).
-pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupervisor>, source: Arc<dyn DetectionSource>, planned: PlannedGrasp) -> Result<(u64, f64), ArmError> {
-    let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
-    let (inner, proof) = admitted.consume()?;
-    let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
-        crate::vision_detector::vision_action_in_flight()
-    } else {
-        crate::vision_detector::try_begin_vision_action()?
-    };
-    if planned.adaptive.is_some() {
-        inner.j7_admitted_stamp = None;
-    }
-    let stamp = proof.stamp();
-    let spec = begin_macro_spec(
-        &planned,
-        inner.boot_id,
-        inner.config.dof,
-        inner.config.gripper_index(),
-        deadline,
-    )?;
-    let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
-        expected_duration(&planned)
-    } else {
-        expected_duration(&planned) + inner.approach_estimate_s("grasp_final", planned.request.approach)
-    };
-    let ws_rev = planned
-        .adaptive
-        .as_ref()
-        .map_or(planned.input.workspace_revision, |pa| pa.revisions.workspace_revision);
-    let id = crate::rt_core::requests::actions::install_begin_macro_with_proof(
-        inner,
-        &proof,
-        &spec,
-        Some(ws_rev),
-        planned.request.tag.clone(),
-        planned.request.task.clone(),
-    )?;
-    spawn_with_deadline_guarded(supervisor.clone(), source, id, planned, stamp, deadline, vision_guard);
-    Ok((id, duration))
-}
-
 /// Start a grasp (tests, in-process agents): caller passes the `AdmissionStamp` captured at
-/// admission (never re-sampled internally). Prepares, plans, runs task preflight, validates
-/// `stamp` under the owner lock through [`begin_with_stamp`], and spawns the orchestrator.
-/// Returns (action id, expected duration).
+/// admission (never re-sampled internally). Prepares via [`prepare_from_snapshot`], plans,
+/// runs task preflight, validates `stamp` under the owner lock through [`begin_with_stamp`],
+/// and spawns the orchestrator. Returns (action id, expected duration).
 pub async fn start(supervisor: &Arc<ArmSupervisor>, stamp: crate::supervisor::AdmissionStamp, source: Arc<dyn DetectionSource>, body: &Value) -> Result<(u64, f64), ApiError> {
-    let pending = {
-        let inner = supervisor.inner().read().await;
-        prepare(&inner, body, stamp.estop_epoch)?
-    };
+    let snap = crate::rt_core::requests::actions::ActionSnapshot::capture(
+        supervisor,
+        stamp,
+        Instant::now() + crate::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    )
+    .await?;
+    let pending = prepare_from_snapshot(&snap, body, stamp.estop_epoch)?;
     let mut planned = tokio::task::spawn_blocking(move || plan(pending)).await
         .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))??;
     preflight(source.as_ref(), &mut planned).await?;
