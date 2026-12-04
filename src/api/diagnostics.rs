@@ -27,10 +27,13 @@ async fn blocking(f: impl FnOnce() -> String + Send + 'static) -> Response {
 /// `GET /api/v1/diagnostics`: structured daemon diagnostics (shadow `TorqueController` telemetry).
 pub async fn get_diagnostics(
     axum::extract::State(supervisor): axum::extract::State<std::sync::Arc<crate::supervisor::ArmSupervisor>>,
+    state: Option<Extension<DiagnosticsState>>,
 ) -> Response {
     #[cfg(not(target_arch = "wasm32"))]
     {
         axum::Json(serde_json::json!({
+            "boot_id": format!("{:016x}", crate::rt_core::broker::BootId::process().0),
+            "boot": state.map(|Extension(s)| s.boot),
             "effective_owner": supervisor.effective_owner().as_str(),
             "owner_reason": supervisor.owner_reason().as_str(),
             "torque_shadow": supervisor.torque_shadow_diagnostics(),
@@ -40,7 +43,7 @@ pub async fn get_diagnostics(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = supervisor;
+        let _ = (supervisor, state);
         axum::Json(serde_json::json!({})).into_response()
     }
 }

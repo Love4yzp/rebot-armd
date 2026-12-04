@@ -2,7 +2,11 @@
 """Pull torque_shadow diagnostics and shadow blackbox over SSH-less HTTP (or local files)
 and print a per-event-kind comparison coverage report.
 
-Stdlib only. Kinds with 0 comparisons are always reported as "not observed" — never "agrees".
+Stdlib only. Per-kind status distinguishes:
+  - agrees:             comparisons >= min_comparisons and unexplained == 0
+  - observed_unchecked: events > 0, comparisons == 0, unexplained == 0 (never "agrees")
+  - not_observed:       events == 0 and comparisons == 0
+  - DIVERGED:           unexplained > 0
 """
 
 from __future__ import annotations
@@ -172,6 +176,38 @@ def normalize_kind_counts(ts: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
     return out
 
 
+def extract_start_identity(diag: Dict[str, Any]) -> Tuple[Optional[str], Optional[int]]:
+    boot_id_raw = diag.get("boot_id")
+    boot_id = str(boot_id_raw).strip() if isinstance(boot_id_raw, (str, int)) and str(boot_id_raw).strip() else None
+    boot_raw = diag.get("boot")
+    boot = int(boot_raw) if isinstance(boot_raw, int) and not isinstance(boot_raw, bool) else None
+    return boot_id, boot
+
+
+def verify_same_boot_identity(cur_diag: Dict[str, Any], base_diag: Dict[str, Any]) -> None:
+    cur_bid, cur_boot = extract_start_identity(cur_diag)
+    base_bid, base_boot = extract_start_identity(base_diag)
+    cur_has_id = cur_bid is not None or (cur_boot is not None and cur_boot > 0)
+    base_has_id = base_bid is not None or (base_boot is not None and base_boot > 0)
+    if not cur_has_id or not base_has_id:
+        raise ValueError(
+            "cannot subtract baseline: missing boot_id / armd start identity "
+            f"(baseline boot_id={base_bid!r} boot={base_boot!r}, "
+            f"current boot_id={cur_bid!r} boot={cur_boot!r})"
+        )
+    if cur_bid is not None or base_bid is not None:
+        if cur_bid != base_bid:
+            raise ValueError(
+                f"baseline boot_id mismatch: baseline={base_bid!r} != current={cur_bid!r} "
+                "(refusing to diff across different armd starts)"
+            )
+    if cur_boot is not None and base_boot is not None and cur_boot != base_boot:
+        raise ValueError(
+            f"baseline boot mismatch: baseline={base_boot} != current={cur_boot} "
+            "(refusing to diff across different armd starts)"
+        )
+
+
 def subtract_baseline(
     cur: Dict[str, Dict[str, int]],
     base: Dict[str, Dict[str, int]],
@@ -179,15 +215,42 @@ def subtract_baseline(
     out: Dict[str, Dict[str, int]] = {}
     for k, vals in cur.items():
         bvals = base.get(k, {})
-        out[k] = {f: max(0, vals[f] - int(bvals.get(f, 0) or 0)) for f in COUNTER_FIELDS}
+        row: Dict[str, int] = {}
+        for f in COUNTER_FIELDS:
+            b = int(bvals.get(f, 0) or 0)
+            delta = vals[f] - b
+            if delta < 0:
+                raise ValueError(
+                    f"negative delta for {k}.{f}: current={vals[f]} < baseline={b} "
+                    "(counters regressed; refusing to clamp)"
+                )
+            row[f] = delta
+        out[k] = row
     return out
+
+
+def subtract_top_level(cur_ts: Dict[str, Any], base_ts: Dict[str, Any]) -> Tuple[int, int, int]:
+    res: List[int] = []
+    for field in ("events_processed", "comparisons_total", "unexplained_divergences_total"):
+        c = int(cur_ts.get(field, 0) or 0)
+        b = int(base_ts.get(field, 0) or 0)
+        delta = c - b
+        if delta < 0:
+            raise ValueError(
+                f"negative delta for torque_shadow.{field}: current={c} < baseline={b} "
+                "(counters regressed; refusing to clamp)"
+            )
+        res.append(delta)
+    return res[0], res[1], res[2]
 
 
 def kind_status(counts: Dict[str, int], min_comparisons: int) -> str:
     if counts["unexplained"] > 0:
         return "DIVERGED"
     if counts["comparisons"] == 0:
-        return "not observed"
+        if counts["events"] > 0:
+            return "observed_unchecked"
+        return "not_observed"
     if counts["comparisons"] < min_comparisons:
         return f"insufficient (<{min_comparisons})"
     return "agrees"
@@ -257,14 +320,19 @@ def render_table(
     bb_source: str,
     min_comparisons: int,
     show_all: bool,
+    totals: Tuple[int, int, int],
+    boot_id: Optional[str],
+    boot: Optional[int],
 ) -> str:
     ring = ts.get("ring") if isinstance(ts.get("ring"), dict) else {}
+    events_total, comparisons_total, unexplained_total = totals
     lines: List[str] = []
     lines.append("Torque Shadow Coverage Report")
     lines.append(
         f"  enabled={ts.get('enabled')} owner={ts.get('owner')} "
-        f"events={ts.get('events_processed', 0)} comparisons={ts.get('comparisons_total', 0)} "
-        f"unexplained={ts.get('unexplained_divergences_total', 0)}"
+        f"boot_id={boot_id or '-'} boot={boot if boot is not None else '-'} "
+        f"events={events_total} comparisons={comparisons_total} "
+        f"unexplained={unexplained_total}"
     )
     lines.append(
         f"  interval_unverifiable={ring.get('interval_unverifiable', False)} "
@@ -282,21 +350,24 @@ def render_table(
     lines.append(header)
     lines.append("-" * len(header))
 
-    observed_kinds = 0
     agreed_kinds = 0
+    unchecked_kinds = 0
     not_observed_kinds = 0
     diverged_kinds = 0
+    insufficient_kinds = 0
 
     for k, c in by_kind.items():
         st = kind_status(c, min_comparisons)
-        if c["comparisons"] == 0:
-            not_observed_kinds += 1
-        else:
-            observed_kinds += 1
         if st == "agrees":
             agreed_kinds += 1
+        elif st == "observed_unchecked":
+            unchecked_kinds += 1
+        elif st == "not_observed":
+            not_observed_kinds += 1
         elif st == "DIVERGED":
             diverged_kinds += 1
+        else:
+            insufficient_kinds += 1
         if not show_all and c["events"] == 0 and c["comparisons"] == 0:
             continue
         lines.append(
@@ -306,8 +377,9 @@ def render_table(
 
     lines.append("")
     lines.append(
-        f"Summary: observed_kinds={observed_kinds}/{len(by_kind)} "
-        f"agrees={agreed_kinds} not_observed={not_observed_kinds} diverged={diverged_kinds} "
+        f"Summary: agrees={agreed_kinds} observed_unchecked={unchecked_kinds} "
+        f"not_observed={not_observed_kinds} diverged={diverged_kinds} "
+        f"insufficient={insufficient_kinds} total={len(by_kind)} "
         f"(min_comparisons={min_comparisons})"
     )
 
@@ -346,6 +418,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline-file", default=None, help="Subtract a saved baseline diagnostics JSON")
     p.add_argument("--save-baseline", default=None, help="Save fetched diagnostics JSON to file")
     p.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow --save-baseline to overwrite an existing file",
+    )
+    p.add_argument(
         "--min-comparisons",
         type=int,
         default=1,
@@ -374,13 +451,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         diag = load_diagnostics(args)
         ts = extract_torque_shadow(diag)
+        boot_id, boot = extract_start_identity(diag)
         if args.save_baseline:
-            Path(args.save_baseline).write_text(json.dumps(diag, indent=2) + "\n", encoding="utf-8")
+            save_path = Path(args.save_baseline)
+            if save_path.exists() and not args.force:
+                raise ValueError(
+                    f"baseline file already exists: {save_path} (pass --force to overwrite)"
+                )
+            save_path.write_text(json.dumps(diag, indent=2) + "\n", encoding="utf-8")
         by_kind = normalize_kind_counts(ts)
+        totals = (
+            int(ts.get("events_processed", 0) or 0),
+            int(ts.get("comparisons_total", 0) or 0),
+            int(ts.get("unexplained_divergences_total", 0) or 0),
+        )
         if args.baseline_file:
             base_diag = json.loads(Path(args.baseline_file).read_text(encoding="utf-8"))
+            if not isinstance(base_diag, dict):
+                raise ValueError(f"{args.baseline_file}: expected JSON object")
+            verify_same_boot_identity(diag, base_diag)
             base_ts = extract_torque_shadow(base_diag)
             by_kind = subtract_baseline(by_kind, normalize_kind_counts(base_ts))
+            totals = subtract_top_level(ts, base_ts)
         bb_records, bb_source = load_blackbox_records(args)
     except (OSError, ValueError, urllib.error.URLError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -390,22 +482,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     ring = ts.get("ring") if isinstance(ts.get("ring"), dict) else {}
     enabled = bool(ts.get("enabled", False))
     unverifiable = bool(ring.get("interval_unverifiable", False))
-    unexplained = int(ts.get("unexplained_divergences_total", 0) or 0)
+    events_total, comparisons_total, unexplained = totals
 
     if args.json:
+        per_kind_out = {
+            k: {**c, "status": kind_status(c, args.min_comparisons)}
+            for k, c in by_kind.items()
+        }
+        status_counts = collections.Counter(v["status"] for v in per_kind_out.values())
         payload = {
             "enabled": enabled,
             "owner": ts.get("owner"),
-            "events_processed": int(ts.get("events_processed", 0) or 0),
-            "comparisons_total": int(ts.get("comparisons_total", 0) or 0),
+            "boot_id": boot_id,
+            "boot": boot,
+            "events_processed": events_total,
+            "comparisons_total": comparisons_total,
             "unexplained_divergences_total": unexplained,
             "interval_unverifiable": unverifiable,
             "ring": ring,
             "min_comparisons": args.min_comparisons,
-            "per_kind": {
-                k: {**c, "status": kind_status(c, args.min_comparisons)}
-                for k, c in by_kind.items()
+            "summary": {
+                "agrees": status_counts.get("agrees", 0),
+                "observed_unchecked": status_counts.get("observed_unchecked", 0),
+                "not_observed": status_counts.get("not_observed", 0),
+                "diverged": status_counts.get("DIVERGED", 0),
+                "total": len(per_kind_out),
             },
+            "per_kind": per_kind_out,
             "blackbox_source": bb_source,
             "blackbox": bb_summary,
         }
@@ -419,6 +522,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bb_source,
                 args.min_comparisons,
                 show_all=not args.observed_only,
+                totals=totals,
+                boot_id=boot_id,
+                boot=boot,
             )
         )
 
