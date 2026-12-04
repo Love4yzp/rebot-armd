@@ -841,13 +841,7 @@ impl SupervisorInner {
                 oldest_age: drv.tx().oldest_pending_tx_age(),
                 due_mask,
                 is_hold,
-                sent_mask: if is_hold {
-                    hold_sent_mask
-                } else if drv.tx_ext().is_some() {
-                    drv.tx().last_target_tx_sent_mask()
-                } else {
-                    0
-                },
+                sent_mask: if is_hold { hold_sent_mask } else { drv.tx().last_target_tx_sent_mask() },
                 pf_status,
             },
             Ok(TxBatchOutcome::Expired { dropped, pending }) => TickOutput::Expired {

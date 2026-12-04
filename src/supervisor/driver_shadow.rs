@@ -913,10 +913,23 @@ impl SupervisorInner {
         let dof = self.config.dof.min(crate::torque::MAX_CHANNELS);
         let full_mask = if dof >= 64 { u64::MAX } else { (1u64 << dof) - 1 };
         let shadow_rt = &mut self.torque_shadow;
+        let is_deferred_motion = matches!(*tick_output, TickOutput::Deferred { is_hold: false, .. });
         if let Some(d) = self.driver.as_mut() {
             let _ = d.try_with_mut(|drv| {
                 if drv.shadow().uses_post_call_write_tap() {
-                    shadow_rt.tap_driver_write_post_call(drv, kind, full_mask, sent_mask, unsent, now);
+                    let effective_sent = if is_deferred_motion && drv.tx_ext().is_none() {
+                        0
+                    } else {
+                        sent_mask
+                    };
+                    shadow_rt.tap_driver_write_post_call(
+                        drv,
+                        kind,
+                        full_mask,
+                        effective_sent,
+                        unsent,
+                        now,
+                    );
                 }
             });
         }
