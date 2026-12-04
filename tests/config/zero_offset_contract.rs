@@ -504,14 +504,13 @@ fn wrapped_follower_accessor_matrix() {
     let damiao = [T, T, T, T, T, T, T, T, T];
     let sim = [F, F, T, T, F, F, F, T, T];
     let scan_only = [F, F, T, F, F, F, F, T, T];
-    let legacy = [F, F, F, F, F, F, F, T, T];
 
     let mut dm = ZeroOffsetDriver::new(Box::new(DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect())), &[0.0; 7]);
     check("ZeroOffset(Damiao)", &mut dm, damiao);
     let mut ft = ZeroOffsetDriver::new(Box::new(FeetechArmDriver::new(MockTransport::new(), vec![1, 2, 3, 4, 5, 6])), &[0.0; 6]);
     check("ZeroOffset(Feetech)", &mut ft, scan_only);
     let mut fs = ZeroOffsetDriver::new(Box::new(FashionStarArmDriver::new(MockTransport::new(), vec![1, 2, 3, 4, 5, 6])), &[0.0; 6]);
-    check("ZeroOffset(FashionStar)", &mut fs, legacy);
+    check("ZeroOffset(FashionStar)", &mut fs, scan_only);
     let mut rs = ZeroOffsetDriver::new(Box::new(RobStrideArmDriver::new(MockCanTransport::new(), (1..=6).collect())), &[0.0; 6]);
     check("ZeroOffset(RobStride)", &mut rs, scan_only);
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
