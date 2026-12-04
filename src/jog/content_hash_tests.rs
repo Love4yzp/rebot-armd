@@ -287,6 +287,16 @@ fn chain_geometry_mutations_change_the_kin_content_hash() {
     m.check_geometry("canonical end frame flag", |g| {
         g.canonical_end_frame ^= true
     });
+    assert!(!g.link_frames.is_empty(), "so_arm101 should export URDF link frames");
+    m.check_geometry("link frame name", |g| g.link_frames[0].name.push('_'));
+    m.check_geometry("link frame segment", |g| {
+        g.link_frames[0].seg = usize::from(g.link_frames[0].seg == 0);
+    });
+    m.check_geometry("link frame rotation", |g| g.link_frames[0].r[0][0] += 0.01);
+    m.check_geometry("link frame position", |g| g.link_frames[0].p[0] += 0.01);
+    m.check_geometry("oversized link frame name uses cached digest", |g| {
+        g.link_frames[0].name = "link".repeat(MAX_LABEL_BYTES + 1);
+    });
 }
 
 #[test]
