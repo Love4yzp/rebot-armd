@@ -99,6 +99,9 @@ pub const SETTLE_MIN_S: [f64; 2] = [0.5, 3.0];
 /// default [`MIN_SETTLE_S`] = 1.0 s; `0.0` = stillness gate only). The still windows and bracket
 /// check still apply whatever its value.
 pub const SETTLE_DWELL_S: [f64; 2] = [0.0, 3.0];
+/// Bounds of the optional request's `max_height_m` (can only narrow the geometry-derived sweep
+/// upper bound above the table plane; `[0.05, 0.60]` m).
+pub const MAX_HEIGHT_M: [f64; 2] = [mview_stereo::MAX_HEIGHT_MIN_M, mview_stereo::MAX_HEIGHT_MAX_M];
 /// After the trigger: a snapshot equal to the one before the trigger is polled again every
 /// [`REFRESH_POLL`], for at most [`REFRESH_MAX`] (real B601-DM, 2026-11-22: the snapshot changed
 /// 0.03-0.08 s after the trigger returned, and up to 1.1 s later when it was not the trigger's frame;
@@ -338,6 +341,8 @@ pub struct Request {
     pub settle_min_s: f64,
     /// Fixed dwell after a view motion before the still windows ([`SETTLE_DWELL_S`], default 1.0; 0 = stillness gate only).
     pub settle_dwell_s: f64,
+    /// Optional upper bound cap for the in-box depth sweep above the table plane ([`MAX_HEIGHT_M`]); can only narrow geometry.
+    pub max_height_m: Option<f64>,
 }
 
 fn num(o: &Map<String, Value>, key: &str, default: f64, lo: f64, hi: f64) -> Result<f64, ArmError> {
@@ -351,7 +356,7 @@ fn num(o: &Map<String, Value>, key: &str, default: f64, lo: f64, hi: f64) -> Res
 pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
     let empty = Map::new();
     let o = match body { Value::Null => &empty, Value::Object(o) => o, _ => return Err(invalid("Command body must be an object")) };
-    const KEYS: [&str; 13] = ["label", "min_score", "target", "motion", "axes", "views", "baseline_m", "speed_scale", "return_to_start", "debug", "pose_refine", "settle_min_s", "settle_dwell_s"];
+    const KEYS: [&str; 14] = ["label", "min_score", "target", "motion", "axes", "views", "baseline_m", "speed_scale", "return_to_start", "debug", "pose_refine", "settle_min_s", "settle_dwell_s", "max_height_m"];
     if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) { return Err(invalid(format!("unknown field {k} ({})", KEYS.join(", ")))); }
     let label = match o.get("label") {
         None | Some(Value::Null) => None,
@@ -418,6 +423,10 @@ pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
     } else {
         num(o, "settle_min_s", MIN_SETTLE_S, SETTLE_MIN_S[0], SETTLE_MIN_S[1])?
     };
+    let max_height_m = match o.get("max_height_m") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(num(o, "max_height_m", MAX_HEIGHT_M[1], MAX_HEIGHT_M[0], MAX_HEIGHT_M[1])?),
+    };
 
     Ok(Request {
         label,
@@ -428,6 +437,7 @@ pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
         return_to_start, debug, pose_refine,
         settle_min_s: settle_dwell_s,
         settle_dwell_s,
+        max_height_m,
     })
 }
 
@@ -2163,6 +2173,14 @@ pub struct Computed {
     pub footprint: Option<Result<mview_stereo::footprint::Footprint, String>>,
     /// The stereo measurement with the footprint applied ([`object_result`]).
     pub object: Option<ObjectResult>,
+    /// In-box depth sweep height range above the table plane `[min_m, max_m]` used in this run.
+    pub sweep_height_range_m: [f64; 2],
+    /// Geometry-derived upper bound above the table plane before any `max_height_m` cap (m).
+    pub geometry_max_height_m: f64,
+    /// Optional request `max_height_m` cap (m).
+    pub requested_max_height_m: Option<f64>,
+    /// Coarse sweep step used for in-box features (full-resolution px).
+    pub coarse_step_px: f64,
     pub ms: f64,
 }
 
@@ -2208,9 +2226,16 @@ pub fn compute(views: &[View], reference: usize, ref_box_px: [f64; 4], table_z: 
 /// plane (else z = table_z).
 pub fn compute_full(views: &[View], reference: usize, ref_box_px: [f64; 4], table_z: f64, mode: PoseRefine, markers: &[Vec<mview_stereo::Marker>],
     sils: Vec<ViewSilhouette>) -> Computed {
+    compute_full_with_max_height(views, reference, ref_box_px, table_z, mode, markers, sils, None)
+}
+
+/// [`compute_full`] with an optional `max_height_m` cap (narrows the geometry-derived sweep upper bound).
+pub fn compute_full_with_max_height(views: &[View], reference: usize, ref_box_px: [f64; 4], table_z: f64, mode: PoseRefine, markers: &[Vec<mview_stereo::Marker>],
+    sils: Vec<ViewSilhouette>, max_height_m: Option<f64>) -> Computed {
     let t0 = Instant::now();
     let region_px = feature_region(ref_box_px);
     let mut p = Params::new(table_z);
+    p.max_height_m = max_height_m;
     p.exclude_px = views.get(reference).map(|v| gripper_region_px([v.img.w as f64, v.img.h as f64]));
     mview_stereo::reset_kernel_counts();
     // one half-resolution image per view (and the reference corner map) for the pose
@@ -2223,6 +2248,8 @@ pub fn compute_full(views: &[View], reference: usize, ref_box_px: [f64; 4], tabl
         if mode == PoseRefine::Aruco { pp.min_points = MIN_MARKER_CORNERS; }
         mview_stereo::refine_views_prepared(views, &prep, reference, ref_box_px, &exclude, table_z, &corners, mode == PoseRefine::Auto, &pp)
     });
+    let used_cams: Vec<Camera> = pose.as_ref().map(|pr| pr.cams.clone()).unwrap_or_else(|| views.iter().map(|v| v.cam).collect());
+    let geometry_max_height_m = mview_stereo::geometry_max_height_m(&used_cams, &p);
     // the refined cameras with the same images and half-resolution images (no copies)
     let rec = mview_stereo::reconstruct_prepared(views, pose.as_ref().map(|pr| pr.cams.as_slice()), &prep, reference, region_px, ref_box_px, &p);
     let ncc_backend = mview_stereo::backend_diagnostics();
@@ -2242,16 +2269,21 @@ pub fn compute_full(views: &[View], reference: usize, ref_box_px: [f64; 4], tabl
     let table = mview_stereo::table_check(&rec.points, &p);
     let (footprint, object) = match &measure {
         Ok(m) => {
-            let cams: Vec<Camera> = pose.as_ref().map(|pr| pr.cams.clone()).unwrap_or_else(|| views.iter().map(|v| v.cam).collect());
             let plane_v = plane.as_ref().map_or([0.0, 0.0, 1.0, -table_z], |t| t.plane);
             let list: Vec<mview_stereo::footprint::Silhouette> = sils.iter().filter_map(|v| v.sil.clone()).collect();
-            let fp = mview_stereo::footprint::footprint(&cams, &list, plane_v, m.height_m, &mview_stereo::footprint::FootprintParams::default());
+            let fp = mview_stereo::footprint::footprint(&used_cams, &list, plane_v, m.height_m, &mview_stereo::footprint::FootprintParams::default());
             let o = object_result(m, &fp);
             (Some(fp), Some(o))
         }
         Err(_) => (None, None),
     };
-    Computed { measure, table, rec, region_px, pose, plane, object_min_h_m: pm.object_min_h_m, ncc_backend, silhouettes: sils, footprint, object, ms: t0.elapsed().as_secs_f64() * 1000.0 }
+    let sweep_height_range_m = rec.sweep_height_range_m;
+    let coarse_step_px = rec.coarse_step_px;
+    Computed {
+        measure, table, rec, region_px, pose, plane, object_min_h_m: pm.object_min_h_m, ncc_backend,
+        silhouettes: sils, footprint, object, sweep_height_range_m, geometry_max_height_m,
+        requested_max_height_m: max_height_m, coarse_step_px, ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
 }
 
 /// The `table_plane` value of the measurement: the fitted plane, or null (heights from table_z).
@@ -2513,7 +2545,8 @@ fn bundle_doc(id: u64, plan: &Plan, frame_source: FrameSource, caps: &[Capture],
         "created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "request": {"motion": plan.request.motion.name(), "axes": plan.request.axes.name(), "views": plan.request.views,
             "baseline_m": plan.request.baseline_m, "speed_scale": plan.request.speed_scale, "label": plan.request.label, "min_score": plan.request.min_score,
-            "pose_refine": plan.request.pose_refine.name(), "settle_min_s": plan.request.settle_min_s, "settle_dwell_s": plan.request.settle_dwell_s},
+            "pose_refine": plan.request.pose_refine.name(), "settle_min_s": plan.request.settle_min_s, "settle_dwell_s": plan.request.settle_dwell_s,
+            "max_height_m": plan.request.max_height_m},
         "intrinsics": {"fx": plan.cam.fx, "fy": plan.cam.fy, "cx": plan.cam.cx, "cy": plan.cam.cy, "size": plan.cam.size},
         "cam_mount": {"r_end_cam": mat_json(&plan.cam.rec), "offset_m": plan.cam.offset},
         "table_z_m": tz, "reference": reference, "ref_box_px": ref_box_px, "region_px": c.region_px,
@@ -2666,7 +2699,7 @@ pub fn replay_bundle(dir: &std::path::Path) -> Result<(Bundle, Computed), String
 pub fn replay_bundle_with(dir: &std::path::Path, mode: Option<PoseRefine>) -> Result<(Bundle, Computed), String> {
     let b = read_bundle(dir)?;
     let sils = silhouettes(&b.sil_inputs, b.size);
-    let c = compute_full(&b.views, b.reference, b.ref_box_px, b.table_z_m, mode.unwrap_or(b.pose_refine), &b.markers, sils);
+    let c = compute_full_with_max_height(&b.views, b.reference, b.ref_box_px, b.table_z_m, mode.unwrap_or(b.pose_refine), &b.markers, sils, b.doc["request"]["max_height_m"].as_f64());
     Ok((b, c))
 }
 
@@ -2831,11 +2864,12 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let keep_views_for_debug = plan.request.debug && frame_source == FrameSource::Gray;
     let sil_inputs = sil_inputs(&caps, plan.request.min_score);
     let size = plan.cam.size;
+    let max_height_m = plan.request.max_height_m;
     set_phase(ctx, "compute", 0.9).await;
     let task = tokio::task::spawn_blocking(move || {
         let t0 = Instant::now();
         let sils = silhouettes(&sil_inputs, size);
-        let c = compute_full(&views, reference, ref_box_px, table_z, mode, &marks, sils);
+        let c = compute_full_with_max_height(&views, reference, ref_box_px, table_z, mode, &marks, sils, max_height_m);
         let span = (t0, Instant::now());
         let returned_views = if keep_views_for_debug { views } else { Vec::new() };
         (c, returned_views, span)
@@ -2860,6 +2894,14 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let in_box = box_heights(&c.rec.points, table_z);
     let mut value = measurement_value(plan, frame_source, &caps, &ref_det, &c.measure, c.object.as_ref(), &c.table, &stats, &c.ncc_backend, &fallbacks, c.ms);
     value["footprint"] = footprint_value(&c.silhouettes, &c.footprint);
+    value["sweep_height_range_m"] = json!(c.sweep_height_range_m.map(r4));
+    value["height_range_m"] = json!({
+        "min_m": r4(c.sweep_height_range_m[0]),
+        "max_m": r4(c.sweep_height_range_m[1]),
+        "geometry_max_m": r4(c.geometry_max_height_m),
+        "requested_max_m": c.requested_max_height_m.map(r4),
+        "coarse_step_px": (c.coarse_step_px * 100.0).round() / 100.0,
+    });
     value["in_box"] = in_box.clone();
     value["outcomes"] = outcome_counts(&c.rec, ref_box_px);
     value["table_plane"] = plane_value(&c.plane);
@@ -2913,10 +2955,16 @@ mod tests {
         assert_eq!((r_zero.settle_dwell_s, r_zero.settle_min_s), (0.0, 0.0));
         assert_eq!(parse_request(&json!({"settle_dwell_s": 1.0})).unwrap().settle_dwell_s, 1.0);
         assert_eq!(parse_request(&json!({"settle_dwell_s": 3.0})).unwrap().settle_dwell_s, 3.0);
+        assert_eq!(r.max_height_m, None);
+        assert_eq!(parse_request(&json!({"max_height_m": 0.05})).unwrap().max_height_m, Some(0.05));
+        assert_eq!(parse_request(&json!({"max_height_m": 0.35})).unwrap().max_height_m, Some(0.35));
+        assert_eq!(parse_request(&json!({"max_height_m": 0.60})).unwrap().max_height_m, Some(0.60));
+        assert_eq!(parse_request(&json!({"max_height_m": null})).unwrap().max_height_m, None);
         for bad in [
             json!({"settle_min_s": 0.4}), json!({"settle_min_s": 3.01}), json!({"settle_min_s": "1"}), json!({"settle_min_s": -1}),
             json!({"settle_dwell_s": -0.01}), json!({"settle_dwell_s": 3.01}), json!({"settle_dwell_s": "0"}),
             json!({"settle_min_s": 1.0, "settle_dwell_s": 0.0}),
+            json!({"max_height_m": 0.04}), json!({"max_height_m": 0.61}), json!({"max_height_m": "0.2"}), json!({"max_height_m": -0.1}),
         ] {
             assert!(parse_request(&bad).is_err(), "{bad}");
         }
