@@ -44,6 +44,7 @@ pub use crate::rt_core::ops::{ChildSpec, ChildTicket, ContactGuard};
 pub const POLL: Duration = Duration::from_millis(20);
 /// The worker ends an overdue child itself only when no control tick did within this.
 pub const OVERDUE_GRACE: Duration = Duration::from_millis(500);
+const MAX_CHILD_PLAN_RETRIES: usize = 4;
 
 /// How an orchestrator phase ended early.
 #[derive(Debug, Clone, PartialEq)]
@@ -859,7 +860,6 @@ impl MacroCtx {
     ) -> Result<(SubDone, ContactWatch), (Stop, bool)> {
         Box::pin(async {
         use crate::rt_core::requests::actions as req;
-        const MAX_CHILD_PLAN_RETRIES: usize = 4;
         let before = |s: Stop| (s, false);
         let mut attempt = 0usize;
         let (input, goal, ticket) = loop {
@@ -1443,7 +1443,6 @@ impl MacroCtx {
         }
 
         let ticket = if self.is_executor() {
-            const MAX_CHILD_PLAN_RETRIES: usize = 4;
             let mut attempt = 0usize;
             let mut cur_snap = snap;
             let mut cur_stamp = child_stamp;

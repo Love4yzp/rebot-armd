@@ -7,13 +7,10 @@ use super::*;
 /// stall window. Tuned on hardware as 0.80 when τ7 was decoded with TMAX 18; the J7 motor's
 /// TMAX is 10, so the same physical torque is 0.80 × 10 / 18.
 pub const GRIPPER_STALL_LATCH_NM: f32 = 0.444;
-/// Minimum measured net position progress (rad) along the commanded direction proving the jaw
-/// is advancing under load (~2.5x the 0.0008 rad / 2-LSB stall jitter measured on B601-DM J7,
-/// well below the 0.0057 rad median 50 Hz closing tick).
-pub const GRIPPER_STALL_PROGRESS_EPS: f32 = 0.002;
-/// Hard upper bound (s) on the stall-detection window so a real jam fails within <= 0.5 s after
-/// progress stops, independent of the action timeout.
-pub const GRIPPER_STALL_WINDOW_MAX_S: f64 = 0.50;
+pub use crate::motion::{
+    GRIPPER_STALL_WINDOW_MAX_S,
+    GRIPPER_STILL_PROGRESS_EPS as GRIPPER_STALL_PROGRESS_EPS,
+};
 /// J7 stall release: |τ7| below this (N·m) for 6 ticks (formerly 0.40 at TMAX 18;
 /// 0.40 × 10 / 18 = 0.2222). Raw torque 2093 decodes to exactly that value and was read
 /// as 0.39999962 < 0.40 before, so the bound sits just above it.

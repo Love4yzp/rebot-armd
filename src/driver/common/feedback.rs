@@ -1,5 +1,8 @@
 use std::time::{Duration, Instant};
 
+/// Default hardware feedback freshness bound (250 ms).
+pub const FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
+
 #[inline]
 pub(crate) fn age(at: Option<Instant>, since: impl FnOnce(Instant) -> Duration) -> Option<Duration> {
     at.map(since)

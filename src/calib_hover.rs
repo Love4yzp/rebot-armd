@@ -60,7 +60,7 @@ pub const APPROACH_RISE_M: [f64; 2] = [0.02, 0.15];
 pub const MAX_DESCENT_XY_M: f64 = 0.002;
 /// A capture is stationary when every arm joint is within this of the settled position (rad).
 pub const STILL_RAD: f32 = 0.003;
-pub const FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
+pub use crate::driver::common::feedback::FEEDBACK_MAX_AGE;
 /// One ArUco trigger waits this long for a fresh frame (ms).
 const TRIGGER_WAIT_MS: u64 = 2500;
 /// Triggers per point before the capture gives up.
