@@ -49,6 +49,10 @@ pub const BRANCH_RAD: f64 = 0.3;
 pub const ECHO_HOLD_RAD: f64 = 0.30;
 /// Solver iterations per step.
 pub const MAX_ITERS: usize = 2;
+/// Break-away time budget for the dead-band minimum jog rate floor (s): when `jog_lag.dead_band_rad`
+/// has any axis > 0, non-zero input is raised so the dominant moving joint reaches at least
+/// `dead_band_rad[j] / DEAD_BAND_BREAK_S`, capped at the existing cap at the current speed.
+pub const DEAD_BAND_BREAK_S: f64 = 0.25;
 
 const TRANS_MIN_M: f64 = 0.05e-3;
 const COS_MIN: f64 = 0.95;
@@ -227,6 +231,109 @@ fn task_sigma_min(jac: &[[f64; 6]; JOG_MAX_DOF], rows: usize, n: usize) -> f64 {
 fn scale3(v: &Vec3, s: f64) -> Vec3 { [v[0] * s, v[1] * s, v[2] * s] }
 
 fn all_finite(v: &[f64]) -> bool { v.iter().all(|x| x.is_finite()) }
+
+/// Solve one damped least-squares step `dq = Jᵀ (J Jᵀ + λ² I)⁻¹ e`, returning `(dq, sigma_min)`.
+fn dls_solve(
+    jac: &[[f64; 6]; JOG_MAX_DOF],
+    task_rows: usize,
+    n: usize,
+    sigma0: f64,
+    e: &[f64; 6],
+) -> Option<([f64; JOG_MAX_DOF], f64)> {
+    let smin = task_sigma_min(jac, task_rows, n);
+    let lam = if smin < sigma0 {
+        PAR.lam_min + (PAR.lam_max - PAR.lam_min) * (1.0 - smin / sigma0)
+    } else {
+        PAR.lam_min
+    };
+    let mut a = [0.0f64; 36];
+    for r in 0..6 {
+        for c in r..6 {
+            let s: f64 = jac[..n].iter().map(|col| col[r] * col[c]).sum();
+            a[r * 6 + c] = s;
+            a[c * 6 + r] = s;
+        }
+    }
+    for r in 0..6 {
+        a[r * 6 + r] += lam * lam;
+    }
+    let y = k::chol6(&a, e)?;
+    let mut dq = [0.0f64; JOG_MAX_DOF];
+    for j in 0..n {
+        dq[j] = (0..6).map(|r| jac[j][r] * y[r]).sum();
+    }
+    Some((dq, smin))
+}
+
+/// Scale a non-zero base-frame translation twist up to the dead-band floor so the dominant
+/// moving joint's rate reaches at least `dead_band_rad[j] / DEAD_BAND_BREAK_S`, never above
+/// `v_cap` (the Cartesian linear cap at the current speed). Exact zero at neutral; no-op when
+/// all resolved `dead_band_rad` entries are zero.
+fn apply_translation_dead_band_floor(
+    m: &JogModel,
+    q_ref: &[f64; JOG_MAX_DOF],
+    tcp_ref: &k::Pose,
+    frame: u8,
+    v_b: Vec3,
+    w_b_z: f64,
+    v_cap: f64,
+) -> Vec3 {
+    let nv = k::norm(&v_b);
+    if !m.has_dead_band() || nv == 0.0 || nv >= v_cap || v_cap <= 0.0 {
+        return v_b;
+    }
+    let n = m.arm_dof;
+    let yaw = YawRule::new(n, frame, w_b_z, &tcp_ref.r, &tcp_ref.p);
+    let task_rows = if yaw.z_weight == 0.0 { 5 } else { 6 };
+    let (jac, _) = task_jacobian(m, q_ref, m.tuning.rot_weight, yaw.z_weight);
+    let e_v = [v_b[0], v_b[1], v_b[2], 0.0, 0.0, 0.0];
+    let Some((qdot, _)) = dls_solve(&jac, task_rows, n, m.tuning.sigma0, &e_v) else {
+        return v_b;
+    };
+    let mut dom = 0usize;
+    let mut max_rate = 0.0f64;
+    for (j, &qdot_j) in qdot.iter().enumerate().take(n) {
+        let r = qdot_j.abs();
+        if r.is_finite() && r > max_rate {
+            max_rate = r;
+            dom = j;
+        }
+    }
+    let floor_rate = m.dead_band[dom] / DEAD_BAND_BREAK_S;
+    if max_rate <= 1e-12 || floor_rate <= max_rate {
+        return v_b;
+    }
+    let k_scale = (floor_rate / max_rate).min(v_cap / nv);
+    if k_scale > 1.0 && k_scale.is_finite() {
+        scale3(&v_b, k_scale)
+    } else {
+        v_b
+    }
+}
+
+/// Apply the per-joint dead-band floor to non-zero `MODE_JOINT_RATE` look rates (J4/J5),
+/// never above `w_cap` (the look cap at the current speed). Exact zero at neutral.
+fn apply_joint_rate_dead_band_floor(m: &JogModel, mut rate: [f64; 2], w_cap: f64) -> [f64; 2] {
+    if !m.has_dead_band() || w_cap <= 0.0 {
+        return rate;
+    }
+    for (k_ax, j) in [3usize, 4usize].into_iter().enumerate() {
+        let r = rate[k_ax];
+        if r != 0.0 && m.dead_band[j] > 0.0 {
+            let floor = (m.dead_band[j] / DEAD_BAND_BREAK_S).min(w_cap);
+            if r.abs() < floor {
+                rate[k_ax] = r.signum() * floor;
+            }
+        }
+    }
+    let n_rate = (rate[0] * rate[0] + rate[1] * rate[1]).sqrt();
+    if n_rate > w_cap && n_rate.is_finite() {
+        let k_c = w_cap / n_rate;
+        rate[0] *= k_c;
+        rate[1] *= k_c;
+    }
+    rate
+}
 
 /// Uniformly scale a proposed joint increment `dq` against per-joint velocity, `LAG_CAP`,
 /// unfiltered `LAG_HOLD`, `ECHO_HOLD`, and clamp to joint limits.
@@ -436,9 +543,10 @@ impl JogState {
                     lim |= limited::ANGULAR_CAP;
                 }
             }
+            let rate = apply_joint_rate_dead_band_floor(m, [w[0] * s_in, w[1] * s_in], wmax * s_in);
             let mut dq = [0.0f64; JOG_MAX_DOF];
-            dq[3] = w[0] * s_in * dt;
-            dq[4] = w[1] * s_in * dt;
+            dq[3] = rate[0] * dt;
+            dq[4] = rate[1] * dt;
             if !dq[3].is_finite() || !dq[4].is_finite() {
                 return self.reject(m, status::INVALID_INPUT, 0, inp);
             }
@@ -486,6 +594,15 @@ impl JogState {
             self.q_cand = q_ref;
             return self.output(m, &q_ref, status::OK, lim, 1.0, 0.0, &inp.q_meas);
         }
+        let v_b = apply_translation_dead_band_floor(
+            m,
+            &q_ref,
+            &tcp_ref,
+            inp.frame,
+            v_b,
+            w_b[2],
+            m.caps.linear_mps * s_in,
+        );
         // 3. goal
         let dp_i = scale3(&v_b, dt);
         let dr_i = scale3(&w_b, dt);
@@ -506,29 +623,14 @@ impl JogState {
             if it > 0 && k::norm(&dp) <= PAR.tol_pos / 10.0 && k::norm(&yaw.weigh(&dr)) <= PAR.tol_rot / 10.0 {
                 break;
             }
-            let smin = task_sigma_min(&jac, task_rows, n);
-            let sigma0 = m.tuning.sigma0;
-            if it == 0 && smin < sigma0 {
-                singular = true;
-            }
-            let lam = if smin < sigma0 { PAR.lam_min + (PAR.lam_max - PAR.lam_min) * (1.0 - smin / sigma0) } else { PAR.lam_min };
-            let mut a = [0.0f64; 36];
-            for r in 0..6 {
-                for c in r..6 {
-                    let s: f64 = jac[..n].iter().map(|col| col[r] * col[c]).sum();
-                    a[r * 6 + c] = s;
-                    a[c * 6 + r] = s;
-                }
-            }
-            for r in 0..6 {
-                a[r * 6 + r] += lam * lam;
-            }
-            let Some(y) = k::chol6(&a, &e) else {
+            let Some((dq_it, smin)) = dls_solve(&jac, task_rows, n, m.tuning.sigma0, &e) else {
                 return self.reject(m, status::BRANCH, lim, inp);
             };
+            if it == 0 && smin < m.tuning.sigma0 {
+                singular = true;
+            }
             for j in 0..n {
-                let dq: f64 = (0..6).map(|r| jac[j][r] * y[r]).sum();
-                q[j] += dq;
+                q[j] += dq_it[j];
             }
         }
         // 6.-7. branch check on the raw solve, then uniform velocity / lag / echo / limit bounds
