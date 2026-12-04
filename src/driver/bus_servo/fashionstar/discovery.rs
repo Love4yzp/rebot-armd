@@ -931,12 +931,12 @@ struct StackModelCheck {
 
 impl StackModelCheck {
     fn from_config(mc: &FashionStarModelCheckConfig) -> Option<Self> {
-        if mc.cmd_id == fashionstar::CMD_SET_SERVO_ANGLE
-            || mc.cmd_id == fashionstar::CMD_SET_TORQUE
-            || mc.cmd_id == fashionstar::CMD_RESET
-            || mc.request_payload.len() > fashionstar::MAX_MODEL_CHECK_PAYLOAD
-            || mc.expected_response_content.is_empty()
-            || mc.expected_response_content.len() > 256
+        if fashionstar::validate_model_check_parts(
+            mc.cmd_id,
+            &mc.request_payload,
+            &mc.expected_response_content,
+        )
+        .is_err()
         {
             return None;
         }
@@ -1124,6 +1124,16 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                 snapshot.joints[axis].error = Some("invalid_model_check");
                 continue;
             };
+            if fashionstar::validate_model_check_parts(
+                mc.cmd_id,
+                &mc.req_payload[..mc.req_len],
+                &mc.expected[..mc.expected_len],
+            )
+            .is_err()
+            {
+                snapshot.joints[axis].error = Some("invalid_model_check");
+                continue;
+            }
             let Some(mc_pkt) = fashionstar::encode_request_slice(
                 &mut mc_buf,
                 id,

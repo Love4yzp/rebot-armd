@@ -488,12 +488,13 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
         off += consumed;
     }
 
-    // 2. Configured read-only model check: J1 matches, J2 mismatches, J3 silent on model check.
-    const CMD_MODEL_READ: u8 = 0x05;
+    // 2. Configured read-only model check (allowlisted CMD_QUERY_RAW_MAGNETIC = 0x0C):
+    //    J1 matches, J2 mismatches, J3 silent on model check.
+    let model_cmd = fashionstar::CMD_QUERY_RAW_MAGNETIC;
     let model_check = FashionStarModelCheckConfig {
-        cmd_id: CMD_MODEL_READ,
-        request_payload: vec![0x01],
-        expected_response_content: vec![0xAA, 0x55],
+        cmd_id: model_cmd,
+        request_payload: vec![],
+        expected_response_content: vec![0xAA, 0x05],
         measure_note: None,
     };
     let mut mock_mc = MockTransport::new().with_clock(MockClock::new());
@@ -501,12 +502,12 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
         mock_mc.respond_to_write(&fashionstar::build_ping(id), &fashionstar_response(id, CMD_PING, &[]));
     }
     mock_mc.respond_to_write(
-        &fashionstar::build_packet(1, CMD_MODEL_READ, &[0x01]),
-        &fashionstar_response(1, CMD_MODEL_READ, &[0xAA, 0x55]),
+        &fashionstar::build_packet(1, model_cmd, &[]),
+        &fashionstar_response(1, model_cmd, &[0xAA, 0x05]),
     );
     mock_mc.respond_to_write(
-        &fashionstar::build_packet(2, CMD_MODEL_READ, &[0x01]),
-        &fashionstar_response(2, CMD_MODEL_READ, &[0xDE, 0xAD]),
+        &fashionstar::build_packet(2, model_cmd, &[]),
+        &fashionstar_response(2, model_cmd, &[0xDE, 0xAD]),
     );
     let serial_mc = SharedSerial::with_mock(mock_mc);
     let fs_mc = FashionStarArmDriver::new(serial_mc.clone(), vec![1, 2, 3])
@@ -534,7 +535,7 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
     while off_mc < tx_mc.len() {
         let (pkt, consumed) = fashionstar::parse_packet(&tx_mc[off_mc..]).expect("valid FS frame");
         assert!(
-            pkt.cmd_id == CMD_PING || pkt.cmd_id == CMD_MODEL_READ,
+            pkt.cmd_id == CMD_PING || pkt.cmd_id == model_cmd,
             "unexpected FashionStar cmd 0x{:02X} sent during model-check scan",
             pkt.cmd_id
         );

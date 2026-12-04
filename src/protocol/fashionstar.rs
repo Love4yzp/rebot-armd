@@ -34,6 +34,8 @@ pub const DEFAULT_ANGLE_POWER_LIMIT: u16 = FASHIONSTAR_DEFAULT_POWER;
 pub const DEFAULT_STATUS_MAX_AGE: Duration = Duration::from_millis(1000);
 /// Maximum payload bytes allowed in a configured read-only model-check request.
 pub const MAX_MODEL_CHECK_PAYLOAD: usize = 64;
+/// Maximum response content bytes allowed in a configured read-only model-check reply.
+pub const MAX_MODEL_CHECK_RESPONSE: usize = 254;
 
 // Command IDs
 pub const CMD_PING: u8 = 0x01;
@@ -44,6 +46,19 @@ pub const CMD_QUERY_RAW_MAGNETIC: u8 = 0x0C;
 pub const CMD_SET_TORQUE: u8 = 0x1A;
 pub const CMD_QUERY_STATUS: u8 = 0x1E;
 pub const CMD_BATCH_QUERY_ANGLES: u8 = 0x20;
+
+/// Documented read-only FashionStar commands permitted in `fashionstar.model_check`.
+///
+/// Any command ID outside this allowlist (including all write/motion/reset commands and
+/// undocumented vendor opcodes) is rejected fail-closed during profile validation and
+/// discovery.
+pub const MODEL_CHECK_ALLOWED_READ_ONLY_CMDS: &[u8] = &[
+    CMD_PING,
+    CMD_QUERY_SERVO_ANGLE,
+    CMD_QUERY_RAW_MAGNETIC,
+    CMD_QUERY_STATUS,
+    CMD_BATCH_QUERY_ANGLES,
+];
 
 /// Total resolution steps in one full revolution for magnetic encoder
 pub const STEPS_PER_REVOLUTION: f32 = 4096.0;
@@ -609,28 +624,94 @@ pub struct FashionStarModelCheckConfig {
     pub measure_note: Option<String>,
 }
 
+/// Zero-allocation protocol-level validation for `fashionstar.model_check`.
+///
+/// Permits only the documented read-only queries in [`MODEL_CHECK_ALLOWED_READ_ONLY_CMDS`]
+/// with command-specific request/response payload length and shape constraints.
+pub fn validate_model_check_parts(
+    cmd_id: u8,
+    request_payload: &[u8],
+    expected_response_content: &[u8],
+) -> Result<(), &'static str> {
+    if request_payload.len() > MAX_MODEL_CHECK_PAYLOAD {
+        return Err("model_check.request_payload exceeds maximum length (64 bytes)");
+    }
+    if expected_response_content.len() > MAX_MODEL_CHECK_RESPONSE {
+        return Err("model_check.expected_response_content exceeds maximum length (254 bytes)");
+    }
+    match cmd_id {
+        CMD_PING => {
+            if !request_payload.is_empty() {
+                return Err("model_check.request_payload must be empty for CMD_PING (0x01)");
+            }
+            if !expected_response_content.is_empty() {
+                return Err("model_check.expected_response_content must be empty for CMD_PING (0x01)");
+            }
+        }
+        CMD_QUERY_SERVO_ANGLE => {
+            if !request_payload.is_empty() {
+                return Err("model_check.request_payload must be empty for CMD_QUERY_SERVO_ANGLE (0x0A)");
+            }
+            if expected_response_content.len() != 2 {
+                return Err("model_check.expected_response_content must be 2 bytes for CMD_QUERY_SERVO_ANGLE (0x0A)");
+            }
+        }
+        CMD_QUERY_RAW_MAGNETIC => {
+            if !request_payload.is_empty() {
+                return Err("model_check.request_payload must be empty for CMD_QUERY_RAW_MAGNETIC (0x0C)");
+            }
+            if expected_response_content.len() != 2 {
+                return Err("model_check.expected_response_content must be 2 bytes for CMD_QUERY_RAW_MAGNETIC (0x0C)");
+            }
+        }
+        CMD_QUERY_STATUS => {
+            if !request_payload.is_empty() {
+                return Err("model_check.request_payload must be empty for CMD_QUERY_STATUS (0x1E)");
+            }
+            if expected_response_content.len() != 6 {
+                return Err("model_check.expected_response_content must be 6 bytes for CMD_QUERY_STATUS (0x1E)");
+            }
+        }
+        CMD_BATCH_QUERY_ANGLES => {
+            if request_payload.is_empty() {
+                return Err("model_check.request_payload must list 1..=64 unique unicast servo IDs for CMD_BATCH_QUERY_ANGLES (0x20)");
+            }
+            let mut seen = [false; 256];
+            for &id in request_payload {
+                if id > MAX_SERVO_ID {
+                    return Err("model_check.request_payload contains non-unicast servo ID (> 0xFD) for CMD_BATCH_QUERY_ANGLES (0x20)");
+                }
+                if seen[usize::from(id)] {
+                    return Err("model_check.request_payload contains duplicate servo ID for CMD_BATCH_QUERY_ANGLES (0x20)");
+                }
+                seen[usize::from(id)] = true;
+            }
+            if expected_response_content.is_empty() {
+                return Err("model_check.expected_response_content must be non-empty for CMD_BATCH_QUERY_ANGLES (0x20)");
+            }
+        }
+        _ => {
+            return Err("model_check.cmd_id is not in the documented read-only allowlist (0x01, 0x0A, 0x0C, 0x1E, 0x20)");
+        }
+    }
+    Ok(())
+}
+
 impl FashionStarModelCheckConfig {
     pub fn validate(&self) -> Result<(), FashionStarConfigError> {
-        if matches!(self.cmd_id, CMD_RESET | CMD_SET_SERVO_ANGLE | CMD_SET_TORQUE) {
-            return Err(FashionStarConfigError::InvalidModelCheck(format!(
-                "model_check cmd_id 0x{:02X} is a write/reset command; discovery must be read-only",
-                self.cmd_id
-            )));
-        }
-        if self.request_payload.len() > MAX_MODEL_CHECK_PAYLOAD {
-            return Err(FashionStarConfigError::InvalidModelCheck(format!(
-                "model_check request_payload length {} exceeds max {}",
+        validate_model_check_parts(
+            self.cmd_id,
+            &self.request_payload,
+            &self.expected_response_content,
+        )
+        .map_err(|detail| {
+            FashionStarConfigError::InvalidModelCheck(format!(
+                "{detail} (cmd_id=0x{:02X}, request_payload_len={}, expected_response_content_len={})",
+                self.cmd_id,
                 self.request_payload.len(),
-                MAX_MODEL_CHECK_PAYLOAD
-            )));
-        }
-        if self.expected_response_content.is_empty() {
-            return Err(FashionStarConfigError::InvalidModelCheck(
-                "model_check expected_response_content must be non-empty (measure on hardware)"
-                    .into(),
-            ));
-        }
-        Ok(())
+                self.expected_response_content.len(),
+            ))
+        })
     }
 }
 

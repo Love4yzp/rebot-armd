@@ -630,28 +630,125 @@ fn config_validation_fails_closed_on_invalid_inputs() {
         Err(FashionStarConfigError::InvalidStatusConfig(_))
     ));
 
-    // Model check must refuse write/motion/reset commands (strictly read-only).
-    for write_cmd in [wire::CMD_RESET, wire::CMD_SET_SERVO_ANGLE, wire::CMD_SET_TORQUE] {
+    // Model check must enforce the strict protocol-level allowlist of documented read-only queries
+    // and their payload/response shape constraints, naming the offending field.
+    for bad_cmd in [
+        wire::CMD_RESET,
+        wire::CMD_SET_SERVO_ANGLE,
+        wire::CMD_SET_TORQUE,
+        0x03,
+        0x05,
+        0x10,
+        0xFF,
+    ] {
         let mut cfg = make_config(&[1], 115_200);
         cfg.model_check = Some(FashionStarModelCheckConfig {
-            cmd_id: write_cmd,
+            cmd_id: bad_cmd,
             request_payload: vec![],
-            expected_response_content: vec![0x01],
+            expected_response_content: vec![0x01, 0x02],
             measure_note: None,
         });
-        assert!(matches!(
-            cfg.validate(),
-            Err(FashionStarConfigError::InvalidModelCheck(_))
-        ));
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(err, FashionStarConfigError::InvalidModelCheck(ref msg) if msg.contains("model_check.cmd_id")),
+            "expected InvalidModelCheck naming model_check.cmd_id for 0x{bad_cmd:02X}, got {err}"
+        );
     }
 
-    // Profile without explicit interval_ms / power_limit must fail closed.
+    // Non-empty request_payload rejected for zero-arg read-only queries.
+    for zero_arg_cmd in [
+        wire::CMD_PING,
+        wire::CMD_QUERY_SERVO_ANGLE,
+        wire::CMD_QUERY_RAW_MAGNETIC,
+        wire::CMD_QUERY_STATUS,
+    ] {
+        let mut cfg = make_config(&[1], 115_200);
+        cfg.model_check = Some(FashionStarModelCheckConfig {
+            cmd_id: zero_arg_cmd,
+            request_payload: vec![0x00],
+            expected_response_content: vec![0x01, 0x02],
+            measure_note: None,
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(err, FashionStarConfigError::InvalidModelCheck(ref msg) if msg.contains("model_check.request_payload")),
+            "expected request_payload error for 0x{zero_arg_cmd:02X}, got {err}"
+        );
+    }
+
+    // Wrong expected_response_content length rejected for fixed-shape queries.
+    let mut cfg = make_config(&[1], 115_200);
+    cfg.model_check = Some(FashionStarModelCheckConfig {
+        cmd_id: wire::CMD_QUERY_STATUS,
+        request_payload: vec![],
+        expected_response_content: vec![0x01, 0x02], // must be 6 bytes
+        measure_note: None,
+    });
+    assert!(matches!(
+        cfg.validate(),
+        Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.expected_response_content")
+    ));
+
+    // CMD_BATCH_QUERY_ANGLES requires 1..=64 unique unicast IDs and non-empty response.
+    let mut cfg = make_config(&[1], 115_200);
+    cfg.model_check = Some(FashionStarModelCheckConfig {
+        cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
+        request_payload: vec![],
+        expected_response_content: vec![0x01, 0x02],
+        measure_note: None,
+    });
+    assert!(matches!(
+        cfg.validate(),
+        Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.request_payload")
+    ));
+    cfg.model_check = Some(FashionStarModelCheckConfig {
+        cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
+        request_payload: vec![1, wire::BROADCAST_ID],
+        expected_response_content: vec![0x01, 0x02],
+        measure_note: None,
+    });
+    assert!(matches!(
+        cfg.validate(),
+        Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.request_payload")
+    ));
+    cfg.model_check = Some(FashionStarModelCheckConfig {
+        cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
+        request_payload: vec![1, 1],
+        expected_response_content: vec![0x01, 0x02],
+        measure_note: None,
+    });
+    assert!(matches!(
+        cfg.validate(),
+        Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.request_payload")
+    ));
+    cfg.model_check = Some(FashionStarModelCheckConfig {
+        cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
+        request_payload: vec![1, 2],
+        expected_response_content: vec![0x01, 0x02, 0x03, 0x04],
+        measure_note: None,
+    });
+    assert!(cfg.validate().is_ok());
+
+    // Profile-level ArmConfig::validate() rejects non-allowlisted model_check naming the field.
     let raw = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/profiles/star_arm102.json"
     ))
     .unwrap();
     let mut profile: ArmConfig = serde_json::from_str(&raw).unwrap();
+    assert!(profile.fashionstar.as_ref().unwrap().model_check.is_none());
+    profile.fashionstar.as_mut().unwrap().model_check = Some(FashionStarModelCheckConfig {
+        cmd_id: 0x05,
+        request_payload: vec![],
+        expected_response_content: vec![0xAA, 0x55],
+        measure_note: None,
+    });
+    let prof_err = profile.validate().unwrap_err();
+    assert!(
+        prof_err.contains("model_check.cmd_id"),
+        "expected profile error naming model_check.cmd_id, got {prof_err}"
+    );
+    profile.fashionstar.as_mut().unwrap().model_check = None;
     profile.control_mode = None;
     assert!(matches!(
         FashionStarDriverConfig::from_arm_profile(&profile, "/dev/ttyUSB0", 115_200, vec![1, 2, 3, 4, 5, 6]),
@@ -1107,10 +1204,10 @@ fn discover_servos_ping_and_unconfigured_model_check() {
 #[test]
 fn discover_servos_with_model_check_match_mismatch_and_verify() {
     let clock = MockClock::new();
-    let model_cmd = 0x03u8; // profile-supplied read-only command (measure on hardware)
+    let model_cmd = wire::CMD_QUERY_RAW_MAGNETIC; // allowlisted read-only query (0x0C)
     let mut s1 = MockServo::new(1);
     s1.model_cmd = Some(model_cmd);
-    s1.model_reply = vec![0xAA, 0x55];
+    s1.model_reply = vec![0xAA, 0x05];
     let mut s2 = MockServo::new(2);
     s2.model_cmd = Some(model_cmd);
     s2.model_reply = vec![0xBB, 0x01]; // mismatch
@@ -1121,8 +1218,8 @@ fn discover_servos_with_model_check_match_mismatch_and_verify() {
     let mut cfg = make_config(&[1, 2, 3], 1_000_000);
     cfg.model_check = Some(FashionStarModelCheckConfig {
         cmd_id: model_cmd,
-        request_payload: vec![0x00],
-        expected_response_content: vec![0xAA, 0x55],
+        request_payload: vec![],
+        expected_response_content: vec![0xAA, 0x05],
         measure_note: Some("measure on hardware".into()),
     });
     let bus = HalfDuplexBus::new(clock.clone(), 1_000_000, cfg.half_duplex.clone(), vec![s1, s2, s3]);
@@ -1138,13 +1235,13 @@ fn discover_servos_with_model_check_match_mismatch_and_verify() {
     assert_eq!(
         report.servos[0].model_check,
         ModelCheckOutcome::Matched {
-            observed: vec![0xAA, 0x55]
+            observed: vec![0xAA, 0x05]
         }
     );
     assert_eq!(
         report.servos[1].model_check,
         ModelCheckOutcome::Mismatch {
-            expected: vec![0xAA, 0x55],
+            expected: vec![0xAA, 0x05],
             observed: vec![0xBB, 0x01]
         }
     );
@@ -1159,10 +1256,10 @@ fn discover_servos_with_model_check_match_mismatch_and_verify() {
     // Fix servos 2 and 3 -> verify_configured_servos succeeds.
     {
         let s2 = drv.transport_mut().ops.servo_mut(2).unwrap();
-        s2.model_reply = vec![0xAA, 0x55];
+        s2.model_reply = vec![0xAA, 0x05];
         let s3 = drv.transport_mut().ops.servo_mut(3).unwrap();
         s3.silent_model = false;
-        s3.model_reply = vec![0xAA, 0x55];
+        s3.model_reply = vec![0xAA, 0x05];
     }
     let ok_report = drv
         .verify_configured_servos(Duration::from_millis(200), Duration::from_millis(15))
