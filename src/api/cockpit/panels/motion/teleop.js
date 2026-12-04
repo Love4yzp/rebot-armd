@@ -229,11 +229,11 @@ function cartKick() { C.lastInput = performance.now(); C.tailUntil = C.lastInput
 function cartStep(ax, s, pid = null) {
   if (!armUi.allows('cart_mode')) return; // declared Cartesian family only
   if (WJ.owns) {
-    if (viewActive() && (ax === 'p' || ax === 'r')) {
+    if ((viewActive() && (ax === 'p' || ax === 'r')) || (wjSimpleTurn() && ax === 'y')) {
       if (leaseModalOrPending()) return;
       if (S.leaseGeneration == null) { promptTakeControl(); return; }
       const srcId = pid != null ? `btn:${ax}:${s}:${pid}` : null;
-      wjQueueLookTap(ax, s, CFG.cart.steps[C.stepIdx] / DEG, srcId);
+      wjQueueTap(ax, s, CFG.cart.steps[C.stepIdx] / DEG, srcId);
       return;
     }
     if (!wjLegacyMayMove()) return; // ?cart=wasm: only in WASM Idle with the gate Open

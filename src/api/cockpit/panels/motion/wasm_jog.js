@@ -62,11 +62,19 @@ function wjClearTap() { WJ.tap = null; }
 function wjTapHasRem() { return !!(WJ.tap && Math.abs(WJ.tap.rem) > 1e-6); }
 function wjTapActive() { return !!(WJ.tap && (Math.abs(WJ.tap.rem) > 1e-6 || WJ.tap.waitSeq > 0)); }
 function wjTapSrcDown() { const r = WJ.tap && WJ.tap.src ? WJ.inputs.get(WJ.tap.src) : null; return !!(r && !r.dead); }
+function wjSimpleLr() {
+  if (typeof CFG === 'object' && CFG && CFG.simple && typeof CFG.simple.lr === 'string') {
+    return CFG.simple.lr === 'strafe' ? 'strafe' : 'turn';
+  }
+  if (typeof QS === 'object' && QS && typeof QS.get === 'function' && QS.get('simple_lr') === 'strafe') return 'strafe';
+  return 'turn';
+}
+function wjSimpleTurn() { return S.ui === 'simple' && wjSimpleLr() === 'turn'; }
 function wjTapEchoConfirmed(g) {
   const t = WJ.tap;
-  return !!(t && t.waitSeq > 0 && g && g.echoSeq >= t.waitSeq && Array.isArray(g.echoPos)
-    && Math.abs(g.echoPos[3] - t.waitTarget[0]) <= 1e-3
-    && Math.abs(g.echoPos[4] - t.waitTarget[1]) <= 1e-3);
+  if (!t || !(t.waitSeq > 0) || !g || g.echoSeq < t.waitSeq || !Array.isArray(g.echoPos)) return false;
+  if (t.ax === 'y') return Math.abs(g.echoPos[0] - t.waitTarget[0]) <= 1e-3;
+  return Math.abs(g.echoPos[3] - t.waitTarget[0]) <= 1e-3 && Math.abs(g.echoPos[4] - t.waitTarget[1]) <= 1e-3;
 }
 function wjLookTapRad() {
   const steps = CFG && CFG.cart && Array.isArray(CFG.cart.steps) ? CFG.cart.steps : [1, 5, 10];
@@ -92,27 +100,33 @@ function wjCancelTap() {
   if (WJ.state === 'Active') wjEnd('release');
   else wjFence('release');
 }
-// Single-flight view-frame J4/J5 tap (< 350 ms) on MODE_JOINT_RATE: starts only in Idle with no
-// other live gated input held and no tap running; otherwise ignored (no queue).
-function wjQueueLookTap(ax, s, rad, srcId = null) {
+// Single-flight tap (< 350 ms): view-frame J4/J5 look taps (MODE_JOINT_RATE) and Simple left/right J1
+// turn taps (FRAME_BASE rigid turn). Starts only in Idle with no other live gated input held and no
+// tap running; otherwise ignored (no queue).
+function wjQueueTap(ax, s, rad, srcId = null) {
   if (!WJ.owns || WJ.load !== 'ready' || WJ.gate !== 'Open' || S.mode !== 'cart') return false;
   if (WJ.state !== 'Idle' || WJ.tap) return false;
-  if (!viewActive() || (ax !== 'p' && ax !== 'r') || !Number.isFinite(s) || s === 0 || !Number.isFinite(rad) || rad <= 0) return false;
+  const isLook = viewActive() && (ax === 'p' || ax === 'r');
+  const isTurn = wjSimpleTurn() && ax === 'y';
+  if ((!isLook && !isTurn) || !Number.isFinite(s) || s === 0 || !Number.isFinite(rad) || rad <= 0) return false;
   for (const [id, r] of WJ.inputs) {
     if (id === srcId) { if (r.dead) return false; }
     else if (!r.dead) return false;
   }
-  WJ.tap = { ax, k: ax === 'p' ? 0 : 1, rem: s * rad, src: srcId, stallSince: 0, waitSeq: 0, waitTarget: null, waitSince: 0 };
+  const j = isTurn ? 0 : (ax === 'p' ? 3 : 4);
+  WJ.tap = { ax, j, k: ax === 'p' ? 0 : ax === 'r' ? 1 : -1, rem: s * rad, src: srcId, stallSince: 0, waitSeq: 0, waitTarget: null, waitSince: 0 };
   return true;
 }
+function wjQueueLookTap(ax, s, rad, srcId = null) { return wjQueueTap(ax, s, rad, srcId); }
 function wjPress(id, rec) {
   if (WJ.inputs.has(id)) return; // a repeat never creates an edge
   // a press outside Cartesian mode (a joint jog key) never becomes a Cartesian command after a mode switch
   rec.at = wjNow(); rec.dead = WJ.gate !== 'Open' || S.mode !== 'cart'; rec.restarts = 0;
+  if (!rec.dead) for (const x of WJ.inputs.values()) if (x.sxyTap) x.sxyTap.mixed = true;
   WJ.inputs.set(id, rec);
   if (WJ.owns && WJ.tap && !rec.dead) wjCancelTap();
 }
-// A release event that leaves no gated input held (and no active look tap) ends the gesture at once. A stick
+// A release event that leaves no gated input held (and no active look/turn tap) ends the gesture at once. A stick
 // still held at its centre keeps the gesture (zero twist), so it can cross the centre without a new press.
 function wjReleased() {
   if (WJ.restart) {
@@ -124,12 +138,25 @@ function wjReleased() {
 }
 function wjRelease(id) { if (WJ.inputs.delete(id)) wjReleased(); }
 function wjReleasePointer(pid, cancel = false) {
-  let hit = false, cancelTap = false;
+  let hit = false, cancelTap = false, sxyPromote = null;
   for (const [id, r] of WJ.inputs) {
     if (r.pid === pid) {
       if (cancel && WJ.tap && WJ.tap.src === id) cancelTap = true;
+      if (!cancel && WJ.owns && WJ.load === 'ready' && WJ.gate === 'Open' && S.mode === 'cart'
+          && wjSimpleTurn() && !S.poseMode && !WJ.tap && !r.dead && r.sxyTap && !r.sxyTap.mixed && r.sxyTap.dir
+          && (wjNow() - r.at < CFG.cart.holdDelay) && !leaseModalOrPending() && S.leaseGeneration != null) {
+        const onlyLive = [...WJ.inputs.values()].every((x) => x === r || x.dead);
+        const rem = wjLookTapRad() - Math.max(0, r.sxyTap.moved);
+        if (onlyLive && rem > 1e-6) sxyPromote = { dir: r.sxyTap.dir, rem };
+      }
       WJ.inputs.delete(id);
       hit = true;
+    }
+  }
+  if (sxyPromote) {
+    if (WJ.state === 'Idle') wjQueueTap('y', sxyPromote.dir, sxyPromote.rem, null);
+    else if (WJ.state === 'Active' && WJ.g) {
+      WJ.tap = { ax: 'y', j: 0, k: -1, rem: sxyPromote.dir * sxyPromote.rem, src: null, stallSince: 0, waitSeq: 0, waitTarget: null, waitSince: 0 };
     }
   }
   if (cancelTap) {
@@ -162,13 +189,13 @@ function wjInstallGate() {
     if (e.key === 'Escape') { wjEnd('stop'); return; }
     if (e.repeat || !WJ_CART_KEYS.has(e.code) || wjTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return;
     const m = CART_CODES[e.code];
-    const lookTap = !!(m && viewActive() && (m[0] === 'p' || m[0] === 'r'));
+    const isTap = !!(m && ((viewActive() && (m[0] === 'p' || m[0] === 'r')) || (wjSimpleTurn() && m[0] === 'y')));
     const id = 'key:' + e.code;
-    const rec = { kind: 'key', code: e.code, ...(lookTap ? { ax: m[0], s: m[1], lookTap: true } : {}) };
+    const rec = { kind: 'key', code: e.code, ...(isTap ? { ax: m[0], s: m[1], lookTap: true } : {}) };
     wjPress(id, rec);
-    if (lookTap && WJ.owns && !rec.dead && !leaseModalOrPending()) {
+    if (isTap && WJ.owns && !rec.dead && !leaseModalOrPending()) {
       if (S.leaseGeneration == null) promptTakeControl();
-      else wjQueueLookTap(m[0], m[1], wjLookTapRad(), id);
+      else wjQueueTap(m[0], m[1], wjLookTapRad(), id);
     }
   }, true);
   window.addEventListener('keyup', (e) => wjRelease('key:' + e.code), true);
@@ -178,12 +205,36 @@ function wjInstallGate() {
     if (isDeliberateStopTarget(el)) { wjEnd('stop'); return; }
     const b = el.closest('.cbtn');
     if (b) {
-      const lookTap = viewActive() && (b.dataset.ax === 'p' || b.dataset.ax === 'r');
-      wjPress(`btn:${b.dataset.ax}:${b.dataset.s}:${e.pointerId}`, { kind: 'btn', ax: b.dataset.ax, s: Number(b.dataset.s), pid: e.pointerId, lookTap });
+      const isTap = (viewActive() && (b.dataset.ax === 'p' || b.dataset.ax === 'r')) || (wjSimpleTurn() && b.dataset.ax === 'y');
+      wjPress(`btn:${b.dataset.ax}:${b.dataset.s}:${e.pointerId}`, { kind: 'btn', ax: b.dataset.ax, s: Number(b.dataset.s), pid: e.pointerId, lookTap: isTap });
       return;
     }
     const pad = el.closest(WJ_PADS.map((p) => '#' + p).join(','));
-    if (pad) wjPress(`pad:${pad.id}:${e.pointerId}`, { kind: 'pad', pad: pad.id, pid: e.pointerId });
+    if (pad) {
+      const rec = { kind: 'pad', pad: pad.id, pid: e.pointerId };
+      if (pad.id === 'pad-sxy' && wjSimpleTurn() && !S.poseMode) {
+        const tap = { dir: 0, mixed: false, moved: 0 };
+        const axEl = el.closest('#s-dir-l, #s-dir-r');
+        if (axEl && axEl.dataset && (axEl.id === 's-dir-l' || axEl.id === 's-dir-r')) tap.dir = Number(axEl.dataset.s) || 0;
+        else if (typeof pad.getBoundingClientRect === 'function' && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+          const br = pad.getBoundingClientRect();
+          if (br && br.width > 0 && br.height > 0) {
+            const nx = (e.clientX - (br.left + br.width / 2)) / (br.width / 2);
+            const ny = -((e.clientY - (br.top + br.height / 2)) / (br.height / 2));
+            if (Math.abs(nx) >= CFG.deadzone && Math.abs(ny) < CFG.deadzone) tap.dir = nx > 0 ? -1 : 1;
+            else if (Math.abs(ny) >= CFG.deadzone) tap.mixed = true;
+          }
+        }
+        if (!tap.dir && !tap.mixed && C.axes && Array.isArray(C.axes.sxy)) {
+          const vx = shape(C.axes.sxy[1]), vy = -shape(C.axes.sxy[0]);
+          if (vy && !vx) tap.dir = Math.sign(vy);
+          else if (vx) tap.mixed = true;
+        }
+        if (WJ.state !== 'Idle' || WJ.tap || [...WJ.inputs.values()].some((r) => !r.dead)) tap.mixed = true;
+        rec.sxyTap = tap;
+      }
+      wjPress(`pad:${pad.id}:${e.pointerId}`, rec);
+    }
   }, true);
   // Normal pointerup preserves queued look-tap playback; pointercancel / premature lostpointercapture
   // cancel any tap still owned by that pointer (lostpointercapture after pointerup is a no-op because
@@ -217,7 +268,7 @@ function wjInput() {
     if (r.kind === 'key') {
       if (r.code === 'KeyZ') gv += 1; else if (r.code === 'KeyX') gv -= 1;
       else if (r.lookTap) {
-        if (now - r.at >= CFG.cart.holdDelay) { v[r.ax] += r.s; lookHeld = true; }
+        if (now - r.at >= CFG.cart.holdDelay) { v[r.ax] += r.s; if (r.ax === 'p' || r.ax === 'r') lookHeld = true; else transHeld = true; }
       } else {
         const m = CART_CODES[r.code];
         if (m) { v[m[0]] += m[1]; if (m[0] === 'p' || m[0] === 'r') lookHeld = true; else transHeld = true; }
@@ -258,8 +309,70 @@ function wjCamR(tcp) {
   const R = wjRpyR(tcp[3], tcp[4], tcp[5]);
   return R.map((row) => [0, 1, 2].map((j) => row[0] * rec[0][j] + row[1] * rec[1][j] + row[2] * rec[2][j]));
 }
+// J1 vertical axis horizontal pivot [x, y] and base-Z axis sign (+1/-1 per armd rad).
+// Builtin B601-DM J1 is at base origin (+z); URDF chain arms (e.g. SO-ARM101) may offset J1 in base_link.
+function wjBaseAxis() {
+  const sn = WJ.body && WJ.body.snapshot;
+  const j0 = sn && sn.model && sn.model.kind === 'chain' && sn.model.geometry && Array.isArray(sn.model.geometry.joints) && sn.model.geometry.joints[0];
+  if (j0 && Array.isArray(j0.pre_p) && j0.pre_p.length >= 2 && j0.pre_p.slice(0, 2).every(Number.isFinite)) {
+    let zSign = 1;
+    if (Array.isArray(j0.pre_r) && j0.pre_r.length === 3 && Array.isArray(j0.axis) && j0.axis.length === 3) {
+      const az = (j0.pre_r[2][0] * j0.axis[0] + j0.pre_r[2][1] * j0.axis[1] + j0.pre_r[2][2] * j0.axis[2]) * (Number.isFinite(j0.sign) && j0.sign !== 0 ? j0.sign : 1);
+      if (Math.abs(az) > 0.5) zSign = az > 0 ? 1 : -1;
+    }
+    return { x: j0.pre_p[0], y: j0.pre_p[1], zSign };
+  }
+  return { x: 0, y: 0, zSign: wjViewJointSign(0) };
+}
+function wjTurnGeom(tcp) {
+  const L = WJ.caps.linear_mps, A = WJ.caps.angular_rps;
+  const ax = wjBaseAxis();
+  const px = (tcp && Number.isFinite(tcp[0]) ? tcp[0] : 0) - ax.x;
+  const py = (tcp && Number.isFinite(tcp[1]) ? tcp[1] : 0) - ax.y;
+  const rxy = Math.max(0.05, Math.hypot(px, py));
+  return { px, py, rxy, wzMax: Math.min(A, L / rxy), zSign: ax.zSign };
+}
+function wjHorizFwd(tcp, Rc) {
+  // View-frame arms (6-DOF): horizontal projection of camera forward (+z_cam); fallback to image up (-y_cam) when vertical.
+  if (viewActive() && Rc) {
+    let fx = Rc[0][2], fy = Rc[1][2], fn = Math.hypot(fx, fy);
+    if (fn < 1e-6) { fx = -Rc[0][1]; fy = -Rc[1][1]; fn = Math.hypot(fx, fy); }
+    if (fn >= 1e-6) return [fx / fn, fy / fn];
+  }
+  // 5-DOF / base-frame arms: horizontal radial arm heading from J1 axis to TCP, fallback to tool yaw.
+  const ax = wjBaseAxis();
+  const px = (tcp && Number.isFinite(tcp[0]) ? tcp[0] : 0) - ax.x;
+  const py = (tcp && Number.isFinite(tcp[1]) ? tcp[1] : 0) - ax.y;
+  const rn = Math.hypot(px, py);
+  if (rn >= 0.01) return [px / rn, py / rn];
+  const yaw = tcp && Number.isFinite(tcp[5]) ? tcp[5] : 0;
+  return [Math.cos(yaw), Math.sin(yaw)];
+}
 function wjTwist(v, tcp) {
   const L = WJ.caps.linear_mps, A = WJ.caps.angular_rps;
+  if (wjSimpleTurn()) {
+    const Rc = viewActive() ? wjCamR(tcp) : null;
+    const { px, py, wzMax } = wjTurnGeom(tcp);
+    const wz = v.y * wzMax; // right (v.y < 0) = CW seen from above (wz < 0)
+    const [fx, fy] = wjHorizFwd(tcp, Rc);
+    const vx = v.x * L * fx - wz * py;
+    const vy = v.x * L * fy + wz * px;
+    const vz = v.z * L;
+    // With wz != 0, FRAME_BASE holds full 6-DOF orientation (YawRule sets z_weight=1 for w_b_z != 0).
+    // With wz == 0 on a view-frame arm, project into FRAME_CAMERA via R_cam^T so tool yaw stays held.
+    if (wz === 0 && Rc) {
+      return {
+        frame: 2,
+        tw: [
+          Rc[0][0] * vx + Rc[1][0] * vy + Rc[2][0] * vz,
+          Rc[0][1] * vx + Rc[1][1] * vy + Rc[2][1] * vz,
+          Rc[0][2] * vx + Rc[1][2] * vy + Rc[2][2] * vz,
+          0, 0, 0,
+        ],
+      };
+    }
+    return { frame: 0, tw: [vx, vy, vz, 0, 0, wz] };
+  }
   if (viewActive()) {
     const Rc = wjCamR(tcp);
     if (!Rc) return { frame: 2, tw: [-v.y * L, -v.z * L, v.x * L, -v.p * A, v.r * A, 0] };
@@ -591,15 +704,27 @@ function wjActiveTick(inp, now) {
   if (S.mode !== 'cart' || !armUi.allows('cart_mode') || (typeof CWZ !== 'undefined' && CWZ.running)) return wjEnd('mode');
   if (!canMove() || gcOn()) return wjEnd('stopped');
   if (WJ.tap) {
-    const otherAxis = WJ.tap.k === 0 ? inp.v.r : inp.v.p;
-    if (!viewActive() || inp.v.x || inp.v.y || inp.v.z || inp.gv || otherAxis) return wjEnd('release');
-    const ownAxis = WJ.tap.k === 0 ? inp.v.p : inp.v.r;
-    if (ownAxis) {
-      wjClearTap();
-    } else if (!wjTapHasRem() && !wjTapSrcDown()) {
-      const waitMax = Math.min(500, Math.max(250, 3 * WJ.obsIntervalMs));
-      if (!WJ.tap.waitSeq || wjTapEchoConfirmed(g)) return wjEnd('release');
-      if (now - WJ.tap.waitSince >= waitMax) return wjEnd('no_echo');
+    const isTurnTap = WJ.tap.ax === 'y';
+    if (isTurnTap) {
+      if (!wjSimpleTurn() || inp.v.x || inp.v.z || inp.v.p || inp.v.r || inp.gv) return wjEnd('release');
+      if (inp.v.y) {
+        wjClearTap();
+      } else if (!wjTapHasRem() && !wjTapSrcDown()) {
+        const waitMax = Math.min(500, Math.max(250, 3 * WJ.obsIntervalMs));
+        if (!WJ.tap.waitSeq || wjTapEchoConfirmed(g)) return wjEnd('release');
+        if (now - WJ.tap.waitSince >= waitMax) return wjEnd('no_echo');
+      }
+    } else {
+      const otherAxis = WJ.tap.k === 0 ? inp.v.r : inp.v.p;
+      if (!viewActive() || inp.v.x || inp.v.y || inp.v.z || inp.gv || otherAxis) return wjEnd('release');
+      const ownAxis = WJ.tap.k === 0 ? inp.v.p : inp.v.r;
+      if (ownAxis) {
+        wjClearTap();
+      } else if (!wjTapHasRem() && !wjTapSrcDown()) {
+        const waitMax = Math.min(500, Math.max(250, 3 * WJ.obsIntervalMs));
+        if (!WJ.tap.waitSeq || wjTapEchoConfirmed(g)) return wjEnd('release');
+        if (now - WJ.tap.waitSince >= waitMax) return wjEnd('no_echo');
+      }
     }
   }
   if (!inp.held && !WJ.tap) return wjEnd('release'); // held at zero (stick through centre): zero twist, echoes keep flowing
@@ -626,9 +751,22 @@ function wjActiveTick(inp, now) {
     ? !!(inp.v.x || inp.v.y || inp.v.z || inp.transHeld)
     : !!(inp.v.x || inp.v.y || inp.v.z);
   const hasLook = !!(inp.v.p || inp.v.r);
-  const useLookJointRate = WJ.armDof >= 5 && (S.ui !== 'expert' && viewActive()
-    ? (!!WJ.tap || hasLook || (!hasTrans && !!inp.lookHeld))
-    : (!!WJ.tap || (!hasTrans && (hasLook || !!inp.lookHeld))));
+  const isTurnTap = !!(WJ.tap && WJ.tap.ax === 'y');
+  const isLookTap = !!(WJ.tap && WJ.tap.ax !== 'y');
+  const useLookJointRate = WJ.armDof >= 5 && !isTurnTap && (S.ui !== 'expert' && viewActive()
+    ? (isLookTap || hasLook || (!hasTrans && !!inp.lookHeld))
+    : (isLookTap || (!hasTrans && (hasLook || !!inp.lookHeld))));
+  if (!WJ.tap) {
+    for (const r of WJ.inputs.values()) {
+      if (r.dead || !r.sxyTap || r.sxyTap.mixed) continue;
+      if (S.poseMode || inp.v.x || inp.v.z || inp.v.p || inp.v.r || inp.gv) { r.sxyTap.mixed = true; continue; }
+      if (inp.v.y) {
+        const dir = Math.sign(inp.v.y);
+        if (!r.sxyTap.dir) r.sxyTap.dir = dir;
+        else if (r.sxyTap.dir !== dir) r.sxyTap.mixed = true;
+      }
+    }
+  }
   let mode = MODES.CARTESIAN, frame = 0, tw;
   let tapDriven = false;
   const periodS = (WJ.body && WJ.body.snapshot && Number.isFinite(WJ.body.snapshot.served_period_s))
@@ -640,7 +778,7 @@ function wjActiveTick(inp, now) {
     frame = isView ? 2 : 0;
     const W = isView ? wjViewWmax() : wjBaseLookWmax();
     const rates = [0, 0, 0, 0, 0, 0];
-    if (WJ.tap) {
+    if (isLookTap) {
       if (wjTapHasRem()) {
         tapDriven = true;
         const rModel = (scale > 0 && dtEff > 0) ? clamp(WJ.tap.rem / (scale * dtEff), -W, W) : 0;
@@ -668,15 +806,30 @@ function wjActiveTick(inp, now) {
     if (!useLookJointRate) {
       // Frame 1: when commanded seed differs from observed positions, obtain the seed TCP pose
       // via a zero-twist reseed step so browser twist projection matches Rust's seed orientation.
-      if (g.seq === 0 && ((viewActive() && inp.v.z !== 0) || (!viewActive() && (inp.v.p !== 0 || inp.v.r !== 0)))
-          && (!o.tcp || !Array.isArray(o.tcp.rpy_rad) || g.seed.slice(0, WJ.armDof).some((x, i) => x !== pos[i]))) {
+      const needTcp = (wjSimpleTurn() && (inp.v.x !== 0 || inp.v.y !== 0 || inp.v.z !== 0 || isTurnTap))
+        || (viewActive() && inp.v.z !== 0)
+        || (!viewActive() && (inp.v.p !== 0 || inp.v.r !== 0));
+      if (g.seq === 0 && needTcp
+          && (!o.tcp || !Array.isArray(o.tcp.xyz_m) || !Array.isArray(o.tcp.rpy_rad) || g.seed.slice(0, WJ.armDof).some((x, i) => x !== pos[i]))) {
         for (let i = 0; i < 6; i++) io[24 + i] = 0;
         io[30] = 0; io[31] = periodS > 0 ? periodS : 0.02; io[32] = 1; io[wjIoMode()] = MODES.CARTESIAN;
         const pst = WJ.mod.step();
         if (pst >= 4) throw new Error(WJ.lib.STATUS[pst] || 'status ' + pst);
         if (pst === 0) g.tcp = Array.from(io.subarray(48, 54));
       }
-      ({ frame, tw } = wjTwist(inp.v, g.tcp));
+      if (isTurnTap) {
+        frame = 0;
+        if (wjTapHasRem()) {
+          tapDriven = true;
+          const { px, py, wzMax } = wjTurnGeom(g.tcp);
+          const wz = (scale > 0 && dtEff > 0) ? clamp(WJ.tap.rem / (scale * dtEff), -wzMax, wzMax) : 0;
+          tw = [-wz * py, wz * px, 0, 0, 0, wz];
+        } else {
+          tw = [0, 0, 0, 0, 0, 0];
+        }
+      } else {
+        ({ frame, tw } = wjTwist(inp.v, g.tcp));
+      }
     }
     for (let i = 0; i < 6; i++) io[24 + i] = tw[i];
     io[30] = frame; io[31] = dt; io[32] = scale; io[wjIoMode()] = mode;
@@ -707,22 +860,25 @@ function wjActiveTick(inp, now) {
   g.q = out.slice();
   let tapStalled = false;
   if (tapDriven && WJ.tap) {
-    const j = 3 + WJ.tap.k;
+    const isTurn = WJ.tap.ax === 'y';
+    const j = WJ.tap.j;
     const dqJ = out[j] - prevQ[j];
     const moved = Math.abs(dqJ) > 1e-6;
     if (moved) {
       WJ.tap.waitSeq = seq;
-      WJ.tap.waitTarget = [out[3], out[4]];
+      WJ.tap.waitTarget = isTurn ? [out[0]] : [out[3], out[4]];
       WJ.tap.waitSince = now;
     }
-    const unclamped = prevQ[j] + g.scale * tw[j] * scale * dtEff;
-    const hitPosLimit = (g.limited & WJ_LIM.POSITION_LIMIT) !== 0 && Math.abs(out[j] - unclamped) > 1e-9;
+    const hitPosLimit = isTurn
+      ? ((g.limited & WJ_LIM.POSITION_LIMIT) !== 0 && ((g.limited & 1) !== 0 || !moved))
+      : ((g.limited & WJ_LIM.POSITION_LIMIT) !== 0 && Math.abs(out[j] - (prevQ[j] + g.scale * tw[j] * scale * dtEff)) > 1e-9);
     const hitFloor = (g.limited & WJ_LIM.FLOOR) !== 0 && !moved;
     if (st >= 2 || hitPosLimit || hitFloor) {
       WJ.tap.rem = 0;
       WJ.tap.stallSince = 0;
     } else {
-      const rem = WJ.tap.rem - dqJ * wjViewJointSign(j);
+      const sign = isTurn ? wjBaseAxis().zSign : wjViewJointSign(j);
+      const rem = WJ.tap.rem - dqJ * sign;
       WJ.tap.rem = (Math.abs(rem) < 1e-6 || rem * WJ.tap.rem <= 0) ? 0 : rem;
       if (!wjTapHasRem() || moved || wjTapSrcDown()) {
         WJ.tap.stallSince = 0;
@@ -735,6 +891,14 @@ function wjActiveTick(inp, now) {
           tapStalled = true;
         }
       }
+    }
+  } else if (!WJ.tap) {
+    for (const r of WJ.inputs.values()) {
+      if (r.dead || !r.sxyTap || r.sxyTap.mixed || !r.sxyTap.dir) continue;
+      const dq0 = out[0] - prevQ[0];
+      const moved0 = Math.abs(dq0) > 1e-6;
+      if (st >= 2 || ((g.limited & (WJ_LIM.POSITION_LIMIT | WJ_LIM.FLOOR)) !== 0 && !moved0)) r.sxyTap.mixed = true;
+      else r.sxyTap.moved += dq0 * wjBaseAxis().zSign * r.sxyTap.dir;
     }
   }
   g.seq = seq; g.ring[seq % WJ_RING] = { seq, q: out }; g.tcp = g.tcpNext;
