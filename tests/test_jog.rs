@@ -579,8 +579,37 @@ fn parity_vectors() -> Value {
                             twist = [0.0; 6];
                         }
                     }
+                } else if !fast && (22..26).contains(&i) {
+                    // Deterministically exercise the dead-band floor on SO (dead_band_rad = 0.03)
+                    // and zero-dead-band pass-through on DM, for both Cartesian translation and
+                    // MODE_JOINT_RATE (including cap-clamped low speed_scale and neutral zero).
+                    match i {
+                        22 => {
+                            frame = FRAME_BASE;
+                            twist = [0.025, 0.0, 0.0, 0.0, 0.0, 0.0];
+                        }
+                        23 => {
+                            frame = FRAME_BASE;
+                            twist = [0.005, 0.0, 0.0, 0.0, 0.0, 0.0];
+                        }
+                        24 => {
+                            mode = MODE_JOINT_RATE;
+                            frame = FRAME_CAMERA;
+                            twist = [0.0, 0.0, 0.0, 0.1, -0.05, 0.0];
+                        }
+                        _ => {
+                            mode = MODE_JOINT_RATE;
+                            frame = FRAME_BASE;
+                            twist = [0.0, 0.0, 0.0, 0.0, 0.1, 0.0];
+                        }
+                    }
                 }
-                let inp = JogInput { q_meas: meas, echo: q, twist, frame, mode, dt_s: 0.02 + 0.01 * lcg(&mut seed).abs(), speed_scale: 0.5 + 0.5 * lcg(&mut seed).abs() };
+                let speed_scale = if !fast && (22..26).contains(&i) {
+                    if i == 23 { 0.1 } else { 0.3 }
+                } else {
+                    0.5 + 0.5 * lcg(&mut seed).abs()
+                };
+                let inp = JogInput { q_meas: meas, echo: q, twist, frame, mode, dt_s: 0.02 + 0.01 * lcg(&mut seed).abs(), speed_scale };
                 let out = st.step(&m, &inp);
                 let commit = out.status == status::OK || out.status == status::SINGULAR;
                 if commit {

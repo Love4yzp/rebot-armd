@@ -2,7 +2,10 @@
 //! measured-lag hard hold (`LAG_HOLD`), including family defaults, profile `jog_lag` validation,
 //! Cartesian direction preservation, and deterministic closed-loop lag stability.
 
-use super::{limited, status, JogInput, JogState, YawRule, FRAME_BASE, FRAME_CAMERA, MODE_CARTESIAN, MODE_JOINT_RATE};
+use super::{
+    limited, status, JogInput, JogState, YawRule, DEAD_BAND_BREAK_S, FRAME_BASE, FRAME_CAMERA,
+    MODE_CARTESIAN, MODE_JOINT_RATE,
+};
 use crate::jog::lag::{
     derive_joint_lag_cap, JogLagPolicy, ResolvedJogLag, DAMIAO_J1_J3_TAU_S, DAMIAO_J4_J6_TAU_S,
     FEETECH_DEAD_BAND_RAD, FEETECH_SERVED_PERIOD_S, FEETECH_TAU_S, LAG_HOLD_FRAC, LAG_MARGIN_RAD,
@@ -838,4 +841,334 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
     );
     assert_eq!(out_so_bad.status, status::INVALID_INPUT);
     assert_eq!(st_so.q_cand(), st_so.q_ref());
+}
+
+#[test]
+fn dead_band_floor_raises_so_translation_and_obeys_caps_and_bounds() {
+    let m = make_model(&so_cfg());
+    assert_eq!(&m.dead_band_rad()[..5], &[FEETECH_DEAD_BAND_RAD; 5]);
+    let q_so = [0.0, -0.45, 0.45, 0.95, 0.0, 0.0, 0.0, 0.0];
+    let dt = 0.04;
+    let floor_rate = FEETECH_DEAD_BAND_RAD / DEAD_BAND_BREAK_S; // 0.12 rad/s
+    let mut st = JogState::default();
+    assert!(st.reseed(&m, &q_so));
+
+    // 1) Half-stick +X at 30% (~0.29 * 0.09 m/s * 0.3 = 7.83 mm/s, J2 ~0.066 rad/s < 0.12):
+    //    raised so dominant moving joint reaches >= floor_rate while preserving +X direction.
+    let p0 = m.tcp_pose(&q_so).p;
+    let half_twist = [0.29 * m.caps.linear_mps, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let out_half = st.step(
+        &m,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: half_twist,
+            frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
+            dt_s: dt,
+            speed_scale: 0.3,
+        },
+    );
+    assert_eq!(out_half.status, status::OK);
+    assert_eq!(out_half.limited & limited::LINEAR_CAP, 0);
+    let max_rate = (0..m.arm_dof)
+        .map(|j| (out_half.q_target[j] - q_so[j]).abs() / dt)
+        .fold(0.0, f64::max);
+    assert!(
+        (max_rate - floor_rate).abs() < 0.005,
+        "dominant joint rate {max_rate:.4} should match floor {floor_rate:.4}"
+    );
+    let dp_half = k::sub(&m.tcp_pose(&out_half.q_target).p, &p0);
+    assert!(dp_half[0] > 0.00045, "expected boosted +X step, got {dp_half:?}");
+    assert!(dp_half[1].abs() < 1e-4 && dp_half[2].abs() < 1e-4, "direction deviated: {dp_half:?}");
+
+    // 2) Exact zero at neutral and at speed_scale = 0.
+    for (twist, speed_scale) in [([0.0; 6], 0.3), (half_twist, 0.0)] {
+        let out_zero = st.step(
+            &m,
+            &JogInput {
+                q_meas: q_so,
+                echo: q_so,
+                twist,
+                frame: FRAME_BASE,
+                mode: MODE_CARTESIAN,
+                dt_s: dt,
+                speed_scale,
+            },
+        );
+        assert_eq!(out_zero.status, status::OK);
+        assert_eq!(out_zero.q_target, q_so, "neutral/zero speed must stay exact zero");
+    }
+
+    // 3) Never exceeds existing Cartesian cap at current speed (10%: cap = 0.009 m/s).
+    let out_low_speed = st.step(
+        &m,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: [0.005, 0.0, 0.0, 0.0, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
+            dt_s: dt,
+            speed_scale: 0.1,
+        },
+    );
+    assert_eq!(out_low_speed.status, status::OK);
+    assert_eq!(out_low_speed.limited & limited::LINEAR_CAP, 0);
+    let tcp_speed_low = k::norm(&k::sub(&m.tcp_pose(&out_low_speed.q_target).p, &p0)) / dt;
+    let cap_10 = m.caps.linear_mps * 0.1;
+    assert!(
+        tcp_speed_low <= cap_10 + 1e-4 && tcp_speed_low >= cap_10 - 5e-4,
+        "10% floor must cap at current-speed Cartesian cap {cap_10:.5}, got {tcp_speed_low:.5}"
+    );
+
+    // 4) Full stick at 30% (already above floor) is unaffected.
+    let mut cfg_no_db = so_cfg();
+    cfg_no_db.jog_lag = Some(Box::new(JogLagPolicy {
+        tau_s: vec![FEETECH_TAU_S; 5],
+        dead_band_rad: Some(vec![0.0; 5]),
+        feedback_age_s: Some(0.11),
+    }));
+    let m_no_db = make_model(&cfg_no_db);
+    let full_inp = JogInput {
+        q_meas: q_so,
+        echo: q_so,
+        twist: [m.caps.linear_mps, 0.0, 0.0, 0.0, 0.0, 0.0],
+        frame: FRAME_BASE,
+        mode: MODE_CARTESIAN,
+        dt_s: dt,
+        speed_scale: 0.3,
+    };
+    let out_full_db = st.step(&m, &full_inp);
+    let mut st_no_db = JogState::default();
+    assert!(st_no_db.reseed(&m_no_db, &q_so));
+    let out_full_no_db = st_no_db.step(&m_no_db, &full_inp);
+    assert_eq!(out_full_db.q_target, out_full_no_db.q_target, "full stick must be unchanged by dead-band floor");
+
+    // 5) Floor never violates LAG_CAP, LAG_HOLD, ECHO_HOLD, or POSITION_LIMIT.
+    let mut cfg_tight_lag = so_cfg();
+    cfg_tight_lag.jog_lag = Some(Box::new(JogLagPolicy {
+        tau_s: vec![2.5; 5], // v_lag = (0.20 - 0.03 - 0.005) / (2.5 + 0.11 + 0.04) = 0.0623 rad/s < 0.12
+        dead_band_rad: Some(vec![FEETECH_DEAD_BAND_RAD; 5]),
+        feedback_age_s: Some(0.11),
+    }));
+    let m_tight = make_model(&cfg_tight_lag);
+    let mut st_tight = JogState::default();
+    assert!(st_tight.reseed(&m_tight, &q_so));
+    let out_lag_cap = st_tight.step(
+        &m_tight,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: half_twist,
+            frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
+            dt_s: dt,
+            speed_scale: 0.3,
+        },
+    );
+    assert_eq!(out_lag_cap.status, status::OK);
+    assert_ne!(out_lag_cap.limited & limited::LAG_CAP, 0);
+    for j in 0..m_tight.arm_dof {
+        let r = (out_lag_cap.q_target[j] - q_so[j]).abs() / dt;
+        assert!(r <= m_tight.v_lag[j] + 1e-9, "joint {j}: {r} > v_lag {}", m_tight.v_lag[j]);
+    }
+
+    let mut meas_hold = q_so;
+    meas_hold[1] -= LAG_HOLD_FRAC * m.lead + 0.01;
+    let out_hold = st.step(
+        &m,
+        &JogInput {
+            q_meas: meas_hold,
+            echo: q_so,
+            twist: half_twist,
+            frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
+            dt_s: dt,
+            speed_scale: 0.3,
+        },
+    );
+    assert_eq!(out_hold.status, status::OK);
+    assert_ne!(out_hold.limited & limited::LAG_HOLD, 0);
+    assert!(out_hold.scale < 1e-12);
+
+    let mut echo_hold = q_so;
+    echo_hold[1] -= super::ECHO_HOLD_RAD;
+    let out_echo = st.step(
+        &m,
+        &JogInput {
+            q_meas: q_so,
+            echo: echo_hold,
+            twist: half_twist,
+            frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
+            dt_s: dt,
+            speed_scale: 0.3,
+        },
+    );
+    assert_eq!(out_echo.status, status::OK);
+    assert_ne!(out_echo.limited & limited::ECHO_HOLD, 0);
+    assert!(out_echo.scale < 1e-12);
+}
+
+#[test]
+fn dead_band_floor_mode_joint_rate_per_joint_and_capped() {
+    let m = make_model(&so_cfg());
+    let q_so = [0.0, -0.45, 0.45, 0.95, 0.0, 0.0, 0.0, 0.0];
+    let dt = 0.04;
+    let floor_rate = FEETECH_DEAD_BAND_RAD / DEAD_BAND_BREAK_S; // 0.12 rad/s
+    let mut st = JogState::default();
+    assert!(st.reseed(&m, &q_so));
+
+    // Small single-axis J4 look at 30% (0.1 * 0.3 = 0.03 rad/s < 0.12) in both frames -> raised to 0.12 rad/s, J5 exact 0.
+    for frame in [FRAME_BASE, FRAME_CAMERA] {
+        let out = st.step(
+            &m,
+            &JogInput {
+                q_meas: q_so,
+                echo: q_so,
+                twist: [0.0, 0.0, 0.0, 0.1, 0.0, 0.0],
+                frame,
+                mode: MODE_JOINT_RATE,
+                dt_s: dt,
+                speed_scale: 0.3,
+            },
+        );
+        assert_eq!(out.status, status::OK);
+        assert_eq!(out.limited, 0);
+        assert!(((out.q_target[3] - q_so[3]) / dt - floor_rate).abs() < 1e-12);
+        assert_eq!(out.q_target[4], q_so[4]);
+    }
+
+    // Diagonal look: J4 small (+0.03 rad/s -> floor 0.12), J5 above floor (-0.15 rad/s -> unchanged), norm 0.192 <= 0.24.
+    let out_diag = st.step(
+        &m,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: [0.0, 0.0, 0.0, 0.1, -0.5, 0.0],
+            frame: FRAME_CAMERA,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.3,
+        },
+    );
+    assert_eq!(out_diag.status, status::OK);
+    assert!(((out_diag.q_target[3] - q_so[3]) / dt - floor_rate).abs() < 1e-12);
+    assert!(((out_diag.q_target[4] - q_so[4]) / dt - (-0.15)).abs() < 1e-12);
+
+    // Current-speed cap (FRAME_CAMERA at 10%: w_cap = 0.8 * 0.1 = 0.08 < 0.12): never exceeds w_cap.
+    let out_cap_1 = st.step(
+        &m,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: [0.0, 0.0, 0.0, 0.0, -0.1, 0.0],
+            frame: FRAME_CAMERA,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.1,
+        },
+    );
+    assert_eq!(out_cap_1.status, status::OK);
+    assert_eq!(out_cap_1.limited & limited::ANGULAR_CAP, 0);
+    assert!(((out_cap_1.q_target[4] - q_so[4]) / dt - (-0.08)).abs() < 1e-12);
+
+    let out_cap_diag = st.step(
+        &m,
+        &JogInput {
+            q_meas: q_so,
+            echo: q_so,
+            twist: [0.0, 0.0, 0.0, 0.1, -0.1, 0.0],
+            frame: FRAME_CAMERA,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.1,
+        },
+    );
+    assert_eq!(out_cap_diag.status, status::OK);
+    let r3 = (out_cap_diag.q_target[3] - q_so[3]) / dt;
+    let r4 = (out_cap_diag.q_target[4] - q_so[4]) / dt;
+    assert!(((r3 * r3 + r4 * r4).sqrt() - 0.08).abs() < 1e-12);
+
+    // Exact zero at neutral and at speed_scale = 0.
+    for (twist, speed_scale) in [([0.0; 6], 0.3), ([0.0, 0.0, 0.0, 0.1, -0.1, 0.0], 0.0)] {
+        let out_z = st.step(
+            &m,
+            &JogInput {
+                q_meas: q_so,
+                echo: q_so,
+                twist,
+                frame: FRAME_CAMERA,
+                mode: MODE_JOINT_RATE,
+                dt_s: dt,
+                speed_scale,
+            },
+        );
+        assert_eq!(out_z.status, status::OK);
+        assert_eq!(out_z.q_target, q_so);
+    }
+
+    // LAG_HOLD and POSITION_LIMIT still bound MODE_JOINT_RATE with floor active.
+    let mut meas_hold = q_so;
+    meas_hold[3] -= LAG_HOLD_FRAC * m.lead + 0.01;
+    let out_hold = st.step(
+        &m,
+        &JogInput {
+            q_meas: meas_hold,
+            echo: q_so,
+            twist: [0.0, 0.0, 0.0, 0.1, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.3,
+        },
+    );
+    assert_ne!(out_hold.limited & limited::LAG_HOLD, 0);
+    assert!(out_hold.scale < 1e-12);
+}
+
+#[test]
+fn dm_zero_dead_band_is_unaffected_by_dead_band_floor() {
+    let m = make_model(&ArmConfig::rebot_dm());
+    assert_eq!(&m.dead_band_rad()[..6], &[0.0; 6]);
+    let dt = 0.02;
+    let mut st = JogState::default();
+    assert!(st.reseed(&m, &B601_INSPECT));
+    let p0 = m.tcp_pose(&B601_INSPECT).p;
+
+    // Tiny Cartesian translation (0.01 * 0.3 = 0.003 m/s -> dominant joint rate << 0.12 rad/s): must NOT be boosted.
+    let out_cart = st.step(
+        &m,
+        &JogInput {
+            q_meas: B601_INSPECT,
+            echo: B601_INSPECT,
+            twist: [0.01, 0.0, 0.0, 0.0, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
+            dt_s: dt,
+            speed_scale: 0.3,
+        },
+    );
+    assert_eq!(out_cart.status, status::OK);
+    let dp = k::sub(&m.tcp_pose(&out_cart.q_target).p, &p0);
+    let want_dx = 0.01 * 0.3 * dt;
+    assert!((dp[0] - want_dx).abs() < 1e-6, "DM translation must stay unboosted: got {}, want {want_dx}", dp[0]);
+
+    // Tiny MODE_JOINT_RATE (0.05 * 0.3 = 0.015 rad/s): must NOT be boosted.
+    let out_jr = st.step(
+        &m,
+        &JogInput {
+            q_meas: B601_INSPECT,
+            echo: B601_INSPECT,
+            twist: [0.0, 0.0, 0.0, 0.05, -0.04, 0.0],
+            frame: FRAME_CAMERA,
+            mode: MODE_JOINT_RATE,
+            dt_s: dt,
+            speed_scale: 0.3,
+        },
+    );
+    assert_eq!(out_jr.status, status::OK);
+    assert!(((out_jr.q_target[3] - B601_INSPECT[3]) - 0.05 * 0.3 * dt).abs() < 1e-12);
+    assert!(((out_jr.q_target[4] - B601_INSPECT[4]) - (-0.04 * 0.3 * dt)).abs() < 1e-12);
 }
