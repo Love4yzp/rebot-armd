@@ -12,9 +12,18 @@ use std::time::Instant;
 
 use crate::driver::{ArmDriver, ArmDriverError, TorqueProgress};
 use crate::model::JointState;
-use crate::torque::shadow::{EvidenceProvenance, RxStampKind, ShadowDriverObs, ShadowInputKind};
+use crate::torque::shadow::{
+    EvidenceProvenance, RxStampKind, ShadowDriverObs, ShadowInput, ShadowInputKind,
+};
 use crate::torque::{ChannelMask, MotorWriteOutcome, WriteKind, MAX_CHANNELS};
 use crate::transport::TransportError;
+
+#[inline]
+fn bump_order_seq(counter: &mut u64) -> u64 {
+    let s = *counter;
+    *counter = s.wrapping_add(1).max(1);
+    s
+}
 
 /// Fixed-size per-release record buffer capacity (zero RT heap allocation).
 pub const RELEASE_TAP_BUF_CAP: usize = 64;
@@ -44,6 +53,7 @@ pub struct ReleaseTapBuffer {
     last_axis_feedback_at: [Option<Instant>; MAX_CHANNELS],
     feedback_scratch: Vec<Option<Instant>>,
     seen_quarantine_seq: u64,
+    seen_missing_rx_seq: u64,
 }
 
 impl ReleaseTapBuffer {
@@ -56,6 +66,7 @@ impl ReleaseTapBuffer {
             last_axis_feedback_at: [None; MAX_CHANNELS],
             feedback_scratch: Vec::with_capacity(MAX_CHANNELS),
             seen_quarantine_seq: 0,
+            seen_missing_rx_seq: 0,
         }
     }
 
@@ -78,6 +89,7 @@ impl ReleaseTapBuffer {
     pub fn reset_driver_cursors(&mut self) {
         self.last_axis_feedback_at = [None; MAX_CHANNELS];
         self.seen_quarantine_seq = 0;
+        self.seen_missing_rx_seq = 0;
         self.len = 0;
         self.dropped = 0;
         self.buf = [None; RELEASE_TAP_BUF_CAP];
@@ -122,6 +134,15 @@ impl ReleaseTapBuffer {
         &mut self,
         mut emit: impl FnMut(Instant, ShadowInputKind),
     ) -> u64 {
+        self.sort_and_drain_records(|rec| emit(rec.timestamp, rec.kind))
+    }
+
+    /// Sort staged records in-place by `(timestamp, order_rank, source_seq)` (zero alloc) and
+    /// drain complete `OrderedTapRecord` entries in order.
+    pub fn sort_and_drain_records(
+        &mut self,
+        mut emit: impl FnMut(OrderedTapRecord),
+    ) -> u64 {
         let n = self.len;
         // Insertion sort on <= 64 items: O(n) when already ordered, 0 allocations, stable.
         for i in 1..n {
@@ -140,7 +161,7 @@ impl ReleaseTapBuffer {
         }
         for slot in self.buf.iter_mut().take(n) {
             if let Some(rec) = slot.take() {
-                emit(rec.timestamp, rec.kind);
+                emit(rec);
             }
         }
         self.len = 0;
@@ -149,6 +170,12 @@ impl ReleaseTapBuffer {
 
     /// Pull any newly recorded serial line quarantines from pure read-only driver getter.
     pub fn pull_driver_quarantines(&mut self, drv: &dyn ArmDriver) {
+        let mut local_seq = self.next_source_seq;
+        self.pull_driver_quarantines_with_seq(drv, &mut local_seq);
+        self.next_source_seq = local_seq;
+    }
+
+    fn pull_driver_quarantines_with_seq(&mut self, drv: &dyn ArmDriver, order_seq: &mut u64) {
         let mut q_buf = [(None, 0u64); 32];
         let (copied, new_seen, dropped) = drv
             .shadow()
@@ -157,12 +184,13 @@ impl ReleaseTapBuffer {
         if dropped > 0 {
             self.record_dropped(dropped);
         }
-        for &(at_opt, q_seq) in q_buf.iter().take(copied) {
+        for &(at_opt, _q_seq) in q_buf.iter().take(copied) {
             if let Some(at) = at_opt {
+                let seq = bump_order_seq(order_seq);
                 self.push(
                     at,
                     ORDER_RANK_TIMEOUT_OR_QUARANTINE,
-                    q_seq,
+                    seq,
                     ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
                         device: 0,
                         now: at,
@@ -172,13 +200,76 @@ impl ReleaseTapBuffer {
         }
     }
 
+    /// Pull any newly recorded missing-timestamp feedback rejections from pure read-only driver
+    /// getter (e.g. RobStride CAN feedback with `rx_time == None`), emitting stillness-reset events.
+    fn pull_driver_missing_rx_stamps_with_seq(
+        &mut self,
+        drv: &dyn ArmDriver,
+        states: &[JointState],
+        order_seq: &mut u64,
+    ) {
+        let mut m_buf = [(0u8, None, 0u64); 32];
+        let (copied, new_seen, dropped) = drv
+            .shadow()
+            .copy_missing_rx_stamps_since(self.seen_missing_rx_seq, &mut m_buf);
+        self.seen_missing_rx_seq = new_seen;
+        if dropped > 0 {
+            self.record_dropped(dropped);
+        }
+        for &(axis, at_opt, _m_seq) in m_buf.iter().take(copied) {
+            if let Some(decode_now) = at_opt {
+                let axis_idx = usize::from(axis);
+                if axis_idx >= MAX_CHANNELS {
+                    continue;
+                }
+                self.last_axis_feedback_at[axis_idx] = None;
+                let pos = states
+                    .get(axis_idx)
+                    .map(|s| s.position)
+                    .filter(|p| p.is_finite())
+                    .unwrap_or(0.0);
+                let seq = bump_order_seq(order_seq);
+                self.push(
+                    decode_now,
+                    ORDER_RANK_NORMAL,
+                    seq,
+                    ShadowInputKind::DriverObs(ShadowDriverObs::CausalSample {
+                        channel: axis,
+                        sample_id: seq,
+                        stamp: RxStampKind::Missing { reset_window: true },
+                        decode_now,
+                        position_rad: pos,
+                        velocity_rad_s: None,
+                        temperature_c: None,
+                        reported_enabled: None,
+                        correlated_after_write_done: None,
+                        poll_issued: None,
+                        provenance: EvidenceProvenance::HardwareCausal,
+                    }),
+                );
+            }
+        }
+    }
+
     /// Post-call tap for driver feedback reads: inspects already-returned `states` + pure
-    /// `feedback_instants_into` getter + pure `copy_line_quarantines_since` getter.
+    /// `feedback_instants_into`, `copy_missing_rx_stamps_since`, and `copy_line_quarantines_since`.
     pub fn tap_read_post_call(
         &mut self,
         drv: &dyn ArmDriver,
         states: &[JointState],
         dof: usize,
+    ) {
+        let mut local_seq = self.next_source_seq;
+        self.tap_read_post_call_with_seq(drv, states, dof, &mut local_seq);
+        self.next_source_seq = local_seq;
+    }
+
+    fn tap_read_post_call_with_seq(
+        &mut self,
+        drv: &dyn ArmDriver,
+        states: &[JointState],
+        dof: usize,
+        order_seq: &mut u64,
     ) {
         drv.feedback_instants_into(&mut self.feedback_scratch);
         let count = dof
@@ -187,6 +278,7 @@ impl ReleaseTapBuffer {
             .min(self.feedback_scratch.len());
         for axis in 0..count {
             let Some(rx_at) = self.feedback_scratch[axis] else {
+                self.last_axis_feedback_at[axis] = None;
                 continue;
             };
             if self.last_axis_feedback_at[axis] == Some(rx_at) {
@@ -197,7 +289,7 @@ impl ReleaseTapBuffer {
             if !s.position.is_finite() {
                 continue;
             }
-            let seq = self.next_seq();
+            let seq = bump_order_seq(order_seq);
             self.push(
                 rx_at,
                 ORDER_RANK_NORMAL,
@@ -221,7 +313,8 @@ impl ReleaseTapBuffer {
                 }),
             );
         }
-        self.pull_driver_quarantines(drv);
+        self.pull_driver_missing_rx_stamps_with_seq(drv, states, order_seq);
+        self.pull_driver_quarantines_with_seq(drv, order_seq);
     }
 
     /// Post-call tap for bounded motion / hold writes using the already-returned outcome and masks.
@@ -233,6 +326,30 @@ impl ReleaseTapBuffer {
         sent_mask_u64: u64,
         unsent_outcome: MotorWriteOutcome,
         now: Instant,
+    ) {
+        let mut local_seq = self.next_source_seq;
+        self.tap_write_post_call_with_seq(
+            drv,
+            kind,
+            target_mask_u64,
+            sent_mask_u64,
+            unsent_outcome,
+            now,
+            &mut local_seq,
+        );
+        self.next_source_seq = local_seq;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tap_write_post_call_with_seq(
+        &mut self,
+        drv: &dyn ArmDriver,
+        kind: WriteKind,
+        target_mask_u64: u64,
+        sent_mask_u64: u64,
+        unsent_outcome: MotorWriteOutcome,
+        now: Instant,
+        order_seq: &mut u64,
     ) {
         let mut target_mask = ChannelMask::EMPTY;
         let mut outcomes = [MotorWriteOutcome::NotTargeted; MAX_CHANNELS];
@@ -249,7 +366,7 @@ impl ReleaseTapBuffer {
             };
         }
         if !target_mask.is_empty() {
-            let seq = self.next_seq();
+            let seq = bump_order_seq(order_seq);
             self.push(
                 now,
                 ORDER_RANK_NORMAL,
@@ -265,7 +382,7 @@ impl ReleaseTapBuffer {
                 }),
             );
         }
-        self.pull_driver_quarantines(drv);
+        self.pull_driver_quarantines_with_seq(drv, order_seq);
     }
 
     /// Post-call tap for enable / disable start and poll calls (`begin_torque_budgeted`,
@@ -278,32 +395,113 @@ impl ReleaseTapBuffer {
         res: &Result<TorqueProgress, ArmDriverError>,
         dof: usize,
     ) {
+        let mut local_seq = self.next_source_seq;
+        self.tap_torque_progress_post_call_with_seq(
+            drv,
+            kind,
+            prev_dispatched_mask,
+            res,
+            dof,
+            &mut local_seq,
+        );
+        self.next_source_seq = local_seq;
+    }
+
+    fn tap_torque_progress_post_call_with_seq(
+        &mut self,
+        drv: &dyn ArmDriver,
+        kind: WriteKind,
+        prev_dispatched_mask: u64,
+        res: &Result<TorqueProgress, ArmDriverError>,
+        dof: usize,
+        order_seq: &mut u64,
+    ) {
         let count = dof.min(MAX_CHANNELS);
         let full_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
         let now = drv.clock_now();
-        let (sent_mask, unsent_outcome) = match kind {
-            WriteKind::Enable => match res {
-                Ok(TorqueProgress::Done(_)) => (full_mask, MotorWriteOutcome::Sent),
-                Ok(TorqueProgress::Pending { .. }) => (0, MotorWriteOutcome::Deferred),
-                Err(err) => (0, map_driver_err_to_outcome(err)),
-            },
-            WriteKind::DisableRequested | WriteKind::DisableProtective => {
-                let new_sent = (drv.disable_dispatched_mask() & !prev_dispatched_mask) & full_mask;
-                let unsent = match res {
-                    Ok(TorqueProgress::Done(_)) => MotorWriteOutcome::Sent,
-                    Ok(TorqueProgress::Pending { .. }) => MotorWriteOutcome::Deferred,
-                    Err(err) => map_driver_err_to_outcome(err),
+        match kind {
+            WriteKind::Enable => {
+                let (sent_mask, unsent_outcome) = match res {
+                    Ok(TorqueProgress::Done(_)) => (full_mask, MotorWriteOutcome::Sent),
+                    Ok(TorqueProgress::Pending { .. }) => (0, MotorWriteOutcome::Deferred),
+                    Err(err) => (0, map_driver_err_to_outcome(err)),
                 };
-                let sent = if matches!(res, Ok(TorqueProgress::Done(_))) && new_sent == 0 {
-                    full_mask
-                } else {
-                    new_sent
-                };
-                (sent, unsent)
+                self.tap_write_post_call_with_seq(
+                    drv,
+                    kind,
+                    full_mask,
+                    sent_mask,
+                    unsent_outcome,
+                    now,
+                    order_seq,
+                );
             }
-            _ => (0, MotorWriteOutcome::Deferred),
-        };
-        self.tap_write_post_call(drv, kind, full_mask, sent_mask, unsent_outcome, now);
+            WriteKind::DisableRequested | WriteKind::DisableProtective => {
+                // Report `Sent` strictly for axes whose disable frame was actually written during
+                // this call. Cached terminal completion (e.g. Feetech `BeginKeyDecision::Terminal`)
+                // or verify-only completion with `new_sent == 0` MUST NOT emit `Sent`.
+                let new_sent = (drv.disable_dispatched_mask() & !prev_dispatched_mask) & full_mask;
+                match res {
+                    Ok(TorqueProgress::Done(_)) => {
+                        if new_sent != 0 {
+                            self.tap_write_post_call_with_seq(
+                                drv,
+                                kind,
+                                new_sent,
+                                new_sent,
+                                MotorWriteOutcome::NotTargeted,
+                                now,
+                                order_seq,
+                            );
+                        } else {
+                            self.pull_driver_quarantines_with_seq(drv, order_seq);
+                        }
+                    }
+                    Ok(TorqueProgress::Pending { .. }) => {
+                        let remaining_targets = full_mask & !prev_dispatched_mask;
+                        if remaining_targets != 0 {
+                            self.tap_write_post_call_with_seq(
+                                drv,
+                                kind,
+                                remaining_targets,
+                                new_sent,
+                                MotorWriteOutcome::Deferred,
+                                now,
+                                order_seq,
+                            );
+                        } else {
+                            self.pull_driver_quarantines_with_seq(drv, order_seq);
+                        }
+                    }
+                    Err(err) => {
+                        let target_mask = {
+                            let rem = full_mask & !prev_dispatched_mask;
+                            if rem != 0 { rem } else { full_mask }
+                        };
+                        self.tap_write_post_call_with_seq(
+                            drv,
+                            kind,
+                            target_mask,
+                            new_sent,
+                            map_driver_err_to_outcome(err),
+                            now,
+                            order_seq,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.tap_write_post_call_with_seq(
+                    drv,
+                    kind,
+                    full_mask,
+                    0,
+                    MotorWriteOutcome::Deferred,
+                    now,
+                    order_seq,
+                );
+            }
+        }
     }
 }
 
@@ -329,8 +527,65 @@ pub fn map_driver_err_to_outcome(err: &ArmDriverError) -> MotorWriteOutcome {
 }
 
 impl crate::torque::shadow::ShadowRuntime {
-    /// Sort and commit the fixed-size per-release tap buffer into `pending_inputs` in exact
-    /// `(timestamp, order_rank, source_seq)` order, forwarding any overflow to loss cutoff.
+    /// Allocate the next shared monotonic capture order sequence across immediate FIFO inputs
+    /// (`Stop`, `LeaseLoss`, `Grasp`, `Release`, ...) and post-call driver tap records.
+    #[inline]
+    pub(super) fn alloc_order_seq(&mut self) -> u64 {
+        bump_order_seq(&mut self.next_order_seq)
+    }
+
+    /// Insert an input into `pending_inputs` in unified `(edge_instant, order_rank, order_seq)`
+    /// order while preserving strictly monotonic `ShadowInput.seq` across ring slots (zero alloc,
+    /// O(1) when already ordered).
+    #[inline]
+    pub(super) fn insert_ordered_input(
+        &mut self,
+        edge_instant: Instant,
+        order_rank: u8,
+        order_seq: u64,
+        kind: ShadowInputKind,
+    ) {
+        let seq = self.alloc_seq();
+        let Some(ref mut inner) = self.inner else {
+            return;
+        };
+        let cap = inner.pending_inputs.len();
+        if self.pending_len >= cap {
+            self.overflow.record_staging_loss(seq, 1);
+            return;
+        }
+        let new_key = (edge_instant, order_rank, order_seq);
+        let mut pos = self.pending_len;
+        self.pending_len += 1;
+        let mut carry_seq = seq;
+        while pos > 0 {
+            let prev_idx = (self.pending_head + pos - 1) % cap;
+            let prev = inner.pending_inputs[prev_idx].expect("populated pending slot");
+            if (prev.edge_instant, prev.order_rank, prev.order_seq) <= new_key {
+                break;
+            }
+            let cur_idx = (self.pending_head + pos) % cap;
+            let prev_seq = prev.seq;
+            inner.pending_inputs[cur_idx] = Some(ShadowInput {
+                seq: carry_seq,
+                ..prev
+            });
+            carry_seq = prev_seq;
+            pos -= 1;
+        }
+        let ins_idx = (self.pending_head + pos) % cap;
+        inner.pending_inputs[ins_idx] = Some(ShadowInput {
+            seq: carry_seq,
+            edge_instant,
+            order_rank,
+            order_seq,
+            kind,
+        });
+    }
+
+    /// Sort and merge the fixed-size per-release tap buffer into `pending_inputs` in exact
+    /// unified `(timestamp, order_rank, order_seq)` order alongside immediate FIFO inputs
+    /// (such as `Stop`), forwarding any overflow to the existing loss cutoff.
     pub fn commit_release_tap_buffer(&mut self) {
         if !self.is_enabled() {
             return;
@@ -345,14 +600,14 @@ impl crate::torque::shadow::ShadowRuntime {
         let mut staged = [None; RELEASE_TAP_BUF_CAP];
         let mut count = 0usize;
         let dropped = self.inner.as_mut().map_or(0, |inner| {
-            inner.tap_buf.sort_and_drain(|ts, kind| {
-                staged[count] = Some((ts, kind));
+            inner.tap_buf.sort_and_drain_records(|rec| {
+                staged[count] = Some(rec);
                 count += 1;
             })
         });
         for slot in staged.iter_mut().take(count) {
-            if let Some((ts, kind)) = slot.take() {
-                self.enqueue_at(ts, kind);
+            if let Some(rec) = slot.take() {
+                self.insert_ordered_input(rec.timestamp, rec.order_rank, rec.source_seq, rec.kind);
             }
         }
         if dropped > 0 {
@@ -361,7 +616,7 @@ impl crate::torque::shadow::ShadowRuntime {
     }
 
     /// Post-call executor tap after a driver feedback read (`read_joint_states_budgeted`).
-    /// For Damiao (which keeps PR1 staging), delegates to `drain_from_driver`; for
+    /// For Damiao (which keeps PR1 RX correlator staging), delegates to `drain_from_driver`; for
     /// Feetech/FashionStar/RobStride, records the already-returned states and pure getters.
     #[inline]
     pub fn tap_driver_read_post_call(
@@ -377,8 +632,11 @@ impl crate::torque::shadow::ShadowRuntime {
             self.drain_from_driver(drv);
             return;
         }
+        let order_seq = &mut self.next_order_seq;
         if let Some(ref mut inner) = self.inner {
-            inner.tap_buf.tap_read_post_call(drv, states, dof);
+            inner
+                .tap_buf
+                .tap_read_post_call_with_seq(drv, states, dof, order_seq);
         }
     }
 
@@ -396,18 +654,20 @@ impl crate::torque::shadow::ShadowRuntime {
         if !self.is_enabled() {
             return;
         }
-        if !drv.shadow().uses_post_call_executor_tap() {
+        if !drv.shadow().uses_post_call_write_tap() {
             self.drain_from_driver(drv);
             return;
         }
+        let order_seq = &mut self.next_order_seq;
         if let Some(ref mut inner) = self.inner {
-            inner.tap_buf.tap_write_post_call(
+            inner.tap_buf.tap_write_post_call_with_seq(
                 drv,
                 kind,
                 target_mask_u64,
                 sent_mask_u64,
                 unsent_outcome,
                 now,
+                order_seq,
             );
         }
     }
@@ -425,17 +685,19 @@ impl crate::torque::shadow::ShadowRuntime {
         if !self.is_enabled() {
             return;
         }
-        if !drv.shadow().uses_post_call_executor_tap() {
+        if !drv.shadow().uses_post_call_write_tap() {
             self.drain_from_driver(drv);
             return;
         }
+        let order_seq = &mut self.next_order_seq;
         if let Some(ref mut inner) = self.inner {
-            inner.tap_buf.tap_torque_progress_post_call(
+            inner.tap_buf.tap_torque_progress_post_call_with_seq(
                 drv,
                 kind,
                 prev_dispatched_mask,
                 res,
                 dof,
+                order_seq,
             );
         }
     }
@@ -446,8 +708,29 @@ impl crate::torque::shadow::ShadowRuntime {
         if !self.is_enabled() || !drv.shadow().uses_post_call_executor_tap() {
             return;
         }
+        let order_seq = &mut self.next_order_seq;
         if let Some(ref mut inner) = self.inner {
-            inner.tap_buf.pull_driver_quarantines(drv);
+            inner.tap_buf.pull_driver_quarantines_with_seq(drv, order_seq);
         }
+    }
+
+    /// Test-only helper: commits the tap buffer and returns a snapshot of the merged `pending_inputs`
+    /// FIFO in exact processing order (`(seq, edge_instant, order_rank, order_seq, kind)`).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_commit_and_peek_pending(&mut self) -> Vec<(u64, Instant, u8, u64, ShadowInputKind)> {
+        self.commit_release_tap_buffer();
+        let Some(ref inner) = self.inner else {
+            return Vec::new();
+        };
+        let cap = inner.pending_inputs.len();
+        let mut out = Vec::with_capacity(self.pending_len);
+        for i in 0..self.pending_len {
+            let idx = (self.pending_head + i) % cap;
+            if let Some(item) = inner.pending_inputs[idx] {
+                out.push((item.seq, item.edge_instant, item.order_rank, item.order_seq, item.kind));
+            }
+        }
+        out
     }
 }

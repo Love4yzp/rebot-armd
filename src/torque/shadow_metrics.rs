@@ -509,6 +509,8 @@ pub enum ShadowStopCause {
     PolicyStop,
     CollisionGuard,
     TorqueGuard,
+    EStop,
+    Watchdog,
 }
 
 /// Source cause for owner-side `StopKind::LeaseLoss` tap deduplication (per cause per generation).
@@ -530,6 +532,8 @@ pub struct ShadowTapTracker {
     pub last_policy_stop_gen: Option<u64>,
     pub last_collision_guard_gen: Option<u64>,
     pub last_torque_guard_gen: Option<u64>,
+    pub last_estop_gen: Option<u64>,
+    pub last_watchdog_gen: Option<u64>,
     pub last_displaced_lease_gen: Option<u64>,
     pub last_disconnect_hold_gen: Option<u64>,
 }
@@ -538,6 +542,12 @@ impl ShadowTapTracker {
     #[inline]
     pub fn reset_faults(&mut self, current_mask: u16) {
         self.observed_fault_kinds = current_mask;
+        if (current_mask & crate::safety::FaultKind::Estop.bit()) == 0 {
+            self.last_estop_gen = None;
+        }
+        if (current_mask & crate::safety::FaultKind::WatchdogTimeout.bit()) == 0 {
+            self.last_watchdog_gen = None;
+        }
     }
 
     #[inline]
@@ -546,6 +556,8 @@ impl ShadowTapTracker {
         self.last_policy_stop_gen = None;
         self.last_collision_guard_gen = None;
         self.last_torque_guard_gen = None;
+        self.last_estop_gen = None;
+        self.last_watchdog_gen = None;
         self.last_displaced_lease_gen = None;
         self.last_disconnect_hold_gen = None;
     }
@@ -557,6 +569,8 @@ impl ShadowTapTracker {
             ShadowStopCause::PolicyStop => &mut self.last_policy_stop_gen,
             ShadowStopCause::CollisionGuard => &mut self.last_collision_guard_gen,
             ShadowStopCause::TorqueGuard => &mut self.last_torque_guard_gen,
+            ShadowStopCause::EStop => &mut self.last_estop_gen,
+            ShadowStopCause::Watchdog => &mut self.last_watchdog_gen,
         };
         if *slot == Some(gen) {
             return false;

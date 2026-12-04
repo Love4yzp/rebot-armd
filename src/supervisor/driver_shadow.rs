@@ -548,6 +548,7 @@ impl SupervisorInner {
             self.torque_shadow.tap_tracker_mut().clear_grasp_dedup();
             let live_intent = self.shadow_live_intent();
             let live_is_torqued = self.is_torqued;
+            let lease_gen = self.shadow_current_lease_gen();
             for idx in 0..=8u8 {
                 let Some(kind) = crate::safety::FaultKind::from_bit_index(idx) else {
                     continue;
@@ -557,6 +558,13 @@ impl SupervisorInner {
                 }
                 match kind {
                     crate::safety::FaultKind::Estop => {
+                        if !self
+                            .torque_shadow
+                            .tap_tracker_mut()
+                            .should_emit_stop(crate::torque::shadow::ShadowStopCause::EStop, lease_gen)
+                        {
+                            continue;
+                        }
                         self.torque_shadow
                             .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
                                 kind: crate::torque::StopKind::EStop,
@@ -566,6 +574,12 @@ impl SupervisorInner {
                             });
                     }
                     crate::safety::FaultKind::WatchdogTimeout => {
+                        if !self.torque_shadow.tap_tracker_mut().should_emit_stop(
+                            crate::torque::shadow::ShadowStopCause::Watchdog,
+                            lease_gen,
+                        ) {
+                            continue;
+                        }
                         self.torque_shadow
                             .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
                                 kind: crate::torque::StopKind::Watchdog,
@@ -722,12 +736,12 @@ impl SupervisorInner {
     pub(crate) fn shadow_record_estop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         if self.torque_shadow.is_enabled() {
+            let lease_gen = self.shadow_current_lease_gen();
             let tracker = self.torque_shadow.tap_tracker_mut();
-            let bit = crate::safety::FaultKind::Estop.bit();
-            if (tracker.observed_fault_kinds & bit) != 0 {
+            if !tracker.should_emit_stop(crate::torque::shadow::ShadowStopCause::EStop, lease_gen) {
                 return;
             }
-            tracker.mark_fault_bit(bit);
+            tracker.mark_fault_bit(crate::safety::FaultKind::Estop.bit());
             tracker.clear_grasp_dedup();
             self.torque_shadow
                 .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
@@ -743,12 +757,13 @@ impl SupervisorInner {
     pub(crate) fn shadow_record_watchdog(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         if self.torque_shadow.is_enabled() {
+            let lease_gen = self.shadow_current_lease_gen();
             let tracker = self.torque_shadow.tap_tracker_mut();
-            let bit = crate::safety::FaultKind::WatchdogTimeout.bit();
-            if (tracker.observed_fault_kinds & bit) != 0 {
+            if !tracker.should_emit_stop(crate::torque::shadow::ShadowStopCause::Watchdog, lease_gen)
+            {
                 return;
             }
-            tracker.mark_fault_bit(bit);
+            tracker.mark_fault_bit(crate::safety::FaultKind::WatchdogTimeout.bit());
             tracker.clear_grasp_dedup();
             self.torque_shadow
                 .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
@@ -900,7 +915,7 @@ impl SupervisorInner {
         let shadow_rt = &mut self.torque_shadow;
         if let Some(d) = self.driver.as_mut() {
             let _ = d.try_with_mut(|drv| {
-                if drv.shadow().uses_post_call_executor_tap() {
+                if drv.shadow().uses_post_call_write_tap() {
                     shadow_rt.tap_driver_write_post_call(drv, kind, full_mask, sent_mask, unsent, now);
                 }
             });

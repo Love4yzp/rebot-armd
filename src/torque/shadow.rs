@@ -960,6 +960,8 @@ pub enum ShadowFaultInjection {
 pub struct ShadowInput {
     pub seq: u64,
     pub edge_instant: Instant,
+    pub order_rank: u8,
+    pub order_seq: u64,
     pub kind: ShadowInputKind,
 }
 
@@ -1139,7 +1141,7 @@ impl<T> ExclusiveProducer<T> {
 ///    off-thread reclamation frees it outside `armd-control`.
 pub(super) struct ShadowRuntimeInner {
     state: Box<TorqueState>,
-    pending_inputs: Box<[Option<ShadowInput>]>,
+    pub(super) pending_inputs: Box<[Option<ShadowInput>]>,
     driver_scratch: Box<[Option<ShadowDriverObs>]>,
     pub(super) tap_buf: super::shadow_tap::ReleaseTapBuffer,
     ring_tx: ExclusiveProducer<ShadowRecord>,
@@ -1161,15 +1163,16 @@ pub struct ShadowRuntime {
     vendor: VendorKind,
     clock: ShadowClock,
     next_input_seq: u64,
+    pub(super) next_order_seq: u64,
     next_live_op_id: u64,
     last_release_hold_mask: ChannelMask,
     enable_binding: EnableBinding,
     disable_binding: DisableBinding,
     park_binding: ParkBinding,
-    pending_head: usize,
-    pending_len: usize,
+    pub(super) pending_head: usize,
+    pub(super) pending_len: usize,
     pub(super) inner: Option<Box<ShadowRuntimeInner>>,
-    overflow: Arc<ShadowOverflowAtomics>,
+    pub(super) overflow: Arc<ShadowOverflowAtomics>,
     /// Retained handle to the paired off-thread hub (used by direct `SupervisorInner` tests and
     /// cloned into `ArmSupervisor` at startup; never locked on RT!).
     hub: Option<Arc<TorqueShadowHub>>,
@@ -1200,6 +1203,7 @@ impl ShadowRuntime {
             vendor: VendorKind::Damiao,
             clock: ShadowClock::new(None),
             next_input_seq: 1,
+            next_order_seq: 1,
             next_live_op_id: 1,
             last_release_hold_mask: ChannelMask::EMPTY,
             enable_binding: EnableBinding::default(),
@@ -1234,6 +1238,7 @@ impl ShadowRuntime {
                 vendor,
                 clock: ShadowClock::new(driver_clock),
                 next_input_seq: 1,
+                next_order_seq: 1,
                 next_live_op_id: 1,
                 last_release_hold_mask: ChannelMask::EMPTY,
                 enable_binding: EnableBinding::default(),
@@ -1270,6 +1275,7 @@ impl ShadowRuntime {
                 vendor,
                 clock: ShadowClock::new(driver_clock),
                 next_input_seq: 1,
+                next_order_seq: 1,
                 next_live_op_id: 1,
                 last_release_hold_mask: ChannelMask::EMPTY,
                 enable_binding: EnableBinding::default(),
@@ -1314,6 +1320,7 @@ impl ShadowRuntime {
             vendor,
             clock: ShadowClock::new(driver_clock),
             next_input_seq: 1,
+            next_order_seq: 1,
             next_live_op_id: 1,
             last_release_hold_mask: ChannelMask::EMPTY,
             enable_binding: EnableBinding::default(),
@@ -1511,16 +1518,13 @@ impl ShadowRuntime {
     }
 
     #[inline]
-    fn alloc_seq(&mut self) -> u64 {
+    pub(super) fn alloc_seq(&mut self) -> u64 {
         let s = self.next_input_seq;
         self.next_input_seq = self.next_input_seq.saturating_add(1);
         self.overflow.last_allocated_seq.fetch_max(s, Ordering::Release);
         s
     }
 
-    /// Enqueue an owner or driver input into the single ordered FIFO with its exact edge timestamp.
-    /// Zero heap allocation, zero locks. On overflow, assigns a sequence position and publishes
-    /// `first_staging_loss_seq` atomically.
     #[inline]
     pub fn enqueue(&mut self, kind: ShadowInputKind) {
         if !self.enabled {
@@ -1535,22 +1539,8 @@ impl ShadowRuntime {
         if !self.enabled {
             return;
         }
-        let seq = self.alloc_seq();
-        let Some(ref mut inner) = self.inner else {
-            return;
-        };
-        let cap = inner.pending_inputs.len();
-        if self.pending_len < cap {
-            let slot = (self.pending_head + self.pending_len) % cap;
-            inner.pending_inputs[slot] = Some(ShadowInput {
-                seq,
-                edge_instant,
-                kind,
-            });
-            self.pending_len += 1;
-        } else {
-            self.overflow.record_staging_loss(seq, 1);
-        }
+        let order_seq = self.alloc_order_seq();
+        self.insert_ordered_input(edge_instant, super::shadow_tap::ORDER_RANK_NORMAL, order_seq, kind);
     }
 
     /// Copy staged observations out of a driver (while the driver lock is ALREADY held) into
@@ -1609,15 +1599,23 @@ impl ShadowRuntime {
         self.enabled && (self.pending_len > 0 || self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped()))
     }
 
-    /// Bounded control-thread flush: processes at most `max_inputs` items and stops once `now_fn() > stop_at`.
     pub fn flush_deferred_steps_bounded(
         &mut self,
         max_inputs: usize,
         stop_at: Option<Instant>,
         mut now_fn: impl FnMut() -> Instant,
     ) -> usize {
-        self.commit_release_tap_buffer();
-        if !self.enabled || self.pending_len == 0 || max_inputs == 0 || self.inner.is_none() {
+        if !self.enabled || max_inputs == 0 || self.inner.is_none() {
+            return 0;
+        }
+        let has_tap = self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped());
+        if has_tap {
+            if stop_at.is_some_and(|dl| now_fn() > dl) {
+                return 0;
+            }
+            self.commit_release_tap_buffer();
+        }
+        if self.pending_len == 0 {
             return 0;
         }
         let mut processed = 0usize;
