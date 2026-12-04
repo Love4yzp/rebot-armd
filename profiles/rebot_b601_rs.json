@@ -1,5 +1,17 @@
 {
-  "_note": "reBot B601-RS (RobStride, --follower rebot-rs), 6 arm joints, no gripper joint. NOT VERIFIED ON HARDWARE: joint signs / zero offsets against the motors, joint limits, the workspace check points (copied from the B601-DM gripper envelope) and the URDF inertials (rs_arm.xml lists different link masses) need checking on a real arm before use.",
+  "_note": "reBot B601-RS (RobStride, --follower rebot-rs), 6 arm joints, no gripper joint. Status: doc_based_unqualified — NOT VERIFIED ON HARDWARE. Limits, joint signs, zero offsets, workspace clearance, resting pose, motor IDs/host ID, wire scaling, and URDF inertials must be measured before motion.",
+  "_qualification_status": "doc_based_unqualified",
+  "_measure_before_motion": {
+    "limits": "measure before motion — copied from assets/ReBot_Arm_RS.urdf; verify mechanical hard stops and soft margins on hardware",
+    "signs": "measure before motion — chain.joints[].sign defaults to 1.0; verify physical motor direction vs URDF axis for J1..J6 on hardware",
+    "zeros": "measure before motion — chain.joints[].offset_rad defaults to 0.0 and home_positions to [0..0]; verify mechanical zero pose on hardware",
+    "clearance": "measure before motion — workspace.check_points_end_m copied from B601-DM gripper envelope and link_capsules/self_collision are unset; measure end-effector envelope, floor_z_m, and base clearance on hardware",
+    "resting_pose": "measure before motion — omitted (null) so automatic torque release is forbidden until folded rest pose and support torque limits are measured on hardware",
+    "motor_ids_and_host_id": "measure on hardware — current driver assumes CAN IDs [1, 2, 3, 4, 5, 6] and master_id 0xFD; verify programmed IDs via read-only Type 0 scan before enabling",
+    "wire_limits": "measure on hardware — driver defaults to RobStrideLimits (±4*pi rad, ±30 rad/s, ±18 N·m, kp 0..500, kd 0..5); verify exact motor model scaling against vendor documentation",
+    "inertials": "measure on hardware — assets/ReBot_Arm_RS.urdf link masses differ from rs_arm.xml; verify link masses or gravity residuals before enabling gravity compensation or collision guard",
+    "power_and_termination": "measure on hardware — confirm supply voltage/current rating, common ground, and 120 ohm CAN termination at both bus ends"
+  },
   "profile_id": "rebot_b601_rs",
   "profile_version": 1,
   "dof": 6,
@@ -161,6 +173,14 @@
         0.09,
         0.035
       ]
+    ]
+  },
+  "hardware": {
+    "physical_estop": false,
+    "notes": [
+      "doc_based_unqualified: RobStride adapter was written from vendor protocol documentation and has not been qualified on hardware.",
+      "Measure before motion: verify joint limits, motor signs (chain.joints[].sign), zero offsets (chain.joints[].offset_rad), workspace clearance, resting pose, motor CAN IDs/host ID, and model wire limits on the bench before assembled arm motion.",
+      "No physical E-stop declared; keep arm power cut within reach."
     ]
   },
   "ui": {
