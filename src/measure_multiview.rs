@@ -1926,7 +1926,8 @@ pub fn object_value(target: &Detection, o: &ObjectResult, views_used: usize) -> 
         "width_m": r4(m.width_m), "length_m": r4(m.length_m), "yaw_deg": r1(m.yaw_deg),
         "n_points": m.n_points, "n_edge_points": m.n_edge_points, "n_top_points": m.n_top_points, "top_method": m.top_method,
         "reproj_rms_px": r2(m.reproj_rms_px), "views_used": views_used,
-        "footprint_source": o.footprint_source, "footprint_views": o.footprint_views.len(),
+        "footprint_source": o.footprint_source, "footprint_method": o.footprint_method,
+        "n_top_band_points": m.n_top_band_points, "footprint_views": o.footprint_views.len(),
         "length_confidence": o.length_confidence, "width_confidence": o.width_confidence,
     })
 }
@@ -2097,22 +2098,43 @@ pub fn silhouettes(inputs: &[SilInput], size: [f64; 2]) -> Vec<ViewSilhouette> {
     inputs.iter().enumerate().map(|(k, i)| view_silhouette(k, i, size)).collect()
 }
 
-/// The measured object: the stereo measurement with the footprint (length, width, yaw, centre)
-/// from the silhouettes when they agree, else the stereo points' footprint with low grades.
+/// The measured object: for tall objects (`height_m >= TALL_OBJECT_MIN_HEIGHT_M`) with enough
+/// top-band stereo points, width/length/yaw come from the top-band 3D outline (`top_band`);
+/// otherwise from the mid-height silhouettes when they agree (`mid_height`), falling back to the
+/// stereo points' footprint with low grades.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectResult {
     pub m: mview_stereo::ObjectMeasure,
-    /// `seg_mask`, `classical_mask`, `mixed_mask` or `stereo_points`.
+    /// `top_band`, `seg_mask`, `classical_mask`, `mixed_mask` or `stereo_points`.
     pub footprint_source: &'static str,
-    /// Views whose silhouettes were fused (empty for `stereo_points`).
+    /// `top_band`, `mid_height` or `all_points`.
+    pub footprint_method: &'static str,
+    /// Views whose silhouettes were fused (empty for `top_band` / `stereo_points`).
     pub footprint_views: Vec<usize>,
     pub length_confidence: &'static str,
     pub width_confidence: &'static str,
     pub yaw_determinate: bool,
 }
 
-/// [`ObjectResult`] from the stereo measurement and the footprint (heights stay the stereo's).
+/// [`ObjectResult`] from the stereo measurement and the mid-height silhouette footprint (heights
+/// stay the stereo's). Tall objects prefer the top-band outline when available and fall back to
+/// the mid-height silhouette when the top band has too few points.
 pub fn object_result(m: &mview_stereo::ObjectMeasure, fp: &Result<mview_stereo::footprint::Footprint, String>) -> ObjectResult {
+    let sq_ratio = mview_stereo::footprint::FootprintParams::default().square_ratio;
+    let use_top_band = m.height_m >= mview_stereo::footprint::TALL_OBJECT_MIN_HEIGHT_M
+        && m.footprint_method == "top_band";
+    if use_top_band {
+        let grade = if m.n_top_band_points >= 12 { "medium" } else { "low" };
+        return ObjectResult {
+            m: m.clone(),
+            footprint_source: "top_band",
+            footprint_method: "top_band",
+            footprint_views: Vec::new(),
+            length_confidence: grade,
+            width_confidence: grade,
+            yaw_determinate: m.length_m - m.width_m >= sq_ratio * m.length_m,
+        };
+    }
     match fp {
         Ok(f) => {
             let mut o = m.clone();
@@ -2121,11 +2143,11 @@ pub fn object_result(m: &mview_stereo::ObjectMeasure, fp: &Result<mview_stereo::
             o.yaw_deg = f.yaw_deg;
             o.centroid_m = f.centroid_m;
             o.top_z_m = f.top_z_m;
-            ObjectResult { m: o, footprint_source: f.source, footprint_views: f.views.clone(), length_confidence: f.length_confidence.name(),
+            ObjectResult { m: o, footprint_source: f.source, footprint_method: "mid_height", footprint_views: f.views.clone(), length_confidence: f.length_confidence.name(),
                 width_confidence: f.width_confidence.name(), yaw_determinate: f.yaw_determinate }
         }
-        Err(_) => ObjectResult { m: m.clone(), footprint_source: "stereo_points", footprint_views: Vec::new(), length_confidence: "low", width_confidence: "low",
-            yaw_determinate: m.length_m - m.width_m >= mview_stereo::footprint::FootprintParams::default().square_ratio * m.length_m },
+        Err(_) => ObjectResult { m: m.clone(), footprint_source: "stereo_points", footprint_method: m.footprint_method, footprint_views: Vec::new(), length_confidence: "low", width_confidence: "low",
+            yaw_determinate: m.length_m - m.width_m >= sq_ratio * m.length_m },
     }
 }
 
