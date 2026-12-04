@@ -72,10 +72,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+pub mod evidence_store;
 mod footprint_select;
 mod height_range;
+mod pgm;
 mod timing;
 
+pub use evidence_store::{MultiviewEvidenceRecord, MultiviewEvidenceStore};
 pub use footprint_select::{
     footprint_value, object_result, object_value, silhouettes, view_silhouette, ObjectResult,
     SilInput, ViewSilhouette,
@@ -83,6 +86,8 @@ pub use footprint_select::{
 pub use height_range::{
     compute, compute_full, compute_full_with_max_height, Computed, MAX_HEIGHT_M,
 };
+pub use pgm::{encode_pgm, parse_pgm, write_pgm};
+use pgm::exact_camera_dims;
 pub use timing::{
     feedback_cadence, overlap_ms, timing_value, timings_value, RunTiming, ViewTiming,
 };
@@ -588,9 +593,14 @@ pub fn decode_frame_rgb(jpeg: &[u8], size: [f64; 2]) -> Result<mview_stereo::foo
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub request: Request,
+    pub boot_id: u64,
+    pub lease_generation: u64,
     pub epoch: u64,
     pub workspace_revision: u64,
     pub calibration_revision: u64,
+    pub grasp_setup_revision: u64,
+    pub gripper_calib_revision: u64,
+    pub power_budget_revision: u64,
     pub setup: GraspSetup,
     pub cam: CamModel,
     pub tcp_offset: [f64; 3],
@@ -630,7 +640,15 @@ pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Plan
     let moves = request.views + 1 + 2 * FALLBACK_SCALES.len();
     let deadline_s = moves as f64 * move_s + request.views as f64 * capture_s + 30.0;
     Ok(Plan {
-        request, epoch, workspace_revision: inner.workspace_revision, calibration_revision: inner.calibration_revision,
+        request,
+        boot_id: inner.boot_id.0,
+        lease_generation: inner.active_lease.as_ref().map_or(0, |l| l.generation),
+        epoch,
+        workspace_revision: inner.workspace_revision,
+        calibration_revision: inner.calibration_revision,
+        grasp_setup_revision: inner.grasp_setup_revision,
+        gripper_calib_revision: inner.gripper_calib_revision,
+        power_budget_revision: inner.power_budget_revision,
         setup, cam, tcp_offset: inner.config.tcp_offset, start: inner.commanded_positions.clone(), arm_dof: inner.config.arm_dof(), deadline_s,
     })
 }
@@ -692,9 +710,14 @@ pub fn prepare_from_snapshot(
     let deadline_s = moves as f64 * move_s + request.views as f64 * capture_s + 30.0;
     Ok(Plan {
         request,
+        boot_id: snap.owner.boot.0,
+        lease_generation: snap.owner.authority.lease_generation,
         epoch,
         workspace_revision: snap.env.workspace_revision,
         calibration_revision: snap.env.calibration_revision,
+        grasp_setup_revision: snap.env.grasp_setup_revision,
+        gripper_calib_revision: snap.env.gripper_calib_revision,
+        power_budget_revision: snap.env.power_budget_revision,
         setup,
         cam,
         tcp_offset: snap.env.config.tcp_offset,
@@ -1877,106 +1900,6 @@ impl BundleImage {
     }
 }
 
-/// Validate exact integer pixel dimensions from a camera model `[w, h]` (no rounding of
-/// fractional sizes).
-fn exact_camera_dims(size: [f64; 2], label: &str) -> Result<(usize, usize), String> {
-    let [w, h] = size;
-    if !w.is_finite()
-        || !h.is_finite()
-        || w <= 0.0
-        || h <= 0.0
-        || w.fract() != 0.0
-        || h.fract() != 0.0
-        || w > usize::MAX as f64
-        || h > usize::MAX as f64
-    {
-        return Err(format!("{label} must be positive integer pixels, got {w}x{h}"));
-    }
-    Ok((w as usize, h as usize))
-}
-
-/// Stream a grayscale image directly as canonical binary PGM (`P5\n<w> <h>\n255\n` + exact `w * h`
-/// bytes) without allocating an extra copy of the pixel buffer.
-pub fn write_pgm<W: std::io::Write>(mut out: W, img: &Gray) -> std::io::Result<()> {
-    write!(out, "P5\n{} {}\n255\n", img.w, img.h)?;
-    out.write_all(&img.px)
-}
-
-/// Encode a grayscale image as canonical binary PGM (`P5\n<w> <h>\n255\n` + exact `w * h` bytes).
-pub fn encode_pgm(img: &Gray) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + img.px.len());
-    let _ = write_pgm(&mut out, img);
-    out
-}
-
-/// Parse a binary PGM (`P5`, maxval 255) into a [`Gray`] matching `expected_size` exactly (no
-/// letterbox crop). Consumes **exactly one** ASCII whitespace byte after the maxval token so a
-/// first pixel equal to whitespace (`0x20`, `0x0A`, `0x09`, `0x0D`) or `#` (`0x23`) survives.
-pub fn parse_pgm(data: &[u8], expected_size: [f64; 2]) -> Result<Gray, String> {
-    let mut pos = 0usize;
-    let skip_ws_and_comments = |pos: &mut usize| -> Result<(), String> {
-        loop {
-            while *pos < data.len() && matches!(data[*pos], b' ' | b'\t' | b'\r' | b'\n') {
-                *pos += 1;
-            }
-            if *pos < data.len() && data[*pos] == b'#' {
-                while *pos < data.len() && data[*pos] != b'\n' {
-                    *pos += 1;
-                }
-                if *pos < data.len() {
-                    *pos += 1;
-                } else {
-                    return Err("PGM header truncated inside comment".into());
-                }
-            } else {
-                return Ok(());
-            }
-        }
-    };
-    let next_token = |pos: &mut usize| -> Result<&[u8], String> {
-        skip_ws_and_comments(pos)?;
-        let start = *pos;
-        while *pos < data.len() && !matches!(data[*pos], b' ' | b'\t' | b'\r' | b'\n' | b'#') {
-            *pos += 1;
-        }
-        if *pos == start {
-            return Err("PGM header missing token".into());
-        }
-        Ok(&data[start..*pos])
-    };
-
-    let magic = next_token(&mut pos)?;
-    if magic != b"P5" {
-        return Err("PGM magic must be P5".into());
-    }
-    let parse_dim = |tok: &[u8], what: &str| -> Result<usize, String> {
-        let s = std::str::from_utf8(tok).map_err(|_| format!("PGM {what} is not ASCII"))?;
-        s.parse::<usize>().map_err(|_| format!("PGM invalid {what}: {s}"))
-    };
-    let w = parse_dim(next_token(&mut pos)?, "width")?;
-    let h = parse_dim(next_token(&mut pos)?, "height")?;
-    let maxval = parse_dim(next_token(&mut pos)?, "maxval")?;
-    if maxval != 255 {
-        return Err(format!("PGM maxval must be 255, got {maxval}"));
-    }
-    // Consume EXACTLY one whitespace delimiter byte; do not skip subsequent bytes or '#'.
-    if pos >= data.len() || !matches!(data[pos], b' ' | b'\t' | b'\r' | b'\n') {
-        return Err("PGM missing single whitespace delimiter after maxval".into());
-    }
-    pos += 1;
-
-    let (cw, ch) = exact_camera_dims(expected_size, "camera model (intrinsics size)")?;
-    if w == 0 || h == 0 || w != cw || h != ch {
-        return Err(format!("PGM is {w}x{h}; the camera model (intrinsics size) is {cw}x{ch}"));
-    }
-    let expected_bytes = w.checked_mul(h).ok_or_else(|| "PGM dimensions overflow".to_string())?;
-    let payload = &data[pos..];
-    if payload.len() != expected_bytes {
-        return Err(format!("PGM payload length mismatch: expected {expected_bytes} bytes, got {}", payload.len()));
-    }
-    Gray::new(w, h, payload.to_vec()).ok_or_else(|| "PGM buffer creation failed".to_string())
-}
-
 fn mat_json(m: &kinematics::Mat3) -> Value { json!(m) }
 
 /// Write the bundle of one run (blocking): `view_<k>.{jpg,pgm}` and `bundle.json`.
@@ -2442,6 +2365,50 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
             Ok(Err(e)) => { tracing::warn!("measure_multiview {}: debug bundle not written: {e}", ctx.id); json!({"dir": debug_dir().to_string_lossy(), "written": false, "error": e.to_string()}) }
             Err(e) => json!({"written": false, "error": e.to_string()}),
         };
+    }
+    let return_ok = back.is_ok() && recheck(ctx, plan).await.is_ok();
+    let return_joints = ctx.sup.measured_positions().await;
+    let return_pose = fk_pose_ctx(ctx, &return_joints).await;
+    let unique_same_label = caps.iter().all(|cap| {
+        evidence_store::view_association_is_unique(&cap.detections, cap.selected, &ref_det.label, plan.request.min_score)
+    });
+    let provider_instance_id = caps.iter().find_map(|cap| cap.instance_id.clone());
+    let (measurement_ref, measurement_ref_reason) = evidence_store::maybe_publish(
+        ctx.sup.multiview_evidence(),
+        evidence_store::PublishInput {
+            action_id: ctx.id,
+            boot_id: plan.boot_id,
+            lease_generation: plan.lease_generation,
+            epoch: plan.epoch,
+            workspace_revision: plan.workspace_revision,
+            calibration_revision: plan.calibration_revision,
+            grasp_setup_revision: plan.grasp_setup_revision,
+            gripper_calib_revision: plan.gripper_calib_revision,
+            power_budget_revision: plan.power_budget_revision,
+            provider_instance_id,
+            return_to_start: plan.request.return_to_start,
+            return_ok,
+            start_joints: &plan.start,
+            return_joints: &return_joints,
+            return_pose,
+            arm_dof: plan.arm_dof,
+            cam: plan.cam.clone(),
+            table_z_m: table_z,
+            orig_box_norm: plan.request.target_box,
+            orig_frame_id: plan.request.target_frame_id,
+            ref_det: &ref_det,
+            ref_frame_id: caps[reference].frame_id,
+            reference_joints: &caps[reference].joints,
+            unique_same_label_all_views: unique_same_label,
+            views_used: caps.len(),
+            object: c.object.as_ref(),
+            table_plane: c.plane.as_ref(),
+            table_check: &c.table,
+        },
+    );
+    value["measurement_ref"] = json!(measurement_ref);
+    if let Some(reason) = measurement_ref_reason {
+        value["measurement_ref_reason"] = json!(reason);
     }
     ctx.sup.record_action_measurement(ctx.id, value).await;
     back?;
@@ -2979,9 +2946,14 @@ mod tests {
         let cam = CamModel::assumed(&arm, &setup, &crate::model::CameraMount::default());
         let plan = Plan {
             request: parse_request(&Value::Null).unwrap(),
+            boot_id: 1,
             epoch: 1,
+            lease_generation: 1,
             workspace_revision: 1,
             calibration_revision: 1,
+            grasp_setup_revision: 1,
+            gripper_calib_revision: 1,
+            power_budget_revision: 1,
             setup,
             cam,
             tcp_offset: [0.0; 3],

@@ -167,6 +167,11 @@ pub struct Capabilities {
     /// Absent (false) from older armd.
     #[serde(default)]
     pub measure_multiview: bool,
+    /// `/api/v1/action/grasp` accepts `measurement_ref` from `measure_multiview` as bounded
+    /// height and footprint evidence (REST/WS dry-run and WS live); same value as `grasp`.
+    /// Absent (false) from older armd.
+    #[serde(default)]
+    pub grasp_multiview_evidence: bool,
     /// Camera calibration wizard: `GET /api/v1/calibration`, WS `/api/v1/calibration/apply`
     /// and `/api/v1/calibration/restore`, `camera_mount.q_end_cam`; same value as `grasp`.
     #[serde(default)]
@@ -304,6 +309,7 @@ impl Capabilities {
             grasp_select_exec: grasp && config.arm_dof() == 6,
             grasp_backends,
             measure_multiview: grasp,
+            grasp_multiview_evidence: grasp,
             calibration_apply: grasp,
             calibration_kinematics: grasp && config.arm_model.chain().is_none(),
             calibration_verify: grasp && config.arm_model.chain().is_none(),
