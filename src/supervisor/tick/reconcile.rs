@@ -354,8 +354,7 @@ impl SupervisorInner {
                 let seq = self.core.published_seq() + 1;
                 self.core.record_sample_with_telemetry(seq, self.control_release_seq, timestamp, &self.measured_positions, &self.commanded_positions, tele())
             } else {
-                let dof = self.measured_positions.len().min(self.commanded_positions.len());
-                self.recorder.append_frame_with_rt_telemetry(RecordFrame { timestamp, observation_state: self.measured_positions.clone(), action: self.commanded_positions.clone() }, self.control_release_seq, dof, tele());
+                self.recorder.append_frame(RecordFrame { timestamp, observation_state: self.measured_positions.clone(), action: self.commanded_positions.clone() });
                 true
             };
             if pushed { let count = self.recording_frames(); if let Some(r) = &self.recording { r.note_frame_count(count); } }

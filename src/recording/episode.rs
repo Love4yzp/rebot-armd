@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use super::parquet_writer::{write_frames_to_parquet_with_telemetry, ParquetRecordingError};
-use super::telemetry::{FrameTelemetry, RawFrameTelemetry, RecorderSampleTelemetry};
+use super::parquet_writer::{write_frames_to_parquet_with_meta, ParquetRecordingError};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordFrame {
@@ -45,7 +44,6 @@ pub struct EpisodeRecorder {
     episode_id: String,
     output_path: PathBuf,
     frames: Vec<RecordFrame>,
-    telemetry: Vec<RawFrameTelemetry>,
     saved_frame_count: usize,
 }
 
@@ -56,7 +54,6 @@ impl Default for EpisodeRecorder {
             episode_id: String::new(),
             output_path: PathBuf::new(),
             frames: Vec::new(),
-            telemetry: Vec::new(),
             saved_frame_count: 0,
         }
     }
@@ -118,7 +115,6 @@ impl EpisodeRecorder {
         self.episode_id = id;
         self.output_path = path;
         let prev = std::mem::take(&mut self.frames);
-        self.telemetry.clear();
         self.saved_frame_count = 0;
         self.state = EpisodeState::Recording;
         Ok(prev)
@@ -128,44 +124,13 @@ impl EpisodeRecorder {
     pub fn append_frame(&mut self, frame: RecordFrame) {
         if self.state == EpisodeState::Recording {
             self.frames.push(frame);
-            self.telemetry.push(RawFrameTelemetry::default());
-        }
-    }
-
-    /// Append a frame together with fixed-size `Copy` RT timing telemetry (no per-axis Vec
-    /// allocation on tick; materialized into [`FrameTelemetry`] off-tick at finalize/save).
-    pub fn append_frame_with_rt_telemetry(
-        &mut self,
-        frame: RecordFrame,
-        release_seq: u64,
-        dof: usize,
-        sample: RecorderSampleTelemetry,
-    ) {
-        if self.state == EpisodeState::Recording {
-            self.frames.push(frame);
-            self.telemetry.push(RawFrameTelemetry {
-                release_seq,
-                dof: dof.min(crate::rt_core::mailbox::MAX_DOF) as u8,
-                has_telemetry: true,
-                sample,
-            });
         }
     }
 
     /// Commit the recording and save to Parquet file
     pub fn save(&mut self) -> Result<PathBuf, RecordingError> {
-        let (path, frames, raw_telemetry) = self.begin_save_with_raw_telemetry()?;
-        let telemetry: Vec<FrameTelemetry> = raw_telemetry
-            .into_iter()
-            .map(RawFrameTelemetry::into_frame_telemetry)
-            .collect();
-        let has_any = telemetry.iter().any(FrameTelemetry::has_any);
-        let result = write_frames_to_parquet_with_telemetry(
-            &path,
-            &frames,
-            has_any.then_some(telemetry.as_slice()),
-            None,
-        );
+        let (path, frames) = self.begin_save()?;
+        let result = write_frames_to_parquet_with_meta(&path, &frames, None);
         self.finish_save(frames, result)
     }
 
@@ -173,13 +138,6 @@ impl EpisodeRecorder {
     /// frames, so the caller can write them without holding the recorder (or any
     /// lock around it). Must be followed by [`finish_save`](Self::finish_save).
     pub fn begin_save(&mut self) -> Result<(PathBuf, Vec<RecordFrame>), RecordingError> {
-        let (path, frames, _) = self.begin_save_with_raw_telemetry()?;
-        Ok((path, frames))
-    }
-
-    fn begin_save_with_raw_telemetry(
-        &mut self,
-    ) -> Result<(PathBuf, Vec<RecordFrame>, Vec<RawFrameTelemetry>), RecordingError> {
         if self.state != EpisodeState::Recording {
             return Err(RecordingError::InvalidState {
                 action: "save".to_string(),
@@ -193,34 +151,18 @@ impl EpisodeRecorder {
 
         self.state = EpisodeState::Finalizing;
         self.saved_frame_count = 0;
-        Ok((
-            self.output_path.clone(),
-            std::mem::take(&mut self.frames),
-            std::mem::take(&mut self.telemetry),
-        ))
+        Ok((self.output_path.clone(), std::mem::take(&mut self.frames)))
     }
 
     /// [`begin_save`](Self::begin_save) when the frames are kept elsewhere (the control
     /// tick's recording ring): no empty check here, the caller checked the frame count.
     pub fn begin_finalize(&mut self) -> Result<(PathBuf, Vec<RecordFrame>), RecordingError> {
-        let (path, frames, _) = self.begin_finalize_with_raw_telemetry()?;
-        Ok((path, frames))
-    }
-
-    /// Same as [`Self::begin_finalize`], returning buffered fixed-size telemetry to materialize off-lock.
-    pub fn begin_finalize_with_raw_telemetry(
-        &mut self,
-    ) -> Result<(PathBuf, Vec<RecordFrame>, Vec<RawFrameTelemetry>), RecordingError> {
         if self.state != EpisodeState::Recording {
             return Err(RecordingError::InvalidState { action: "save".to_string(), state: self.state.clone() });
         }
         self.state = EpisodeState::Finalizing;
         self.saved_frame_count = 0;
-        Ok((
-            self.output_path.clone(),
-            std::mem::take(&mut self.frames),
-            std::mem::take(&mut self.telemetry),
-        ))
+        Ok((self.output_path.clone(), std::mem::take(&mut self.frames)))
     }
 
     /// Second half of a save: put the frames back and record the write outcome.
@@ -281,7 +223,6 @@ impl EpisodeRecorder {
         }
 
         let prev = std::mem::take(&mut self.frames);
-        self.telemetry.clear();
         self.saved_frame_count = 0;
         self.state = EpisodeState::Discarded;
         Ok(prev)

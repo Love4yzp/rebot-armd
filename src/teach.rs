@@ -2145,7 +2145,7 @@ async fn stop_recording(
     } else {
         None
     };
-    let (rec, _path, direct_frames, direct_telemetry, sidecar_base, fence) = {
+    let (rec, _path, direct_frames, sidecar_base, fence) = {
         let mut inner = lock.write().await;
         let Some(r) = inner.recording.clone() else {
             return Err(crate::recording::RecordingError::InvalidState {
@@ -2203,7 +2203,7 @@ async fn stop_recording(
         if inner.recording_frames() == 0 {
             return Err(crate::recording::RecordingError::EmptyEpisode.into());
         }
-        let (path, direct, direct_telemetry) = inner.recorder.begin_finalize_with_raw_telemetry()?;
+        let (path, direct) = inner.recorder.begin_finalize()?;
         // stop fence: the ticks up to here; the frames are collected without the guard
         let fence = inner.core.end_recording();
         r.mark_stopped();
@@ -2217,7 +2217,7 @@ async fn stop_recording(
             inner.config.active_tool.id.clone(),
             inner.config.active_tool.config_digest.clone(),
         );
-        (r, path, direct, direct_telemetry, base, fence)
+        (r, path, direct, base, fence)
     };
     // the ring's frames of this session (a recorder without a session kept them itself)
     let (frames, telemetry, dropped) = match fence {
@@ -2234,7 +2234,7 @@ async fn stop_recording(
                 return Err(e);
             }
         },
-        None => (direct_frames, direct_telemetry.into_iter().map(crate::recording::RawFrameTelemetry::into_frame_telemetry).collect(), 0),
+        None => (direct_frames, Vec::new(), 0),
     };
     if dropped > 0 {
         tracing::warn!(
@@ -2289,11 +2289,12 @@ async fn stop_recording(
     let legacy_token = Some(NEXT_LEGACY_COMMIT_TOKEN.fetch_add(1, Ordering::Relaxed));
     let mut cap_slot = _capacity_slot;
     let (frame_count, result) = tokio::task::spawn_blocking(move || {
-        let result = match st.publish_complete_episode_with_telemetry(&sc, &frames, Some(&telemetry), writer, legacy_token, enforce_capacity, cap_slot.as_mut()) {
+        let tele_opt = (!telemetry.is_empty()).then_some(telemetry.as_slice());
+        let result = match st.publish_complete_episode_with_telemetry(&sc, &frames, tele_opt, writer, legacy_token, enforce_capacity, cap_slot.as_mut()) {
             Ok(p) => Ok(p),
             Err(first_err) => {
                 if st.path_of(&sc.id).is_ok_and(|p| p.is_file()) {
-                    st.publish_complete_episode_with_telemetry(&sc, &frames, Some(&telemetry), None, legacy_token, false, None)
+                    st.publish_complete_episode_with_telemetry(&sc, &frames, tele_opt, None, legacy_token, false, None)
                 } else {
                     Err(first_err)
                 }

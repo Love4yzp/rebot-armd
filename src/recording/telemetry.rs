@@ -1,7 +1,7 @@
 //! Fixed-size RT recorder timing telemetry and off-RT Parquet row representation.
 //!
-//! All RT-path types (`RecorderSampleTelemetry`, `RawFrameTelemetry`) are `Copy` and
-//! strictly bounded to [`MAX_DOF`] (8 axes) with zero heap allocations.
+//! The RT-path type [`RecorderSampleTelemetry`] is `Copy` and strictly bounded to
+//! [`MAX_DOF`] (8 axes) with zero heap allocations.
 
 use std::time::Instant;
 
@@ -69,26 +69,6 @@ impl RecorderSampleTelemetry {
             }
         }
         out
-    }
-}
-
-/// Fixed-size `Copy` telemetry entry stored by direct legacy `EpisodeRecorder` so ticks never
-/// allocate per-axis `Vec`s; converted to [`FrameTelemetry`] strictly off-tick before Parquet I/O.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct RawFrameTelemetry {
-    pub release_seq: u64,
-    pub dof: u8,
-    pub has_telemetry: bool,
-    pub sample: RecorderSampleTelemetry,
-}
-
-impl RawFrameTelemetry {
-    pub fn into_frame_telemetry(self) -> FrameTelemetry {
-        if self.has_telemetry {
-            FrameTelemetry::from_rt_sample(self.release_seq, usize::from(self.dof), &self.sample)
-        } else {
-            FrameTelemetry::default()
-        }
     }
 }
 

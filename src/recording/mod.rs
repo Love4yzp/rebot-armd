@@ -17,4 +17,4 @@ pub use store::{
     is_ulid, new_ulid, valid_episode_id, EpisodeInfo, EpisodeList, EpisodeSidecar, EpisodeStore, EpisodeView,
     JointZeroStamp, StoreError,
 };
-pub use telemetry::{FrameTelemetry, RawFrameTelemetry, RecorderSampleTelemetry};
+pub use telemetry::{FrameTelemetry, RecorderSampleTelemetry};
