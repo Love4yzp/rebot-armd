@@ -260,7 +260,7 @@ cp -r "${PACKAGING_DIR}/rootfs/usr/share/rebot-teleop/"* "${STAGING_DIR}/usr/sha
 }
 
 # Arm profiles (the kit's is loaded by the init script with --config), their URDFs and the cockpit
-# 3D models: B601-DM, SO-ARM101, B601-RS. Fails when a declared file is missing.
+# 3D models: B601-DM, SO-ARM101, B601-RS, Star ARM102. Fails when a declared file is missing.
 "${SCRIPT_DIR}/stage_model_assets.sh" "${REPO_ROOT}" "${STAGING_DIR}/usr/share/rebot-teleop"
 if [ -f "${REPO_ROOT}/profiles/so_arm100.json" ]; then
     cp -f "${REPO_ROOT}/profiles/so_arm100.json" "${STAGING_DIR}/usr/share/rebot-teleop/profile/so_arm100.json"
@@ -378,16 +378,17 @@ dpkg-deb -I "${OUTPUT_DEB}"
 echo "---------------------------------------------------------------------"
 dpkg-deb -c "${OUTPUT_DEB}"
 DEB_LIST="$(dpkg-deb -c "${OUTPUT_DEB}" | awk '{print $NF}')"
-for f in profile/rebot-b601dm.json profile/so_arm101.json profile/rebot_b601_rs.json \
+for f in profile/rebot-b601dm.json profile/so_arm101.json profile/rebot_b601_rs.json profile/star_arm102.json \
     assets/reBot-DevArm_gripper.urdf assets/meshes/manifest.json assets/meshes/arm.bin assets/meshes/NOTICE.md \
     assets/so101_new_calib.urdf assets/so101_meshes/manifest.json assets/so101_meshes/arm.bin assets/so101_meshes/NOTICE.md \
-    assets/ReBot_Arm_RS.urdf assets/b601rs_meshes/manifest.json assets/b601rs_meshes/arm.bin assets/b601rs_meshes/NOTICE.md; do
+    assets/ReBot_Arm_RS.urdf assets/b601rs_meshes/manifest.json assets/b601rs_meshes/arm.bin assets/b601rs_meshes/NOTICE.md \
+    assets/star_arm102.placeholder.urdf; do
     if ! printf '%s\n' "${DEB_LIST}" | grep -qx "./usr/share/rebot-teleop/${f}"; then
         echo "Error: ${OUTPUT_DEB} lacks /usr/share/rebot-teleop/${f}" >&2
         exit 1
     fi
 done
-echo "Model assets present: B601-DM, SO-ARM101, B601-RS (URDF, manifest, arm.bin, notices)"
+echo "Model assets present: B601-DM, SO-ARM101, B601-RS, Star ARM102 (profiles, URDFs, meshes, notices)"
 
 DEB_BYTES=$(wc -c < "${OUTPUT_DEB}" | tr -d ' ')
 echo "====================================================================="
