@@ -130,6 +130,8 @@ pub mod invariants;
 pub mod reducer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shadow;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod shadow_metrics;
 pub mod types;
 
 pub use invariants::{check_invariants, Violation, ViolationKind};

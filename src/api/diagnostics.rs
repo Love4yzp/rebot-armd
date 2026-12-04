@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::diagnostics::{blackbox_body, boots_body, DiagnosticsState};
+use crate::diagnostics::{blackbox_body, boots_body, shadow_blackbox_body, DiagnosticsState};
 
 /// Longest window `seconds` accepts (the files hold about this much while torqued).
 pub const MAX_SECONDS: u64 = 3600;
@@ -61,6 +61,22 @@ pub async fn get_blackbox(Extension(state): Extension<DiagnosticsState>, Query(q
     let seconds = q.seconds.unwrap_or(60).min(MAX_SECONDS);
     let prev = q.prev.unwrap_or(0) != 0;
     blocking(move || blackbox_body(&state, seconds, prev)).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShadowBlackboxQuery {
+    pub prev: Option<u8>,
+    pub all_boots: Option<u8>,
+}
+
+/// `GET /api/v1/diagnostics/shadow-blackbox[?prev=1][&all_boots=1]`
+pub async fn get_shadow_blackbox(
+    Extension(state): Extension<DiagnosticsState>,
+    Query(q): Query<ShadowBlackboxQuery>,
+) -> Response {
+    let prev = q.prev.unwrap_or(0) != 0;
+    let all_boots = q.all_boots.unwrap_or(0) != 0;
+    blocking(move || shadow_blackbox_body(&state, prev, all_boots)).await
 }
 
 /// `GET /api/v1/diagnostics/tick`: control tick timing over the last 1000 ticks plus monotonic

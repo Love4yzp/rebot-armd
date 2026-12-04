@@ -31,8 +31,9 @@ use crate::model::ArmConfig;
 use crate::motor_mode::ControlMode;
 use crate::transport::DriverClock;
 
-use super::invariants::{check_invariants, Violation};
+use super::invariants::check_invariants;
 use super::reducer::step;
+pub use super::shadow_metrics::*;
 use super::types::*;
 
 // =========================================================================
@@ -1169,6 +1170,8 @@ pub struct ShadowRuntime {
     hub: Option<Arc<TorqueShadowHub>>,
     /// MIT ownership mask cleared during a timed panic disable; emitted strictly after outcome seal.
     deferred_mit_off_mask: ChannelMask,
+    /// Compact lock-free tap deduplication state (observed safety fault bits & last grasp update).
+    tap_tracker: ShadowTapTracker,
     #[doc(hidden)]
     injected_fault: ShadowFaultInjection,
 }
@@ -1202,6 +1205,7 @@ impl ShadowRuntime {
             overflow: Arc::new(ShadowOverflowAtomics::new()),
             hub: None,
             deferred_mit_off_mask: ChannelMask::EMPTY,
+            tap_tracker: ShadowTapTracker::default(),
             injected_fault: ShadowFaultInjection::None,
         }
     }
@@ -1234,6 +1238,7 @@ impl ShadowRuntime {
                 overflow,
                 hub: Some(Arc::clone(&hub)),
                 deferred_mit_off_mask: ChannelMask::EMPTY,
+                tap_tracker: ShadowTapTracker::default(),
                 injected_fault: ShadowFaultInjection::None,
             };
             return (rt, hub);
@@ -1268,6 +1273,7 @@ impl ShadowRuntime {
                 overflow,
                 hub: Some(Arc::clone(&hub)),
                 deferred_mit_off_mask: ChannelMask::EMPTY,
+                tap_tracker: ShadowTapTracker::default(),
                 injected_fault: ShadowFaultInjection::None,
             };
             return (rt, hub);
@@ -1309,9 +1315,20 @@ impl ShadowRuntime {
             overflow,
             hub: Some(Arc::clone(&hub)),
             deferred_mit_off_mask: ChannelMask::EMPTY,
+            tap_tracker: ShadowTapTracker::default(),
             injected_fault: ShadowFaultInjection::None,
         };
         (rt, hub)
+    }
+
+    #[inline]
+    pub fn tap_tracker(&self) -> &ShadowTapTracker {
+        &self.tap_tracker
+    }
+
+    #[inline]
+    pub fn tap_tracker_mut(&mut self) -> &mut ShadowTapTracker {
+        &mut self.tap_tracker
     }
 
     /// Record MIT channels cleared inside a timed panic disable without sampling the clock or
@@ -2094,7 +2111,7 @@ impl ShadowRuntime {
                     Some(event),
                     rt_actions,
                     LiveDecisionSummary {
-                        comparable: false,
+                        comparable: true,
                         live_intent,
                         live_is_torqued,
                         live_stopped,
@@ -2203,7 +2220,7 @@ impl ShadowRuntime {
                     Some(event),
                     rt_actions,
                     LiveDecisionSummary {
-                        comparable: false,
+                        comparable: true,
                         live_intent,
                         live_is_torqued,
                         live_stopped,
@@ -2277,7 +2294,10 @@ impl ShadowRuntime {
                     ShadowRecordKind::Step,
                     Some(event),
                     rt_actions,
-                    LiveDecisionSummary::default(),
+                    LiveDecisionSummary {
+                        comparable: true,
+                        ..LiveDecisionSummary::default()
+                    },
                     JoinMeta {
                         recipient_mask: ChannelMask::bit(channel),
                         ..JoinMeta::default()
@@ -2835,9 +2855,10 @@ impl ShadowRuntime {
                     && !sent_or_ambig.is_empty()
                     && sent_or_ambig != target_mask;
                 let live_intent = self.state_ref().groups[0].torque_intent;
-                // Always mark disable/enable write results comparable so matched writes are
-                // reconciled against predicted recipient/kind obligations (never silently hidden).
-                let is_comparable = live_disable_kind.is_some() || kind == WriteKind::Enable;
+                // Mark disable, enable, hold, and motion write results comparable so per-kind
+                // comparison counters track every wire-write family cleanly.
+                let is_comparable = live_disable_kind.is_some()
+                    || matches!(kind, WriteKind::Enable | WriteKind::Hold | WriteKind::Motion);
 
                 self.emit_record(
                     seq,
@@ -3069,140 +3090,8 @@ pub fn apply_joint_zero_recalibration(state: &mut TorqueState) {
 
 // =========================================================================
 // Off-Thread Comparator, Diagnostics Snapshot & Decoupled Blackbox Sink
+// (Diagnostics structs & per-kind counters live in `shadow_metrics.rs`.)
 // =========================================================================
-
-/// Taxonomy counters exposed in `/api/v1/diagnostics` (`torque_shadow.taxonomy`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DivergenceTaxonomyCounts {
-    pub extra_action: u64,
-    pub missing_action: u64,
-    pub authority_recipient_mismatch: u64,
-    pub causal_timing_order: u64,
-    pub outcome_refusal_mismatch: u64,
-    pub invariant_violation: u64,
-    pub coverage_gap: u64,
-    pub reviewed_pr2_only: u64,
-}
-
-impl DivergenceTaxonomyCounts {
-    pub fn unexplained_total(&self) -> u64 {
-        self.extra_action
-            .saturating_add(self.missing_action)
-            .saturating_add(self.authority_recipient_mismatch)
-            .saturating_add(self.causal_timing_order)
-            .saturating_add(self.outcome_refusal_mismatch)
-            .saturating_add(self.invariant_violation)
-    }
-}
-
-/// Per-kind coverage gap counters.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CoverageGapCounts {
-    pub missing_rx_timestamp: u64,
-    pub unmappable_rx_timestamp: u64,
-    pub timeout_readback_unavailable: u64,
-    pub timeout_readback_out_of_range: u64,
-    pub native_mode_assumed: u64,
-    pub grasp_force_ceiling_missing: u64,
-    pub worker_panic_hook_absent: u64,
-    pub bus_loss_device_attribution: u64,
-    pub ambiguous_write_outcome_unavailable: u64,
-    pub mock_synthetic_sample: u64,
-}
-
-impl CoverageGapCounts {
-    fn bump(&mut self, kind: CoverageGapKind) {
-        match kind {
-            CoverageGapKind::MissingRxTimestamp => self.missing_rx_timestamp += 1,
-            CoverageGapKind::UnmappableRxTimestamp => self.unmappable_rx_timestamp += 1,
-            CoverageGapKind::TimeoutReadbackUnavailable => self.timeout_readback_unavailable += 1,
-            CoverageGapKind::TimeoutReadbackOutOfRange => self.timeout_readback_out_of_range += 1,
-            CoverageGapKind::NativeModeAssumed => self.native_mode_assumed += 1,
-            CoverageGapKind::GraspForceCeilingMissing => self.grasp_force_ceiling_missing += 1,
-            CoverageGapKind::WorkerPanicHookAbsent => self.worker_panic_hook_absent += 1,
-            CoverageGapKind::BusLossDeviceAttribution => self.bus_loss_device_attribution += 1,
-            CoverageGapKind::AmbiguousWriteOutcomeUnavailable => {
-                self.ambiguous_write_outcome_unavailable += 1
-            }
-            CoverageGapKind::MockSyntheticSample => self.mock_synthetic_sample += 1,
-        }
-    }
-}
-
-/// Ring & staging overflow diagnostic report.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShadowRingDiagnostics {
-    pub capacity: usize,
-    pub ring_dropped_records: u64,
-    pub ring_overflow_events: u64,
-    pub staging_dropped_records: u64,
-    pub staging_overflow_events: u64,
-    pub first_unverifiable_seq: Option<u64>,
-    pub interval_unverifiable: bool,
-    pub blackbox_written: u64,
-    pub blackbox_dropped: u64,
-}
-
-/// Last reducer state snapshot exposed in diagnostics.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShadowLastState {
-    pub drive_state: DriveState,
-    pub torque_intent: TorqueIntent,
-    pub release_id: u64,
-    pub now_us: u64,
-}
-
-/// One structured divergence / violation / overflow entry kept in diagnostics and written to `bb_shadow.jsonl`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShadowDivergenceEntry {
-    pub seq: u64,
-    pub release_id: u64,
-    pub now_us: u64,
-    pub owner: ShadowOwner,
-    pub category: DivergenceCategory,
-    pub detail: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub violation: Option<Violation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub coverage_gap: Option<CoverageGapKind>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reviewed_pr2: Option<ReviewedPr2Kind>,
-}
-
-/// JSON payload returned under `"torque_shadow"` in `GET /api/v1/diagnostics`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TorqueShadowDiagnostics {
-    pub enabled: bool,
-    pub owner: ShadowOwner,
-    pub events_processed: u64,
-    pub comparisons_total: u64,
-    pub unexplained_divergences_total: u64,
-    pub taxonomy: DivergenceTaxonomyCounts,
-    pub coverage_gaps_by_kind: CoverageGapCounts,
-    pub ring: ShadowRingDiagnostics,
-    pub last_state: ShadowLastState,
-    pub recent_divergences: Vec<ShadowDivergenceEntry>,
-}
-
-impl TorqueShadowDiagnostics {
-    pub fn disabled(owner: ShadowOwner) -> Self {
-        Self {
-            enabled: false,
-            owner,
-            events_processed: 0,
-            comparisons_total: 0,
-            unexplained_divergences_total: 0,
-            taxonomy: DivergenceTaxonomyCounts::default(),
-            coverage_gaps_by_kind: CoverageGapCounts::default(),
-            ring: ShadowRingDiagnostics {
-                capacity: 0,
-                ..ShadowRingDiagnostics::default()
-            },
-            last_state: ShadowLastState::default(),
-            recent_divergences: Vec::new(),
-        }
-    }
-}
 
 /// Dedicated sink for shadow blackbox JSONL records (`bb_shadow.jsonl`), strictly isolated from
 /// the primary `"armd-blackbox"` writer thread and 1-slot observation queue.
@@ -3351,6 +3240,7 @@ struct TorqueShadowConsumer {
     comparisons_total: u64,
     taxonomy: DivergenceTaxonomyCounts,
     coverage_gaps: CoverageGapCounts,
+    comparisons_by_kind: EventKindComparisonCounts,
     last_state: ShadowLastState,
     recent_divergences: std::collections::VecDeque<ShadowDivergenceEntry>,
     pending_disable: Option<PendingDisableExpectation>,
@@ -3371,6 +3261,7 @@ impl TorqueShadowConsumer {
             comparisons_total: 0,
             taxonomy: DivergenceTaxonomyCounts::default(),
             coverage_gaps: CoverageGapCounts::default(),
+            comparisons_by_kind: EventKindComparisonCounts::default(),
             last_state: ShadowLastState::default(),
             recent_divergences: std::collections::VecDeque::new(),
             pending_disable: None,
@@ -3392,6 +3283,7 @@ impl TorqueShadowConsumer {
             comparisons_total: 0,
             taxonomy: DivergenceTaxonomyCounts::default(),
             coverage_gaps: CoverageGapCounts::default(),
+            comparisons_by_kind: EventKindComparisonCounts::default(),
             last_state: ShadowLastState::default(),
             recent_divergences: std::collections::VecDeque::with_capacity(RECENT_DIVERGENCES_CAP),
             pending_disable: None,
@@ -3455,24 +3347,33 @@ impl TorqueShadowConsumer {
             return;
         };
         let t_ms = q.start.elapsed().as_millis() as u64;
-        let payload = serde_json::json!({
-            "boot": q.boot,
-            "t_ms": t_ms,
-            "kind": "torque_shadow",
-            "event": "divergence",
-            "owner": entry.owner,
-            "seq": entry.seq,
-            "release_id": entry.release_id,
-            "now_us": entry.now_us,
-            "category": entry.category,
-            "detail": entry.detail,
-            "violation": entry.violation,
-            "coverage_gap": entry.coverage_gap,
-            "reviewed_pr2": entry.reviewed_pr2,
-        });
-        if let Ok(mut s) = serde_json::to_string(&payload) {
-            s.push('\n');
-            q.try_send(s);
+        if let Some(line) = super::shadow_metrics::format_bb_divergence(q.boot, t_ms, entry) {
+            q.try_send(line);
+        }
+    }
+
+    fn write_bb_summary(&self, atomics: &ShadowOverflowAtomics, active_owner: ShadowOwner) {
+        if !self.enabled || self.events_processed == 0 {
+            return;
+        }
+        let Some(ref q) = self.bb_queue else {
+            return;
+        };
+        let t_ms = q.start.elapsed().as_millis() as u64;
+        let unverifiable = self.first_unverifiable_seq.is_some()
+            || Self::effective_atomic_cutoff(atomics).is_some()
+            || atomics.interval_unverifiable_mirror.load(Ordering::Acquire);
+        if let Some(line) = super::shadow_metrics::format_bb_summary(
+            q.boot,
+            t_ms,
+            active_owner,
+            self.events_processed,
+            self.comparisons_total,
+            self.taxonomy.unexplained_total(),
+            unverifiable,
+            &self.comparisons_by_kind,
+        ) {
+            q.try_send(line);
         }
     }
 
@@ -3497,6 +3398,9 @@ impl TorqueShadowConsumer {
             DivergenceCategory::InvariantViolation => self.taxonomy.invariant_violation += 1,
             DivergenceCategory::CoverageGap => self.taxonomy.coverage_gap += 1,
             DivergenceCategory::ReviewedPr2Only => self.taxonomy.reviewed_pr2_only += 1,
+        }
+        if let Some(ev_kind) = entry.event_kind {
+            self.comparisons_by_kind.bump_category(ev_kind, entry.category);
         }
         if let Some(gap) = entry.coverage_gap {
             self.coverage_gaps.bump(gap);
@@ -3561,6 +3465,8 @@ impl TorqueShadowConsumer {
     }
 
     fn consume_verifiable_record(&mut self, rec: ShadowRecord, atomics: &ShadowOverflowAtomics) {
+        let ev_kind = ShadowEventKind::from_record(&rec);
+        self.comparisons_by_kind.bump_event(ev_kind);
         self.last_state = ShadowLastState {
             drive_state: rec.post_drive_state,
             torque_intent: rec.post_intent,
@@ -3572,11 +3478,14 @@ impl TorqueShadowConsumer {
         if let Some(gap) = rec.coverage_gap {
             self.taxonomy.coverage_gap += 1;
             self.coverage_gaps.bump(gap);
+            self.comparisons_by_kind
+                .bump_category(ev_kind, DivergenceCategory::CoverageGap);
             self.push_recent(ShadowDivergenceEntry {
                 seq: rec.seq,
                 release_id: rec.release_id,
                 now_us: rec.now_us,
                 owner: rec.owner,
+                event_kind: Some(ev_kind),
                 category: DivergenceCategory::CoverageGap,
                 detail: format!("coverage gap: {gap:?}"),
                 violation: None,
@@ -3609,6 +3518,7 @@ impl TorqueShadowConsumer {
                             release_id: rec.release_id,
                             now_us: rec.now_us,
                             owner: pending.owner,
+                            event_kind: Some(ev_kind),
                             category: DivergenceCategory::ExtraAction,
                             detail: format!(
                                 "predicted disable {:?} (dispatch_id={}, gen={}) unfulfilled for recipients {:#x} by release {}",
@@ -3656,6 +3566,7 @@ impl TorqueShadowConsumer {
                                 release_id: rec.release_id,
                                 now_us: rec.now_us,
                                 owner: rec.owner,
+                                event_kind: Some(ev_kind),
                                 category: DivergenceCategory::InvariantViolation,
                                 detail: format!("reducer invariant violation: {:?}", v.kind),
                                 violation: Some(v),
@@ -3673,6 +3584,7 @@ impl TorqueShadowConsumer {
                                 release_id: rec.release_id,
                                 now_us: rec.now_us,
                                 owner: rec.owner,
+                                event_kind: Some(ev_kind),
                                 category: cat,
                                 detail: format!(
                                     "RT shadow action summary diverged from reference reducer (rt={:?}, ref={:?})",
@@ -3711,6 +3623,7 @@ impl TorqueShadowConsumer {
                                 release_id: rec.release_id,
                                 now_us: rec.now_us,
                                 owner: prev_pending.owner,
+                                event_kind: Some(ev_kind),
                                 category: DivergenceCategory::ExtraAction,
                                 detail: format!(
                                     "predicted disable {:?} (dispatch_id={}, gen={}) unfulfilled for recipients {:#x} before superseded by dispatch_id={}",
@@ -3745,11 +3658,14 @@ impl TorqueShadowConsumer {
         let mut comparison_counted = false;
         if let Some(pr2) = rec.reviewed_pr2 {
             self.taxonomy.reviewed_pr2_only += 1;
+            self.comparisons_by_kind
+                .bump_category(ev_kind, DivergenceCategory::ReviewedPr2Only);
             self.push_recent(ShadowDivergenceEntry {
                 seq: rec.seq,
                 release_id: rec.release_id,
                 now_us: rec.now_us,
                 owner: rec.owner,
+                event_kind: Some(ev_kind),
                 category: DivergenceCategory::ReviewedPr2Only,
                 detail: format!("reviewed PR2 difference: {pr2:?}"),
                 violation: None,
@@ -3764,6 +3680,7 @@ impl TorqueShadowConsumer {
             ) {
                 if rec.live.comparable {
                     self.comparisons_total += 1;
+                    self.comparisons_by_kind.bump_comparison(ev_kind);
                 }
                 return;
             }
@@ -3775,13 +3692,19 @@ impl TorqueShadowConsumer {
         }
         if !comparison_counted {
             self.comparisons_total += 1;
+            self.comparisons_by_kind.bump_comparison(ev_kind);
             comparison_counted = true;
         }
         let _ = comparison_counted;
-        self.compare_live_vs_predicted(&rec, atomics);
+        self.compare_live_vs_predicted(&rec, ev_kind, atomics);
     }
 
-    fn compare_live_vs_predicted(&mut self, rec: &ShadowRecord, atomics: &ShadowOverflowAtomics) {
+    fn compare_live_vs_predicted(
+        &mut self,
+        rec: &ShadowRecord,
+        ev_kind: ShadowEventKind,
+        atomics: &ShadowOverflowAtomics,
+    ) {
         let pred = &rec.rt_actions;
         let live = &rec.live;
 
@@ -3793,6 +3716,7 @@ impl TorqueShadowConsumer {
                     release_id: rec.release_id,
                     now_us: rec.now_us,
                     owner: rec.owner,
+                    event_kind: Some(ev_kind),
                     category: DivergenceCategory::MissingAction,
                     detail: format!(
                         "unmatched live hardware write: kind={:?} recipients={:#x}",
@@ -3818,6 +3742,7 @@ impl TorqueShadowConsumer {
                             release_id: rec.release_id,
                             now_us: rec.now_us,
                             owner: rec.owner,
+                            event_kind: Some(ev_kind),
                             category: DivergenceCategory::AuthorityRecipientMismatch,
                             detail: format!(
                                 "live disable write authority mismatch: pred=({:?}, gen={}) live=({lk:?}, gen={})",
@@ -3840,6 +3765,7 @@ impl TorqueShadowConsumer {
                                 release_id: rec.release_id,
                                 now_us: rec.now_us,
                                 owner: rec.owner,
+                                event_kind: Some(ev_kind),
                                 category: DivergenceCategory::AuthorityRecipientMismatch,
                                 detail: format!(
                                     "live disable targeted unexpected recipients {:#x} (expected subset of {:#x})",
@@ -3903,6 +3829,7 @@ impl TorqueShadowConsumer {
                         release_id: rec.release_id,
                         now_us: rec.now_us,
                         owner: rec.owner,
+                        event_kind: Some(ev_kind),
                         category: DivergenceCategory::OutcomeRefusalMismatch,
                         detail: format!(
                             "disable partiality mismatch: live_partial={} pred_partial={}",
@@ -3927,6 +3854,7 @@ impl TorqueShadowConsumer {
                         release_id: rec.release_id,
                         now_us: rec.now_us,
                         owner: rec.owner,
+                        event_kind: Some(ev_kind),
                         category: DivergenceCategory::AuthorityRecipientMismatch,
                         detail: format!(
                             "disable mismatch: pred=({pk:?}, {:#x}) live=({lk:?}, {:#x})",
@@ -3950,6 +3878,7 @@ impl TorqueShadowConsumer {
                     release_id: rec.release_id,
                     now_us: rec.now_us,
                     owner: rec.owner,
+                    event_kind: Some(ev_kind),
                     category: DivergenceCategory::ExtraAction,
                     detail: format!(
                         "reducer predicted disable {:?} ({:#x}) with no live disable",
@@ -3965,6 +3894,8 @@ impl TorqueShadowConsumer {
         }
 
         // 5d. Refusal vs acceptance parity AND refusal-code equivalence.
+        // Stop events can legitimately emit preemption refusals (`PreemptedByStop`/`EnableFailed`)
+        // for an in-flight enable/disable while live reports those refusals on the preempted op.
         match (pred.refusal, live.live_refusal) {
             (Some(pr), Some(lr)) => {
                 if !refusal_matches_live(pr, lr) {
@@ -3974,6 +3905,7 @@ impl TorqueShadowConsumer {
                             release_id: rec.release_id,
                             now_us: rec.now_us,
                             owner: rec.owner,
+                            event_kind: Some(ev_kind),
                             category: DivergenceCategory::OutcomeRefusalMismatch,
                             detail: format!(
                                 "refusal code mismatch: pred={pr:?} live={lr:?} event={:?}",
@@ -3987,6 +3919,9 @@ impl TorqueShadowConsumer {
                     );
                 }
             }
+            (Some(pr), None)
+                if matches!(rec.event, Some(Event::Stop { .. }))
+                    && matches!(pr, RefusalCode::PreemptedByStop | RefusalCode::EnableFailed) => {}
             (Some(pr), None) => {
                 self.push_divergence(
                     ShadowDivergenceEntry {
@@ -3994,6 +3929,7 @@ impl TorqueShadowConsumer {
                         release_id: rec.release_id,
                         now_us: rec.now_us,
                         owner: rec.owner,
+                        event_kind: Some(ev_kind),
                         category: DivergenceCategory::OutcomeRefusalMismatch,
                         detail: format!(
                             "reducer refused ({pr:?}) while live accepted event={:?}",
@@ -4013,6 +3949,7 @@ impl TorqueShadowConsumer {
                         release_id: rec.release_id,
                         now_us: rec.now_us,
                         owner: rec.owner,
+                        event_kind: Some(ev_kind),
                         category: DivergenceCategory::OutcomeRefusalMismatch,
                         detail: format!(
                             "live refused ({lr:?}) while reducer accepted event={:?}",
@@ -4038,6 +3975,7 @@ impl TorqueShadowConsumer {
                         release_id: rec.release_id,
                         now_us: rec.now_us,
                         owner: rec.owner,
+                        event_kind: Some(ev_kind),
                         category: if pred_started {
                             DivergenceCategory::ExtraAction
                         } else {
@@ -4066,6 +4004,7 @@ impl TorqueShadowConsumer {
                         release_id: rec.release_id,
                         now_us: rec.now_us,
                         owner: rec.owner,
+                        event_kind: Some(ev_kind),
                         category: DivergenceCategory::OutcomeRefusalMismatch,
                         detail: format!(
                             "motion admission mismatch: pred_allowed={pred_allowed} live_allowed={live_allowed}"
@@ -4079,40 +4018,39 @@ impl TorqueShadowConsumer {
             }
         }
 
-        // 5g. Stopped-hold contention escalation parity: the reducer evaluates streak escalation
-        //     on the next `Release` boundary (`reducer.rs:483`) rather than on the individual
-        //     `WriteResult(Hold)` receipt, so compare escalation against the reducer's device
-        //     `contention_escalated` latch state rather than only the single-step `ActionSummary`.
-        if matches!(
-            rec.event,
-            Some(Event::WriteResult(WriteResult {
-                kind: WriteKind::Hold,
-                ..
-            }))
-        ) {
-            let pred_escalated = !pred.contention_escalated.is_empty()
-                || self
-                    .state
-                    .as_ref()
-                    .is_some_and(|st| st.devices[0].contention_escalated);
-            if live.live_contention_escalated != pred_escalated {
-                self.push_divergence(
-                    ShadowDivergenceEntry {
-                        seq: rec.seq,
-                        release_id: rec.release_id,
-                        now_us: rec.now_us,
-                        owner: rec.owner,
-                        category: DivergenceCategory::OutcomeRefusalMismatch,
-                        detail: format!(
-                            "hold contention escalation mismatch: pred={pred_escalated} live={}",
-                            live.live_contention_escalated
-                        ),
-                        violation: None,
-                        coverage_gap: None,
-                        reviewed_pr2: None,
-                    },
-                    atomics,
-                );
+        // 5g. Stopped-hold contention escalation parity (only on `LockContended` hold checkpoints).
+        if let Some(Event::WriteResult(wr)) = rec.event {
+            if wr.kind == WriteKind::Hold
+                && wr
+                    .target_mask
+                    .iter()
+                    .any(|c| wr.outcomes[c as usize] == MotorWriteOutcome::LockContended)
+            {
+                let pred_escalated = !pred.contention_escalated.is_empty()
+                    || self
+                        .state
+                        .as_ref()
+                        .is_some_and(|st| st.devices[0].contention_escalated);
+                if live.live_contention_escalated != pred_escalated {
+                    self.push_divergence(
+                        ShadowDivergenceEntry {
+                            seq: rec.seq,
+                            release_id: rec.release_id,
+                            now_us: rec.now_us,
+                            owner: rec.owner,
+                            event_kind: Some(ev_kind),
+                            category: DivergenceCategory::OutcomeRefusalMismatch,
+                            detail: format!(
+                                "hold contention escalation mismatch: pred={pred_escalated} live={}",
+                                live.live_contention_escalated
+                            ),
+                            violation: None,
+                            coverage_gap: None,
+                            reviewed_pr2: None,
+                        },
+                        atomics,
+                    );
+                }
             }
         }
 
@@ -4154,6 +4092,7 @@ impl TorqueShadowConsumer {
                             release_id: rec.release_id,
                             now_us: rec.now_us,
                             owner: rec.owner,
+                            event_kind: Some(ev_kind),
                             category: DivergenceCategory::ReviewedPr2Only,
                             detail: format!(
                                 "reviewed PR2 difference: live held stale target(s) {:#x} beyond capture age (pred={:#x} live={:#x})",
@@ -4175,6 +4114,7 @@ impl TorqueShadowConsumer {
                             release_id: rec.release_id,
                             now_us: rec.now_us,
                             owner: rec.owner,
+                            event_kind: Some(ev_kind),
                             category: cat,
                             detail: format!(
                                 "hold mask mismatch: pred={:#x} live={:#x}",
@@ -4224,6 +4164,7 @@ impl TorqueShadowConsumer {
             unexplained_divergences_total: self.taxonomy.unexplained_total(),
             taxonomy: self.taxonomy,
             coverage_gaps_by_kind: self.coverage_gaps,
+            comparisons_by_kind: self.comparisons_by_kind,
             ring: ShadowRingDiagnostics {
                 capacity: SHADOW_RING_CAPACITY,
                 ring_dropped_records: ring_dropped,
@@ -4754,6 +4695,7 @@ impl TorqueShadowHub {
             self.core.try_drain_and_publish();
         }
         let done_opt = if let Ok(mut c) = self.core.consumer.try_lock() {
+            c.write_bb_summary(&self.core.overflow, self.core.active_owner());
             c.bb_queue.take().map(|q| q.done)
         } else {
             None
