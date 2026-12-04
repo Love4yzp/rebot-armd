@@ -119,4 +119,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.line
             .quarantine(now, crate::protocol::feetech::testing_line::QuarantineReason::ExchangeFailed);
     }
+
+    #[doc(hidden)]
+    pub fn testing_mark_startup_probe_complete(&mut self) {
+        self.feetech_startup_probe_complete = true;
+    }
 }

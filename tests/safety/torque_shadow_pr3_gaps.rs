@@ -78,7 +78,7 @@ fn pr3_model_extensions_and_gaps_4_5_6() {
     };
     let act = step(&mut st, ev_fence);
     check_invariants(&st, &prev, &ev_fence, &act).expect("AxisFenceUpdate invariants");
-    let act_en = step(&mut st, Event::EnableStart { group: 0, now_us: 3000, enable_window_us: None });
+    let act_en = step(&mut st, Event::EnableStart { group: 0, now_us: 3000, enable_deadline_us: None });
     assert_eq!(act_en.refusals[0].map(|r| r.code), Some(RefusalCode::FaultLatched));
     let _ = step(
         &mut st,
@@ -317,7 +317,7 @@ fn pr3_model_extensions_and_gaps_4_5_6() {
         let fdrv = FeetechArmDriver::new(DummySer(clock.clone()), vec![1, 2, 3]);
         let mut tap = armd::torque::shadow_tap::ReleaseTapBuffer::new();
         let err_res: Result<TorqueProgress, ArmDriverError> = Err(ArmDriverError::LeaseFenced);
-        tap.tap_torque_progress_post_call(&fdrv, WriteKind::Enable, 0, &err_res, 3);
+        tap.tap_torque_progress_post_call(&fdrv, WriteKind::Enable, 0, &err_res, 3, clock.now());
         let mut drained = Vec::new();
         let _ = tap.sort_and_drain(|_, k| drained.push(k));
         assert!(matches!(
@@ -332,7 +332,7 @@ fn pr3_model_extensions_and_gaps_4_5_6() {
         ));
         let done_res: Result<TorqueProgress, ArmDriverError> =
             Ok(TorqueProgress::Done(TorqueOutcome::Confirmed));
-        tap.tap_torque_progress_post_call(&fdrv, WriteKind::Enable, 0, &done_res, 3);
+        tap.tap_torque_progress_post_call(&fdrv, WriteKind::Enable, 0, &done_res, 3, clock.now());
         drained.clear();
         let _ = tap.sort_and_drain(|_, k| drained.push(k));
         assert!(matches!(

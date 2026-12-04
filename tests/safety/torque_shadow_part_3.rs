@@ -166,7 +166,7 @@ fn realarm_dev21_legacy_soak_and_boot_resync_zero_divergences() {
             t0,
             ShadowInputKind::EnableStart {
                 live_op_id: op_cancel,
-                enable_window_us: None,
+                enable_deadline_at: None,
                 live_refusal: None,
                 live_intent: TorqueIntent::On,
                 live_is_torqued: false,
@@ -219,7 +219,7 @@ fn realarm_dev21_legacy_soak_and_boot_resync_zero_divergences() {
             t1,
             ShadowInputKind::EnableStart {
                 live_op_id: op_en,
-                enable_window_us: None,
+                enable_deadline_at: None,
                 live_refusal: None,
                 live_intent: TorqueIntent::On,
                 live_is_torqued: true,
@@ -614,7 +614,7 @@ fn realarm_dev22_executor_multicycle_window2_wake_zero_divergences() {
         t0,
         ShadowInputKind::EnableStart {
             live_op_id: op,
-            enable_window_us: None,
+            enable_deadline_at: None,
             live_refusal: None,
             live_intent: TorqueIntent::On,
             live_is_torqued: true,
@@ -811,7 +811,7 @@ fn shadow_followup_feetech_partial_damiao_refusal_and_panic_contended_loss() {
             t0,
             ShadowInputKind::EnableStart {
                 live_op_id: 1,
-                enable_window_us: None,
+                enable_deadline_at: None,
                 live_refusal: None,
                 live_intent: TorqueIntent::On,
                 live_is_torqued: false,
@@ -909,7 +909,7 @@ fn shadow_followup_feetech_partial_damiao_refusal_and_panic_contended_loss() {
             t0,
             ShadowInputKind::EnableStart {
                 live_op_id: 1,
-                enable_window_us: None,
+                enable_deadline_at: None,
                 live_refusal: None,
                 live_intent: TorqueIntent::On,
                 live_is_torqued: false,

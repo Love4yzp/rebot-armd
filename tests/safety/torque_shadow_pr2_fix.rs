@@ -352,7 +352,7 @@ fn pr2_redesign_all_four_drivers_live_parity_and_deadline_edges() {
             clock.set_step_ms(1);
             let prev = drv.disable_dispatched_mask();
             let res = drv.begin_disable_torque_budgeted(DisableKind::DisableRequested { started_at }, 0);
-            rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 2);
+            rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 2, clock.inner.now());
             let _ = drv.end_release();
             let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
             let (in_driver_staged, _) = drv.drain_shadow_observations(&mut buf);
@@ -459,7 +459,7 @@ fn pr2_redesign_all_four_drivers_live_parity_and_deadline_edges() {
             });
             let prev = drv.disable_dispatched_mask();
             let res = drv.begin_disable_torque_budgeted(DisableKind::DisableRequested { started_at }, 0);
-            rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 2);
+            rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 2, clock.inner.now());
             let _ = drv.end_release();
             let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
             let (in_driver_staged, _) = drv.drain_shadow_observations(&mut buf);
@@ -543,7 +543,7 @@ fn pr2_redesign_all_four_drivers_live_parity_and_deadline_edges() {
             });
             let prev = drv.disable_dispatched_mask();
             let res = drv.begin_disable_torque_budgeted(DisableKind::DisableRequested { started_at }, 0);
-            rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 2);
+            rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 2, clock.inner.now());
             let _ = drv.end_release();
             let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
             let (in_driver_staged, _) = drv.drain_shadow_observations(&mut buf);
@@ -1107,6 +1107,7 @@ fn pr2_final_items_1_to_6_fidelity_and_rt_guards() {
             0,
             &cached_done,
             2,
+            clock.now(),
         );
         assert_eq!(
             rt.pending_len(),

@@ -28,8 +28,8 @@ fn build_feetech_6dof_config(shadow_enabled: bool) -> ArmConfig {
 }
 
 /// Groups 1 & 2a reproduction: Feetech RT qualification enable takes 620–680 ms on SO-ARM101
-/// under the exact live 750 ms qualification enable window (non-qualification stays at 500 ms).
-/// With `enable_window_us = Some(750ms)`, 620 ms and 680 ms enables succeed cleanly with 0
+/// under the exact live 750 ms qualification enable deadline (non-qualification stays at 500 ms).
+/// With `enable_deadline_at = Some(now + 750ms)`, 620 ms and 680 ms enables succeed cleanly with 0
 /// divergences, while a > 750 ms stall expires to FailedHold and reports `kind=Enable` (never `None`).
 #[test]
 fn pr3_repro_group1_and_2a_feetech_620ms_qualification_enable_no_false_expiry() {
@@ -61,7 +61,9 @@ fn pr3_repro_group1_and_2a_feetech_620ms_qualification_enable_no_false_expiry() 
         let live_op_id = (op_i + 1) as u64;
         rt.enqueue(ShadowInputKind::EnableStart {
             live_op_id,
-            enable_window_us: Some(FEETECH_QUALIFICATION_ENABLE_DEADLINE_US),
+            enable_deadline_at: Some(
+                clock.now() + Duration::from_micros(FEETECH_QUALIFICATION_ENABLE_DEADLINE_US),
+            ),
             live_refusal: None,
             live_intent: TorqueIntent::On,
             live_is_torqued: false,
@@ -135,7 +137,9 @@ fn pr3_repro_group1_and_2a_feetech_620ms_qualification_enable_no_false_expiry() 
         ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock2.clone()));
     rt2.enqueue(ShadowInputKind::EnableStart {
         live_op_id: 1,
-        enable_window_us: Some(FEETECH_QUALIFICATION_ENABLE_DEADLINE_US),
+        enable_deadline_at: Some(
+            clock2.now() + Duration::from_micros(FEETECH_QUALIFICATION_ENABLE_DEADLINE_US),
+        ),
         live_refusal: None,
         live_intent: TorqueIntent::On,
         live_is_torqued: false,
@@ -440,7 +444,14 @@ fn pr3_repro_group2b_and_4_feetech_post_output_disable_causal_poll_and_lease_los
         live_is_torqued: false,
         live_stopped: true,
     });
-    rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 6);
+    rt.tap_driver_torque_progress_post_call(
+        &mut drv,
+        WriteKind::DisableRequested,
+        prev,
+        &res,
+        6,
+        started_at,
+    );
     let post_res = drv.service_post_output();
     assert!(post_res.is_ok(), "service_post_output failed: {post_res:?}");
     assert_eq!(
@@ -472,7 +483,7 @@ fn pr3_repro_group2b_and_4_feetech_post_output_disable_causal_poll_and_lease_los
     clock.advance(Duration::from_millis(80));
     rt.enqueue(ShadowInputKind::EnableStart {
         live_op_id: 11,
-        enable_window_us: None,
+        enable_deadline_at: None,
         live_refusal: None,
         live_intent: TorqueIntent::On,
         live_is_torqued: false,
@@ -481,7 +492,7 @@ fn pr3_repro_group2b_and_4_feetech_post_output_disable_causal_poll_and_lease_los
     let done_res = Ok(armd::driver::TorqueProgress::Done(
         armd::driver::TorqueOutcome::Confirmed,
     ));
-    rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::Enable, 0, &done_res, 6);
+    rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::Enable, 0, &done_res, 6, clock.now());
     rt.enqueue(ShadowInputKind::HandshakeResult {
         live_op_id: 11,
         confirmed_mask: ChannelMask::from_count(6),
@@ -710,7 +721,9 @@ fn pr3_so_arm101_synthetic_scenario_and_coverage_table() {
         // 1. EnableStart + qualification ticks (620..680 ms under 750 ms window) + WriteResult(Enable, Sent) + Confirmed.
         rt.enqueue(ShadowInputKind::EnableStart {
             live_op_id: en_op,
-            enable_window_us: Some(FEETECH_QUALIFICATION_ENABLE_DEADLINE_US),
+            enable_deadline_at: Some(
+                clock.now() + Duration::from_micros(FEETECH_QUALIFICATION_ENABLE_DEADLINE_US),
+            ),
             live_refusal: None,
             live_intent: TorqueIntent::On,
             live_is_torqued: false,

@@ -10,6 +10,72 @@
 
 use std::time::Instant;
 
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+pub mod shadow_work_counters {
+    use std::cell::Cell;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct ShadowWorkCounts {
+        pub evidence_checks: u64,
+        pub history_writes: u64,
+        pub tap_copies: u64,
+        pub lock_attempts: u64,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<ShadowWorkCounts> = const { Cell::new(ShadowWorkCounts {
+            evidence_checks: 0,
+            history_writes: 0,
+            tap_copies: 0,
+            lock_attempts: 0,
+        }) };
+    }
+
+    #[inline]
+    pub fn inc_evidence_check() {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v.evidence_checks += 1;
+            c.set(v);
+        });
+    }
+    #[inline]
+    pub fn inc_history_write() {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v.history_writes += 1;
+            c.set(v);
+        });
+    }
+    #[inline]
+    pub fn inc_tap_copy() {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v.tap_copies += 1;
+            c.set(v);
+        });
+    }
+    #[inline]
+    pub fn inc_lock_attempt() {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v.lock_attempts += 1;
+            c.set(v);
+        });
+    }
+    pub fn snapshot() -> ShadowWorkCounts {
+        COUNTS.with(Cell::get)
+    }
+    pub fn diff(before: ShadowWorkCounts, after: ShadowWorkCounts) -> ShadowWorkCounts {
+        ShadowWorkCounts {
+            evidence_checks: after.evidence_checks.saturating_sub(before.evidence_checks),
+            history_writes: after.history_writes.saturating_sub(before.history_writes),
+            tap_copies: after.tap_copies.saturating_sub(before.tap_copies),
+            lock_attempts: after.lock_attempts.saturating_sub(before.lock_attempts),
+        }
+    }
+}
+
 use crate::driver::{ArmDriver, ArmDriverError, TorqueProgress};
 use crate::model::JointState;
 use crate::torque::shadow::{
@@ -380,6 +446,8 @@ impl ReleaseTapBuffer {
         live_stopped: bool,
     ) -> u64 {
         let mut d_buf = [None; 8];
+        #[cfg(any(test, feature = "testing"))]
+        shadow_work_counters::inc_tap_copy();
         let (copied, new_seen, dropped) = drv
             .shadow()
             .copy_disable_dispatches_since(self.seen_disable_dispatch_seq, &mut d_buf);
@@ -388,6 +456,8 @@ impl ReleaseTapBuffer {
             self.record_dropped(dropped);
         }
         let count = dof.min(MAX_CHANNELS);
+        #[cfg(any(test, feature = "testing"))]
+        shadow_work_counters::inc_tap_copy();
         let full_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
         let mut emitted = 0u64;
         for item in d_buf.iter().take(copied).flatten() {
@@ -438,6 +508,8 @@ impl ReleaseTapBuffer {
         order_seq: &mut u64,
     ) {
         drv.feedback_instants_into(&mut self.feedback_scratch);
+        #[cfg(any(test, feature = "testing"))]
+        shadow_work_counters::inc_tap_copy();
         let mut meta_buf = [crate::driver::ShadowAxisRxMeta::default(); MAX_CHANNELS];
         let meta_count = drv.shadow().copy_axis_rx_meta(&mut meta_buf);
         let vendor = drv.shadow().shadow_vendor_kind();
@@ -609,6 +681,8 @@ impl ReleaseTapBuffer {
         order_seq: &mut u64,
     ) {
         let count = dof.min(MAX_CHANNELS);
+        #[cfg(any(test, feature = "testing"))]
+        shadow_work_counters::inc_tap_copy();
         let full_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
         match kind {
             WriteKind::Enable => {

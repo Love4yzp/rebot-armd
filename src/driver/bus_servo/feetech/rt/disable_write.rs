@@ -248,6 +248,8 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.disable_dispatched_mask |= mask;
         #[cfg(not(target_arch = "wasm32"))]
         if self.shadow_staging.is_enabled() {
+            #[cfg(any(test, feature = "testing"))]
+            crate::torque::shadow_tap::shadow_work_counters::inc_history_write();
             let seq = self.rt.disable_dispatch_seq.wrapping_add(1).max(1);
             self.rt.disable_dispatch_seq = seq;
             let slot = (seq.wrapping_sub(1) as usize) & 7;

@@ -317,6 +317,8 @@ impl WholeArmRestWindow {
         feedback_queue_bound: &[Option<Instant>],
         caps: DriverCapabilities,
     ) -> Result<Option<Instant>, ()> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_evidence_check();
         let arm_joints = env.arm_joint_indices();
         let mut states = [JointState::default(); crate::rt_core::mailbox::MAX_DOF];
         let mut min_rx: Option<Instant> = None;

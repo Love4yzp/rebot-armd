@@ -162,6 +162,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
     }
 
     fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_evidence_check();
         let now = self.now();
         if let Some(env) = self.rest_envelope {
             return crate::driver::common::rest::envelope(

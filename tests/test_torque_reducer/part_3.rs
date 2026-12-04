@@ -13,7 +13,7 @@ fn shrinker_minimizes_spans_channels_and_timestamps() {
     noisy.push(Event::EnableStart {
         group: 0,
         now_us: t,
-        enable_window_us: None,
+        enable_deadline_us: None,
     });
     t += 50_000;
     noisy.push(Event::Release { now_us: t });
@@ -185,7 +185,7 @@ fn step_and_check_invariants_zero_alloc_under_timed_alloc() {
         Event::EnableStart {
             group: 0,
             now_us: 2_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
         Event::HandshakeResult {
             group: 0,
@@ -321,12 +321,12 @@ fn transition_wake_pre_tx_cancel_idempotent_enable_continuous_k3_and_orphan_expi
     //    (or when starting from OperationEnabled), cancel MUST fail closed into FailedHold.
     let mut s = TorqueState::new(single_arm_config(2)).unwrap();
     checked_step(&mut s, Event::Release { now_us: 1_000 });
-    let en0 = checked_step(&mut s, Event::EnableStart { group: 0, now_us: 1_000, enable_window_us: None });
+    let en0 = checked_step(&mut s, Event::EnableStart { group: 0, now_us: 1_000, enable_deadline_us: None });
     let att0 = en0.enable_for(0).expect("enable starts").attempt_id;
     assert_eq!(s.groups[0].drive_state, DriveState::ReadyToSwitchOn);
 
     // Duplicate EnableStart while already ReadyToSwitchOn still refuses AlreadyEnabled.
-    let dup_en = checked_step(&mut s, Event::EnableStart { group: 0, now_us: 1_500, enable_window_us: None });
+    let dup_en = checked_step(&mut s, Event::EnableStart { group: 0, now_us: 1_500, enable_deadline_us: None });
     assert_eq!(
         dup_en.refusal_for(0).map(|r| r.code),
         Some(RefusalCode::AlreadyEnabled)
@@ -345,7 +345,7 @@ fn transition_wake_pre_tx_cancel_idempotent_enable_continuous_k3_and_orphan_expi
     assert_eq!(s.groups[0].torque_intent, TorqueIntent::Off);
 
     // After any enable write is sent (`Sent`), EnableCancelledPreTx MUST enter FailedHold.
-    let en1 = checked_step(&mut s, Event::EnableStart { group: 0, now_us: 3_000, enable_window_us: None });
+    let en1 = checked_step(&mut s, Event::EnableStart { group: 0, now_us: 3_000, enable_deadline_us: None });
     let att1 = en1.enable_for(0).expect("second enable starts").attempt_id;
     let gen1 = s.groups[0].stop_generation;
     checked_step(
@@ -377,7 +377,7 @@ fn transition_wake_pre_tx_cancel_idempotent_enable_continuous_k3_and_orphan_expi
     let mut s2 = TorqueState::new(single_arm_config(2)).unwrap();
     enable_group_clean(&mut s2, 0, 10_000);
     assert_eq!(s2.groups[0].drive_state, DriveState::OperationEnabled);
-    let idem = checked_step(&mut s2, Event::EnableStart { group: 0, now_us: 20_000, enable_window_us: None });
+    let idem = checked_step(&mut s2, Event::EnableStart { group: 0, now_us: 20_000, enable_deadline_us: None });
     let idem_att = idem
         .enable_for(0)
         .expect("idempotent EnableStart from OperationEnabled must be accepted")
@@ -463,7 +463,7 @@ fn transition_wake_pre_tx_cancel_idempotent_enable_continuous_k3_and_orphan_expi
     assert_eq!(d3.repeat_index, 2);
 
     // Before deadline, EnableStart is still fenced with DisableInProgress.
-    let fenced_en = checked_step(&mut s2, Event::EnableStart { group: 0, now_us: 200_000, enable_window_us: None });
+    let fenced_en = checked_step(&mut s2, Event::EnableStart { group: 0, now_us: 200_000, enable_deadline_us: None });
     assert_eq!(
         fenced_en.refusal_for(0).map(|r| r.code),
         Some(RefusalCode::DisableInProgress)
@@ -484,7 +484,7 @@ fn transition_wake_pre_tx_cancel_idempotent_enable_continuous_k3_and_orphan_expi
         Event::EnableStart {
             group: 0,
             now_us: d3.deadline_us + 2_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
     );
     assert!(

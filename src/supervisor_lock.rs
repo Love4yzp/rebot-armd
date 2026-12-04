@@ -945,6 +945,8 @@ impl DriverSlot {
         &self,
         f: impl FnOnce(&dyn crate::driver::ArmDriver) -> R,
     ) -> Result<R, DriverTryError> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Ok(f(drv.get_ref())),
             Self::Legacy(lock) => match lock.try_lock() {
@@ -962,6 +964,8 @@ impl DriverSlot {
         &self,
         f: impl FnOnce(&dyn crate::driver::ArmDriver) -> R,
     ) -> Option<R> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Some(f(drv.get_ref())),
             Self::Legacy(lock) => match lock.try_lock() {
@@ -979,6 +983,8 @@ impl DriverSlot {
         &mut self,
         f: impl FnOnce(&mut dyn crate::driver::ArmDriver) -> R,
     ) -> Option<R> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Some(f(drv.get_mut().as_mut())),
             Self::Legacy(lock) => lock.lock().ok().map(|mut g| f(&mut **g)),
@@ -991,6 +997,8 @@ impl DriverSlot {
         &mut self,
         f: impl FnOnce(&mut dyn crate::driver::ArmDriver) -> R,
     ) -> R {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => f(drv.get_mut().as_mut()),
             Self::Legacy(lock) => {
@@ -1006,6 +1014,8 @@ impl DriverSlot {
         &mut self,
         f: impl FnOnce(&mut dyn crate::driver::ArmDriver) -> R,
     ) -> Result<R, DriverTryError> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Ok(f(drv.get_mut().as_mut())),
             Self::Legacy(lock) => match lock.try_lock() {
@@ -1023,6 +1033,8 @@ impl DriverSlot {
         &mut self,
         f: impl FnOnce(&mut dyn crate::driver::ArmDriver) -> R,
     ) -> Option<R> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Some(f(drv.get_mut().as_mut())),
             Self::Legacy(lock) => match lock.try_lock() {

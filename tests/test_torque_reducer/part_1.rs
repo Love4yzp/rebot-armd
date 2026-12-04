@@ -108,7 +108,7 @@ fn verify_all_modes(state: &mut TorqueState, now_us: u64) {
 
 fn enable_group_clean(state: &mut TorqueState, group: u8, now_us: u64) {
     verify_all_modes(state, now_us);
-    let act = checked_step(state, Event::EnableStart { group, now_us, enable_window_us: None });
+    let act = checked_step(state, Event::EnableStart { group, now_us, enable_deadline_us: None });
     let ecmd = act.enable_for(group).expect("enable should be accepted");
     let chs = state.config.groups[group as usize].channels;
     checked_step(
@@ -362,7 +362,7 @@ fn state_size_and_topology_validation() {
         Event::EnableStart {
             group: 1,
             now_us: 1_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
     );
     assert_eq!(
@@ -410,7 +410,7 @@ fn enable_handshake_mode_timeout_session_and_attempt_correlation() {
         Event::EnableStart {
             group: 0,
             now_us: 2_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
     );
     assert_eq!(
@@ -440,7 +440,7 @@ fn enable_handshake_mode_timeout_session_and_attempt_correlation() {
         Event::EnableStart {
             group: 0,
             now_us: 4_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
     )
     .enable_for(0)
@@ -480,7 +480,7 @@ fn enable_handshake_mode_timeout_session_and_attempt_correlation() {
         Event::EnableStart {
             group: 0,
             now_us: 8_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
     )
     .enable_for(0)
@@ -551,7 +551,7 @@ fn enable_handshake_mode_timeout_session_and_attempt_correlation() {
         Event::EnableStart {
             group: 0,
             now_us: 14_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
     );
     assert_eq!(
@@ -572,7 +572,7 @@ fn enable_failure_interruption_and_expiry_enter_failed_hold_without_rollback() {
             Event::EnableStart {
                 group: 0,
                 now_us: 10_000,
-                enable_window_us: None,
+                enable_deadline_us: None,
             },
         )
         .enable_for(0)
@@ -712,7 +712,7 @@ fn hold_anchoring_freshness_staleness_mode_and_reported_enable() {
         Event::EnableStart {
             group: 0,
             now_us: 137_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
     );
     assert_eq!(
@@ -733,7 +733,7 @@ fn hold_anchoring_freshness_staleness_mode_and_reported_enable() {
         Event::EnableStart {
             group: 0,
             now_us: 139_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
     );
     assert!(en_ok.enable_for(0).is_some());
@@ -749,7 +749,7 @@ fn fault_clear_never_disables_and_preserves_intent() {
         Event::EnableStart {
             group: 0,
             now_us: 3_000,
-            enable_window_us: None,
+            enable_deadline_us: None,
         },
     )
     .enable_for(0)

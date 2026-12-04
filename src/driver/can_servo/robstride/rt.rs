@@ -913,6 +913,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         if !self.shadow_staging.is_enabled() || axis >= crate::torque::MAX_CHANNELS {
             return;
         }
+        #[cfg(any(test, feature = "testing"))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_history_write();
         let seq = self.rx_reject_seq.wrapping_add(1).max(1);
         self.rx_reject_seq = seq;
         let slot = (seq.wrapping_sub(1) as usize) & (ROBSTRIDE_MISSING_RX_HISTORY_CAP - 1);
