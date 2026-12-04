@@ -2,8 +2,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use arrow::array::{
-    Array, ArrayRef, AsArray, Float32Array, Float64Array, ListArray, RecordBatch, UInt32Array,
-    UInt64Array, UInt8Array,
+    Array, ArrayRef, AsArray, Float32Array, Float64Array, ListArray, RecordBatch, UInt64Array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -111,8 +110,6 @@ fn schema_with_kv(metadata: std::collections::HashMap<String, String>) -> Arc<Sc
                 DataType::List(Arc::new(Field::new("item", DataType::UInt64, true))),
                 true,
             ),
-            Field::new("out_submitted_mask", DataType::UInt32, true),
-            Field::new("out_disposition", DataType::UInt8, true),
         ],
         metadata,
     ))
@@ -249,7 +246,7 @@ fn write_parquet_kv(
         None,
     ));
 
-    // 4-8. Optional nullable timing telemetry columns
+    // 4-6. Optional nullable timing telemetry columns
     let release_seq_arr: ArrayRef = Arc::new(UInt64Array::from_iter(
         (0..num_rows).map(|i| telemetry.and_then(|t| t[i].release_seq)),
     ));
@@ -302,13 +299,6 @@ fn write_parquet_kv(
         fb_seq_nulls,
     ));
 
-    let out_mask_arr: ArrayRef = Arc::new(UInt32Array::from_iter(
-        (0..num_rows).map(|i| telemetry.and_then(|t| t[i].out_submitted_mask)),
-    ));
-    let out_disp_arr: ArrayRef = Arc::new(UInt8Array::from_iter(
-        (0..num_rows).map(|i| telemetry.and_then(|t| t[i].out_disposition)),
-    ));
-
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -318,8 +308,6 @@ fn write_parquet_kv(
             release_seq_arr,
             fb_rx_list_arr,
             fb_seq_list_arr,
-            out_mask_arr,
-            out_disp_arr,
         ],
     )?;
 
@@ -538,20 +526,6 @@ fn read_frame_telemetry_from<R: parquet::file::reader::ChunkReader + 'static>(
             }
             Err(_) => None,
         };
-        let out_mask_col = match schema.index_of("out_submitted_mask") {
-            Ok(i) => Some(
-                batch.column(i).as_any().downcast_ref::<UInt32Array>()
-                    .ok_or_else(|| ParquetRecordingError::Corrupted("out_submitted_mask column is not uint32".into()))?,
-            ),
-            Err(_) => None,
-        };
-        let out_disp_col = match schema.index_of("out_disposition") {
-            Ok(i) => Some(
-                batch.column(i).as_any().downcast_ref::<UInt8Array>()
-                    .ok_or_else(|| ParquetRecordingError::Corrupted("out_disposition column is not uint8".into()))?,
-            ),
-            Err(_) => None,
-        };
 
         for i in 0..batch.num_rows() {
             let fb_rx_t = fb_rx_col.and_then(|c| {
@@ -576,8 +550,6 @@ fn read_frame_telemetry_from<R: parquet::file::reader::ChunkReader + 'static>(
                 release_seq: rel_seq_col.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
                 fb_rx_t,
                 fb_seq,
-                out_submitted_mask: out_mask_col.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
-                out_disposition: out_disp_col.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
             });
         }
     }

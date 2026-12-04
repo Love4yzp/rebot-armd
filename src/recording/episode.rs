@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use super::parquet_writer::{write_frames_to_parquet_with_telemetry, ParquetRecordingError};
-use super::telemetry::FrameTelemetry;
+use super::telemetry::{FrameTelemetry, RawFrameTelemetry, RecorderSampleTelemetry};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordFrame {
@@ -45,7 +45,7 @@ pub struct EpisodeRecorder {
     episode_id: String,
     output_path: PathBuf,
     frames: Vec<RecordFrame>,
-    telemetry: Vec<FrameTelemetry>,
+    telemetry: Vec<RawFrameTelemetry>,
     saved_frame_count: usize,
 }
 
@@ -126,20 +126,39 @@ impl EpisodeRecorder {
 
     /// Append a single telemetry/action frame during recording
     pub fn append_frame(&mut self, frame: RecordFrame) {
-        self.append_frame_with_telemetry(frame, FrameTelemetry::default());
-    }
-
-    /// Append a frame together with its per-row timing telemetry during recording.
-    pub fn append_frame_with_telemetry(&mut self, frame: RecordFrame, telemetry: FrameTelemetry) {
         if self.state == EpisodeState::Recording {
             self.frames.push(frame);
-            self.telemetry.push(telemetry);
+            self.telemetry.push(RawFrameTelemetry::default());
+        }
+    }
+
+    /// Append a frame together with fixed-size `Copy` RT timing telemetry (no per-axis Vec
+    /// allocation on tick; materialized into [`FrameTelemetry`] off-tick at finalize/save).
+    pub fn append_frame_with_rt_telemetry(
+        &mut self,
+        frame: RecordFrame,
+        release_seq: u64,
+        dof: usize,
+        sample: RecorderSampleTelemetry,
+    ) {
+        if self.state == EpisodeState::Recording {
+            self.frames.push(frame);
+            self.telemetry.push(RawFrameTelemetry {
+                release_seq,
+                dof: dof.min(crate::rt_core::mailbox::MAX_DOF) as u8,
+                has_telemetry: true,
+                sample,
+            });
         }
     }
 
     /// Commit the recording and save to Parquet file
     pub fn save(&mut self) -> Result<PathBuf, RecordingError> {
-        let (path, frames, telemetry) = self.begin_save_with_telemetry()?;
+        let (path, frames, raw_telemetry) = self.begin_save_with_raw_telemetry()?;
+        let telemetry: Vec<FrameTelemetry> = raw_telemetry
+            .into_iter()
+            .map(RawFrameTelemetry::into_frame_telemetry)
+            .collect();
         let has_any = telemetry.iter().any(FrameTelemetry::has_any);
         let result = write_frames_to_parquet_with_telemetry(
             &path,
@@ -154,13 +173,13 @@ impl EpisodeRecorder {
     /// frames, so the caller can write them without holding the recorder (or any
     /// lock around it). Must be followed by [`finish_save`](Self::finish_save).
     pub fn begin_save(&mut self) -> Result<(PathBuf, Vec<RecordFrame>), RecordingError> {
-        let (path, frames, _) = self.begin_save_with_telemetry()?;
+        let (path, frames, _) = self.begin_save_with_raw_telemetry()?;
         Ok((path, frames))
     }
 
-    fn begin_save_with_telemetry(
+    fn begin_save_with_raw_telemetry(
         &mut self,
-    ) -> Result<(PathBuf, Vec<RecordFrame>, Vec<FrameTelemetry>), RecordingError> {
+    ) -> Result<(PathBuf, Vec<RecordFrame>, Vec<RawFrameTelemetry>), RecordingError> {
         if self.state != EpisodeState::Recording {
             return Err(RecordingError::InvalidState {
                 action: "save".to_string(),
@@ -184,14 +203,14 @@ impl EpisodeRecorder {
     /// [`begin_save`](Self::begin_save) when the frames are kept elsewhere (the control
     /// tick's recording ring): no empty check here, the caller checked the frame count.
     pub fn begin_finalize(&mut self) -> Result<(PathBuf, Vec<RecordFrame>), RecordingError> {
-        let (path, frames, _) = self.begin_finalize_with_telemetry()?;
+        let (path, frames, _) = self.begin_finalize_with_raw_telemetry()?;
         Ok((path, frames))
     }
 
-    /// Same as [`Self::begin_finalize`], returning buffered per-row telemetry alongside frames.
-    pub fn begin_finalize_with_telemetry(
+    /// Same as [`Self::begin_finalize`], returning buffered fixed-size telemetry to materialize off-lock.
+    pub fn begin_finalize_with_raw_telemetry(
         &mut self,
-    ) -> Result<(PathBuf, Vec<RecordFrame>, Vec<FrameTelemetry>), RecordingError> {
+    ) -> Result<(PathBuf, Vec<RecordFrame>, Vec<RawFrameTelemetry>), RecordingError> {
         if self.state != EpisodeState::Recording {
             return Err(RecordingError::InvalidState { action: "save".to_string(), state: self.state.clone() });
         }
