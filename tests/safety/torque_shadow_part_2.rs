@@ -968,6 +968,7 @@ fn failed_hold_ramp_shadow_comparison_has_zero_divergences() {
             clock.now(),
             ShadowInputKind::EnableStart {
                 live_op_id: op,
+                enable_window_us: None,
                 live_refusal: None,
                 live_intent: TorqueIntent::On,
                 live_is_torqued: false,

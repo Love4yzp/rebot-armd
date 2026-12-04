@@ -78,7 +78,7 @@ fn pr3_model_extensions_and_gaps_4_5_6() {
     };
     let act = step(&mut st, ev_fence);
     check_invariants(&st, &prev, &ev_fence, &act).expect("AxisFenceUpdate invariants");
-    let act_en = step(&mut st, Event::EnableStart { group: 0, now_us: 3000 });
+    let act_en = step(&mut st, Event::EnableStart { group: 0, now_us: 3000, enable_window_us: None });
     assert_eq!(act_en.refusals[0].map(|r| r.code), Some(RefusalCode::FaultLatched));
     let _ = step(
         &mut st,

@@ -1,11 +1,11 @@
 // TQ-PR3 tests:
-// 1. Reproductions & fixes for all 4 real SO-ARM101 Boot-103 divergence groups:
-//    - Group 1: write_enable (Feetech 620–680ms qualification enable vs 500ms default deadline + format)
+// 1. Reproductions & fixes for the 4 observed SO-ARM101 divergence classes:
+//    - Group 1: write_enable (Feetech 620–680ms qualification enable with exact 750ms window + format)
 //    - Group 2a: enable_start FaultLatched cascade from Group 1
 //    - Group 2b: enable_start DisableInProgress (Feetech causal poll_issued + post-output disable dispatch)
-//    - Group 3: stop while SafetyState::Moving right after authorized_stop()
+//    - Group 3: stop while SafetyState::Moving right after authorized_stop() (bounded off-thread settle)
 //    - Group 4: stop_lease_loss intent=Off after Feetech post-output disable
-// 2. Full SO-ARM101 Boot-103 blackbox timeline replay + per-kind coverage table (0 unexplained,
+// 2. Synthetic SO-ARM101 multi-cycle scenario + per-kind coverage table (0 unexplained,
 //    write_motion / write_hold / serial_timeout / causal_sample all checked & Agrees).
 // 3. Negative parity checks proving new PR3 checks fire on real violations.
 // 4. PR3 reducer model extensions (BootSync, RestEnvelopeUpdate, partial-disable holds,
@@ -27,14 +27,15 @@ fn build_feetech_6dof_config(shadow_enabled: bool) -> ArmConfig {
     cfg
 }
 
-/// Groups 1 & 2a reproduction: Feetech RT qualification enable takes 620–680 ms on SO-ARM101.
-/// With PR3 vendor deadline (800 ms), 620 ms and 680 ms enables succeed cleanly with 0 divergences,
-/// while a real > 800 ms stall still expires to FailedHold and reports `kind=Enable` (never `None`).
+/// Groups 1 & 2a reproduction: Feetech RT qualification enable takes 620–680 ms on SO-ARM101
+/// under the exact live 750 ms qualification enable window (non-qualification stays at 500 ms).
+/// With `enable_window_us = Some(750ms)`, 620 ms and 680 ms enables succeed cleanly with 0
+/// divergences, while a > 750 ms stall expires to FailedHold and reports `kind=Enable` (never `None`).
 #[test]
 fn pr3_repro_group1_and_2a_feetech_620ms_qualification_enable_no_false_expiry() {
     use armd::torque::pr3_model::FEETECH_QUALIFICATION_ENABLE_DEADLINE_US;
     use armd::torque::shadow::{EventKindCoverageStatus, ShadowEventKind};
-    use armd::torque::MAX_CHANNELS;
+    use armd::torque::{DEFAULT_ENABLE_DEADLINE_US, MAX_CHANNELS};
 
     let cfg = build_feetech_6dof_config(true);
     let clock = Arc::new(MockClock::new());
@@ -43,7 +44,7 @@ fn pr3_repro_group1_and_2a_feetech_620ms_qualification_enable_no_false_expiry() 
     rt.set_owner(ShadowOwner::Executor);
     assert_eq!(
         rt.state().unwrap().config.groups[0].enable_deadline_us,
-        FEETECH_QUALIFICATION_ENABLE_DEADLINE_US
+        DEFAULT_ENABLE_DEADLINE_US
     );
 
     let full_mask = ChannelMask::from_count(6);
@@ -55,11 +56,12 @@ fn pr3_repro_group1_and_2a_feetech_620ms_qualification_enable_no_false_expiry() 
     }
 
     let mut rel_seq = 0u64;
-    // Two consecutive enable cycles matching Boot-103 timings: 620 ms and 680 ms.
+    // Two consecutive qualification enable cycles (620 ms and 680 ms under exact 750 ms window).
     for (op_i, duration_ms) in [620u64, 680u64].into_iter().enumerate() {
         let live_op_id = (op_i + 1) as u64;
         rt.enqueue(ShadowInputKind::EnableStart {
             live_op_id,
+            enable_window_us: Some(FEETECH_QUALIFICATION_ENABLE_DEADLINE_US),
             live_refusal: None,
             live_intent: TorqueIntent::On,
             live_is_torqued: false,
@@ -126,13 +128,14 @@ fn pr3_repro_group1_and_2a_feetech_620ms_qualification_enable_no_false_expiry() 
         EventKindCoverageStatus::Agrees
     );
 
-    // Negative check: enable taking 900 ms (> 800 ms) MUST expire to FailedHold, format `kind=Enable`
+    // Negative check: enable taking 900 ms (> 750 ms) MUST expire to FailedHold, format `kind=Enable`
     // (never `kind=None`), and flag HandshakeResult::Confirmed mismatch.
     let clock2 = Arc::new(MockClock::new());
     let (mut rt2, hub2) =
         ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock2.clone()));
     rt2.enqueue(ShadowInputKind::EnableStart {
         live_op_id: 1,
+        enable_window_us: Some(FEETECH_QUALIFICATION_ENABLE_DEADLINE_US),
         live_refusal: None,
         live_intent: TorqueIntent::On,
         live_is_torqued: false,
@@ -469,6 +472,7 @@ fn pr3_repro_group2b_and_4_feetech_post_output_disable_causal_poll_and_lease_los
     clock.advance(Duration::from_millis(80));
     rt.enqueue(ShadowInputKind::EnableStart {
         live_op_id: 11,
+        enable_window_us: None,
         live_refusal: None,
         live_intent: TorqueIntent::On,
         live_is_torqued: false,
@@ -575,22 +579,42 @@ fn pr3_repro_group3_stop_and_lease_loss_while_safety_state_moving() {
     }
     assert!(fx.core.is_torqued);
 
-    // Put safety state into Moving with no active trajectory/servo (the exact window inside
-    // `authorized_stop()` right after `stop_motion()` clears trajectory/servo before next tick).
+    // Put safety state into Moving, invoke user stop, then let real control ticks transition
+    // `SafetyState::Moving -> Armed` naturally (deferred stop parity settles within bound).
     fx.core.safety.mark_motion_started().expect("enter Moving");
     assert_eq!(*fx.core.safety.state(), SafetyState::Moving);
 
     fx.core.test_record_user_stop_for(ShadowStopCause::UserStop, 1);
+    for _ in 0..2 {
+        clock.advance(Duration::from_millis(20));
+        bus.with(|s| {
+            s.set_pose(&[0.0; 7]);
+            s.push_all_feedback();
+        });
+        let _ = fx.step_with_clock(|| clock.now());
+    }
+    assert_ne!(*fx.core.safety.state(), SafetyState::Moving);
     fx.core.test_flush_and_drain_torque_shadow();
 
-    // Also test LeaseLoss in the same Moving-but-motion-cancelled window.
+    // Also test LeaseLoss while SafetyState::Moving settling naturally on subsequent ticks.
+    fx.core.safety.mark_motion_started().expect("re-enter Moving");
+    assert_eq!(*fx.core.safety.state(), SafetyState::Moving);
     fx.core.test_fence_displaced_lease_generation(2, true);
+    for _ in 0..2 {
+        clock.advance(Duration::from_millis(20));
+        bus.with(|s| {
+            s.set_pose(&[0.0; 7]);
+            s.push_all_feedback();
+        });
+        let _ = fx.step_with_clock(|| clock.now());
+    }
+    assert_ne!(*fx.core.safety.state(), SafetyState::Moving);
     fx.core.test_flush_and_drain_torque_shadow();
 
     let diag = fx.core.torque_shadow_diagnostics();
     assert_eq!(
         diag.unexplained_divergences_total, 0,
-        "Stop and LeaseLoss right after stop_motion() while SafetyState::Moving must agree: {diag:?}"
+        "Stop and LeaseLoss settling out of SafetyState::Moving within bound must agree: {diag:?}"
     );
     assert_eq!(
         diag.comparisons_by_kind.get(ShadowEventKind::Stop).status,
@@ -602,12 +626,13 @@ fn pr3_repro_group3_stop_and_lease_loss_while_safety_state_moving() {
     );
 }
 
-/// Replay of the real SO-ARM101 Boot-103 scenario (from `report.json` + `bb_shadow.jsonl`):
-/// 7 enables (620–680 ms), jog motion writes, hold writes, 3 user stops during motion,
-/// 7 Feetech post-output disables, 4 lease-loss stops, 33 serial timeouts, causal samples.
-/// Asserts 0 unexplained divergences and all PR3-checked event kinds report `Agrees`.
+/// Synthetic multi-cycle SO-ARM101 scenario constructed to exercise the event-kind coverage table:
+/// 7 qualification enables (620–680 ms under the 750 ms window), jog motion writes, hold writes,
+/// 3 user stops, 7 Feetech post-output disables, 4 lease-loss stops, 33 serial timeouts, and
+/// causal samples. Asserts 0 unexplained divergences and all PR3-checked event kinds report `Agrees`.
 #[test]
-fn pr3_so_arm101_boot103_blackbox_replay_and_coverage_table() {
+fn pr3_so_arm101_synthetic_scenario_and_coverage_table() {
+    use armd::torque::pr3_model::FEETECH_QUALIFICATION_ENABLE_DEADLINE_US;
     use armd::torque::shadow::{EventKindCoverageStatus, ShadowEventKind};
     use armd::torque::MAX_CHANNELS;
 
@@ -663,15 +688,15 @@ fn pr3_so_arm101_boot103_blackbox_replay_and_coverage_table() {
         }
     };
 
-    // Boot-103: 7 enable/use/disable cycles with real measured durations (620..680 ms),
-    // 3 user stops (cycles 1, 1, 2), 4 lease-loss stops (1 disarmed + cycles 0, 1, 6), 33 serial timeouts.
+    // Synthetic 7-cycle SO-ARM101 workload: 620..680 ms qualification enables,
+    // 3 user stops, 4 lease-loss stops, and 33 serial timeouts.
     let enable_durations_ms = [620u64, 622, 620, 620, 680, 620, 620];
     let stops_in_cycle = [0usize, 2, 1, 0, 0, 0, 0];
     let lease_loss_after_disable = [true, true, false, false, false, false, true];
     let mut serial_timeouts_left = 33usize;
     let mut op_id = 1u64;
 
-    // Initial lease-loss while disarmed (matches 1st agreeing stop_lease_loss of 4 in Boot 103).
+    // Initial lease-loss while disarmed.
     rt.enqueue(ShadowInputKind::Stop {
         kind: StopKind::LeaseLoss,
         live_intent: TorqueIntent::Off,
@@ -682,9 +707,10 @@ fn pr3_so_arm101_boot103_blackbox_replay_and_coverage_table() {
     for cycle in 0..7 {
         op_id += 1;
         let en_op = op_id;
-        // 1. EnableStart + qualification ticks (620..680 ms) + WriteResult(Enable, Sent) + Confirmed.
+        // 1. EnableStart + qualification ticks (620..680 ms under 750 ms window) + WriteResult(Enable, Sent) + Confirmed.
         rt.enqueue(ShadowInputKind::EnableStart {
             live_op_id: en_op,
+            enable_window_us: Some(FEETECH_QUALIFICATION_ENABLE_DEADLINE_US),
             live_refusal: None,
             live_intent: TorqueIntent::On,
             live_is_torqued: false,
@@ -841,7 +867,7 @@ fn pr3_so_arm101_boot103_blackbox_replay_and_coverage_table() {
             });
         }
 
-        // Fast re-enable gap (< 1s) in cycles 3..6 matching Boot 103 lines 1435..1442!
+        // Fast re-enable gap (< 1s) in cycles 3..6.
         clock.advance(Duration::from_millis(200));
         rt.flush_and_drain_sync();
     }
@@ -849,7 +875,7 @@ fn pr3_so_arm101_boot103_blackbox_replay_and_coverage_table() {
     let snap = hub.snapshot();
     assert_eq!(
         snap.unexplained_divergences_total, 0,
-        "SO-ARM101 Boot-103 replay must have 0 unexplained divergences: {snap:?}"
+        "SO-ARM101 synthetic scenario must have 0 unexplained divergences: {snap:?}"
     );
     assert_eq!(snap.taxonomy.invariant_violation, 0);
     assert!(!snap.ring.interval_unverifiable);
@@ -873,14 +899,13 @@ fn pr3_so_arm101_boot103_blackbox_replay_and_coverage_table() {
             row.comparisons >= 1
                 && row.unexplained == 0
                 && row.status == EventKindCoverageStatus::Agrees,
-            "SO-ARM101 replay expected Agrees for {kind:?}, got {row:?}"
+            "SO-ARM101 synthetic scenario expected Agrees for {kind:?}, got {row:?}"
         );
     }
 
-    if let Ok(path) = std::env::var("ARMD_DUMP_SO_REPLAY_JSON") {
+    if let Ok(path) = std::env::var("ARMD_DUMP_SO_SCENARIO_JSON") {
         let payload = serde_json::json!({
-            "boot_id": "so101-boot103-replay",
-            "boot": 103u64,
+            "scenario_id": "so101-synthetic-7cycle",
             "torque_shadow": &snap,
         });
         std::fs::write(path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
@@ -888,10 +913,12 @@ fn pr3_so_arm101_boot103_blackbox_replay_and_coverage_table() {
 }
 
 /// Negative parity checks: prove PR3 parity checks for `write_motion`, `write_hold`,
-/// `serial_timeout`, and `causal_sample` actively detect real violations.
+/// `serial_timeout`, and `causal_sample` actively detect real live-vs-reducer violations.
 #[test]
 fn pr3_parity_negative_checks_write_motion_hold_serial_timeout_causal_sample() {
-    use armd::torque::shadow::ShadowEventKind;
+    use armd::torque::shadow::{
+        EventKindCoverageStatus, ShadowEventKind, ShadowFaultInjection,
+    };
     use armd::torque::{RestEnvelopeVerdict, MAX_CHANNELS};
 
     let cfg = build_feetech_6dof_config(true);
@@ -928,9 +955,10 @@ fn pr3_parity_negative_checks_write_motion_hold_serial_timeout_causal_sample() {
         outcomes: sent,
         ambiguous_gap: false,
     }));
-    // 3. Future CausalSample + SerialTimeout: both checked and must reset windows cleanly.
+    // 3. Invalid Future CausalSample accepted by live MUST diverge with CausalTimingOrder!
     clock.advance(Duration::from_millis(20));
     let t2 = clock.now();
+    rt.set_injected_fault(ShadowFaultInjection::InjectLiveAcceptedInvalidSample);
     rt.enqueue(ShadowInputKind::DriverObs(ShadowDriverObs::CausalSample {
         channel: 0,
         sample_id: 1,
@@ -944,9 +972,14 @@ fn pr3_parity_negative_checks_write_motion_hold_serial_timeout_causal_sample() {
         poll_issued: None,
         provenance: EvidenceProvenance::HardwareCausal,
     }));
+    rt.flush_and_drain_sync();
+    // 4. SerialTimeout with wrong live quarantine duration (10 ms < 100 ms required) MUST diverge!
+    clock.advance(Duration::from_millis(5));
+    let t3 = clock.now();
+    rt.set_injected_fault(ShadowFaultInjection::InjectWrongLiveQuarantineUs(10_000));
     rt.enqueue(ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
         device: 0,
-        now: t2,
+        now: t3,
     }));
     rt.flush_and_drain_sync();
 
@@ -962,17 +995,39 @@ fn pr3_parity_negative_checks_write_motion_hold_serial_timeout_causal_sample() {
         "write_hold while disarmed must diverge: {snap:?}"
     );
     assert_eq!(
-        snap.comparisons_by_kind.get(ShadowEventKind::CausalSample).comparisons,
-        1
+        snap.comparisons_by_kind.get(ShadowEventKind::CausalSample).unexplained,
+        1,
+        "live accepting an invalid Future CausalSample must diverge: {snap:?}"
     );
     assert_eq!(
-        snap.comparisons_by_kind.get(ShadowEventKind::SerialTimeout).comparisons,
-        1
+        snap.comparisons_by_kind.get(ShadowEventKind::CausalSample).status,
+        EventKindCoverageStatus::Diverged
     );
-    assert!(snap
-        .recent_divergences
-        .iter()
-        .all(|d| d.category == DivergenceCategory::AuthorityRecipientMismatch));
+    assert_eq!(
+        snap.comparisons_by_kind.get(ShadowEventKind::SerialTimeout).unexplained,
+        1,
+        "live applying wrong SerialTimeout quarantine duration must diverge: {snap:?}"
+    );
+    assert_eq!(
+        snap.comparisons_by_kind.get(ShadowEventKind::SerialTimeout).status,
+        EventKindCoverageStatus::Diverged
+    );
+    assert!(snap.recent_divergences.iter().any(|d| {
+        d.event_kind == Some(ShadowEventKind::CausalSample)
+            && d.category == DivergenceCategory::CausalTimingOrder
+    }));
+    assert!(snap.recent_divergences.iter().any(|d| {
+        d.event_kind == Some(ShadowEventKind::SerialTimeout)
+            && d.category == DivergenceCategory::CausalTimingOrder
+    }));
+    assert!(snap.recent_divergences.iter().any(|d| {
+        d.event_kind == Some(ShadowEventKind::WriteMotion)
+            && d.category == DivergenceCategory::AuthorityRecipientMismatch
+    }));
+    assert!(snap.recent_divergences.iter().any(|d| {
+        d.event_kind == Some(ShadowEventKind::WriteHold)
+            && d.category == DivergenceCategory::AuthorityRecipientMismatch
+    }));
 
     // 4. RestEnvelopeUpdate(NotAtRest) during AwaitRestGate refuses TorqueOffWouldDrop.
     let clock2 = Arc::new(MockClock::new());

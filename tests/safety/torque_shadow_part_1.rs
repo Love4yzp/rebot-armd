@@ -898,6 +898,7 @@ fn run_fuzz_trace_on_owner(owner: ShadowOwner, ops: &[FuzzOp]) -> ShadowRunOutco
                     now,
                     ShadowInputKind::EnableStart {
                         live_op_id: op_id,
+                        enable_window_us: None,
                         live_refusal: None,
                         live_intent,
                         live_is_torqued: live_torqued,
