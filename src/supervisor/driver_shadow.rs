@@ -921,6 +921,24 @@ impl SupervisorInner {
         self.torque_shadow.set_owner(owner);
     }
 
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_fence_displaced_lease_generation(&mut self, displaced_gen: u64, stop_active_motion: bool) {
+        self.fence_displaced_lease_generation(displaced_gen, stop_active_motion);
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_latch_watchdog_fault(&mut self) {
+        self.latch_watchdog_fault();
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_record_grasp_intent(&mut self, intent: crate::driver::PosForceIntent) {
+        self.shadow_record_grasp_intent(intent);
+    }
+
     /// Read current torque shadow diagnostics from `SupervisorInner`'s paired hub.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn torque_shadow_diagnostics(&self) -> crate::torque::shadow::TorqueShadowDiagnostics {

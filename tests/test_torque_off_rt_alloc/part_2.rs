@@ -925,3 +925,64 @@ fn rt_enable_freshen_zero_alloc_on_stale_idle_and_silent_j7() {
         );
     }
 }
+
+#[test]
+fn pr2_executor_shadow_taps_zero_alloc_and_zero_locks() {
+    let clock = Arc::new(MockClock::new());
+    let bus = ZeroAllocBus::new(clock.clone());
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.torque_shadow_enabled = true;
+    let limits: Vec<DamiaoLimits> = cfg
+        .damiao_ranges
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|r| r.limits())
+        .collect();
+    let drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
+        .with_joint_limits(limits)
+        .unwrap();
+    let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+    inner.test_into_exclusive_driver().expect("exclusive driver");
+    inner.test_set_torque_shadow_owner(armd::torque::shadow::ShadowOwner::Executor);
+
+    // Pre-warm one release before counting.
+    inner.tick_control(0.02);
+    inner.test_flush_and_drain_torque_shadow();
+
+    let locks_before = inner.test_driver_lock_attempts();
+    let (_, allocs, frees) = counted(|| {
+        let _rt_guard = armd::rt_core::executor::ControlThreadGuard::enter();
+        assert!(inner.authorized_stop());
+        inner.test_fence_displaced_lease_generation(1, true);
+        inner.test_latch_watchdog_fault();
+        inner.safety.latch(
+            armd::safety::FaultKind::Other,
+            armd::safety::FaultDetail::DetailUnavailable(armd::safety::FaultCode::FollowingError),
+        );
+        inner.test_record_grasp_intent(armd::driver::PosForceIntent::target(
+            0.25,
+            Some(1.0),
+            None,
+            armd::driver::PosForceIntentStamp::default(),
+        ));
+        inner.torque_shadow_flush_for_test();
+    });
+    assert_eq!(
+        (allocs, frees),
+        (0, 0),
+        "PR2 executor shadow taps (Stop/LeaseLoss/Watchdog/Fault + flush) must perform (0, 0) heap ops"
+    );
+    assert_eq!(
+        inner.test_driver_lock_attempts(),
+        locks_before,
+        "PR2 executor shadow taps must perform 0 driver lock attempts on armd-control"
+    );
+    inner.test_flush_and_drain_torque_shadow();
+    let snap = inner.torque_shadow_diagnostics();
+    assert!(!snap.ring.interval_unverifiable);
+    assert!(snap.comparisons_by_kind.stop.comparisons >= 1);
+    assert!(snap.comparisons_by_kind.stop_lease_loss.comparisons >= 1);
+    assert!(snap.comparisons_by_kind.stop_watchdog.comparisons >= 1);
+    assert!(snap.comparisons_by_kind.stop_fault.comparisons >= 1);
+}
