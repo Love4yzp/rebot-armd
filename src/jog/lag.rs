@@ -265,6 +265,7 @@ pub fn derive_joint_lag_cap(
 /// Validate `cfg`'s resolved lag-model policy (explicit `jog_lag` or actuator-family defaults)
 /// at config admission so `ArmConfig::validate` and `KinSnapshot::from_config` agree fail-closed.
 pub fn validate_config(cfg: &ArmConfig) -> Result<(), String> {
+    crate::jog::snapshot::resolve_jog_floor_margin_m(cfg)?;
     let nominal_period_s = 1.0 / f64::from(cfg.control_frequency_hz.max(1));
     let arm_dof = cfg.arm_dof();
     let feetech = is_feetech(cfg);

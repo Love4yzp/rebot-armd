@@ -741,6 +741,7 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
     cfg_w.jog = Some(crate::jog::JogProfileConfig {
         view: crate::jog::JogViewConfig { wmax: 0.4 },
         cart: crate::jog::JogCartConfig { wmax: 1.2 },
+        ..Default::default()
     });
     let m_so = make_model(&cfg_w);
     let q_so = [0.0, -0.4, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
