@@ -1190,6 +1190,187 @@ impl<C: CanTransport> CommissioningExt for DamiaoArmDriver<C> {
             queue_bound,
         })
     }
+
+    fn scan_motor_identities(&mut self, deadline: Instant) -> Result<MotorScanSnapshot, &'static str> {
+        if self.is_enabled || self.is_enabling || self.motor_energized_mask != 0 || self.has_any_joint_enabled() {
+            return Err("MOTOR_SCAN_ARMED");
+        }
+        let dof = self.motor_ids.len().min(crate::rt_core::mailbox::MAX_DOF);
+        let effective_deadline = match self.tx_release_deadline {
+            Some(dl) => deadline.min(dl),
+            None => deadline,
+        };
+        let mut snapshot = MotorScanSnapshot::new(
+            MotorScanVendor::Damiao,
+            MotorScanKind::DamiaoRegisters,
+            dof,
+            false,
+            true,
+            None,
+        );
+
+        let start_stamp = self.current_stop_stamp();
+        let in_rt_release = self.in_active_control_release();
+        if in_rt_release {
+            self.ensure_release_tx_tick();
+        }
+        self.register_replies.clear();
+        self.register_reply_log.clear();
+
+        const MAX_AXIS_SCAN: Duration = Duration::from_millis(25);
+        for i in 0..dof {
+            let id = self.motor_ids[i];
+            snapshot.joints[i].motor_id = Some(id);
+            snapshot.joints[i].model_name = Some("Damiao");
+
+            if !in_rt_release {
+                self.begin_tx_tick();
+            }
+
+            let now = self.now();
+            if now >= effective_deadline {
+                snapshot.joints[i].responded = false;
+                snapshot.joints[i].error = Some("deadline_exceeded");
+                self.fill_damiao_scan_cached_telemetry(i, &mut snapshot.joints[i]);
+                continue;
+            }
+
+            let remaining_axes = (dof - i) as u32;
+            let axis_slice = effective_deadline.saturating_duration_since(now) / remaining_axes.max(1);
+            let axis_deadline = effective_deadline.min(now + axis_slice.min(MAX_AXIS_SCAN));
+
+            // Drain any pre-existing frames so post-TX register replies match causally after `after_seq`.
+            let _ = self.drain_rx_only_record_registers();
+            let after_seq = self.rx_seq;
+            self.commissioning_clear_register_log();
+            self.register_replies.clear();
+            self.register_reply_log.clear();
+
+            // Check whether TX budget can carry RID_TIMEOUT alongside RID_ESC_ID and RID_SW_VER.
+            let send_timeout_reg = !in_rt_release
+                || self.remaining_tick_tx_slots() >= (dof - i).saturating_mul(3);
+            let rids: &[u8] = if send_timeout_reg {
+                &[damiao::RID_ESC_ID, damiao::RID_SW_VER, damiao::RID_TIMEOUT]
+            } else {
+                &[damiao::RID_ESC_ID, damiao::RID_SW_VER]
+            };
+
+            let mut tx_err: Option<&'static str> = None;
+            let mut sent_count = 0usize;
+            for &rid in rids {
+                match self.send_plain(
+                    TxKind::Refresh,
+                    Some(start_stamp),
+                    Some(Deadline { at: axis_deadline }),
+                    false,
+                    |_| Some(damiao::build_read_register_frame(id, rid)),
+                ) {
+                    Ok(_) => sent_count += 1,
+                    Err(TxRefusal::StopInhibited | TxRefusal::StopStampChanged) => {
+                        tx_err = Some("stop_inhibited");
+                        break;
+                    }
+                    Err(TxRefusal::Deferred) => {
+                        tx_err = Some("tx_budget_exhausted");
+                        break;
+                    }
+                    Err(TxRefusal::DeadlinePassed) => {
+                        tx_err = Some("deadline_exceeded");
+                        break;
+                    }
+                    Err(_) => {
+                        tx_err = Some("transport_error");
+                        break;
+                    }
+                }
+            }
+            if sent_count > 0 && !self.can.flush_is_noop() && self.flush_can_and_commit().is_err() {
+                tx_err.get_or_insert("transport_error");
+            }
+
+            let mut got_esc_id: Option<u32> = None;
+            let mut got_sw_ver: Option<u32> = None;
+            let mut got_timeout = false;
+
+            if sent_count > 0 {
+                for _poll_iter in 0..128 {
+                    let prev_seq = self.rx_seq;
+                    let drained = match self.drain_rx_only_record_registers() {
+                        Ok(d) => d,
+                        Err(_) => {
+                            tx_err.get_or_insert("transport_error");
+                            break;
+                        }
+                    };
+                    for slot_opt in &self.comm_reg_replies[..self.comm_reg_reply_len] {
+                        let Some(rep) = *slot_opt else { continue };
+                        if rep.motor_id != id
+                            || rep.write
+                            || rep.rx_seq <= after_seq
+                            || !self.valid_register_reply_id(i, rep.reply_id)
+                        {
+                            continue;
+                        }
+                        match rep.rid {
+                            damiao::RID_ESC_ID => got_esc_id = Some(u32::from_le_bytes(rep.value)),
+                            damiao::RID_SW_VER => got_sw_ver = Some(u32::from_le_bytes(rep.value)),
+                            damiao::RID_TIMEOUT => got_timeout = true,
+                            _ => {}
+                        }
+                    }
+                    if got_esc_id.is_some()
+                        && got_sw_ver.is_some()
+                        && (!send_timeout_reg || sent_count < 3 || got_timeout)
+                    {
+                        break;
+                    }
+                    let cur = self.now();
+                    if cur >= axis_deadline
+                        || (!drained && self.rx_seq == prev_seq)
+                        || self.remaining_rx_frame_limit() == 0
+                    {
+                        break;
+                    }
+                    if drained {
+                        let step = Duration::from_micros(500).min(axis_deadline.saturating_duration_since(cur));
+                        if step.is_zero() {
+                            break;
+                        }
+                        self.pause(step);
+                    }
+                }
+            }
+
+            let slot = &mut snapshot.joints[i];
+            if got_esc_id.is_some() || got_sw_ver.is_some() {
+                slot.responded = true;
+                slot.firmware_u32 = got_sw_ver;
+                slot.error = None;
+            } else {
+                slot.responded = false;
+                slot.error = Some(tx_err.unwrap_or("no_reply"));
+            }
+            self.fill_damiao_scan_cached_telemetry(i, slot);
+        }
+
+        Ok(snapshot)
+    }
+}
+
+impl<C: CanTransport> DamiaoArmDriver<C> {
+    fn fill_damiao_scan_cached_telemetry(&self, idx: usize, slot: &mut MotorScanJointSlot) {
+        if let Some(fb_at) = self.last_feedback_instant.get(idx).copied().flatten() {
+            if let Some(state) = self.cached_states.get(idx) {
+                slot.position_rad = state.position.is_finite().then_some(state.position);
+                slot.temperature_c = state.temperature.is_finite().then_some(state.temperature);
+            }
+            let age_ms = self
+                .since(fb_at)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            slot.feedback_age_ms = Some(age_ms);
+        }
+    }
 }
 
 /// Time allowed for register replies (mode switch, range readback).

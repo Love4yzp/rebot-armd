@@ -28,10 +28,10 @@ struct RequestedDisable {
 }
 
 pub(super) struct ReleaseState {
-    io: Option<ReleaseIo>,
+    pub(super) io: Option<ReleaseIo>,
     release_stop_stamp: (u64, u64),
-    used: ReleaseIoUsed,
-    protective_attempts: u16,
+    pub(super) used: ReleaseIoUsed,
+    pub(super) protective_attempts: u16,
     debt: Vec<Option<Instant>>,
     hold_cycle_mask: u64,
     // A protective disable owns its targets even if the first submission is congested.

@@ -3,6 +3,7 @@
 
 mod api_and_mock;
 mod capabilities;
+mod commissioning_scan;
 mod diagnostics;
 mod exec_perception_routes;
 mod kinematics_model;

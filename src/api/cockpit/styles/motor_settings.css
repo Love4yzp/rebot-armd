@@ -45,3 +45,29 @@ html body .toasts.at-bottom { top: auto; bottom: calc(max(16px, env(safe-area-in
   .msd-mask { align-items: stretch; }
   .msd-mask .calib-drawer { height: 100dvh; max-height: 100dvh; border-radius: 0; }
 }
+/* Motor commissioning & identity scan inside Settings drawer (#ms-panel). */
+.ms-comm-panel { min-width: 0; }
+.ms-unqualified { margin: 0; }
+.ms-unqualified[hidden], .ms-scan-err[hidden], .ms-scan-meta[hidden], .ms-scan-table-wrap[hidden], .ms-scan-table[hidden], .ms-sw-zero-reason[hidden] { display: none; }
+.ms-scan-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.ms-scan-acts .btn { flex: 1 1 140px; min-height: 44px; }
+.ms-scan-hint, .ms-sw-zero-reason { font-size: 12px; line-height: 1.45; color: var(--sc-color-text-secondary); overflow-wrap: anywhere; }
+.ms-sw-zero-reason.is-warn { color: var(--sc-status-warning-fg); }
+.ms-scan-err { padding: 8px 10px; border-radius: var(--sc-radius-md, 8px); border: 1px solid #f87171; border-left: 4px solid var(--sc-status-danger-fg); background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.ms-scan-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; }
+.ms-meta-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--sc-radius-base, 6px); background: var(--sc-color-bg-sunken, #f3f7ec); border: 1px solid var(--sc-color-border-neutral, #e5e7eb); color: var(--sc-color-text-secondary, #64748b); font-size: 11px; }
+.ms-scan-table-wrap { width: 100%; max-width: 100%; overflow-x: auto; border: 1px solid var(--sc-color-border-neutral, #e5e7eb); border-radius: var(--sc-radius-md, 8px); background: #fff; }
+.ms-scan-table { width: 100%; border-collapse: collapse; font-size: 11px; white-space: nowrap; }
+.ms-scan-table th, .ms-scan-table td { padding: 5px 7px; border-bottom: 1px solid var(--sc-color-border-neutral, #e5e7eb); text-align: left; vertical-align: middle; }
+.ms-scan-table th { position: sticky; top: 0; background: var(--sc-color-bg-sunken, #f3f7ec); color: var(--sc-color-text-secondary, #64748b); font-weight: 600; }
+.ms-scan-table tbody tr:last-child td { border-bottom: 0; }
+.ms-scan-table tr.is-no-reply td { background: rgba(255, 241, 240, 0.45); }
+.ms-scan-table .ms-jname, .ms-scan-table .ms-pos-rad { display: block; font-size: 10px; color: var(--sc-color-text-tertiary, #9ca3af); font-weight: 400; }
+.ms-scan-table .ms-row-err { display: block; margin-top: 2px; font-size: 10px; color: var(--sc-status-danger-fg); white-space: normal; min-width: 110px; }
+.ms-scan-table .sc-status-badge { height: 20px; padding: 0 6px; font-size: 11px; line-height: 18px; }
+.ms-cap-why { display: grid; gap: 8px; padding: 10px; border-radius: var(--sc-radius-md, 8px); background: var(--sc-color-bg-sunken, #f3f7ec); border: 1px solid var(--sc-color-border, #ddeec0); }
+.ms-cap-head { font-size: 12px; font-weight: 600; color: var(--sc-color-text, #1f2937); }
+.ms-cap-item { display: grid; gap: 3px; }
+.ms-cap-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ms-cap-lbl { font-size: 12px; font-weight: 600; color: var(--sc-color-text, #1f2937); }
+.ms-cap-reason { font-size: 12px; line-height: 1.45; color: var(--sc-color-text-secondary, #64748b); overflow-wrap: anywhere; }

@@ -388,8 +388,120 @@ pub trait ModeSwitchExt {
     }
 }
 
+/// Vendor family reported by a motor commissioning identity scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotorScanVendor {
+    RobStride,
+    Damiao,
+    Feetech,
+    Mock,
+}
+
+impl MotorScanVendor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RobStride => "robstride",
+            Self::Damiao => "damiao",
+            Self::Feetech => "feetech",
+            Self::Mock => "mock",
+        }
+    }
+}
+
+/// Wire protocol mechanism used to collect [`MotorScanSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotorScanKind {
+    RobStrideType0,
+    DamiaoRegisters,
+    FeetechRegisters,
+    Mock,
+}
+
+impl MotorScanKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RobStrideType0 => "robstride_type0",
+            Self::DamiaoRegisters => "damiao_registers",
+            Self::FeetechRegisters => "feetech_registers",
+            Self::Mock => "mock",
+        }
+    }
+}
+
+/// Fixed-size, zero-allocation per-joint identity and telemetry slot.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MotorScanJointSlot {
+    pub motor_id: Option<u16>,
+    pub responded: bool,
+    pub model_name: Option<&'static str>,
+    pub firmware_u32: Option<u32>,
+    pub firmware_ver: Option<(u8, u8)>,
+    pub mcu_uid: Option<[u8; 8]>,
+    pub position_rad: Option<f32>,
+    pub feedback_age_ms: Option<u64>,
+    pub temperature_c: Option<f32>,
+    pub voltage_v: Option<f32>,
+    pub error: Option<&'static str>,
+}
+
+impl MotorScanJointSlot {
+    pub const EMPTY: Self = Self {
+        motor_id: None,
+        responded: false,
+        model_name: None,
+        firmware_u32: None,
+        firmware_ver: None,
+        mcu_uid: None,
+        position_rad: None,
+        feedback_age_ms: None,
+        temperature_c: None,
+        voltage_v: None,
+        error: None,
+    };
+}
+
+/// Zero-allocation, stack-only vendor-neutral motor identity scan snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotorScanSnapshot {
+    pub vendor: MotorScanVendor,
+    pub scan_kind: MotorScanKind,
+    pub dof: usize,
+    pub read_only: bool,
+    pub doc_based_unqualified: bool,
+    pub watchdog_restore_supported: bool,
+    pub watchdog_restore_reason: Option<&'static str>,
+    pub joints: [MotorScanJointSlot; crate::rt_core::mailbox::MAX_DOF],
+}
+
+impl MotorScanSnapshot {
+    pub const fn new(
+        vendor: MotorScanVendor,
+        scan_kind: MotorScanKind,
+        dof: usize,
+        doc_based_unqualified: bool,
+        watchdog_restore_supported: bool,
+        watchdog_restore_reason: Option<&'static str>,
+    ) -> Self {
+        Self {
+            vendor,
+            scan_kind,
+            dof,
+            read_only: true,
+            doc_based_unqualified,
+            watchdog_restore_supported,
+            watchdog_restore_reason,
+            joints: [MotorScanJointSlot::EMPTY; crate::rt_core::mailbox::MAX_DOF],
+        }
+    }
+}
+
 /// Motor commissioning: zero, identity, command timeout, register steps.
 pub trait CommissioningExt {
+    /// Bounded, read-only per-joint motor identity and cached telemetry scan (0 RT allocs).
+    /// Never enables torque or mutates motor settings.
+    fn scan_motor_identities(&mut self, _deadline: Instant) -> Result<MotorScanSnapshot, &'static str> {
+        Err("UNSUPPORTED")
+    }
     /// Make the current position of joint `joint` (0-based) its zero. Never moves the arm and
     /// never enables torque. Needs torque off; a driver with enable feedback also needs fresh
     /// feedback that confirms the joint disabled. Called from the motor zero command

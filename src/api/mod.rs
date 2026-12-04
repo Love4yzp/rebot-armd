@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod commissioning;
 pub mod diagnostics;
 pub mod proxy;
 pub mod rest;
