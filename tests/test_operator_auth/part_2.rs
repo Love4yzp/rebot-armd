@@ -583,38 +583,55 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
     assert_eq!(sup_cal.published_config().await.unwrap().grasp_setup_revision, 1);
     let _ = tokio::task::spawn_blocking(move || cal_exec.stop_and_join()).await;
 
-    // C. Lease expiration during zero_check staging (even if active_lease has not yet been swept by a tick) -> LEASE_LOST
+    // C. Lease expiration during zero_check staging (executor-owned) -> cancelled without commit
+    //    (live executor watchdog trips WatchdogTimeout -> STOPPED if ticked before VerifyAuthority,
+    //    or LEASE_LOST if VerifyAuthority runs before the tick sweep).
     let mut cfg_short = ArmConfig::rebot_dm();
     cfg_short.lease_timeout_ms = 200;
     let sup_exp = Arc::new(ArmSupervisor::new(cfg_short));
     armd::gripper_calib::load_into(&sup_exp, &calib_path).await;
-    let aid_exp = {
+    {
         let mut inner = sup_exp.inner().write().await;
-        { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
         inner.commanded_positions = INSPECT.to_vec();
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
-        inner.measured_positions[6] = -0.15;
-        inner.commanded_positions[6] = -0.15;
-        inner.target_positions[6] = -0.15;
+        inner.measured_positions[6] = -0.02;
+        inner.commanded_positions[6] = -0.02;
+        inner.target_positions[6] = -0.02;
         inner.set_mock_gripper_stall_offset(Some(0.05));
-        inner.acquire_lease("conn_exp").unwrap();
-        let ep = inner.safety.epoch_id();
-        let (id, _) = { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).map_err(armd::ArmError::from).and_then(|__a| armd::SupervisorInner::start_gripper_zero_check(__a, &json!({"threshold_rad": 0.1, "store_offset": true}), ep)) } }.unwrap();
-        id
-    };
-    // Tick until zero_check reaches persisting, then wait past 200ms lease_timeout without renewing lease
-    armd::persist::TEST_WRITE_DELAY_MS.store(300, std::sync::atomic::Ordering::Relaxed);
-    for _ in 0..100 {
-        sup_exp.tick(0.02).await;
-        if sup_exp.inner().read().await.zero_check_persisting == Some(aid_exp) {
+    }
+    let (addr_exp, exec_exp_guard) =
+        spawn_executor_auth_server(sup_exp.clone(), OperatorAuth::disabled()).await;
+    let mut ws_exp = connect_ws_with_header(addr_exp, "Authorization", None).await;
+    let g_exp = acquire(&mut ws_exp, "conn_exp", false).await["generation"].as_u64().unwrap();
+    let ep_exp = sup_exp.get_observation().await.epoch_id;
+    let tq_ack = common::rpc(&mut ws_exp, g_exp, ep_exp, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(tq_ack["type"], "command_ack", "{tq_ack}");
+    armd::persist::TEST_WRITE_DELAY_MS.store(350, std::sync::atomic::Ordering::Relaxed);
+    let z_ack = common::rpc(
+        &mut ws_exp,
+        g_exp,
+        ep_exp,
+        "/api/v1/action/gripper_zero_check",
+        json!({"threshold_rad": 0.1, "store_offset": true}),
+    )
+    .await;
+    assert_eq!(z_ack["type"], "command_ack", "{z_ack}");
+    let aid_exp = z_ack["action_id"].as_u64().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        common::send(&mut ws_exp, json!({"type": "heartbeat", "generation": g_exp, "epoch_id": ep_exp})).await;
+        common::drain(&mut ws_exp, 5).await;
+        let snap = sup_exp.fresh_snapshot(None).await.unwrap();
+        if snap.rt.owner.zero_check_persisting
+            && snap.obs.action.as_ref().is_some_and(|a| a.id == aid_exp)
+        {
             break;
         }
+        assert!(std::time::Instant::now() < deadline, "zero_check did not enter persisting state");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(sup_exp.inner().read().await.zero_check_persisting, Some(aid_exp));
-    // the lease expires after 200 ms and the staged write takes 300 ms; wait past the expiry, then for
-    // the action to end instead of a fixed sleep (slow under load)
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Stop heartbeating while staged write is delayed 350 ms; lease expires at 200 ms.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let act_exp = loop {
         let act = sup_exp.get_observation().await.action.unwrap();
@@ -626,10 +643,79 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
     armd::persist::TEST_WRITE_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(act_exp.id, aid_exp);
     assert_eq!(act_exp.state, "cancelled", "{act_exp:?}");
-    assert_eq!(act_exp.code.as_deref(), Some("LEASE_LOST"), "{act_exp:?}");
+    assert!(
+        matches!(act_exp.code.as_deref(), Some("LEASE_LOST" | "STOPPED")),
+        "expected LEASE_LOST or STOPPED on lease expiry during staging, got {act_exp:?}"
+    );
     let disk_exp: Value = serde_json::from_str(&std::fs::read_to_string(&calib_path).unwrap()).unwrap();
     assert!((disk_exp["offset_rad"].as_f64().unwrap() - 0.01).abs() < 1e-6);
     assert_eq!(sup_exp.gripper_calibration_response().await.revision, 1);
+    drop(ws_exp);
+    drop(exec_exp_guard);
+
+    // D. Lease release during zero_check staging (no watchdog stop) -> LEASE_LOST
+    let sup_rel = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    armd::gripper_calib::load_into(&sup_rel, &calib_path).await;
+    {
+        let mut inner = sup_rel.inner().write().await;
+        inner.commanded_positions = INSPECT.to_vec();
+        inner.measured_positions = INSPECT.to_vec();
+        inner.target_positions = INSPECT.to_vec();
+        inner.measured_positions[6] = -0.02;
+        inner.commanded_positions[6] = -0.02;
+        inner.target_positions[6] = -0.02;
+        inner.set_mock_gripper_stall_offset(Some(0.05));
+    }
+    let (addr_rel, exec_rel_guard) =
+        spawn_executor_auth_server(sup_rel.clone(), OperatorAuth::disabled()).await;
+    let mut ws_rel = connect_ws_with_header(addr_rel, "Authorization", None).await;
+    let g_rel = acquire(&mut ws_rel, "conn_rel", false).await["generation"].as_u64().unwrap();
+    let ep_rel = sup_rel.get_observation().await.epoch_id;
+    let tq_rel = common::rpc(&mut ws_rel, g_rel, ep_rel, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(tq_rel["type"], "command_ack", "{tq_rel}");
+    armd::persist::TEST_WRITE_DELAY_MS.store(300, std::sync::atomic::Ordering::Relaxed);
+    let z_rel = common::rpc(
+        &mut ws_rel,
+        g_rel,
+        ep_rel,
+        "/api/v1/action/gripper_zero_check",
+        json!({"threshold_rad": 0.1, "store_offset": true}),
+    )
+    .await;
+    assert_eq!(z_rel["type"], "command_ack", "{z_rel}");
+    let aid_rel = z_rel["action_id"].as_u64().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        common::send(&mut ws_rel, json!({"type": "heartbeat", "generation": g_rel, "epoch_id": ep_rel})).await;
+        common::drain(&mut ws_rel, 5).await;
+        let snap = sup_rel.fresh_snapshot(None).await.unwrap();
+        if snap.rt.owner.zero_check_persisting
+            && snap.obs.action.as_ref().is_some_and(|a| a.id == aid_rel)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "zero_check did not enter persisting state");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rel = common::ws_reply(&mut ws_rel, json!({"type": "release_lease", "generation": g_rel}), &["lease_released"]).await;
+    assert_eq!(rel["success"], json!(true), "{rel}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let act_rel = loop {
+        let act = sup_rel.get_observation().await.action.unwrap();
+        if act.state != "running" || std::time::Instant::now() >= deadline {
+            break act;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    armd::persist::TEST_WRITE_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(act_rel.id, aid_rel);
+    assert_eq!(act_rel.state, "cancelled", "{act_rel:?}");
+    assert_eq!(act_rel.code.as_deref(), Some("LEASE_LOST"), "{act_rel:?}");
+    let disk_rel: Value = serde_json::from_str(&std::fs::read_to_string(&calib_path).unwrap()).unwrap();
+    assert!((disk_rel["offset_rad"].as_f64().unwrap() - 0.01).abs() < 1e-6);
+    assert_eq!(sup_rel.gripper_calibration_response().await.revision, 1);
+    drop(ws_rel);
+    drop(exec_rel_guard);
 }
 
 
