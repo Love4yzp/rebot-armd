@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::api::rest::ApiError;
 use crate::kinematics::{self, Mat3, Pose, Vec3};
 use crate::motion::{self, GoalFrame, MotionError, PlanInput};
-use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
+use crate::supervisor::{ArmError, ArmSupervisor};
 
 use super::backend::{body_requests_adaptive, check_availability, parse_explicit_strategy};
 use super::{
@@ -218,106 +218,7 @@ fn adaptive_planner_err(phase: &'static str, source: PlannerSource, err: ArmErro
     wrapped
 }
 
-/// Under the lock: parse and check preconditions for both `top_down` (default / `strategy: "legacy"`)
-/// and `adaptive` (task `planner: "adaptive"` or `strategy: "adaptive"`, phase B live execution).
-pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
-    if body.is_object() {
-        let _ = parse_explicit_strategy(body)?;
-    }
-    let req_adaptive = body_requests_adaptive(body);
-    let mut pending = match prepare_any(inner, body, epoch) {
-        Ok(p) => p,
-        Err(e) if req_adaptive => {
-            return Err(adaptive_prep_err("request", e));
-        }
-        Err(e) => return Err(e),
-    };
-    let adaptive = pending.request.planner == Planner::Adaptive;
-    let source = pending.request.planner_source;
-    let state = shared_inner(inner, &pending, body, adaptive);
-    if adaptive {
-        pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", source, e))?);
-    } else {
-        pending.shared = Some(state?);
-    }
-    Ok(pending)
-}
-
-/// Legacy dry-run preparation preserving 1.6.3 task-free error payloads (no `[request]` /
-/// `[snapshot]` prefix on task-free `strategy: "adaptive"` prep errors).
-fn prepare_dry_run_legacy(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
-    let mut pending = prepare_any(inner, body, epoch)?;
-    let adaptive = pending.request.planner == Planner::Adaptive;
-    let source = pending.request.planner_source;
-    let state = shared_inner(inner, &pending, body, adaptive);
-    if adaptive {
-        pending.adaptive = Some(if source == PlannerSource::Task {
-            state.map_err(|e| adaptive_planner_err("snapshot", source, e))?
-        } else {
-            state?
-        });
-    } else {
-        pending.shared = Some(state?);
-    }
-    Ok(pending)
-}
-
-/// [`prepare`] for any planner (used by live and dry-run paths).
-fn prepare_any(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
-    if !body.is_object() { return Err(MotionError::InvalidCommand("Command body must be an object".into()).into()); }
-    inner.check_commissioning_for_ordinary_motion("grasp")?;
-    let Some(base) = inner.grasp_setup() else {
-        return Err(MotionError::Unsupported("Grasp needs a profile with kinematics, a gripper policy and a grasp setup".into()).into());
-    };
-    if inner.camera_calibrated() { refuse_calibrated_request(&base, body)?; }
-    let Some(policy) = inner.config.gripper_policy.clone() else {
-        return Err(MotionError::Unsupported("Grasp needs a gripper policy".into()).into());
-    };
-    let request = parse_grasp(body, &base)?;
-    if epoch != inner.safety.epoch_id() {
-        return Err(crate::safety::SafetyError::EpochMismatch { expected: inner.safety.epoch_id(), received: epoch }.into());
-    }
-    let wrap_task_adaptive = request.planner == Planner::Adaptive && request.planner_source == PlannerSource::Task;
-    let source = request.planner_source;
-    check_availability(&request, &inner.config).map_err(|e| if wrap_task_adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
-    check_static_task_requirements(&request)?;
-    let input = inner.plan_input().map_err(|e| if wrap_task_adaptive { adaptive_planner_err("request", source, e) } else { e })?;
-    Ok(PendingGrasp {
-        input,
-        request: Box::new(request),
-        open_rad: policy.open_rad,
-        physical_contact_end_m: inner.config.effective_physical_contact_end_m(),
-        adaptive: None,
-        shared: None,
-    })
-}
-
-/// The snapshot state of a request under the lock: the adaptive selection input, or (`strict`
-/// false, legacy) the same state for the shared top-down admission.
-fn shared_inner(inner: &SupervisorInner, pending: &PendingGrasp, body: &Value, strict: bool) -> Result<Box<PendingAdaptive>, ArmError> {
-    let unsupported = |m: &str| ArmError::from(MotionError::Unsupported(m.into()));
-    let snapshot = crate::grasp_select::snapshot::capture_mode(inner, pending, body, strict)?;
-    let g_idx = inner.config.gripper_index().ok_or_else(|| unsupported("Grasp needs a gripper joint"))?;
-    let gripper_policy = inner.config.gripper_policy.clone().ok_or_else(|| unsupported("Grasp needs a gripper policy"))?;
-    let gripper_limit = inner.config.limits.get(g_idx).cloned().ok_or_else(|| unsupported("Grasp needs a gripper joint limit"))?;
-    Ok(Box::new(PendingAdaptive {
-        snapshot,
-        start_positions: inner.commanded_positions.clone(),
-        revisions: crate::grasp_select::AdaptiveRevisions {
-            workspace_revision: inner.workspace_revision,
-            calibration_revision: inner.calibration_revision,
-            grasp_setup_revision: inner.grasp_setup_revision,
-            gripper_calib_revision: inner.gripper_calib_revision,
-            power_budget_revision: inner.power_budget_revision,
-        },
-        gripper_policy,
-        gripper_limit,
-        close_speed_limit: inner.gripper_close_speed_limit(),
-        has_gravity_model: inner.config.gravity_model.is_some(),
-    }))
-}
-
-/// [`shared_inner`] from a published environment (0 `SupervisorLock`).
+/// [`shared_env`] from a published environment (0 `SupervisorLock`).
 fn shared_env(
     env: &crate::rt_core::requests::actions::ActionPrepEnv,
     commanded_positions: &[f32],
@@ -857,14 +758,9 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
     // Adaptive requests carry `legacy` directly from `select_adaptive_route`'s single shared
     // `plan_legacy_top_down` call; top_down requests run `plan(pending)` once.
     let pending_res: Result<PendingGrasp, ArmError> =
-        if supervisor.owner_mode() == crate::supervisor::OWNER_EXECUTOR {
-            match crate::rt_core::requests::actions::ReadOnlySnapshot::capture(supervisor).await {
-                Ok(ro) => prepare_from_read_only(&ro, body),
-                Err(e) => Err(e),
-            }
-        } else {
-            let inner = supervisor.inner().read().await;
-            prepare_dry_run_legacy(&inner, body, inner.safety.epoch_id())
+        match crate::rt_core::requests::actions::ReadOnlySnapshot::capture(supervisor).await {
+            Ok(ro) => prepare_from_read_only(&ro, body),
+            Err(e) => Err(e),
         };
     match pending_res {
         Ok(mut pending) => {

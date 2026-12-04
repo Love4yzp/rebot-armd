@@ -588,7 +588,12 @@ fn test_so_arm_default_grasp_no_workspace_violation() {
             "label": "object",
             "box_norm": [0.45, 0.45, 0.55, 0.55],
         });
-        let pending = grasp::prepare(&inner, &body, inner.safety.epoch_id()).expect("prepare succeeds");
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+            &inner,
+            inner.current_admission_stamp(),
+            std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+        );
+        let pending = grasp::prepare_from_snapshot(&snap, &body, snap.owner.authority.epoch).expect("prepare succeeds");
         let planned = grasp::plan(pending);
         assert!(
             planned.is_ok(),
@@ -630,7 +635,12 @@ fn test_5dof_grasp_off_axis_yaw_free_orchestrator_and_plan() {
         "label": "object",
         "box_norm": [0.45, 0.45, 0.55, 0.55],
     });
-    let pending = grasp::prepare(&inner, &body, inner.safety.epoch_id()).expect("prepare succeeds");
+    let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        &inner,
+        inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    );
+    let pending = grasp::prepare_from_snapshot(&snap, &body, snap.owner.authority.epoch).expect("prepare succeeds");
     let planned = grasp::plan(pending).expect("grasp::plan on off-axis 5-DOF target must succeed");
     assert!(planned.approach_duration > 0.0);
 
@@ -877,7 +887,12 @@ fn test_5dof_grasp_plan_from_tilted_scan_to_off_axis_target_no_branch_flip() {
         "label": "object",
         "box_norm": box_norm,
     });
-    let pending = grasp::prepare(&inner, &body, inner.safety.epoch_id()).expect("prepare succeeds");
+    let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        &inner,
+        inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    );
+    let pending = grasp::prepare_from_snapshot(&snap, &body, snap.owner.authority.epoch).expect("prepare succeeds");
     let planned = grasp::plan(pending).expect("grasp::plan from tilted scan pose to off-axis target must succeed without IK_BRANCH_FLIP");
     assert!(planned.approach_duration > 0.0);
 }

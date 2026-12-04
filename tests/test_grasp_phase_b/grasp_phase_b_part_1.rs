@@ -1098,21 +1098,13 @@ impl Rig {
         body: &Value,
     ) -> Result<(grasp::PlannedGrasp, armd::supervisor::AdmissionStamp), ArmError> {
         let adm = self.admission_stamp().await;
-        let pending = match self.owner {
-            Owner::Legacy => {
-                let inner = self.sup.inner().read().await;
-                grasp::prepare(&inner, body, inner.safety.epoch_id())?
-            }
-            Owner::Executor => {
-                let snap = ActionSnapshot::capture(
-                    &self.sup,
-                    adm,
-                    Instant::now() + DEFAULT_ACTION_DEADLINE,
-                )
-                .await?;
-                grasp::prepare_from_snapshot(&snap, body, snap.owner.authority.epoch)?
-            }
-        };
+        let snap = ActionSnapshot::capture(
+            &self.sup,
+            adm,
+            Instant::now() + DEFAULT_ACTION_DEADLINE,
+        )
+        .await?;
+        let pending = grasp::prepare_from_snapshot(&snap, body, snap.owner.authority.epoch)?;
         let mut planned = tokio::task::spawn_blocking(move || grasp::plan(pending))
             .await
             .unwrap()?;
@@ -1399,13 +1391,11 @@ async fn phase_b_oblique_grasp_and_place_both_owners() {
         });
         let place_id = match owner {
             Owner::Legacy => {
-                let pending_p = {
-                    let inner = rig.sup.inner().read().await;
-                    place::prepare(&inner, &place_body, inner.safety.epoch_id()).unwrap()
-                };
+                let adm = rig.admission_stamp().await;
+                let snap = ActionSnapshot::capture(&rig.sup, adm, Instant::now() + DEFAULT_ACTION_DEADLINE).await.unwrap();
+                let pending_p = place::prepare_from_snapshot(&snap, &place_body, snap.owner.authority.epoch).unwrap();
                 let planned_p = place::plan(pending_p).unwrap();
                 assert!(planned_p.orientation_levelled);
-                let adm = rig.admission_stamp().await;
                 let mut inner = rig.sup.inner().write().await;
                 place::begin_with_stamp(&mut inner, adm, &rig.sup, planned_p).unwrap().0
             }

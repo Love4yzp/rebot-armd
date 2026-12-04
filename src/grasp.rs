@@ -43,7 +43,7 @@ pub use backend::{
 };
 
 pub use admission::{
-    begin, begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,
+    begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,
 };
 pub(crate) use admission::begin_executor_ws;
 
@@ -84,7 +84,7 @@ use perception::{f, median, refusal_message};
 pub(crate) use planning::tilted_pregrasp;
 pub use planning::{
     dry_run, dry_run_task, expected_duration, legacy_expected_duration, parse_grasp, plan,
-    planned_top_down, prepare, prepare_from_snapshot, transition_estimate, top_down_pose, DryRun,
+    planned_top_down, prepare_from_snapshot, transition_estimate, top_down_pose, DryRun,
     GraspRequest, PendingAdaptive, PendingGrasp, PlannedAdaptive, TopDown, PlannedGrasp,
 };
 use planning::{approach_pose, grasp_plane};

@@ -819,13 +819,13 @@ fn ik_bounds_scopes_multiview_adaptive_grasp_and_lerp_clamp() {
     // 6e. Multiview upfront start check refuses when arm starts outside planning band.
     let mut mv_inner = common::sim_at(ArmConfig::rebot_dm(), &[0.0, 0.0, 0.08, 0.0, 0.0, 0.0, 0.0]);
     let ep = mv_inner.safety.epoch_id();
-    let mv_err = armd::measure_multiview::prepare(&mv_inner, &json!({"label": "cup"}), ep).unwrap_err();
+    let mv_err = armd::measure_multiview::prepare_from_snapshot(&common::action_snapshot(&mv_inner), &json!({"label": "cup"}), ep).unwrap_err();
     let mv_api = armd::api::rest::ApiError::from(mv_err);
     assert_eq!(mv_api.code.as_deref(), Some("IK_UNREACHABLE"), "{mv_api:?}");
     assert!(mv_api.message.contains("joint_3") && mv_api.message.contains("0.04"), "{mv_api:?}");
     mv_inner.commanded_positions = INSPECT.to_vec();
     mv_inner.measured_positions = INSPECT.to_vec();
-    assert!(armd::measure_multiview::prepare(&mv_inner, &json!({"label": "cup"}), ep).is_ok());
+    assert!(armd::measure_multiview::prepare_from_snapshot(&common::action_snapshot(&mv_inner), &json!({"label": "cup"}), ep).is_ok());
 
     // 6f. Adaptive grasp endpoint_ik surfaces named PlanningLimit error when planning cap blocks a hard-reachable pose.
     let pose_past_cap = kinematics::fk(&[0.0, 0.0, 0.12, 0.0, 0.0, 0.0]);

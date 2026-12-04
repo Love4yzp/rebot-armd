@@ -194,6 +194,7 @@ fn banana(mid: [f64; 2], rc: f64, half_deg: f64, w: f64, turn_deg: f64) -> Vec<[
 }
 
 struct Scene {
+    #[allow(dead_code)]
     owner: Owner,
     sup: Arc<ArmSupervisor>,
     handle: Option<RtExecutorHandle>,
@@ -286,23 +287,15 @@ impl Scene {
     }
 
     async fn prepare_live(&self, body: &Value) -> Result<grasp::PendingGrasp, ArmError> {
-        match self.owner {
-            Owner::Legacy => {
-                let inner = self.sup.inner().read().await;
-                grasp::prepare(&inner, body, inner.safety.epoch_id())
-            }
-            Owner::Executor => {
-                let adm = self.sup.capture_admission_stamp();
-                let snap = ActionSnapshot::capture(
-                    &self.sup,
-                    adm,
-                    Instant::now() + DEFAULT_ACTION_DEADLINE,
-                )
-                .await?;
-                let epoch = snap.owner.authority.epoch;
-                grasp::prepare_from_snapshot(&snap, body, epoch)
-            }
-        }
+        let adm = self.sup.capture_admission_stamp();
+        let snap = ActionSnapshot::capture(
+            &self.sup,
+            adm,
+            Instant::now() + DEFAULT_ACTION_DEADLINE,
+        )
+        .await?;
+        let epoch = snap.owner.authority.epoch;
+        grasp::prepare_from_snapshot(&snap, body, epoch)
     }
 
     fn stop(mut self) {
@@ -1345,7 +1338,7 @@ async fn models_slot_catalogue_kind_mismatch_without_requires_refused_both_owner
 }
 
 /// M4: task-free dry-run preserves 1.6.3 validation order (`strategy` checked first) and
-/// Legacy error payload shape (no `[request]` / `[snapshot]` prefix on task-free prep errors).
+/// unified snapshot-based adaptive refusal fields across both owners.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_free_dry_run_preserves_163_errors_and_validation_order_both_owners() {
     for owner in Owner::BOTH {
@@ -1368,41 +1361,43 @@ async fn task_free_dry_run_preserves_163_errors_and_validation_order_both_owners
         assert!(!bad_strat.contains_key("planner"));
         sc.stop();
 
-        // 2. Task-free adaptive missing label on Legacy keeps raw message (no `[request]` prefix).
-        if owner == Owner::Legacy {
-            let sc_l = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
-            let miss_lbl = grasp::dry_run_task(
-                &sc_l.sup,
-                &src,
-                &json!({"strategy": "adaptive", "dry_run": true}),
-            )
-            .await
-            .fields();
-            assert_eq!(miss_lbl["reachable"], json!(false), "{miss_lbl:?}");
-            assert_eq!(miss_lbl["code"], json!("INVALID_COMMAND"));
-            assert_eq!(miss_lbl["failing_phase"], json!("request"));
-            assert!(
-                !miss_lbl["message"].as_str().unwrap().starts_with('['),
-                "1.6.3 legacy task-free dry-run keeps raw message without prefix: {miss_lbl:?}"
-            );
-            sc_l.stop();
+        // 2. Task-free adaptive missing label uses the unified snapshot refusal shape.
+        let sc_l = Scene::start_dm(owner, json!({}), vec![], [0.42, 0.0, 0.26]).await;
+        let miss_lbl = grasp::dry_run_task(
+            &sc_l.sup,
+            &src,
+            &json!({"strategy": "adaptive", "dry_run": true}),
+        )
+        .await
+        .fields();
+        assert_eq!(miss_lbl["reachable"], json!(false), "{owner:?}: {miss_lbl:?}");
+        assert_eq!(miss_lbl["code"], json!("INVALID_COMMAND"));
+        assert_eq!(miss_lbl["failing_phase"], json!("request"));
+        assert!(
+            miss_lbl["best_refusal"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.starts_with('[')),
+            "{owner:?}: best_refusal.message keeps raw message without prefix: {miss_lbl:?}"
+        );
+        sc_l.stop();
 
-            // 3. Task-free adaptive on 5-DOF on Legacy keeps raw message (no `[snapshot]` prefix).
-            let sc5 = Scene::start_so101(owner, json!({})).await;
-            let five = grasp::dry_run_task(
-                &sc5.sup,
-                &src,
-                &json!({"label": "cup", "box_norm": [0.45, 0.45, 0.55, 0.55], "strategy": "adaptive", "dry_run": true}),
-            )
-            .await
-            .fields();
-            assert_eq!(five["reachable"], json!(false), "{five:?}");
-            assert_eq!(five["failing_phase"], json!("request"));
-            assert!(
-                !five["message"].as_str().unwrap().starts_with('['),
-                "1.6.3 legacy task-free 5-DOF dry-run keeps raw message: {five:?}"
-            );
-            sc5.stop();
-        }
+        // 3. Task-free adaptive on 5-DOF uses the unified snapshot refusal shape.
+        let sc5 = Scene::start_so101(owner, json!({})).await;
+        let five = grasp::dry_run_task(
+            &sc5.sup,
+            &src,
+            &json!({"label": "cup", "box_norm": [0.45, 0.45, 0.55, 0.55], "strategy": "adaptive", "dry_run": true}),
+        )
+        .await
+        .fields();
+        assert_eq!(five["reachable"], json!(false), "{owner:?}: {five:?}");
+        assert_eq!(five["failing_phase"], json!("snapshot"));
+        assert!(
+            five["best_refusal"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.starts_with('[')),
+            "{owner:?}: best_refusal.message keeps raw message without prefix: {five:?}"
+        );
+        sc5.stop();
     }
 }

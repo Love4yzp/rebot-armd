@@ -147,56 +147,6 @@ pub struct PlannedPlace {
     pub table_clearance: Option<(Vec<Vec3>, f64)>,
 }
 
-/// Under the lock: parse and check preconditions.
-pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingPlace, ArmError> {
-    if !body.is_object() { return Err(invalid("Command body must be an object")); }
-    inner.check_commissioning_for_ordinary_motion("place")?;
-    if !inner.config.has_cartesian_with_gripper() || inner.config.kinematics.is_none() {
-        return Err(MotionError::Unsupported("Place needs an arm with kinematics and a gripper policy".into()).into());
-    }
-    let Some(policy) = inner.config.gripper_policy.as_ref() else {
-        return Err(MotionError::Unsupported("Place needs a gripper policy".into()).into());
-    };
-    let open_rad = policy.open_rad;
-    let request = parse_place(inner, body)?;
-    if epoch != inner.safety.epoch_id() {
-        return Err(crate::safety::SafetyError::EpochMismatch { expected: inner.safety.epoch_id(), received: epoch }.into());
-    }
-    let input = inner.plan_input_tcp()?;
-    let held_spill_safe = inner.held.as_ref().is_some_and(|h| h.spill_safe);
-    let spill_max_tilt_deg = inner.grasp_setup().map_or(8.0, |s| s.spill_max_tilt_deg);
-    let table_clearance = match (inner.workspace_policy(), inner.grasp_setup()) {
-        (Some((w, _)), gs) => {
-            let rec = gs
-                .as_ref()
-                .map(|s| crate::grasp::CamModel::assumed(&inner.config.arm_model, s, &inner.config.camera_mount).rec)
-                .unwrap_or_else(|| crate::kinematics::rpy_to_r(0.0, 0.0, f64::from(inner.config.camera_mount.rot_deg).to_radians()));
-            let pts = crate::grasp::envelope_with_contact(
-                Some(w),
-                &inner.config.camera_mount,
-                &rec,
-                inner.config.effective_physical_contact_end_m(),
-            );
-            let bound = gs
-                .map(|s| s.table_z_m + crate::grasp::TABLE_CLEARANCE_M)
-                .unwrap_or_else(|| f64::from(w.floor_z_m));
-            Some((pts, bound))
-        }
-        (None, Some(s)) => {
-            let rec = crate::grasp::CamModel::assumed(&inner.config.arm_model, &s, &inner.config.camera_mount).rec;
-            let pts = crate::grasp::envelope_with_contact(
-                None,
-                &inner.config.camera_mount,
-                &rec,
-                inner.config.effective_physical_contact_end_m(),
-            );
-            Some((pts, s.table_z_m + crate::grasp::TABLE_CLEARANCE_M))
-        }
-        (None, None) => None,
-    };
-    Ok(PendingPlace { input, request, open_rad, held_spill_safe, spill_max_tilt_deg, table_clearance })
-}
-
 /// Prepare a `place` action from a published [`ActionSnapshot`] (0 `SupervisorLock` on
 /// `OWNER_EXECUTOR`).
 pub fn prepare_from_snapshot(
@@ -370,40 +320,6 @@ pub fn begin_macro_spec(
     spec
 }
 
-/// Begin a planned place through the single owner-side [`install_begin_macro_admitted`] path
-/// and spawn its orchestrator. Returns (action id, expected duration).
-pub fn begin(
-    admitted: crate::supervisor::Admitted<'_>,
-    supervisor: &Arc<ArmSupervisor>,
-    planned: PlannedPlace,
-) -> Result<(u64, f64), ArmError> {
-    let stamp = admitted.stamp();
-    let budget = expected_duration(&planned) * 2.0 + 20.0;
-    let deadline = Instant::now() + Duration::from_secs_f64(budget);
-    let (inner, proof) = admitted.consume()?;
-    let spec = begin_macro_spec(
-        &planned,
-        inner.boot_id,
-        inner.config.dof,
-        inner.config.gripper_index(),
-        deadline,
-    );
-    let duration = expected_duration(&planned)
-        + inner.approach_estimate_s("place_final", planned.request.approach);
-    let ws_rev = planned.input.workspace_revision;
-    let tag = planned.request.tag.clone();
-    let id = crate::rt_core::requests::actions::install_begin_macro_with_proof(
-        inner,
-        &proof,
-        &spec,
-        Some(ws_rev),
-        tag,
-        None,
-    )?;
-    spawn_with_deadline(supervisor.clone(), id, planned, stamp, deadline, budget);
-    Ok((id, duration))
-}
-
 /// Begin a planned place under a short write lock through the single owner-side
 /// [`crate::rt_core::requests::actions::install_begin_macro`] function and spawn its orchestrator.
 pub fn begin_with_stamp(
@@ -455,13 +371,17 @@ pub fn begin_with_stamp(
 }
 
 /// Start a place (tests, in-process agents): caller passes the `AdmissionStamp` captured at
-/// admission (never re-sampled internally). Prepares, plans, validates `stamp` under the owner
-/// lock through [`begin_with_stamp`], and spawns the orchestrator. Returns (action id, expected duration).
+/// admission (never re-sampled internally). Prepares via [`prepare_from_snapshot`], plans,
+/// validates `stamp` under the owner lock through [`begin_with_stamp`], and spawns the
+/// orchestrator. Returns (action id, expected duration).
 pub async fn start(supervisor: &Arc<ArmSupervisor>, stamp: crate::supervisor::AdmissionStamp, body: &Value) -> Result<(u64, f64), ApiError> {
-    let pending = {
-        let inner = supervisor.inner().read().await;
-        prepare(&inner, body, stamp.estop_epoch)?
-    };
+    let snap = crate::rt_core::requests::actions::ActionSnapshot::capture(
+        supervisor,
+        stamp,
+        Instant::now() + crate::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    )
+    .await?;
+    let pending = prepare_from_snapshot(&snap, body, stamp.estop_epoch)?;
     let planned = tokio::task::spawn_blocking(move || plan(pending)).await
         .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))??;
     let mut inner = supervisor.inner().write().await;

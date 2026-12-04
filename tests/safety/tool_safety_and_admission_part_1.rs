@@ -529,7 +529,8 @@ async fn b5_b6_replay_checks_tool_provenance_and_tcp_reach_envelope() {
         "name": "s_mismatch",
         "steps": [{"type": "replay", "episode_id": "ep_grip_seq", "gripper": true}]
     })).unwrap();
-    let seq_err = armd::sequences::prepare_run(&seq_sup, &json!({"id": save_seq.0.id}), seq_sup.safety.epoch_id()).unwrap_err();
+    let seq_snap = common::action_snapshot(&seq_sup);
+    let seq_err = armd::sequences::prepare_run_from_snapshot(&seq_snap, &json!({"id": save_seq.0.id}), seq_snap.owner.authority.epoch, false).unwrap_err();
     assert!(matches!(seq_err, ArmError::Rejected { ref code, .. } if code == "TOOL_MISMATCH"), "{seq_err:?}");
 
     // 2. B6: EndLink inside max_reach_m (0.53 m) while extended TCP (0.06 m) crosses max_reach_m (0.53 m)
@@ -577,7 +578,7 @@ async fn b5_b6_replay_checks_tool_provenance_and_tcp_reach_envelope() {
 
     // Also via sequence Step::Replay executing through ArmSupervisor (uses active tcp_offset)
     let seq_sup_arc = std::sync::Arc::new(ArmSupervisor::new(ext_cfg.clone()));
-    let (action_id, epoch) = {
+    let seq_id = {
         let mut inner = seq_sup_arc.inner().write().await;
         inner.lease_enabled = false;
         { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
@@ -630,22 +631,36 @@ async fn b5_b6_replay_checks_tool_provenance_and_tcp_reach_envelope() {
         }, epoch).unwrap();
         let seq_res = replay::plan(seq_input);
         assert!(matches!(seq_res, Err(ArmError::WorkspaceRejected { .. })), "got {seq_res:?}");
-
-        let run_plan = armd::sequences::prepare_run(&inner, &json!({"id": save_far.0.id}), epoch).unwrap();
-        let stamp = inner.current_admission_stamp();
-        let admitted = inner.check_admission(stamp).unwrap();
-        let (id, _) = armd::sequences::begin(admitted, &seq_sup_arc, run_plan).unwrap();
-        (id, epoch)
+        save_far.0.id
     };
+    let handle = seq_sup_arc
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .unwrap();
+    seq_sup_arc.register_ws_connection(71).await.unwrap();
+    handle.attach_external_reply_sink(std::sync::Arc::new(|_, _| armd::rt_core::broker::DeliveryDecision::Delivered));
+    let _ = seq_sup_arc.fresh_snapshot(None).await.unwrap();
+    let mut stamp = seq_sup_arc.capture_admission_stamp();
+    stamp.connection_id = 71;
+    let snap = armd::rt_core::requests::actions::ActionSnapshot::capture(
+        &seq_sup_arc,
+        stamp,
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    )
+    .await
+    .unwrap();
+    let run_plan = armd::sequences::prepare_run_from_snapshot(&snap, &json!({"id": seq_id}), snap.owner.authority.epoch, true).unwrap();
+    let (action_id, _) = armd::sequences::begin_executor(&seq_sup_arc, stamp, run_plan).await.unwrap();
     let mut seq_done = None;
-    for _ in 0..100 {
-        if let Some(a) = seq_sup_arc.inner().read().await.last_action.clone().filter(|a| a.id == action_id && !a.is_running()) {
+    for _ in 0..200 {
+        let obs = seq_sup_arc.get_observation().await;
+        if let Some(a) = obs.action.into_iter().chain(obs.previous_action).find(|a| a.id == action_id && !a.is_running()) {
             seq_done = Some(a);
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let _ = epoch;
+    handle.stop_and_join();
     let seq_done = seq_done.expect("sequence replay should terminate with failure");
     assert_eq!(seq_done.state, "failed", "{seq_done:?}");
     assert_eq!(seq_done.code.as_deref(), Some("WORKSPACE_VIOLATION"), "{seq_done:?}");
@@ -683,7 +698,8 @@ fn b7_install_macro_path_and_place_plan_reject_table_intrusion_without_unchecked
     // place::plan also rejects when descend_path violates table_clearance
     let mut inner_p = common::sim_at(ArmConfig::rebot_dm(), &INSPECT);
     inner_p.set_grasp_setup(GraspSetup { table_z_m: 0.14, ..GraspSetup::default() });
-    let pending = armd::place::prepare(&inner_p, &json!({"position": [p0[0], p0[1], 0.142]}), inner_p.safety.epoch_id()).unwrap();
+    let snap_p = common::action_snapshot(&inner_p);
+    let pending = armd::place::prepare_from_snapshot(&snap_p, &json!({"position": [p0[0], p0[1], 0.142]}), snap_p.owner.authority.epoch).unwrap();
     let place_err = armd::place::plan(pending).unwrap_err();
     assert!(matches!(place_err, ArmError::Motion(armd::motion::MotionError::WorkspaceViolation { .. })), "{place_err:?}");
 }
@@ -816,25 +832,29 @@ fn m1_calib_hover_resume_rejects_tool_mismatch_candidate_mismatch_and_floor_viol
             {"id": "p2", "approach_m": [0.25, 0.05, 0.14], "hover_m": [0.25, 0.05, 0.08]}
         ]
     });
-    let mut plan = armd::calib_hover::prepare(&inner, &body, inner.safety.epoch_id()).unwrap();
+    let s0 = common::action_snapshot(&inner);
+    let mut plan = armd::calib_hover::prepare_from_snapshot(&s0, &inner.hover_jobs, &body, s0.owner.authority.epoch).unwrap();
     let job_id = plan.job.id.clone();
     plan.job.points[0].state = "done".into();
     plan.job.state = "failed".into();
     inner.hover_jobs.push(plan.job);
 
     // 1. Mismatched candidate_fingerprint -> FINGERPRINT_MISMATCH
-    let err_fp = armd::calib_hover::prepare(&inner, &json!({"resume": job_id, "candidate_fingerprint": "fp-B"}), inner.safety.epoch_id()).unwrap_err();
+    let s1 = common::action_snapshot(&inner);
+    let err_fp = armd::calib_hover::prepare_from_snapshot(&s1, &inner.hover_jobs, &json!({"resume": job_id, "candidate_fingerprint": "fp-B"}), s1.owner.authority.epoch).unwrap_err();
     assert!(matches!(err_fp, ArmError::Detailed { ref code, .. } if code == "FINGERPRINT_MISMATCH"), "{err_fp:?}");
 
     // 2. Updated floor above pending point p2 (0.08 < floor 0.075 + 0.008) -> WORKSPACE_VIOLATION
     inner.config.workspace.as_mut().unwrap().floor_z_m = 0.075;
-    let err_fl = armd::calib_hover::prepare(&inner, &json!({"resume": job_id, "candidate_fingerprint": "fp-A"}), inner.safety.epoch_id()).unwrap_err();
+    let s2 = common::action_snapshot(&inner);
+    let err_fl = armd::calib_hover::prepare_from_snapshot(&s2, &inner.hover_jobs, &json!({"resume": job_id, "candidate_fingerprint": "fp-A"}), s2.owner.authority.epoch).unwrap_err();
     assert!(matches!(err_fl, ArmError::Detailed { ref code, .. } if code == "WORKSPACE_VIOLATION"), "{err_fl:?}");
     inner.config.workspace.as_mut().unwrap().floor_z_m = 0.0;
 
     // 3. Tool swap -> TOOL_MISMATCH
     inner.config.active_tool = other_tool_cfg().active_tool;
-    let err_tl = armd::calib_hover::prepare(&inner, &json!({"resume": job_id, "candidate_fingerprint": "fp-A"}), inner.safety.epoch_id()).unwrap_err();
+    let s3 = common::action_snapshot(&inner);
+    let err_tl = armd::calib_hover::prepare_from_snapshot(&s3, &inner.hover_jobs, &json!({"resume": job_id, "candidate_fingerprint": "fp-A"}), s3.owner.authority.epoch).unwrap_err();
     assert!(matches!(err_tl, ArmError::Detailed { ref code, .. } if code == "TOOL_MISMATCH"), "{err_tl:?}");
 }
 
@@ -1189,14 +1209,15 @@ fn r2_b09_place_approach_checks_table_clearance() {
 
     let mut inner = common::sim_at(cfg, &q_start);
     inner.set_grasp_setup(GraspSetup { table_z_m: 0.190, ..GraspSetup::default() });
-    let pending = armd::place::prepare(
-        &inner,
+    let snap = common::action_snapshot(&inner);
+    let pending = armd::place::prepare_from_snapshot(
+        &snap,
         &json!({
             "position": [0.26, 0.0, 0.25],
             "orientation": {"rpy": [0.0, 0.0, 0.0]},
             "approach_height_m": 0.04,
         }),
-        inner.safety.epoch_id(),
+        snap.owner.authority.epoch,
     )
     .unwrap();
     let err = armd::place::plan(pending).unwrap_err();
@@ -1245,11 +1266,13 @@ fn r2_m05_m06_hover_resume_requires_fp_and_physical_jaw_curve_required() {
         "rpy_rad": [0.0, std::f64::consts::FRAC_PI_2, 0.0],
         "points": [{"id": "p1", "approach_m": [0.25, 0.0, 0.14], "hover_m": [0.25, 0.0, 0.08]}]
     });
-    let mut plan = armd::calib_hover::prepare(&inner, &body, inner.safety.epoch_id()).unwrap();
+    let snap0 = common::action_snapshot(&inner);
+    let mut plan = armd::calib_hover::prepare_from_snapshot(&snap0, &inner.hover_jobs, &body, snap0.owner.authority.epoch).unwrap();
     let job_id = plan.job.id.clone();
     plan.job.state = "failed".into();
     inner.hover_jobs.push(plan.job);
-    let err_missing_fp = armd::calib_hover::prepare(&inner, &json!({"resume": job_id}), inner.safety.epoch_id()).unwrap_err();
+    let snap1 = common::action_snapshot(&inner);
+    let err_missing_fp = armd::calib_hover::prepare_from_snapshot(&snap1, &inner.hover_jobs, &json!({"resume": job_id}), snap1.owner.authority.epoch).unwrap_err();
     assert!(err_missing_fp.to_string().contains("candidate_fingerprint"), "{err_missing_fp}");
 
     // M06: physical non-sim driver with missing jaw_opening curve: no sim_default() verification;

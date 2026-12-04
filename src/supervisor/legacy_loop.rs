@@ -595,7 +595,6 @@ impl ArmSupervisor {
             captured_any,
             wait,
             control_hz,
-            pending_zc,
             pending_qual,
             pending_wd,
             phases,
@@ -745,7 +744,10 @@ impl ArmSupervisor {
             };
             #[cfg(target_arch = "wasm32")]
             let legacy_comm_plan: Option<(Instant, Duration, Duration)> = None;
-            let pending_zc = inner.pending_zero_check_persist.take();
+            debug_assert!(
+                inner.pending_zero_check_persist.is_none(),
+                "legacy tick_shared does not persist gripper_zero_check"
+            );
             #[cfg(feature = "policy-runtime")]
             let pending_qual = inner
                 .pending_policy_qual_persist
@@ -775,7 +777,6 @@ impl ArmSupervisor {
                 captured_any,
                 locked.saturating_duration_since(started),
                 control_hz,
-                pending_zc,
                 pending_qual,
                 pending_wd,
                 phases,
@@ -855,18 +856,6 @@ impl ArmSupervisor {
                     });
                 }
             }
-        }
-        if let Some(job) = pending_zc {
-            let sup_inner = Arc::clone(&self.inner);
-            let cw_lock = Arc::clone(&self.config_write_mutex);
-            let pub_hub = Arc::clone(&self.published_config);
-            let hooks = self.config_commit_test_hooks();
-            tokio::spawn(async move {
-                crate::rt_core::requests::config::run_legacy_zero_check_commit(
-                    sup_inner, cw_lock, pub_hub, hooks, job,
-                )
-                .await;
-            });
         }
         #[cfg(not(feature = "policy-runtime"))]
         let _ = pending_qual;

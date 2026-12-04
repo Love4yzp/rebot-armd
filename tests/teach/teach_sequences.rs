@@ -334,44 +334,106 @@ async fn stop_lease_loss_calibration_change_and_planning_refusal_end_the_run() {
     assert!(rig.sup.published_config().await.unwrap().sequences.pins.is_none(), "pins released");
     let obs = rig.sup.get_observation().await;
     assert_eq!(obs.action.or(obs.previous_action).unwrap().failed_step, Some(0));
-    // a joint zero / kinematics change during the wait: the next motion step is refused
+    // a calibration revision change before start refuses begin_executor with CALIBRATION_CHANGED,
+    // and calibration reserve during a running sequence wait is refused with MotionBusy.
     {
+        use armd::rt_core::config_iface::{CandidateId, ConfigDomain, ConfigProposal, Durability};
+        use armd::rt_core::requests::config::{
+            ActivateConfig, ConfigAuthContext, ConfigCandidate, ConfigError, ConfigReply,
+            ConfigRequest, ReserveConfig, ReservePrecheck,
+        };
         let cal_sup = Arc::new(ArmSupervisor::new(profile()));
-        {
+        let sid2 = {
             let mut inner = cal_sup.inner().write().await;
             inner.lease_enabled = false;
             { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
+            inner.lease_enabled = true;
             inner.commanded_positions = INSPECT.to_vec();
             inner.measured_positions = INSPECT.to_vec();
             inner.target_positions = INSPECT.to_vec();
             let (pose_val, _) = armd::poses::save(&mut inner, &json!({"name": "A", "positions": A})).unwrap();
-            let pid = pose_val.id;
-            let (seq_val, _) = armd::sequences::save(&mut inner, &json!({"name": "short wait", "steps": [{"type": "wait", "s": 0.4}, {"type": "pose", "pose_id": pid}]})).unwrap();
-            let sid2 = seq_val.id;
-            let ep = inner.safety.epoch_id();
-            let plan = armd::sequences::prepare_run(&inner, &json!({"id": sid2}), ep).unwrap();
-            let s = inner.current_admission_stamp();
-            let (id, _) = inner.check_admission(s).map_err(armd::ArmError::from).and_then(|a| armd::sequences::begin(a, &cal_sup, plan)).unwrap();
-            drop(inner);
-            let ticker = cal_sup.clone();
-            let t = tokio::spawn(async move {
-                let mut iv = tokio::time::interval(Duration::from_millis(10));
-                loop { iv.tick().await; ticker.tick(0.02).await; }
-            });
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            cal_sup.inner().write().await.calibration_revision += 1;
-            let until = Instant::now() + Duration::from_secs(3);
-            let done = loop {
-                assert!(Instant::now() < until, "calibration change action did not finish");
-                let o = cal_sup.get_observation().await;
-                if let Some(act) = o.action.into_iter().chain(o.previous_action).find(|a| a.id == id && !a.is_running()) {
-                    break act;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            };
-            t.abort();
-            assert_eq!((done.state.as_str(), done.code.as_deref(), done.step_index, done.failed_step), ("failed", Some("CALIBRATION_CHANGED"), Some(1), Some(1)), "{done:?}");
+            let (seq_val, _) = armd::sequences::save(&mut inner, &json!({"name": "short wait", "steps": [{"type": "wait", "s": 0.4}, {"type": "pose", "pose_id": pose_val.id}]})).unwrap();
+            seq_val.id
+        };
+        let handle = cal_sup.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10))).await.unwrap();
+        cal_sup.register_ws_connection(72).await.unwrap();
+        handle.attach_external_reply_sink(Arc::new(|_, _| armd::rt_core::broker::DeliveryDecision::Delivered));
+        let conn = armd::rt_core::requests::lease::ConnectionHandle::from_ws_id(72).unwrap();
+        let armd::rt_core::requests::lease::LeaseOutcome::Granted { generation: lease_gen, .. } = cal_sup.acquire_lease_ws(conn, conn.as_str(), 1).await.unwrap() else { panic!("lease grant") };
+        let _ = cal_sup.fresh_snapshot(None).await.unwrap();
+        let mut stamp = cal_sup.capture_admission_stamp();
+        stamp.connection_id = 72;
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::capture(&cal_sup, stamp, Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE).await.unwrap();
+        let cal_rev = snap.env.calibration_revision;
+        let stale_plan = armd::sequences::prepare_run_from_snapshot(&snap, &json!({"id": sid2}), snap.owner.authority.epoch, true).unwrap();
+        let cal_precheck = || ReservePrecheck::Calibration {
+            allow_during_calibration_busy: false, expected_txn_id: None,
+            operator_grant: armd::auth::OperatorGrant::unenforced(),
+            require_kinematics_disarmed: false, expected_grasp_setup_revision: None,
+        };
+        let mut cfg_stamp = cal_sup.capture_admission_stamp();
+        cfg_stamp.connection_id = 72;
+        let auth = ConfigAuthContext { admission: cfg_stamp, lease_holder: Some((conn.to_holder_label(), lease_gen)) };
+        let proposal = ConfigProposal {
+            domain: ConfigDomain::Calibration, expected_revision: cal_rev, candidate: CandidateId(cal_rev + 1),
+            stamp: armd::rt_core::broker::Stamp {
+                arm: snap.owner.arm, boot: snap.owner.boot, client: armd::rt_core::broker::ClientId(72),
+                client_seq: 1, request: armd::rt_core::broker::RequestId(1),
+                authority: snap.owner.authority, deadline: Instant::now() + Duration::from_secs(5),
+            },
+        };
+        let ConfigReply::Reserved(Ok(reservation)) = cal_sup.dispatch_config_request_owned_reliable(ConfigRequest::Reserve(ReserveConfig {
+            proposal, auth, precheck: cal_precheck(), expected_workspace_revision: None, expected_poses_revision: None,
+        })).await.unwrap() else { panic!("expected ConfigReply::Reserved(Ok)") };
+        let ConfigReply::Activated(Ok(activated)) = cal_sup.dispatch_config_request_owned_reliable(ConfigRequest::Activate(ActivateConfig {
+            reservation, auth, revoked_off_thread: None, durability: Durability::Volatile,
+            expected_workspace_revision: None, expected_poses_revision: None,
+            candidate: ConfigCandidate::Calibration {
+                calibration: None, #[cfg(feature = "policy-runtime")] calibration_digest: String::new(),
+                camera_mount: snap.env.config.camera_mount.clone(), arm_model: snap.env.config.arm_model.clone(),
+                kinematics_changed: false, next_pose_list: None, grasp_setup: None, expected_grasp_setup_revision: None,
+                expected_txn_id: None, operator_grant: armd::auth::OperatorGrant::unenforced(), effective_floor: None, ws_eval_bufs: None,
+            },
+        })).await.unwrap() else { panic!("expected ConfigReply::Activated(Ok)") };
+        assert_eq!(activated.calibration_revision, cal_rev + 1);
+        if let Some(cur_env) = cal_sup.hub().prep_env() {
+            let mut next_env = (*cur_env).clone();
+            next_env.calibration_revision = activated.calibration_revision;
+            cal_sup.hub().update_prep_env(Arc::new(next_env));
         }
+        let err = armd::sequences::begin_executor(&cal_sup, stamp, stale_plan).await.expect_err("stale calibration_revision");
+        assert_eq!(armd::api::rest::ApiError::from(err).code.as_deref(), Some("CALIBRATION_CHANGED"));
+
+        let _ = cal_sup.fresh_snapshot(None).await.unwrap();
+        let mut stamp2 = cal_sup.capture_admission_stamp();
+        stamp2.connection_id = 72;
+        let snap2 = armd::rt_core::requests::actions::ActionSnapshot::capture(&cal_sup, stamp2, Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE).await.unwrap();
+        let fresh_plan = armd::sequences::prepare_run_from_snapshot(&snap2, &json!({"id": sid2}), snap2.owner.authority.epoch, true).unwrap();
+        let (id, _) = armd::sequences::begin_executor(&cal_sup, stamp2, fresh_plan).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut cfg_stamp2 = cal_sup.capture_admission_stamp();
+        cfg_stamp2.connection_id = 72;
+        let mid_res = cal_sup.dispatch_config_request_owned_reliable(ConfigRequest::Reserve(ReserveConfig {
+            proposal: ConfigProposal {
+                domain: ConfigDomain::Calibration, expected_revision: activated.calibration_revision, candidate: CandidateId(activated.calibration_revision + 1),
+                stamp: armd::rt_core::broker::Stamp {
+                    arm: snap2.owner.arm, boot: snap2.owner.boot, client: armd::rt_core::broker::ClientId(72),
+                    client_seq: 2, request: armd::rt_core::broker::RequestId(2),
+                    authority: snap2.owner.authority, deadline: Instant::now() + Duration::from_secs(5),
+                },
+            },
+            auth: ConfigAuthContext { admission: cfg_stamp2, lease_holder: Some((conn.to_holder_label(), lease_gen)) },
+            precheck: cal_precheck(), expected_workspace_revision: None, expected_poses_revision: None,
+        })).await.unwrap();
+        assert!(matches!(mid_res, ConfigReply::Reserved(Err(ConfigError::MotionBusy { .. }))));
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let o = cal_sup.get_observation().await;
+            if o.action.into_iter().chain(o.previous_action).any(|a| a.id == id && !a.is_running()) { break; }
+            assert!(Instant::now() < until, "fresh sequence action did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        handle.stop_and_join();
     }
     rig.epoch = rig.sup.get_observation().await.epoch_id;
     // planning refusal (a replay step too fast to play) ends the run at that step
