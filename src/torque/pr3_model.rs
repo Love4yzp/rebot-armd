@@ -23,16 +23,39 @@ pub const fn enable_deadline_us_for_vendor(_vendor: VendorKind) -> u64 {
     DEFAULT_ENABLE_DEADLINE_US
 }
 
-/// Shared rest-envelope verdict derived from `RestPoseEnvelope::check_arm_sample` (`stopped_disable.rs`).
+/// Observed live rest-pose gate status carried into the reducer by value (never recomputed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestEnvelopeVerdict {
-    /// Whole-arm envelope (position, velocity, torque/load limits, total deviation) passed.
+    /// Live rest-pose gate returned `Confirmed`.
     AtRest,
-    /// Whole-arm envelope definitely violated (must refuse `TORQUE_OFF_WOULD_DROP` during `AwaitRestGate`).
+    /// Live rest-pose gate returned `RefusedNonRest` (definitely outside rest envelope;
+    /// takes the reset + `TORQUE_OFF_WOULD_DROP` refusal path).
     NotAtRest,
-    /// Feedback incomplete/stale or capabilities unavailable (defer/reset window, never authorize).
-    Unqualified,
+    /// Live rest-pose gate returned `PendingDrainOrWindow` or `StaleOrMissing`
+    /// (blocks authorization while pending/stale; NEVER resets rest windows or refuses).
+    PendingOrStale,
+    /// Live rest-pose gate was not observed (`None` or locally consumed inside Feetech RT).
+    Unobserved,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RestEnvelopeVerdict {
+    /// Lossless by-value mapping from `Option<RestPoseGateStatus>` keeping all 4 states distinct.
+    #[inline]
+    pub const fn from_rest_pose_gate(
+        status: Option<crate::driver::RestPoseGateStatus>,
+    ) -> Self {
+        use crate::driver::RestPoseGateStatus;
+        match status {
+            Some(RestPoseGateStatus::Confirmed) => Self::AtRest,
+            Some(RestPoseGateStatus::RefusedNonRest) => Self::NotAtRest,
+            Some(
+                RestPoseGateStatus::PendingDrainOrWindow | RestPoseGateStatus::StaleOrMissing,
+            ) => Self::PendingOrStale,
+            None => Self::Unobserved,
+        }
+    }
 }
 
 /// Boot/remount synchronization payload ingested as `Event::BootSync` (replaces direct shadow mutation).
@@ -117,10 +140,9 @@ pub(crate) fn group_axis_fence_mask(state: &TorqueState, group: u8) -> ChannelMa
     mask.intersect(group_active_channels(state, group))
 }
 
-/// Handle `Event::RestEnvelopeUpdate`: records the shared `RestPoseEnvelope` verdict on `group`.
-/// If `NotAtRest` or `Unqualified`, resets group load-bearing rest windows and revokes any
-/// unconsumed `AuthorizedForRelease`; if `NotAtRest` during `AwaitRestGate`, refuses with
-/// `TORQUE_OFF_WOULD_DROP` identically to live `stopped_disable.rs:333`.
+/// Handle `Event::RestEnvelopeUpdate`: records the observed live rest-pose gate verdict on `group`.
+/// ONLY `NotAtRest` (live `RefusedNonRest`) takes the reset/refusal path (`TORQUE_OFF_WOULD_DROP`);
+/// `PendingOrStale` and `Unobserved` never reset rest windows or refuse an active `AwaitRestGate`.
 pub(crate) fn handle_rest_envelope_update(
     state: &mut TorqueState,
     group: u8,
@@ -132,10 +154,7 @@ pub(crate) fn handle_rest_envelope_update(
     }
     let gi = group as usize;
     state.groups[gi].envelope_rest_verdict = Some(verdict);
-    if matches!(
-        verdict,
-        RestEnvelopeVerdict::NotAtRest | RestEnvelopeVerdict::Unqualified
-    ) {
+    if verdict == RestEnvelopeVerdict::NotAtRest {
         let recipients = state.config.groups[gi].recipients;
         for r in recipients.iter() {
             if r < state.config.recipient_count
@@ -157,36 +176,35 @@ pub(crate) fn handle_rest_envelope_update(
                 }
             }
         }
-        if verdict == RestEnvelopeVerdict::NotAtRest {
-            if let Some(tx) = state.groups[gi].disable_tx {
-                if !tx.origin.is_protective()
-                    && !tx.committed_off
-                    && matches!(tx.phase, DisablePhase::AwaitRestGate)
-                {
-                    let old_tx = state.groups[gi].disable_tx.take().unwrap();
-                    if let Some(pend) = state.groups[gi].pending_disable_dispatch.as_mut() {
-                        if pend.tx_id == old_tx.tx_id {
-                            pend.tx_still_active = false;
-                        }
+        if let Some(tx) = state.groups[gi].disable_tx {
+            if !tx.origin.is_protective()
+                && !tx.committed_off
+                && matches!(tx.phase, DisablePhase::AwaitRestGate)
+            {
+                let old_tx = state.groups[gi].disable_tx.take().unwrap();
+                if let Some(pend) = state.groups[gi].pending_disable_dispatch.as_mut() {
+                    if pend.tx_id == old_tx.tx_id {
+                        pend.tx_still_active = false;
                     }
-                    actions.refusals[gi] = Some(RefusalEvent {
-                        group,
-                        code: RefusalCode::TorqueOffWouldDrop,
-                        channel: None,
-                    });
                 }
+                actions.refusals[gi] = Some(RefusalEvent {
+                    group,
+                    code: RefusalCode::TorqueOffWouldDrop,
+                    channel: None,
+                });
             }
         }
     }
 }
 
-/// True when the shared `RestPoseEnvelope` verdict forbids rest-gate authorization on `group`.
+/// True when the observed live rest-pose gate explicitly forbids rest-gate authorization
+/// (`NotAtRest` or `PendingOrStale`). `AtRest` and `Unobserved` do not block.
 #[inline]
 pub(crate) fn envelope_blocks_rest_gate(state: &TorqueState, group: u8) -> bool {
     group < state.config.group_count
         && matches!(
             state.groups[group as usize].envelope_rest_verdict,
-            Some(RestEnvelopeVerdict::NotAtRest | RestEnvelopeVerdict::Unqualified)
+            Some(RestEnvelopeVerdict::NotAtRest | RestEnvelopeVerdict::PendingOrStale)
         )
 }
 

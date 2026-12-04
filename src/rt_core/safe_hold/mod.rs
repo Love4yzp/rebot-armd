@@ -881,6 +881,7 @@ impl SafeHoldBuffers {
             self.service_post_output(&mut release, ctrl, &ledger, owner_cap, false, now_fn);
             drop(release);
             if let Some(ref mut sh) = shadow {
+                sh.observe_rest_pose_gate(sample.at, sample.rest_pose_gate);
                 sh.flush_deferred_steps();
             }
             self.publish_sample(ctrl, sample, stop_request);
@@ -920,6 +921,9 @@ impl SafeHoldBuffers {
         let mut release_affected = 0;
         if matches!(release_status, OperatorReleaseStatus::Pending | OperatorReleaseStatus::DisableUnconfirmed) {
             let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok && !ledger.rx_exhausted());
+            if let Some(ref mut sh) = shadow {
+                sh.observe_rest_pose_gate(sample.at, sample.rest_pose_gate);
+            }
             if release_status == OperatorReleaseStatus::Pending {
                 let before = drv.release_budget_consumed();
                 self.service_operator_release(drv, ctrl, &sample, drv_cap, now_fn());
@@ -931,6 +935,9 @@ impl SafeHoldBuffers {
             if ctrl.operator_release_confirmed() || release_affected == all_axes {
                 ctrl.unheld_axis_mask.store(all_axes, Ordering::Release);
                 drop(release);
+                if let Some(ref mut sh) = shadow {
+                    sh.flush_deferred_steps();
+                }
                 self.publish_sample(ctrl, sample, stop_request);
                 ctrl.ticks.fetch_add(1, Ordering::Release);
                 return;
@@ -1096,10 +1103,13 @@ impl SafeHoldBuffers {
                     live_stopped: true,
                 },
             );
-            sh.flush_deferred_steps();
         }
 
         let mut sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
+        if let Some(ref mut sh) = shadow {
+            sh.observe_rest_pose_gate(sample.at, sample.rest_pose_gate);
+            sh.flush_deferred_steps();
+        }
         if !ledger.rx_exhausted() {
             self.capture_operator_release_rest(&mut sample);
         }

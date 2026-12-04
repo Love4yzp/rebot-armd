@@ -403,6 +403,7 @@ pub struct CoverageGapCounts {
     pub bus_loss_device_attribution: u64,
     pub ambiguous_write_outcome_unavailable: u64,
     pub mock_synthetic_sample: u64,
+    pub rest_gate_unobserved: u64,
 }
 
 impl CoverageGapCounts {
@@ -420,6 +421,7 @@ impl CoverageGapCounts {
                 self.ambiguous_write_outcome_unavailable += 1
             }
             CoverageGapKind::MockSyntheticSample => self.mock_synthetic_sample += 1,
+            CoverageGapKind::RestGateUnobserved => self.rest_gate_unobserved += 1,
         }
     }
 }

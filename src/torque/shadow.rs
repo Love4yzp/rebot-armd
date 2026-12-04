@@ -876,6 +876,9 @@ pub enum CoverageGapKind {
     BusLossDeviceAttribution,
     AmbiguousWriteOutcomeUnavailable,
     MockSyntheticSample,
+    /// Live rest-pose gate verdict was not observed (e.g. `None` from safe-hold endpoint or
+    /// Feetech's internal dispatch gate).
+    RestGateUnobserved,
 }
 
 /// Explicitly reviewed PR2-only differences (visible in diagnostics, not unexplained mismatches).
@@ -1613,6 +1616,15 @@ impl ShadowRuntime {
         self.insert_ordered_input(edge_instant, super::shadow_tap::ORDER_RANK_NORMAL, order_seq, kind);
     }
 
+    /// Copy an already-computed `Option<RestPoseGateStatus>` into shadow by value (0 clock reads).
+    #[inline]
+    pub fn observe_rest_pose_gate(&mut self, at: Instant, status: Option<crate::driver::RestPoseGateStatus>) {
+        if !self.enabled {
+            return;
+        }
+        self.enqueue_at(at, ShadowInputKind::RestEnvelopeUpdate { verdict: super::pr3_model::RestEnvelopeVerdict::from_rest_pose_gate(status) });
+    }
+
     /// Copy staged observations out of a driver (while the driver lock is ALREADY held) into
     /// `pending_inputs` in exact arrival order. Zero reducer steps, zero SPSC pushes, zero allocs.
     #[inline]
@@ -1945,23 +1957,11 @@ impl ShadowRuntime {
             }
             ShadowInputKind::RestEnvelopeUpdate { verdict } => {
                 let now_us = self.clock.advance_now_us(input.edge_instant);
-                let event = Event::RestEnvelopeUpdate {
-                    group: 0,
-                    verdict,
-                    now_us,
-                };
+                let event = Event::RestEnvelopeUpdate { group: 0, verdict, now_us };
                 let rt_actions = self.run_step_summarized(event, true, 0, false, false);
-                self.emit_record(
-                    seq,
-                    now_us,
-                    ShadowRecordKind::Step,
-                    Some(event),
-                    rt_actions,
-                    LiveDecisionSummary::default(),
-                    JoinMeta::default(),
-                    None,
-                    None,
-                );
+                let gap = (verdict == super::pr3_model::RestEnvelopeVerdict::Unobserved)
+                    .then_some(CoverageGapKind::RestGateUnobserved);
+                self.emit_record(seq, now_us, ShadowRecordKind::Step, Some(event), rt_actions, LiveDecisionSummary::default(), JoinMeta::default(), gap, None);
             }
             ShadowInputKind::ProcessExitDeferred { deadline_us } => {
                 let now_us = self.clock.advance_now_us(input.edge_instant);
@@ -2235,6 +2235,9 @@ impl ShadowRuntime {
                 };
                 let gen = self.state_ref().groups[0].stop_generation;
                 let recipients = self.state_ref().config.groups[0].recipients;
+                let rest_gap = (self.vendor == VendorKind::Feetech
+                    && matches!(self.state_ref().groups[0].envelope_rest_verdict, None | Some(super::pr3_model::RestEnvelopeVerdict::Unobserved)))
+                    .then_some(CoverageGapKind::RestGateUnobserved);
                 self.emit_record(
                     seq,
                     now_us,
@@ -2256,7 +2259,7 @@ impl ShadowRuntime {
                         recipient_mask: recipients,
                         ..JoinMeta::default()
                     },
-                    None,
+                    rest_gap,
                     reviewed_pr2,
                 );
             }
