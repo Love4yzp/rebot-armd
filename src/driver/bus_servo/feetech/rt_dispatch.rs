@@ -141,4 +141,8 @@ impl<T: Transport> FeetechArmDriver<T> {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn testing_apply_attributed_frame(&mut self, frame: &RxFrame) { self.rt_apply_attributed_frame(frame); }
+
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn testing_enter_line_quarantine(&mut self) { self.line.mark_reopened(); }
 }

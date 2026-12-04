@@ -256,7 +256,8 @@ fn pr2_executor_input_completeness_and_live_parity() {
     );
     assert_eq!(diag_on.taxonomy.invariant_violation, 0);
 
-    // 3. Per-event-kind comparison counters cover every exercised kind and leave unexercised kinds at 0.
+    // 3. Per-event-kind comparison counters: checked kinds show `agrees`, unchecked observed
+    //    kinds show `observed_unchecked` (never `agrees`), and unexercised kinds show `not_observed`.
     let c = &diag_on.comparisons_by_kind;
     for kind in [
         ShadowEventKind::EnableStart,
@@ -269,7 +270,7 @@ fn pr2_executor_input_completeness_and_live_parity() {
         ShadowEventKind::FaultClear,
         ShadowEventKind::DisableRequest,
         ShadowEventKind::WriteDisableRequested,
-        ShadowEventKind::WriteHold,
+        ShadowEventKind::GraspStateUpdate,
     ] {
         let row = c.get(kind);
         assert!(
@@ -282,16 +283,56 @@ fn pr2_executor_input_completeness_and_live_parity() {
             "expected 0 unexplained for {:?}, got {row:?}",
             kind
         );
+        assert_eq!(
+            row.status,
+            armd::torque::shadow::EventKindCoverageStatus::Agrees,
+            "expected Agrees status for {:?}, got {row:?}",
+            kind
+        );
     }
-    assert!(
-        c.get(ShadowEventKind::GraspStateUpdate).comparisons >= 1
-            || c.get(ShadowEventKind::GraspStateUpdate).events >= 1,
-        "expected GraspStateUpdate observation on Damiao PosForce tick: {:?}",
-        c.get(ShadowEventKind::GraspStateUpdate)
-    );
-    // Unexercised kinds must stay at 0 ("not observed").
+    for unchecked_kind in [
+        ShadowEventKind::Release,
+        ShadowEventKind::CausalSample,
+        ShadowEventKind::WriteHold,
+        ShadowEventKind::WriteMotion,
+    ] {
+        let row = c.get(unchecked_kind);
+        assert!(
+            row.events >= 1,
+            "expected >= 1 event for unchecked {:?}, got {row:?}",
+            unchecked_kind
+        );
+        assert_eq!(
+            row.comparisons, 0,
+            "unchecked {:?} must NOT receive comparison credit: {row:?}",
+            unchecked_kind
+        );
+        assert_eq!(
+            row.status,
+            armd::torque::shadow::EventKindCoverageStatus::ObservedUnchecked,
+            "unchecked {:?} must report ObservedUnchecked, never Agrees: {row:?}",
+            unchecked_kind
+        );
+    }
+    // Unexercised kinds must stay at 0 ("not_observed").
     assert_eq!(c.get(ShadowEventKind::Panic).comparisons, 0);
+    assert_eq!(
+        c.get(ShadowEventKind::Panic).status,
+        armd::torque::shadow::EventKindCoverageStatus::NotObserved
+    );
     assert_eq!(c.get(ShadowEventKind::SerialTimeout).comparisons, 0);
+    assert_eq!(
+        c.get(ShadowEventKind::SerialTimeout).status,
+        armd::torque::shadow::EventKindCoverageStatus::NotObserved
+    );
+    if let Ok(path) = std::env::var("ARMD_DUMP_PR2_DIAG_JSON") {
+        let payload = serde_json::json!({
+            "boot_id": format!("{:016x}", armd::rt_core::broker::BootId::process().0),
+            "boot": 102u64,
+            "torque_shadow": &diag_on,
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    }
 }
 
 #[test]
@@ -1040,12 +1081,20 @@ async fn pr2_http_diagnostics_and_shadow_blackbox_endpoint() {
         .await
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        v["boot_id"].as_str().is_some_and(|s| !s.is_empty()),
+        "GET /api/v1/diagnostics must expose non-empty boot_id: {v}"
+    );
+    assert_eq!(v["boot"].as_u64(), Some(7));
     let by_kind = v["torque_shadow"]["comparisons_by_kind"]
         .as_object()
         .expect("comparisons_by_kind object");
     assert!(by_kind["stop"]["comparisons"].as_u64().unwrap() >= 1);
+    assert_eq!(by_kind["stop"]["status"].as_str(), Some("agrees"));
     assert!(by_kind["stop_watchdog"]["comparisons"].as_u64().unwrap() >= 1);
+    assert_eq!(by_kind["stop_watchdog"]["status"].as_str(), Some("agrees"));
     assert_eq!(by_kind["panic"]["comparisons"].as_u64().unwrap(), 0);
+    assert_eq!(by_kind["panic"]["status"].as_str(), Some("not_observed"));
 
     let bb_resp = app
         .oneshot(
