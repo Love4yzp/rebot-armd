@@ -1286,6 +1286,20 @@ impl ShadowRuntime {
         }
     }
 
+    fn new_disabled_pair(vendor: VendorKind, driver_clock: Option<Arc<dyn DriverClock>>) -> (Self, Arc<TorqueShadowHub>) {
+        let overflow = Arc::new(ShadowOverflowAtomics::new());
+        let hub = Arc::new(TorqueShadowHub::disabled(Arc::clone(&overflow)));
+        let rt = Self {
+            enabled: false, owner: ShadowOwner::Legacy, vendor, clock: ShadowClock::new(driver_clock),
+            next_input_seq: 1, next_order_seq: 1, next_live_op_id: 1, last_release_hold_mask: ChannelMask::EMPTY,
+            enable_binding: EnableBinding::default(), disable_binding: DisableBinding::default(),
+            park_binding: ParkBinding::default(), pending_head: 0, pending_len: 0, inner: None,
+            overflow, hub: Some(Arc::clone(&hub)), deferred_mit_off_mask: ChannelMask::EMPTY,
+            tap_tracker: ShadowTapTracker::default(), injected_fault: ShadowFaultInjection::None,
+        };
+        (rt, hub)
+    }
+
     /// Construct a new inline `ShadowRuntime` and its paired [`TorqueShadowHub`].
     /// When `enabled == false`, skips `TorqueState`, `rtrb::RingBuffer`, and FIFO allocation completely.
     pub fn new_with_hub(
@@ -1296,33 +1310,11 @@ impl ShadowRuntime {
         driver_clock: Option<Arc<dyn DriverClock>>,
     ) -> (Self, Arc<TorqueShadowHub>) {
         if !enabled {
-            let overflow = Arc::new(ShadowOverflowAtomics::new());
-            let hub = Arc::new(TorqueShadowHub::disabled(Arc::clone(&overflow)));
-            let rt = Self {
-                enabled: false,
-                owner: ShadowOwner::Legacy,
-                vendor,
-                clock: ShadowClock::new(driver_clock),
-                next_input_seq: 1,
-                next_order_seq: 1,
-                next_live_op_id: 1,
-                last_release_hold_mask: ChannelMask::EMPTY,
-                enable_binding: EnableBinding::default(),
-                disable_binding: DisableBinding::default(),
-                park_binding: ParkBinding::default(),
-                pending_head: 0,
-                pending_len: 0,
-                inner: None,
-                overflow,
-                hub: Some(Arc::clone(&hub)),
-                deferred_mit_off_mask: ChannelMask::EMPTY,
-                tap_tracker: ShadowTapTracker::default(),
-                injected_fault: ShadowFaultInjection::None,
-            };
-            return (rt, hub);
+            return Self::new_disabled_pair(vendor, driver_clock);
         }
         let tc = torque_config_from_arm_config(cfg, vendor, has_driver);
-        Self::from_torque_config(tc, true, vendor, driver_clock)
+        let stop_settle_max_us = super::shadow_parity::compute_stop_settle_max_us(cfg);
+        Self::from_torque_config_with_settle_bound(tc, true, vendor, driver_clock, stop_settle_max_us)
     }
 
     /// Construct from an explicit [`TorqueConfig`] (also used for synthetic grouped-hand tests).
@@ -1332,32 +1324,22 @@ impl ShadowRuntime {
         vendor: VendorKind,
         driver_clock: Option<Arc<dyn DriverClock>>,
     ) -> (Self, Arc<TorqueShadowHub>) {
-        let overflow = Arc::new(ShadowOverflowAtomics::new());
+        Self::from_torque_config_with_settle_bound(
+            tc, enabled, vendor, driver_clock, super::shadow_parity::STOP_SETTLE_FALLBACK_US,
+        )
+    }
+
+    fn from_torque_config_with_settle_bound(
+        tc: TorqueConfig,
+        enabled: bool,
+        vendor: VendorKind,
+        driver_clock: Option<Arc<dyn DriverClock>>,
+        stop_settle_max_us: u64,
+    ) -> (Self, Arc<TorqueShadowHub>) {
         if !enabled {
-            let hub = Arc::new(TorqueShadowHub::disabled(Arc::clone(&overflow)));
-            let rt = Self {
-                enabled: false,
-                owner: ShadowOwner::Legacy,
-                vendor,
-                clock: ShadowClock::new(driver_clock),
-                next_input_seq: 1,
-                next_order_seq: 1,
-                next_live_op_id: 1,
-                last_release_hold_mask: ChannelMask::EMPTY,
-                enable_binding: EnableBinding::default(),
-                disable_binding: DisableBinding::default(),
-                park_binding: ParkBinding::default(),
-                pending_head: 0,
-                pending_len: 0,
-                inner: None,
-                overflow,
-                hub: Some(Arc::clone(&hub)),
-                deferred_mit_off_mask: ChannelMask::EMPTY,
-                tap_tracker: ShadowTapTracker::default(),
-                injected_fault: ShadowFaultInjection::None,
-            };
-            return (rt, hub);
+            return Self::new_disabled_pair(vendor, driver_clock);
         }
+        let overflow = Arc::new(ShadowOverflowAtomics::new());
 
         let mut state = Box::new(TorqueState::new(tc).expect("valid TorqueConfig"));
         let has_mode_rb = has_causal_mode_readback(vendor);
@@ -1368,7 +1350,7 @@ impl ShadowRuntime {
         let (tx, rx) = RingBuffer::<ShadowRecord>::new(SHADOW_RING_CAPACITY);
         let consumer_state = state.clone();
         let hub = Arc::new(TorqueShadowHub::enabled(
-            rx, consumer_state, Arc::clone(&overflow), ShadowOwner::Legacy, clock.origin, driver_clock,
+            rx, consumer_state, Arc::clone(&overflow), ShadowOwner::Legacy, clock.origin, driver_clock, stop_settle_max_us,
         ));
         let inner = Box::new(ShadowRuntimeInner {
             state,
@@ -3395,6 +3377,7 @@ struct TorqueShadowConsumer {
     recent_divergences: std::collections::VecDeque<ShadowDivergenceEntry>,
     pending_disable: Option<PendingDisableExpectation>,
     pending_stop_settle: Option<super::shadow_parity::PendingStopSettle>,
+    stop_settle_max_us: u64,
     enable_deadline_unverified: bool,
     clock_origin: Instant,
     consumer_clock: Option<Arc<dyn DriverClock>>,
@@ -3413,6 +3396,7 @@ impl TorqueShadowConsumer {
             last_state: ShadowLastState::default(),
             recent_divergences: std::collections::VecDeque::new(),
             pending_disable: None, pending_stop_settle: None,
+            stop_settle_max_us: super::shadow_parity::STOP_SETTLE_FALLBACK_US,
             enable_deadline_unverified: false,
             clock_origin: Instant::now(), consumer_clock: None, bb_queue: None,
         }
@@ -3423,6 +3407,7 @@ impl TorqueShadowConsumer {
         state: Box<TorqueState>,
         clock_origin: Instant,
         consumer_clock: Option<Arc<dyn DriverClock>>,
+        stop_settle_max_us: u64,
     ) -> Self {
         let prev_state = state.clone();
         Self {
@@ -3434,7 +3419,7 @@ impl TorqueShadowConsumer {
             comparisons_by_kind: EventKindComparisonCounts::default(),
             last_state: ShadowLastState::default(),
             recent_divergences: std::collections::VecDeque::with_capacity(RECENT_DIVERGENCES_CAP),
-            pending_disable: None, pending_stop_settle: None,
+            pending_disable: None, pending_stop_settle: None, stop_settle_max_us,
             enable_deadline_unverified: false,
             clock_origin, consumer_clock, bb_queue: None,
         }
@@ -3618,9 +3603,9 @@ impl TorqueShadowConsumer {
         self.update_cutoff(post_cutoff, atomics, active_owner);
         if self.first_unverifiable_seq.is_none() && self.pending_stop_settle.is_some() {
             let now_us = self.consumer_now_us();
-            if let Some((pending, detail)) =
-                super::shadow_parity::expire_pending_stop_settle_at(&mut self.pending_stop_settle, now_us)
-            {
+            if let Some((pending, detail)) = super::shadow_parity::expire_pending_stop_settle_at(
+                &mut self.pending_stop_settle, now_us, self.stop_settle_max_us,
+            ) {
                 self.push_divergence(super::shadow_parity::stop_settle_divergence_entry(pending, now_us, detail), atomics);
             }
         }
@@ -3647,10 +3632,10 @@ impl TorqueShadowConsumer {
             });
         }
 
-        // Check stop-settle deadline/ticks on EVERY ordered record FIRST (before recalibration cancel).
-        if let Some((pending, detail)) =
-            super::shadow_parity::step_pending_stop_settle_on_record(&mut self.pending_stop_settle, &rec)
-        {
+        // Check stop-settle deadline on EVERY ordered record FIRST (before recalibration cancel).
+        if let Some((pending, detail)) = super::shadow_parity::step_pending_stop_settle_on_record(
+            &mut self.pending_stop_settle, &rec, self.stop_settle_max_us,
+        ) {
             self.push_divergence(super::shadow_parity::stop_settle_divergence_entry(pending, rec.now_us, detail), atomics);
         }
         // 2. Expire unresolved predicted disable obligations on release / transition-wake boundaries
@@ -4655,8 +4640,9 @@ impl TorqueShadowHub {
         owner: ShadowOwner,
         clock_origin: Instant,
         consumer_clock: Option<Arc<dyn DriverClock>>,
+        stop_settle_max_us: u64,
     ) -> Self {
-        let consumer = TorqueShadowConsumer::new_enabled(rx, state, clock_origin, consumer_clock);
+        let consumer = TorqueShadowConsumer::new_enabled(rx, state, clock_origin, consumer_clock, stop_settle_max_us);
         let initial_snap = consumer.snapshot(&overflow, owner, 0, 0);
         Self {
             core: Arc::new(ShadowHubCore {

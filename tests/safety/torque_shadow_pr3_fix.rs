@@ -1378,18 +1378,21 @@ fn enable_expiry_new_reused_terminal() {
     }
 }
 
-/// Redesign Item 3: Stop settle deadline, 3rd moving release, recalibration order, and idle expiry:
-/// - stopped just before 100 ms (99 ms) -> clears (0 unexplained);
-/// - stopped at exact 100 ms -> expires FIRST (1 OutcomeRefusalMismatch for original Stop);
-/// - stopped after 100 ms (101 ms) -> expires (1 OutcomeRefusalMismatch);
-/// - 3rd moving release (count >= 3) -> expires (2nd moving does NOT expire);
-/// - recalibration cancels BEFORE 100 ms, expires FIRST AT/AFTER 100 ms;
-/// - idle with NO releases -> injectable consumer clock expires at >= 100 ms and emits ONE report!
+/// Redesign Item 3 (updated): Stop settle bound derived from arm joint braking limits
+/// (`max_i(vmax_i / amax_i) + 50 ms`, floored at 100 ms, fallback 1000 ms; no 3-release expiry):
+/// - stopped just before bound -> clears (0 unexplained);
+/// - stopped at exact bound / after bound -> expires FIRST (1 OutcomeRefusalMismatch with bound);
+/// - moving for 5 releases at 40 ms then stopped -> no divergence; moving past bound -> 1 divergence;
+/// - recalibration cancels BEFORE bound, expires FIRST AT/AFTER bound;
+/// - idle with NO releases -> injectable consumer clock expires at >= bound and emits ONE report!
 #[test]
 fn stop_settle_deadline_tick_and_idle() {
     use armd::torque::shadow::{EventKindCoverageStatus, ShadowEventKind};
 
     let cfg = build_feetech_6dof_config(true);
+    let bound_us = armd::torque::shadow_parity::compute_stop_settle_max_us(&cfg);
+    assert_eq!(bound_us, 450_000, "default 6-DOF limits (vmax/amax max 0.4s + 50ms) -> 450 ms");
+    let expected_bound_str = format!("bound {bound_us} us");
     let make_moving = || {
         let clock = Arc::new(MockClock::new());
         let (mut rt, hub) =
@@ -1408,240 +1411,154 @@ fn stop_settle_deadline_tick_and_idle() {
         (clock, rt, hub)
     };
 
-    // (a) Stopped release just before 100 ms (99_999 us) -> clears cleanly!
+    // (a) Stopped release just before bound (bound_us - 1) -> clears cleanly!
     {
         let (clock, mut rt, hub) = make_moving();
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Stop {
-                kind: StopKind::Stop,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
-        clock.advance(Duration::from_micros(99_999));
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Release {
-                release_seq: 1,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: true,
-            },
-        );
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::Stop, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+        });
+        clock.advance(Duration::from_micros(bound_us - 1));
+        rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+            release_seq: 1, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true,
+        });
         rt.flush_and_drain_sync();
         let snap = hub.snapshot();
-        assert_eq!(
-            snap.unexplained_divergences_total, 0,
-            "stopped release at 99_999 us (< 100 ms) must clear cleanly: {snap:?}"
-        );
-        assert_eq!(
-            snap.comparisons_by_kind.get(ShadowEventKind::Stop).status,
-            EventKindCoverageStatus::Agrees
-        );
+        assert_eq!(snap.unexplained_divergences_total, 0, "stopped release before bound must clear: {snap:?}");
+        assert_eq!(snap.comparisons_by_kind.get(ShadowEventKind::Stop).status, EventKindCoverageStatus::Agrees);
     }
 
-    // (b) Stopped release at EXACT 100 ms (100_000 us) -> expires FIRST, emits ONE OutcomeRefusalMismatch!
+    // (b) Stopped release at EXACT bound -> expires FIRST, emits ONE OutcomeRefusalMismatch with bound!
     {
         let (clock, mut rt, hub) = make_moving();
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Stop {
-                kind: StopKind::Stop,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
-        clock.advance(Duration::from_micros(100_000));
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Release {
-                release_seq: 1,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: true,
-            },
-        );
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::Stop, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+        });
+        clock.advance(Duration::from_micros(bound_us));
+        rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+            release_seq: 1, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true,
+        });
         rt.flush_and_drain_sync();
         let snap = hub.snapshot();
-        assert_eq!(
-            snap.taxonomy.outcome_refusal_mismatch, 1,
-            "stopped release at exact 100_000 us must expire FIRST: {snap:?}"
-        );
+        assert_eq!(snap.taxonomy.outcome_refusal_mismatch, 1, "stopped release at exact bound must expire FIRST: {snap:?}");
         assert_eq!(snap.comparisons_by_kind.get(ShadowEventKind::Stop).unexplained, 1);
+        assert!(snap.recent_divergences.last().unwrap().detail.contains(&expected_bound_str));
     }
 
-    // (c) Stopped release AFTER 100 ms (101 ms) -> expires, emits ONE OutcomeRefusalMismatch!
+    // (c) Stopped release AFTER bound (+1 ms) -> expires, emits ONE OutcomeRefusalMismatch!
     {
         let (clock, mut rt, hub) = make_moving();
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Stop {
-                kind: StopKind::LeaseLoss,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
-        clock.advance(Duration::from_millis(101));
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Release {
-                release_seq: 1,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: true,
-            },
-        );
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::LeaseLoss, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+        });
+        clock.advance(Duration::from_micros(bound_us + 1_000));
+        rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+            release_seq: 1, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true,
+        });
         rt.flush_and_drain_sync();
         let snap = hub.snapshot();
         assert_eq!(snap.taxonomy.outcome_refusal_mismatch, 1);
-        assert_eq!(
-            snap.comparisons_by_kind.get(ShadowEventKind::StopLeaseLoss).unexplained,
-            1
-        );
+        assert_eq!(snap.comparisons_by_kind.get(ShadowEventKind::StopLeaseLoss).unexplained, 1);
+        assert!(snap.recent_divergences.last().unwrap().detail.contains(&expected_bound_str));
     }
 
-    // (d) 3rd moving release expires (2nd moving does NOT expire yet; 4th does NOT double-emit)!
+    // (d) Moving for 5 releases at 40 ms (200 ms < bound) then stopped -> NO divergence (no 3-release cap);
+    //     moving past bound -> strictly ONE divergence with bound in text (no duplicate on next release)!
     {
         let (clock, mut rt, hub) = make_moving();
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Stop {
-                kind: StopKind::Stop,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
-        for seq in 1..=2u64 {
-            clock.advance(Duration::from_millis(20));
-            rt.enqueue_at(
-                clock.now(),
-                ShadowInputKind::Release {
-                    release_seq: seq,
-                    live_intent: TorqueIntent::On,
-                    live_is_torqued: true,
-                    live_stopped: false,
-                },
-            );
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::Stop, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+        });
+        for seq in 1..=5u64 {
+            clock.advance(Duration::from_millis(40));
+            rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+                release_seq: seq, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+            });
         }
-        rt.flush_and_drain_sync();
-        assert_eq!(
-            hub.snapshot().unexplained_divergences_total, 0,
-            "2nd moving release (< 3) must NOT expire yet"
-        );
-        // 3rd moving release (60 ms) MUST expire and consume slot!
-        clock.advance(Duration::from_millis(20));
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Release {
-                release_seq: 3,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
-        // 4th moving release MUST NOT emit a duplicate!
-        clock.advance(Duration::from_millis(20));
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Release {
-                release_seq: 4,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
+        clock.advance(Duration::from_millis(40));
+        rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+            release_seq: 6, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true,
+        });
         rt.flush_and_drain_sync();
         let snap = hub.snapshot();
-        assert_eq!(
-            snap.taxonomy.outcome_refusal_mismatch, 1,
-            "3rd moving release must expire once and consume slot: {snap:?}"
-        );
+        assert_eq!(snap.unexplained_divergences_total, 0, "5 moving releases at 40 ms then stopped must agree: {snap:?}");
+        assert_eq!(snap.comparisons_by_kind.get(ShadowEventKind::Stop).status, EventKindCoverageStatus::Agrees);
+    }
+    {
+        let (clock, mut rt, hub) = make_moving();
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::Stop, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+        });
+        for seq in 1..=11u64 {
+            clock.advance(Duration::from_millis(40)); // up to 440 ms (< 450 ms)
+            rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+                release_seq: seq, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+            });
+        }
+        rt.flush_and_drain_sync();
+        assert_eq!(hub.snapshot().unexplained_divergences_total, 0, "440 ms (< 450 ms bound) must NOT expire");
+        // 12th moving release (480 ms >= 450 ms) expires and consumes slot; 13th must NOT double-emit!
+        for seq in 12..=13u64 {
+            clock.advance(Duration::from_millis(40));
+            rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+                release_seq: seq, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+            });
+        }
+        rt.flush_and_drain_sync();
+        let snap = hub.snapshot();
+        assert_eq!(snap.taxonomy.outcome_refusal_mismatch, 1, "moving past bound must expire once: {snap:?}");
         assert_eq!(snap.comparisons_by_kind.get(ShadowEventKind::Stop).unexplained, 1);
+        let detail = &snap.recent_divergences.last().unwrap().detail;
+        assert!(detail.contains("after 480000 us, bound 450000 us"), "unexpected detail: {detail}");
     }
 
     // (e) Recalibration cancels ONLY AFTER deadline check:
-    //     - recalibration at 50 ms cancels cleanly (0 unexplained);
-    //     - recalibration at 100 ms expires FIRST (1 OutcomeRefusalMismatch)!
+    //     - recalibration before bound (50 ms) cancels cleanly (0 unexplained);
+    //     - recalibration at exact bound expires FIRST (1 OutcomeRefusalMismatch)!
     {
         let (clock, mut rt, hub) = make_moving();
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Stop {
-                kind: StopKind::Stop,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::Stop, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+        });
         clock.advance(Duration::from_millis(50));
         rt.enqueue_at(clock.now(), ShadowInputKind::JointZeroRecalibrated);
         rt.flush_and_drain_sync();
-        clock.advance(Duration::from_millis(100));
+        clock.advance(Duration::from_micros(bound_us));
         hub.drain_now();
-        assert_eq!(
-            hub.snapshot().unexplained_divergences_total, 0,
-            "recalibration before 100 ms must cancel pending stop cleanly"
-        );
+        assert_eq!(hub.snapshot().unexplained_divergences_total, 0, "recalibration before bound must cancel pending stop");
     }
     {
         let (clock, mut rt, hub) = make_moving();
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Stop {
-                kind: StopKind::Stop,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
-        clock.advance(Duration::from_millis(100));
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::Stop, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+        });
+        clock.advance(Duration::from_micros(bound_us));
         rt.enqueue_at(clock.now(), ShadowInputKind::JointZeroRecalibrated);
         rt.flush_and_drain_sync();
-        assert_eq!(
-            hub.snapshot().taxonomy.outcome_refusal_mismatch, 1,
-            "recalibration at >= 100 ms must expire pending stop BEFORE cancelling"
-        );
+        assert_eq!(hub.snapshot().taxonomy.outcome_refusal_mismatch, 1, "recalibration at >= bound must expire FIRST");
     }
 
-    // (f) Idle with NO releases: injectable consumer clock stays clean at 99 ms, expires at 100 ms,
+    // (f) Idle with NO releases: injectable consumer clock stays clean at bound - 1 ms, expires at bound,
     //     and emits strictly ONE OutcomeRefusalMismatch across repeated worker drains!
     {
         let (clock, mut rt, hub) = make_moving();
         hub.set_consumer_clock_for_test(Some(clock.clone()), None);
         // Enqueue a moving Stop followed by a second moving LeaseLoss (oldest Stop must be kept!).
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Stop {
-                kind: StopKind::Stop,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::Stop, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+        });
         clock.advance(Duration::from_millis(30));
-        rt.enqueue_at(
-            clock.now(),
-            ShadowInputKind::Stop {
-                kind: StopKind::LeaseLoss,
-                live_intent: TorqueIntent::On,
-                live_is_torqued: true,
-                live_stopped: false,
-            },
-        );
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::LeaseLoss, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: false,
+        });
         rt.flush_and_drain_sync();
         assert_eq!(hub.snapshot().unexplained_divergences_total, 0);
 
-        // At 99 ms after original Stop (NO releases): still pending (0 unexplained).
-        clock.advance(Duration::from_millis(69));
+        // At bound - 1 ms after original Stop (NO releases): still pending (0 unexplained).
+        clock.advance(Duration::from_micros(bound_us - 31_000));
         hub.drain_now();
         assert_eq!(hub.snapshot().unexplained_divergences_total, 0);
 
-        // At 100 ms after original Stop (NO releases): idle drain expires original `Stop` ONCE!
+        // At exact bound after original Stop (NO releases): idle drain expires original `Stop` ONCE!
         clock.advance(Duration::from_millis(1));
         hub.drain_now();
         // Repeated idle drains MUST NOT double-report!
@@ -1650,20 +1567,10 @@ fn stop_settle_deadline_tick_and_idle() {
         hub.drain_now();
 
         let snap = hub.snapshot();
-        assert_eq!(
-            snap.taxonomy.outcome_refusal_mismatch, 1,
-            "idle expiry with no releases must emit strictly ONE OutcomeRefusalMismatch: {snap:?}"
-        );
-        assert_eq!(
-            snap.comparisons_by_kind.get(ShadowEventKind::Stop).unexplained, 1,
-            "expiry must attribute to oldest pending Stop, not newer LeaseLoss: {snap:?}"
-        );
-        assert_eq!(
-            snap.comparisons_by_kind
-                .get(ShadowEventKind::StopLeaseLoss)
-                .unexplained,
-            0
-        );
+        assert_eq!(snap.taxonomy.outcome_refusal_mismatch, 1, "idle expiry must emit strictly ONE mismatch: {snap:?}");
+        assert_eq!(snap.comparisons_by_kind.get(ShadowEventKind::Stop).unexplained, 1, "must attribute to oldest Stop: {snap:?}");
+        assert_eq!(snap.comparisons_by_kind.get(ShadowEventKind::StopLeaseLoss).unexplained, 0);
+        assert!(snap.recent_divergences.last().unwrap().detail.contains(&expected_bound_str));
     }
 }
 

@@ -1,19 +1,103 @@
 //! PR3 parity checks for `write_motion`, `write_hold`, `serial_timeout`, `causal_sample`,
 //! `handshake_result`, and unmatched-write formatting (keeps `shadow.rs` under size growth limits).
 
+use crate::model::ArmConfig;
+
 use super::pr3_model::{envelope_blocks_rest_gate, partial_disable_covers_channels};
 use super::reducer::is_rest_gate_participant;
 use super::shadow::{CoverageGapKind, DivergenceCategory, ShadowDivergenceEntry, ShadowOwner, ShadowRecord};
 use super::shadow_metrics::ShadowEventKind;
 use super::types::*;
 
-/// Maximum number of subsequent control releases allowed for live `SafetyState::Moving`
-/// to settle after a user `Stop` or `LeaseLoss` before flagging a real stop parity divergence.
-pub(crate) const STOP_SETTLE_MAX_TICKS: u8 = 3;
+/// Margin (µs) added on top of the worst-case arm joint braking time (`vmax / amax`) for stop settle (50 ms).
+pub const STOP_SETTLE_MARGIN_US: u64 = 50 * US_PER_MS;
 
-/// Maximum elapsed time (µs) allowed for live `SafetyState::Moving` to settle after a user
-/// `Stop` or `LeaseLoss` before flagging a real stop parity divergence (100 ms).
-pub(crate) const STOP_SETTLE_MAX_US: u64 = 100 * US_PER_MS;
+/// Floor (µs) for the per-shadow stop-settle bound (100 ms).
+pub const STOP_SETTLE_MIN_US: u64 = 100 * US_PER_MS;
+
+/// Fallback (µs) for the per-shadow stop-settle bound when arm joint limits are missing or have
+/// non-finite/non-positive acceleration or invalid velocity (1000 ms).
+pub const STOP_SETTLE_FALLBACK_US: u64 = 1000 * US_PER_MS;
+
+/// Compute the per-shadow stop-settle bound (µs) ONCE at shadow consumer construction:
+/// `max_i(max_velocity_i / max_acceleration_i)` over arm joints from `cfg.limits` (the same
+/// joint limits used by supervisor bounded braking in `supervisor/tick/reference.rs`), converted
+/// to microseconds, plus `STOP_SETTLE_MARGIN_US` (50 ms), floored at `STOP_SETTLE_MIN_US` (100 ms).
+/// Falls back to `STOP_SETTLE_FALLBACK_US` (1000 ms) and logs once if arm joints/limits are
+/// missing or any arm joint has non-finite/negative velocity or non-finite/non-positive accel.
+pub fn compute_stop_settle_max_us(cfg: &ArmConfig) -> u64 {
+    let arm_joints = cfg.arm_joints();
+    if arm_joints.is_empty() {
+        tracing::warn!(
+            stop_settle_max_us = STOP_SETTLE_FALLBACK_US,
+            "torque shadow stop-settle bound falling back to {} ms: no arm joints configured",
+            STOP_SETTLE_FALLBACK_US / US_PER_MS
+        );
+        return STOP_SETTLE_FALLBACK_US;
+    }
+    let mut max_brake_s = 0.0_f64;
+    for &idx in arm_joints.iter() {
+        let Some(lim) = cfg.limits.get(idx) else {
+            tracing::warn!(
+                joint = idx,
+                stop_settle_max_us = STOP_SETTLE_FALLBACK_US,
+                "torque shadow stop-settle bound falling back to {} ms: missing joint limit for arm joint {}",
+                STOP_SETTLE_FALLBACK_US / US_PER_MS,
+                idx
+            );
+            return STOP_SETTLE_FALLBACK_US;
+        };
+        let vmax = f64::from(lim.max_velocity);
+        let amax = f64::from(lim.max_acceleration);
+        if !vmax.is_finite() || vmax < 0.0 || !amax.is_finite() || amax <= 0.0 {
+            tracing::warn!(
+                joint = idx,
+                max_velocity = lim.max_velocity,
+                max_acceleration = lim.max_acceleration,
+                stop_settle_max_us = STOP_SETTLE_FALLBACK_US,
+                "torque shadow stop-settle bound falling back to {} ms: invalid braking limit (vmax={}, amax={}) on arm joint {}",
+                STOP_SETTLE_FALLBACK_US / US_PER_MS,
+                lim.max_velocity,
+                lim.max_acceleration,
+                idx
+            );
+            return STOP_SETTLE_FALLBACK_US;
+        }
+        let brake_s = vmax / amax;
+        if !brake_s.is_finite() {
+            tracing::warn!(
+                joint = idx,
+                max_velocity = lim.max_velocity,
+                max_acceleration = lim.max_acceleration,
+                stop_settle_max_us = STOP_SETTLE_FALLBACK_US,
+                "torque shadow stop-settle bound falling back to {} ms: non-finite braking time on arm joint {}",
+                STOP_SETTLE_FALLBACK_US / US_PER_MS,
+                idx
+            );
+            return STOP_SETTLE_FALLBACK_US;
+        }
+        if brake_s > max_brake_s {
+            max_brake_s = brake_s;
+        }
+    }
+    let brake_us_f = (max_brake_s * 1_000_000.0).round();
+    if !brake_us_f.is_finite() {
+        tracing::warn!(
+            stop_settle_max_us = STOP_SETTLE_FALLBACK_US,
+            "torque shadow stop-settle bound falling back to {} ms: non-finite braking time in us",
+            STOP_SETTLE_FALLBACK_US / US_PER_MS
+        );
+        return STOP_SETTLE_FALLBACK_US;
+    }
+    let bound_us = (brake_us_f as u64)
+        .saturating_add(STOP_SETTLE_MARGIN_US)
+        .max(STOP_SETTLE_MIN_US);
+    tracing::debug!(
+        stop_settle_max_us = bound_us,
+        "torque shadow stop-settle bound computed from arm joint limits"
+    );
+    bound_us
+}
 
 /// Deferred stop-settle obligation tracked off-thread by `TorqueShadowConsumer`:
 /// keeps the oldest pending Stop/LeaseLoss whose intent matches while live is still `Moving`.
@@ -27,25 +111,26 @@ pub(crate) struct PendingStopSettle {
     pub stop_kind: StopKind,
     pub pred_drive_state: DriveState,
     pub pred_intent: TorqueIntent,
-    pub ticks_observed: u8,
+    pub ticks_observed: u32,
 }
 
-/// Expire a pending Stop/LeaseLoss settle obligation if `now_us >= stop_now_us + STOP_SETTLE_MAX_US`.
+/// Expire a pending Stop/LeaseLoss settle obligation if `now_us >= stop_now_us + stop_settle_max_us`.
 /// Consumes `slot` on expiry so at most ONE `OutcomeRefusalMismatch` is emitted for the original stop.
 pub(crate) fn expire_pending_stop_settle_at(
     slot: &mut Option<PendingStopSettle>,
     now_us: u64,
+    stop_settle_max_us: u64,
 ) -> Option<(PendingStopSettle, String)> {
     let pending = (*slot)?;
-    let deadline_us = pending.stop_now_us.saturating_add(STOP_SETTLE_MAX_US);
+    let deadline_us = pending.stop_now_us.saturating_add(stop_settle_max_us);
     if now_us >= deadline_us {
         *slot = None;
         let elapsed_us = now_us.saturating_sub(pending.stop_now_us);
         let detail = format!(
-            "stop parity mismatch ({:?}): live remained Moving at {} us >= {} us bound ({} moving releases); pred=(state={:?}, stopped=true, intent={:?})",
+            "stop parity mismatch ({:?}): live remained Moving after {} us, bound {} us ({} moving releases); pred=(state={:?}, stopped=true, intent={:?})",
             pending.stop_kind,
             elapsed_us,
-            STOP_SETTLE_MAX_US,
+            stop_settle_max_us,
             pending.ticks_observed,
             pending.pred_drive_state,
             pending.pred_intent
@@ -56,13 +141,14 @@ pub(crate) fn expire_pending_stop_settle_at(
 }
 
 /// Evaluate Stop / LeaseLoss settle progression on EVERY ordered record:
-/// 1. FIRST expire if `rec.now_us >= stop_now_us + 100_000` (even on a stopped release or recalibration).
-/// 2. ELSE on `Event::Release`: stopped clears; moving increments count and expires at `>= 3`.
+/// 1. FIRST expire if `rec.now_us >= stop_now_us + stop_settle_max_us` (even on a stopped release or recalibration).
+/// 2. ELSE on `Event::Release`: stopped clears; moving increments `ticks_observed` (for detail text only).
 pub(crate) fn step_pending_stop_settle_on_record(
     slot: &mut Option<PendingStopSettle>,
     rec: &ShadowRecord,
+    stop_settle_max_us: u64,
 ) -> Option<(PendingStopSettle, String)> {
-    if let Some(expired) = expire_pending_stop_settle_at(slot, rec.now_us) {
+    if let Some(expired) = expire_pending_stop_settle_at(slot, rec.now_us, stop_settle_max_us) {
         return Some(expired);
     }
     if !matches!(rec.event, Some(Event::Release { .. })) {
@@ -74,19 +160,6 @@ pub(crate) fn step_pending_stop_settle_on_record(
         return None;
     }
     pending.ticks_observed = pending.ticks_observed.saturating_add(1);
-    if pending.ticks_observed >= STOP_SETTLE_MAX_TICKS {
-        *slot = None;
-        let elapsed_us = rec.now_us.saturating_sub(pending.stop_now_us);
-        let detail = format!(
-            "stop parity mismatch ({:?}): live remained Moving after {} moving releases ({} us); pred=(state={:?}, stopped=true, intent={:?})",
-            pending.stop_kind,
-            pending.ticks_observed,
-            elapsed_us,
-            pending.pred_drive_state,
-            pending.pred_intent
-        );
-        return Some((pending, detail));
-    }
     *slot = Some(pending);
     None
 }

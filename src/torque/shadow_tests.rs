@@ -230,3 +230,191 @@ fn grouped_hand_topology_runs_through_shadow_on_both_owners() {
         assert!(!snap.ring.interval_unverifiable);
     }
 }
+
+#[test]
+fn stop_settle_bound_from_limits_margin_floor_and_invalid_fallback() {
+    use crate::model::JointLimit;
+    use crate::torque::shadow_parity::{
+        compute_stop_settle_max_us, STOP_SETTLE_FALLBACK_US, STOP_SETTLE_MIN_US,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountWarn(Arc<AtomicUsize>);
+    impl tracing::Subscriber for CountWarn {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            *meta.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() <= tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let make_cfg = |arm_limits: Vec<(f32, f32)>, gripper_limit: Option<(f32, f32)>| {
+        let mut cfg = ArmConfig::default();
+        let arm_n = arm_limits.len();
+        let mut limits: Vec<JointLimit> = arm_limits
+            .into_iter()
+            .enumerate()
+            .map(|(i, (v, a))| JointLimit::new(format!("j{i}"), -2.0, 2.0, v, a))
+            .collect();
+        if let Some((gv, ga)) = gripper_limit {
+            limits.push(JointLimit::new("gripper", 0.0, 1.5, gv, ga));
+            cfg.gripper_joint = Some(arm_n);
+        } else {
+            cfg.gripper_joint = None;
+        }
+        cfg.dof = limits.len();
+        cfg.joint_names = limits.iter().map(|l| l.name.clone()).collect();
+        cfg.limits = limits;
+        cfg
+    };
+
+    // (a) vmax 2, amax 4 -> 500 ms + 50 ms margin = 550 ms; gripper with amax 0 does not poison arm bound.
+    let warns = Arc::new(AtomicUsize::new(0));
+    let sub = CountWarn(Arc::clone(&warns));
+    let bound_550 = tracing::subscriber::with_default(sub, || {
+        let cfg = make_cfg(vec![(1.0, 5.0), (2.0, 4.0)], Some((3.0, 0.0)));
+        compute_stop_settle_max_us(&cfg)
+    });
+    assert_eq!(bound_550, 550_000);
+    assert_eq!(warns.load(Ordering::SeqCst), 0);
+
+    // (b) Tiny braking ratio -> floored at 100 ms.
+    let cfg_tiny = make_cfg(vec![(0.1, 10.0), (0.0, 5.0)], None);
+    assert_eq!(compute_stop_settle_max_us(&cfg_tiny), STOP_SETTLE_MIN_US);
+    assert_eq!(STOP_SETTLE_MIN_US, 100_000);
+
+    // (c) Zero accel -> 1000 ms fallback, logs once at construction.
+    let warns_zero = Arc::new(AtomicUsize::new(0));
+    let bound_zero = tracing::subscriber::with_default(CountWarn(Arc::clone(&warns_zero)), || {
+        let cfg = make_cfg(vec![(2.0, 5.0), (2.0, 0.0)], None);
+        compute_stop_settle_max_us(&cfg)
+    });
+    assert_eq!(bound_zero, STOP_SETTLE_FALLBACK_US);
+    assert_eq!(STOP_SETTLE_FALLBACK_US, 1_000_000);
+    assert_eq!(warns_zero.load(Ordering::SeqCst), 1);
+
+    // (d) Non-finite accel / vel -> 1000 ms fallback, each logs once.
+    for (v, a) in [(2.0, f32::NAN), (2.0, f32::INFINITY), (f32::NAN, 4.0), (2.0, -4.0)] {
+        let warns_bad = Arc::new(AtomicUsize::new(0));
+        let bound_bad = tracing::subscriber::with_default(CountWarn(Arc::clone(&warns_bad)), || {
+            let cfg = make_cfg(vec![(v, a)], None);
+            compute_stop_settle_max_us(&cfg)
+        });
+        assert_eq!(bound_bad, STOP_SETTLE_FALLBACK_US, "v={v} a={a}");
+        assert_eq!(warns_bad.load(Ordering::SeqCst), 1, "v={v} a={a}");
+    }
+}
+
+#[test]
+fn stop_settle_five_moving_releases_then_stopped_agrees_and_past_bound_reports_bound() {
+    use crate::model::JointLimit;
+    use crate::torque::shadow_metrics::{EventKindCoverageStatus, ShadowEventKind};
+
+    let mut cfg = ArmConfig::default();
+    cfg.dof = 2;
+    cfg.joint_names = vec!["j1".into(), "j2".into()];
+    cfg.limits = vec![
+        JointLimit::new("j1", -2.0, 2.0, 2.0, 4.0), // 500 ms + 50 ms = 550 ms
+        JointLimit::new("j2", -2.0, 2.0, 1.0, 5.0),
+    ];
+
+    let make_moving = || {
+        let clock = Arc::new(MockClock::new());
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        rt.set_owner(ShadowOwner::Executor);
+        rt.reinit_for_driver_synced(
+            &cfg,
+            VendorKind::Feetech,
+            Some(clock.clone()),
+            LiveBootSync {
+                live_is_torqued: true,
+                live_stopped: false,
+                ..Default::default()
+            },
+        );
+        (clock, rt, hub)
+    };
+
+    // (a) Moving for 5 releases at 40 ms (200 ms < 550 ms), then stopped -> no divergence.
+    {
+        let (clock, mut rt, hub) = make_moving();
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::Stop,
+            live_intent: TorqueIntent::On,
+            live_is_torqued: true,
+            live_stopped: false,
+        });
+        for seq in 1..=5u64 {
+            clock.advance(Duration::from_millis(40));
+            rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+                release_seq: seq,
+                live_intent: TorqueIntent::On,
+                live_is_torqued: true,
+                live_stopped: false,
+            });
+        }
+        clock.advance(Duration::from_millis(40));
+        rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+            release_seq: 6,
+            live_intent: TorqueIntent::On,
+            live_is_torqued: true,
+            live_stopped: true,
+        });
+        rt.flush_and_drain_sync();
+        let snap = hub.snapshot();
+        assert_eq!(snap.unexplained_divergences_total, 0, "{snap:?}");
+        assert_eq!(snap.comparisons_by_kind.get(ShadowEventKind::Stop).status, EventKindCoverageStatus::Agrees);
+    }
+
+    // (b) Moving past the 550 ms bound -> one divergence containing "after N us, bound 550000 us".
+    {
+        let (clock, mut rt, hub) = make_moving();
+        rt.enqueue_at(clock.now(), ShadowInputKind::Stop {
+            kind: StopKind::Stop,
+            live_intent: TorqueIntent::On,
+            live_is_torqued: true,
+            live_stopped: false,
+        });
+        for seq in 1..=5u64 {
+            clock.advance(Duration::from_millis(100)); // 100..500 ms (< 550 ms)
+            rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+                release_seq: seq,
+                live_intent: TorqueIntent::On,
+                live_is_torqued: true,
+                live_stopped: false,
+            });
+        }
+        rt.flush_and_drain_sync();
+        assert_eq!(hub.snapshot().unexplained_divergences_total, 0);
+
+        for seq in 6..=7u64 {
+            clock.advance(Duration::from_millis(100)); // 600 ms >= 550 ms, then 700 ms (no dup)
+            rt.enqueue_at(clock.now(), ShadowInputKind::Release {
+                release_seq: seq,
+                live_intent: TorqueIntent::On,
+                live_is_torqued: true,
+                live_stopped: false,
+            });
+        }
+        rt.flush_and_drain_sync();
+        let snap = hub.snapshot();
+        assert_eq!(snap.taxonomy.outcome_refusal_mismatch, 1, "{snap:?}");
+        assert_eq!(snap.unexplained_divergences_total, 1, "{snap:?}");
+        let detail = &snap.recent_divergences.last().unwrap().detail;
+        assert!(
+            detail.contains("after 600000 us, bound 550000 us"),
+            "detail must include elapsed and bound: {detail}"
+        );
+    }
+}
