@@ -13,16 +13,30 @@ use crate::transport::{Transport, TransportError};
 
 #[path = "rt.rs"]
 mod rt;
+#[path = "telemetry.rs"]
+mod telemetry;
+#[path = "discovery.rs"]
+mod discovery;
 
 pub struct FashionStarArmDriver<T: Transport> {
     transport: T,
+    port: Option<String>,
+    baud_rate: Option<u32>,
     servo_ids: Vec<u8>,
+    angle_params: Vec<fashionstar::FashionStarAngleParams>,
     zero_offsets: Vec<u16>,
     pub(in crate::driver) cached_states: Vec<JointState>,
     pub(in crate::driver) last_feedback_instant: Vec<Option<Instant>>,
     feedback_seq: Vec<u64>,
     feedback_continuity_epoch: Vec<u64>,
     poll_cursor: usize,
+    status_poll_config: fashionstar::FashionStarStatusPollConfig,
+    status_samples: Vec<Option<fashionstar::FashionStarStatusSample>>,
+    status_seq: Vec<u64>,
+    status_poll_cursor: usize,
+    model_check: Option<fashionstar::FashionStarModelCheckConfig>,
+    power_reset_detected_mask: u64,
+    diagnostics: fashionstar::FashionStarDiagnostics,
     rx_buffer: Vec<u8>,
     rx_timestamps: Vec<Instant>,
     control_release_id: u64,
@@ -56,13 +70,23 @@ impl<T: Transport> FashionStarArmDriver<T> {
         let clock = transport.clock();
         Self {
             transport,
+            port: None,
+            baud_rate: None,
             servo_ids,
+            angle_params: vec![fashionstar::FashionStarAngleParams::default(); dof],
             zero_offsets: vec![fashionstar::DEFAULT_ZERO_OFFSET; dof],
             cached_states: vec![JointState::default(); dof],
             last_feedback_instant: vec![None; dof],
             feedback_seq: vec![0; dof],
             feedback_continuity_epoch: vec![0; dof],
             poll_cursor: 0,
+            status_poll_config: fashionstar::FashionStarStatusPollConfig::default(),
+            status_samples: vec![None; dof],
+            status_seq: vec![0; dof],
+            status_poll_cursor: 0,
+            model_check: None,
+            power_reset_detected_mask: 0,
+            diagnostics: fashionstar::FashionStarDiagnostics::default(),
             rx_buffer: Vec::with_capacity(256),
             rx_timestamps: Vec::with_capacity(256),
             control_release_id: 0,
@@ -315,9 +339,30 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         self.control_release_id = release_seq;
     }
 
-    fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            temperature_feedback: self.has_fresh_status_all(),
+            ..DriverCapabilities::default()
+        }
+    }
 
     fn enable_state(&self) -> EnableState { EnableState::Unknown }
+
+    fn check_hardware_status(&self) -> Result<(), ArmDriverError> {
+        self.check_fresh_status_faults()
+    }
+
+    fn motor_status(&self) -> Option<Vec<u8>> {
+        self.fresh_raw_statuses()
+    }
+
+    fn decode_motor_error(&self, code: u8) -> Option<String> {
+        self.decode_motor_error_static(code).map(str::to_string)
+    }
+
+    fn decode_motor_error_static(&self, code: u8) -> Option<&'static str> {
+        fashionstar::decode_status_flags(code, &self.status_poll_config.status_bits).fault_label()
+    }
 
     fn has_driver_fresh_position_api(&self) -> bool { true }
 
@@ -716,7 +761,13 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             };
             let is_stale = fresh.is_none();
             let angle_tenth = fashionstar::rad_to_tenth_deg(pos);
-            let pkt = fashionstar::build_set_angle(self.servo_ids[i], angle_tenth, 20, 1000);
+            let params = self.angle_params[i];
+            let pkt = fashionstar::build_set_angle(
+                self.servo_ids[i],
+                angle_tenth,
+                params.interval_ms,
+                params.power_limit,
+            );
             self.pending_stop_check(Some(start_stamp))?;
             self.transport.write_all(&pkt)?;
             if is_stale {
@@ -781,7 +832,13 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         for (i, target) in targets.iter().enumerate() {
             self.rest_pose_window[i].reset();
             let angle_tenth = fashionstar::rad_to_tenth_deg(target.position);
-            let pkt = fashionstar::build_set_angle(self.servo_ids[i], angle_tenth, 20, 1000);
+            let params = self.angle_params[i];
+            let pkt = fashionstar::build_set_angle(
+                self.servo_ids[i],
+                angle_tenth,
+                params.interval_ms,
+                params.power_limit,
+            );
             self.transport.write_all(&pkt)?;
         }
         self.transport.flush()?;
@@ -909,10 +966,16 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                         if header == fashionstar::FASHIONSTAR_RESPONSE_HEADER
                             && pkt_id == id
                             && cmd_id == fashionstar::CMD_QUERY_SERVO_ANGLE
-                            && content.len() >= 2
+                            && content.len() == 2
                         {
-                            got_reply = true;
                             let decode_now = self.now();
+                            // Reject delayed same-shape replies buffered before this query was sent.
+                            if pkt_first_rx_at < req_written_at {
+                                self.diagnostics.stale_or_unexpected_replies += 1;
+                                self.poison_line(decode_now);
+                                continue;
+                            }
+                            got_reply = true;
                             if pkt_rx_at > decode_now {
                                 self.rest_pose_window[joint_idx].reset();
                                 #[cfg(not(target_arch = "wasm32"))]
@@ -952,6 +1015,7 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                             }
                             self.last_feedback_instant[joint_idx] = Some(pkt_rx_at);
                             self.feedback_seq[joint_idx] = self.feedback_seq[joint_idx].wrapping_add(1);
+                            self.diagnostics.angle_replies_accepted += 1;
                             let correlated_after_query = pkt_first_rx_at >= req_written_at;
                             let after_motion = self.last_motion_write_at[joint_idx].is_none_or(|w| {
                                 req_written_at > w
@@ -1024,16 +1088,25 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                             // Unsolicited/mismatched response on half-duplex RS485 line: fail closed
                             // until the line stays quiet for `TORQUE_CAUSAL_SETTLE_WINDOW`.
                             let now = self.now();
+                            self.diagnostics.stale_or_unexpected_replies += 1;
                             self.poison_line(now);
                         }
                     }
                     Err(fashionstar::FashionStarError::IncompleteFrame { .. }) => {
                         // Incomplete frame; read more bytes from transport
                     }
-                    Err(_) => {
+                    Err(err) => {
                         // Checksum mismatch or corruption: slide window by 1 byte to recover and
                         // fail-closed rest evidence until the RS485 line settles.
                         let now = self.now();
+                        match err {
+                            fashionstar::FashionStarError::ChecksumMismatch { .. } => {
+                                self.diagnostics.checksum_errors += 1;
+                            }
+                            _ => {
+                                self.diagnostics.framing_noise_bytes += 1;
+                            }
+                        }
                         self.poison_line(now);
                         if !self.rx_buffer.is_empty() {
                             self.rx_buffer.remove(0);
@@ -1069,6 +1142,7 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             }
             if !got_reply {
                 let now = self.now();
+                self.diagnostics.query_timeouts += 1;
                 self.poison_line(now);
             }
         }
