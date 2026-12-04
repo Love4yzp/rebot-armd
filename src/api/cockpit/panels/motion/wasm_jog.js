@@ -29,10 +29,11 @@ const WJ_CART_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowD
 const WJ_PADS = ['pad-cxy', 'pad-cz', 'pad-cp', 'pad-sxy', 'pad-sz', 'pad-srot', 'pad-sgrip'];
 const WJ_RING = 64;
 const WJ_MAX_RESTARTS = 3;
-const WJ_LIM = { LINEAR_CAP: 1 << 8, ANGULAR_CAP: 1 << 9, VELOCITY: 1 << 10, LAG_CAP: 1 << 11, ECHO_HOLD: 1 << 12, POSITION_LIMIT: 1 << 13, LAG_HOLD: 1 << 14 };
+const WJ_LIM = { LINEAR_CAP: 1 << 8, ANGULAR_CAP: 1 << 9, VELOCITY: 1 << 10, LAG_CAP: 1 << 11, ECHO_HOLD: 1 << 12, POSITION_LIMIT: 1 << 13, LAG_HOLD: 1 << 14, FLOOR: 1 << 15 };
 function wjWasmBound(lim) {
   if (lim & WJ_LIM.LAG_HOLD) return 'lag_hold';
   if (lim & WJ_LIM.ECHO_HOLD) return 'echo_hold';
+  if (lim & WJ_LIM.FLOOR) return 'floor';
   if (lim & WJ_LIM.POSITION_LIMIT) return 'position_limit';
   if (lim & WJ_LIM.LAG_CAP) return 'lag_cap';
   if (lim & WJ_LIM.VELOCITY) return 'velocity';
@@ -577,7 +578,12 @@ function wjOnObs(o, now) {
   g.divSince03 = d > 0.03 ? (g.divSince03 || now) : 0;
   if ((g.divSince10 && now - g.divSince10 >= 300) || (g.divSince03 && now - g.divSince03 >= 1500)) return wjEnd('diverge');
 }
-function wjStepNote(st) { return st === 1 ? 'wj.st.singular' : st === 2 ? 'wj.st.refused' : st === 3 ? 'wj.st.branch' : ''; }
+function wjStepNote(st, lim = 0) {
+  if (st === 2) return 'wj.st.refused';
+  if (st === 3) return 'wj.st.branch';
+  if (lim & WJ_LIM.FLOOR) return 'wj.st.floor';
+  return st === 1 ? 'wj.st.singular' : '';
+}
 function wjActiveTick(inp, now) {
   const g = WJ.g, o = S.obs;
   if (S.ws !== g.ws || S.leaseGeneration !== g.leaseGen) return wjEnd(S.ws !== g.ws ? 'socket' : 'lease');
@@ -688,7 +694,7 @@ function wjActiveTick(inp, now) {
     wjNote('trap', { msg: String(e && e.message) });
     return wjFail('wj.r.trap', { msg: String(e && e.message) });
   }
-  WJ.stepNote = wjStepNote(st);
+  WJ.stepNote = wjStepNote(st, g.limited);
   const seq = g.seq + 1;
   let sent = false;
   try {
@@ -711,7 +717,8 @@ function wjActiveTick(inp, now) {
     }
     const unclamped = prevQ[j] + g.scale * tw[j] * scale * dtEff;
     const hitPosLimit = (g.limited & WJ_LIM.POSITION_LIMIT) !== 0 && Math.abs(out[j] - unclamped) > 1e-9;
-    if (st >= 2 || hitPosLimit) {
+    const hitFloor = (g.limited & WJ_LIM.FLOOR) !== 0 && !moved;
+    if (st >= 2 || hitPosLimit || hitFloor) {
       WJ.tap.rem = 0;
       WJ.tap.stallSince = 0;
     } else {
@@ -821,7 +828,7 @@ function wjStatusText() {
   else if (WJ.lastEnd && WJ_END_KEYS[WJ.lastEnd.cause] && wjNow() - WJ.lastEnd.at < 8000) msg = t(WJ_END_KEYS[WJ.lastEnd.cause], WJ.lastEnd.vars || {});
   if (closed && WJ.state !== 'Active') msg = (msg ? msg + sp : '') + t(wjAnyDown() ? 'wj.gate.closed' : 'wj.gate.wait');
   const badge = WJ.state === 'Active' ? t('wj.badge.active') : WJ.load === 'ready' ? t('wj.badge.ready') : t('wj.badge.wasm');
-  return { cls: WJ.state === 'Active' ? 'is-info' : (WJ.reason || closed) ? 'is-warn' : 'is-ok', badge, msg, rearm: closed && wjAnyDown() };
+  return { cls: WJ.state === 'Active' ? (WJ.stepNote === 'wj.st.floor' ? 'is-warn' : 'is-info') : (WJ.reason || closed) ? 'is-warn' : 'is-ok', badge, msg, rearm: closed && wjAnyDown() };
 }
 function wjRender() {
   const s = wjStatusText();
