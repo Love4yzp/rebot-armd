@@ -132,14 +132,15 @@ fn r3_minor1_place_table_violation_preserves_actual_point_value_and_bound() {
 
     let mut inner = common::sim_at(cfg, &q_start);
     inner.set_grasp_setup(GraspSetup { table_z_m: 0.190, ..GraspSetup::default() });
-    let pending = armd::place::prepare(
-        &inner,
+    let snap = common::action_snapshot(&inner);
+    let pending = armd::place::prepare_from_snapshot(
+        &snap,
         &json!({
             "position": [0.26, 0.0, 0.25],
             "orientation": {"rpy": [0.0, 0.0, 0.0]},
             "approach_height_m": 0.04,
         }),
-        inner.safety.epoch_id(),
+        snap.owner.authority.epoch,
     )
     .unwrap();
     let err = armd::place::plan(pending).unwrap_err();
@@ -468,14 +469,15 @@ fn r4_m10_effective_envelope_and_table_clearance_include_physical_contact_end_m(
     let q_start: [f32; 7] = std::array::from_fn(|i| if i < 6 { sol.q[i] as f32 } else { 0.0 });
     let mut inner = common::sim_at(cfg, &q_start);
     inner.set_grasp_setup(GraspSetup { table_z_m: 0.175, ..GraspSetup::default() });
-    let pending = armd::place::prepare(
-        &inner,
+    let snap = common::action_snapshot(&inner);
+    let pending = armd::place::prepare_from_snapshot(
+        &snap,
         &json!({
             "position": [0.26, 0.0, 0.20],
             "orientation": {"rpy": [0.0, std::f64::consts::FRAC_PI_2, 0.0]},
             "approach_height_m": 0.02,
         }),
-        inner.safety.epoch_id(),
+        snap.owner.authority.epoch,
     )
     .unwrap();
     let err = armd::place::plan(pending).unwrap_err();
@@ -530,14 +532,15 @@ fn r5_m1_table_datum_without_workspace_checks_physical_contact_end_m() {
     inner.set_grasp_setup(GraspSetup { table_z_m: 0.175, ..GraspSetup::default() });
     assert!(inner.workspace_policy().is_none());
 
-    let pending_place = armd::place::prepare(
-        &inner,
+    let snap_place = common::action_snapshot(&inner);
+    let pending_place = armd::place::prepare_from_snapshot(
+        &snap_place,
         &json!({
             "position": [0.26, 0.0, 0.20],
             "orientation": {"rpy": [0.0, std::f64::consts::FRAC_PI_2, 0.0]},
             "approach_height_m": 0.02,
         }),
-        inner.safety.epoch_id(),
+        snap_place.owner.authority.epoch,
     )
     .unwrap();
     assert!(
@@ -562,14 +565,15 @@ fn r5_m1_table_datum_without_workspace_checks_physical_contact_end_m() {
         camera_tilt_deg: 0.0,
         ..GraspSetup::default()
     });
-    let pending_grasp = armd::grasp::prepare(
-        &inner_grasp,
+    let snap_grasp = common::action_snapshot(&inner_grasp);
+    let pending_grasp = armd::grasp::prepare_from_snapshot(
+        &snap_grasp,
         &json!({
             "box_norm": [0.45, 0.45, 0.55, 0.55],
             "label": "part",
             "frame_id": 1
         }),
-        inner_grasp.safety.epoch_id(),
+        snap_grasp.owner.authority.epoch,
     )
     .unwrap();
     assert!(pending_grasp.physical_contact_end_m == Some([0.060, 0.0, 0.0]));
@@ -815,7 +819,8 @@ fn r6_m5_calib_hover_enforces_commissioning_linear_and_angular_speed_caps() {
             "hover_m": [0.28, 0.0, 0.05]
         }]
     });
-    let plan = armd::calib_hover::prepare(&inner, &body, inner.safety.epoch_id()).unwrap();
+    let s0 = common::action_snapshot(&inner);
+    let plan = armd::calib_hover::prepare_from_snapshot(&s0, &inner.hover_jobs, &body, s0.owner.authority.epoch).unwrap();
     assert!(
         plan.job.params.approach_speed_mps <= armd::calib_hover::COMMISSIONING_MAX_LINEAR_MPS + 1e-9,
         "uncommissioned approach_speed_mps={} exceeded 0.03",
@@ -838,10 +843,12 @@ fn r6_m5_calib_hover_enforces_commissioning_linear_and_angular_speed_caps() {
     fast_job.params.approach_speed_mps = 0.05;
     fast_job.state = "failed".into();
     inner.hover_jobs.push(fast_job);
-    let resumed = armd::calib_hover::prepare(
-        &inner,
+    let s1 = common::action_snapshot(&inner);
+    let resumed = armd::calib_hover::prepare_from_snapshot(
+        &s1,
+        &inner.hover_jobs,
         &json!({"resume": "hv-resume-comm", "candidate_fingerprint": "fp-hover-comm"}),
-        inner.safety.epoch_id(),
+        s1.owner.authority.epoch,
     )
     .unwrap();
     assert!(resumed.job.params.approach_speed_mps <= armd::calib_hover::COMMISSIONING_MAX_LINEAR_MPS + 1e-9);
@@ -850,7 +857,8 @@ fn r6_m5_calib_hover_enforces_commissioning_linear_and_angular_speed_caps() {
     // Once commissioned, full configured speeds are allowed.
     cfg.active_tool.commissioning_required = false;
     let inner_ok = common::sim_at(cfg, &INSPECT);
-    let plan_ok = armd::calib_hover::prepare(&inner_ok, &body, inner_ok.safety.epoch_id()).unwrap();
+    let s2 = common::action_snapshot(&inner_ok);
+    let plan_ok = armd::calib_hover::prepare_from_snapshot(&s2, &inner_ok.hover_jobs, &body, s2.owner.authority.epoch).unwrap();
     assert!((plan_ok.job.params.approach_speed_mps - 0.05).abs() < 1e-9);
     assert!((plan_ok.angular_speed_rps - armd::motion::DEFAULT_ANGULAR_RPS).abs() < 1e-9);
 }

@@ -122,13 +122,18 @@ async fn calibrated_fields_cannot_be_overridden() {
     assert!(m.contains("fy_px"), "{m}");
     // request overrides
     let epoch = inner.safety.epoch_id();
+    let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        &inner,
+        inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    );
     let req = json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "overrides": {"camera_tilt_deg": 0.0}});
-    match grasp::prepare(&inner, &req, epoch) {
+    match grasp::prepare_from_snapshot(&snap, &req, epoch) {
         Err(e) => assert!(e.to_string().contains("camera_tilt_deg"), "{e}"),
         Ok(_) => panic!("request override accepted"),
     }
     let req = json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "overrides": {"grip_pixel_norm": [0.5, 0.5]}});
-    if let Err(e) = grasp::prepare(&inner, &req, epoch) { assert!(!e.to_string().contains("calibrated"), "{e}"); }
+    if let Err(e) = grasp::prepare_from_snapshot(&snap, &req, epoch) { assert!(!e.to_string().contains("calibrated"), "{e}"); }
 }
 
 // ---- mock rebot-vision ----

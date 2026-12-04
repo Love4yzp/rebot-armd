@@ -27,6 +27,15 @@ pub fn sim_at(config: ArmConfig, q: &[f32; 7]) -> SupervisorInner {
     inner
 }
 
+/// Builds a coherent [`ActionSnapshot`] from a direct `SupervisorInner` fixture.
+pub fn action_snapshot(inner: &SupervisorInner) -> armd::rt_core::requests::actions::ActionSnapshot {
+    armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        inner,
+        inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    )
+}
+
 pub type TestSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub async fn spawn_server(config: ArmConfig) -> (SocketAddr, Arc<ArmSupervisor>) {

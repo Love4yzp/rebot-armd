@@ -934,7 +934,12 @@ async fn offset_contour_refused_at_adaptive_revalidate_with_rotated_wrist() {
     });
     let planned = {
         let inner = sc.sup.inner().read().await;
-        let pending = grasp::prepare(&inner, &req, inner.safety.epoch_id()).expect("prepare");
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+            &inner,
+            inner.current_admission_stamp(),
+            Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+        );
+        let pending = grasp::prepare_from_snapshot(&snap, &req, snap.owner.authority.epoch).expect("prepare");
         drop(inner);
         grasp::plan(pending).expect("plan adaptive chord")
     };
@@ -1032,7 +1037,12 @@ async fn adaptive_wrist_settle_between_revalidate_and_insert_is_regated() {
     });
     let planned = {
         let inner = sc.sup.inner().read().await;
-        let pending = grasp::prepare(&inner, &req, inner.safety.epoch_id()).expect("prepare");
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+            &inner,
+            inner.current_admission_stamp(),
+            Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+        );
+        let pending = grasp::prepare_from_snapshot(&snap, &req, snap.owner.authority.epoch).expect("prepare");
         drop(inner);
         grasp::plan(pending).expect("plan adaptive chord")
     };

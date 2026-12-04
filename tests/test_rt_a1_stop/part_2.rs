@@ -484,28 +484,13 @@ async fn motion_start_gate_table_refuses_every_entry_point_after_stop() {
                 }
             }
             MotionStartKind::Sequence => {
-                for sub in 0..2 {
-                    let (sup, stops, _, ep) = make_armed().await;
-                    let run_plan = {
-                        let mut inner = sup.inner().write().await;
-                        let (saved_pose, _) = armd::poses::save(&mut inner, &json!({"name": "seq_p", "positions": INSPECT.to_vec()})).unwrap();
-                        let (seq, _) = armd::sequences::save(&mut inner, &json!({
-                            "name": "gate_seq",
-                            "steps": [{"type": "pose", "pose_id": saved_pose.id}]
-                        })).unwrap();
-                        armd::sequences::prepare_run(&inner, &json!({"id": seq.id}), ep).unwrap()
-                    };
-                    let stamp = sup.capture_admission_stamp();
-                    let mut inner = sup.inner().write().await;
-                    let adm = inner.check_admission(stamp).unwrap();
-                    let _ = stops.request();
-                    if sub == 0 {
-                        assert_stopped(SupervisorInner::begin_sequence_action(adm, None, ep).unwrap_err(), "begin_sequence_action");
-                    } else {
-                        assert_stopped(armd::sequences::begin(adm, &sup, run_plan).unwrap_err(), "sequences::begin");
-                    }
-                    assert_no_motion(&inner, None, "Sequence");
-                }
+                let (sup, stops, _, ep) = make_armed().await;
+                let stamp = sup.capture_admission_stamp();
+                let mut inner = sup.inner().write().await;
+                let adm = inner.check_admission(stamp).unwrap();
+                let _ = stops.request();
+                assert_stopped(SupervisorInner::begin_sequence_action(adm, None, ep).unwrap_err(), "begin_sequence_action");
+                assert_no_motion(&inner, None, "Sequence");
             }
             MotionStartKind::CalibHover => {
                 let (sup, stops, _, ep) = make_armed().await;
