@@ -336,63 +336,70 @@ fn pr2_executor_input_completeness_and_live_parity() {
 }
 
 #[test]
-fn pr2_damiao_prebuild_refusal_scope() {
+fn pr2_damiao_rt_post_call_getter_no_inline_tx_staging() {
     use armd::driver::JointTarget;
+    use armd::torque::shadow::ShadowRuntime;
 
-    // --- A. Damiao Major #2: pre-build refusal on a single motor scopes to THAT motor only ---
-    {
-        let clock = Arc::new(MockClock::new());
-        let bus = FakeCan::new(clock.clone());
-        let cfg = build_dm_config(true);
-        let mut drv = build_dm_driver(bus.clone(), &cfg);
-        drv.set_shadow_enabled(true);
-        // Configure zero-age TX budget on `write_joint_targets_bounded` so motor 0 enters
-        // `send(TxKind::Target, ...)` and hits Step 1 (`DeadlinePassed`) strictly BEFORE `build(self)`!
-        // Our Major #2 fix resolves motor 0 via `build_opt` instead of falling back to full mask `0x7f`.
-        bus.with(|s| {
-            s.set_pose(&[0.0; 7]);
-            s.push_all_feedback();
-        });
-        let _ = drv.read_joint_states();
-        let mut discard = vec![None; DRIVER_SHADOW_STAGING_CAP];
-        let _ = drv.drain_shadow_observations(&mut discard);
-        drv.tx_ext_mut().unwrap().set_tx_budget(armd::driver::TxBudget {
-            max_frames: 1,
-            frame_max_age: Duration::ZERO,
-            max_duration: Duration::from_secs(1),
-        });
-        let targets = vec![
-            JointTarget {
-                position: 0.0,
-                velocity: Some(0.0),
-                torque: Some(0.0),
-                kp: None,
-                kd: None,
-            };
-            7
-        ];
-        let _ = drv.write_joint_targets_bounded(&targets);
-        let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-        let (n, dropped) = drv.drain_shadow_observations(&mut buf);
-        assert_eq!(dropped, 0);
-        let masks: Vec<ChannelMask> = buf[..n]
-            .iter()
-            .filter_map(|o| match o {
-                Some(ShadowDriverObs::WriteResult {
-                    kind: WriteKind::Motion,
-                    target_mask,
-                    ..
-                }) => Some(*target_mask),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            masks,
-            vec![ChannelMask::bit(0)],
-            "Damiao pre-build refusal must attribute strictly to motor 0, not full 0x7f mask"
-        );
-    }
+    // Damiao in RT mode (`set_rt_mode(true)`) performs ZERO inline TX staging in `tx.rs`
+    // and reports actual sent axes through the pure `last_target_tx_sent_mask()` getter.
+    let clock = Arc::new(MockClock::new());
+    let bus = FakeCan::new(clock.clone());
+    let cfg = build_dm_config(true);
+    let mut drv = build_dm_driver(bus.clone(), &cfg);
+    drv.set_rt_mode(true);
+    drv.set_shadow_enabled(true);
+    assert!(drv.uses_post_call_write_tap());
 
+    bus.with(|s| {
+        s.set_pose(&[0.0; 7]);
+        s.push_all_feedback();
+    });
+    let _ = drv.read_joint_states();
+    let mut discard = vec![None; DRIVER_SHADOW_STAGING_CAP];
+    let _ = drv.drain_shadow_observations(&mut discard);
+
+    drv.tx_ext_mut().unwrap().set_tx_budget(armd::driver::TxBudget {
+        max_frames: 1,
+        frame_max_age: Duration::ZERO,
+        max_duration: Duration::from_secs(1),
+    });
+    let targets = vec![
+        JointTarget {
+            position: 0.0,
+            velocity: Some(0.0),
+            torque: Some(0.0),
+            kp: None,
+            kd: None,
+        };
+        7
+    ];
+    let _ = drv.write_joint_targets_bounded(&targets);
+    let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
+    let (n, dropped) = drv.drain_shadow_observations(&mut buf);
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        n, 0,
+        "Damiao RT TX path must perform ZERO inline shadow staging"
+    );
+    assert_eq!(
+        drv.tx_ext().unwrap().last_target_tx_sent_mask(),
+        0,
+        "expired/unsent Damiao motion batch must report 0 sent mask via pure getter"
+    );
+
+    let sent_mask = drv.tx_ext().unwrap().last_target_tx_sent_mask();
+    let (mut rt, hub) = ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+    rt.tap_driver_write_post_call(
+        &mut drv,
+        WriteKind::Motion,
+        0x7f,
+        sent_mask,
+        armd::torque::MotorWriteOutcome::Deferred,
+        clock.now(),
+    );
+    rt.flush_and_drain_sync();
+    let snap = hub.snapshot();
+    assert!(snap.events_processed >= 1);
 }
 
 #[tokio::test]

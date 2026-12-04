@@ -926,10 +926,21 @@ fn rt_enable_freshen_zero_alloc_on_stale_idle_and_silent_j7() {
     }
 }
 
-#[test]
-fn pr2_executor_shadow_taps_zero_alloc_and_zero_locks() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr2_executor_shadow_taps_zero_alloc_and_zero_locks() {
+    use armd::diagnostics::alloc::AllocCounts;
+    use armd::rt_core::broker::{Reply, RequestId};
+    use armd::rt_core::executor::ExecutorConfig;
+    use armd::ArmSupervisor;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
     let clock = Arc::new(MockClock::new());
     let bus = ZeroAllocBus::new(clock.clone());
+    bus.with(|s| {
+        s.rx.reserve(1024);
+        s.push_all_feedback();
+    });
     let mut cfg = ArmConfig::rebot_dm();
     cfg.torque_shadow_enabled = true;
     let limits: Vec<DamiaoLimits> = cfg
@@ -939,50 +950,138 @@ fn pr2_executor_shadow_taps_zero_alloc_and_zero_locks() {
         .iter()
         .map(|r| r.limits())
         .collect();
-    let drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
         .with_joint_limits(limits)
         .unwrap();
-    let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-    inner.test_into_exclusive_driver().expect("exclusive driver");
-    inner.test_set_torque_shadow_owner(armd::torque::shadow::ShadowOwner::Executor);
+    let _ = drv.read_joint_states();
 
-    // Pre-warm one release before counting.
-    inner.tick_control(0.02);
-    inner.test_flush_and_drain_torque_shadow();
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    sup.set_driver(Box::new(drv)).await;
+    sup.set_lease_enabled(false).await;
+    {
+        let mut inner = sup.inner().write().await;
+        inner.register_live_connection(1).unwrap();
+    }
 
-    let locks_before = inner.test_driver_lock_attempts();
-    let (_, allocs, frees) = counted(|| {
-        let _rt_guard = armd::rt_core::executor::ControlThreadGuard::enter();
-        assert!(inner.authorized_stop());
-        inner.test_fence_displaced_lease_generation(1, true);
-        inner.test_latch_watchdog_fault();
-        inner.safety.latch(
-            armd::safety::FaultKind::Other,
-            armd::safety::FaultDetail::DetailUnavailable(armd::safety::FaultCode::FollowingError),
-        );
-        inner.test_record_grasp_intent(armd::driver::PosForceIntent::target(
-            0.25,
-            Some(1.0),
-            None,
-            armd::driver::PosForceIntentStamp::default(),
-        ));
-        inner.torque_shadow_flush_for_test();
-    });
+    let mut ex_cfg = ExecutorConfig::for_tests(Duration::from_millis(10));
+    ex_cfg.alloc_timing = true;
+    let handle = sup.start_executor(ex_cfg).await.expect("start real executor");
+
+    let rt_locks_before = armd::rt_core::rt_gate::rt_lock_attempts();
+
+    // Drive real executor releases (post-call tap + bounded sort + single normal-release flush
+    // all running strictly inside WholeReleaseAllocGuard + ReleaseGuard on armd-control).
+    let wait_releases = |target: u64, clock: &Arc<MockClock>, bus: &ZeroAllocBus| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while handle.stats().completed_releases.load(Ordering::Acquire) < target {
+            assert!(
+                Instant::now() < dl,
+                "timed out waiting for {target} real executor releases (got {})",
+                handle.stats().completed_releases.load(Ordering::Acquire)
+            );
+            clock.advance(Duration::from_millis(10));
+            bus.with(|s| {
+                if s.rx.len() < 28 {
+                    s.push_all_feedback();
+                }
+            });
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    wait_releases(4, &clock, &bus);
+
+    // Submit real TorqueOn transition through the executor broker.
+    let ep = sup.hub().latest().map_or(1, |s| s.obs.epoch_id);
+    let stop_gen = handle.stop_requests().current();
+    let req_on: RequestId = handle
+        .broker()
+        .lock()
+        .unwrap()
+        .submit(
+            ClientId(1),
+            1,
+            Authority {
+                lease_generation: 0,
+                epoch: ep,
+                stop_generation: stop_gen,
+                config_revision: 0,
+                parent_generation: 0,
+            },
+            Instant::now() + Duration::from_secs(3),
+            Submit::Transition(TransitionOp::TorqueOn),
+        )
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(3);
+    let mut on_done = false;
+    while !on_done && Instant::now() < dl {
+        clock.advance(Duration::from_millis(10));
+        bus.with(|s| {
+            if s.rx.len() < 28 {
+                s.push_all_feedback();
+            }
+        });
+        handle.broker().lock().unwrap().poll(|_, r| {
+            if matches!(r, Reply::Terminal { request, .. } if request == req_on) {
+                on_done = true;
+            }
+            true
+        });
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(on_done, "TorqueOn must finish on real executor");
+
+    // Request a real authorized Stop on the executor control thread (triggers Stop tap + sort + flush).
+    let stop_seq = handle.stop_requests().request();
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while handle.stop_requests().applied() < stop_seq {
+        assert!(Instant::now() < dl2, "timed out waiting for real executor Stop application");
+        clock.advance(Duration::from_millis(10));
+        bus.with(|s| {
+            if s.rx.len() < 28 {
+                s.push_all_feedback();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Advance 4 more normal releases so the single normal-release shadow flush drains Stop + reads.
+    let base_rel = handle.stats().completed_releases.load(Ordering::Acquire);
+    wait_releases(base_rel + 4, &clock, &bus);
+
+    let rel_allocs = handle.stats().release_allocs.snapshot();
+    let wake_allocs = handle.stats().wake_allocs.snapshot();
+    let rt_locks_after = armd::rt_core::rt_gate::rt_lock_attempts();
+
     assert_eq!(
-        (allocs, frees),
-        (0, 0),
-        "PR2 executor shadow taps (Stop/LeaseLoss/Watchdog/Fault + flush) must perform (0, 0) heap ops"
+        rel_allocs,
+        AllocCounts::ZERO,
+        "real executor release path (including shadow post-call tap, bounded sort, and flush) must perform 0 heap ops"
     );
     assert_eq!(
-        inner.test_driver_lock_attempts(),
-        locks_before,
-        "PR2 executor shadow taps must perform 0 driver lock attempts on armd-control"
+        wake_allocs,
+        AllocCounts::ZERO,
+        "real executor sub-release wakes must perform 0 heap ops"
     );
-    inner.test_flush_and_drain_torque_shadow();
-    let snap = inner.torque_shadow_diagnostics();
-    assert!(!snap.ring.interval_unverifiable);
-    assert!(snap.comparisons_by_kind.stop.comparisons >= 1);
-    assert!(snap.comparisons_by_kind.stop_lease_loss.comparisons >= 1);
-    assert!(snap.comparisons_by_kind.stop_watchdog.comparisons >= 1);
-    assert!(snap.comparisons_by_kind.stop_fault.comparisons >= 1);
+    assert_eq!(
+        rt_locks_after, rt_locks_before,
+        "real executor release path (including shadow tap/sort/flush) must perform 0 RT lock attempts"
+    );
+
+    sup.torque_shadow_hub().drain_now();
+    let snap = sup.torque_shadow_diagnostics();
+    assert!(snap.enabled);
+    assert_eq!(snap.owner, armd::torque::shadow::ShadowOwner::Executor);
+    assert!(!snap.ring.interval_unverifiable, "shadow ring must remain verifiable: {snap:?}");
+    assert!(snap.events_processed > 0, "real executor shadow flush must process events");
+    assert!(
+        snap.comparisons_by_kind.stop.comparisons >= 1,
+        "real executor Stop tap must record >= 1 stop comparison: {:?}",
+        snap.comparisons_by_kind
+    );
+
+    let outcome = sup
+        .emergency_process_exit_disable_until(Instant::now() + Duration::from_secs(3))
+        .await;
+    assert_eq!(outcome, armd::supervisor::PanicDisableOutcome::Confirmed);
 }

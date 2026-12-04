@@ -817,8 +817,8 @@ fn pr2_redesign_single_flush_shared_budget_urgent_skip_and_p99() {
         *steady_ns.last().unwrap() as f64 / 1000.0,
     );
     assert!(
-        p99_us < 5000.0,
-        "mock executor per-release shadow flush p99 must stay bounded (< 5 ms under parallel CI), got {p99_us:.2} us"
+        p99_us <= 100.0,
+        "mock executor per-release shadow flush p99 must be <= 100 us (debug), got {p99_us:.2} us"
     );
 }
 
@@ -974,4 +974,276 @@ fn pr2_redesign_dedupe_stop_and_leaseloss_by_cause_and_lease_gen() {
         fx.core.torque_shadow_diagnostics().comparisons_by_kind.get(ShadowEventKind::StopLeaseLoss).events,
         4
     );
+}
+
+/// Final round items 1–6 targeted checks:
+/// - Item 1: clock check before sorting/enqueuing in `flush_deferred_steps_bounded`.
+/// - Item 2: FashionStar RT partial-write `poison_line` does 0 in-driver staging and reports via
+///   `copy_line_quarantines_since`; Damiao RT TX does 0 inline staging.
+/// - Item 3: Feetech cached terminal disable (0 frames) is NOT marked `Sent`; FashionStar RT
+///   motion deferral before send reports `last_target_tx_sent_mask() == 0` (NOT `u64::MAX`).
+/// - Item 4: RobStride RT missing-timestamp feedback reaches the tap as a stillness-reset event.
+/// - Item 5: Immediate FIFO `Stop` and sorted tap buffer merge in one `(timestamp, rank, seq)` order.
+/// - Item 6: E-stop & Watchdog Stop dedupe strictly by `(cause, lease_generation)`.
+#[test]
+fn pr2_final_items_1_to_6_fidelity_and_rt_guards() {
+    use armd::driver::rt_contract::{ReleaseIo, RtDriverExt};
+    use armd::driver::{
+        ArmDriver, FashionStarArmDriver, FeetechArmDriver, JointTarget,
+        RobStrideArmDriver, ShadowExt, TorqueOutcome, TorqueProgress,
+    };
+    use armd::model::JointState;
+    use armd::protocol::robstride as rs_wire;
+    use armd::torque::shadow::{
+        RxStampKind, ShadowDriverObs, ShadowInputKind, ShadowRuntime, ShadowStopCause,
+    };
+    use armd::torque::{MotorWriteOutcome, StopKind, TorqueIntent, VendorKind, WriteKind};
+    use armd::transport::{
+        CanFrame, CanRxTime, CanTransport, DriverClock, MockClock, Transport, TransportError,
+    };
+    use std::collections::VecDeque;
+
+    let cfg = build_dm_config(true);
+
+    // --- Item 1: Clock check happens BEFORE sorting/enqueuing tap buffer ---
+    {
+        let clock = Arc::new(MockClock::new());
+        let (mut rt, _hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        struct DummySer(Arc<MockClock>);
+        impl Transport for DummySer {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { Ok(d.len()) }
+            fn write_all(&mut self, _: &[u8]) -> Result<(), TransportError> { Ok(()) }
+            fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> { Err(TransportError::WouldBlock) }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.0.clone() as Arc<dyn DriverClock>) }
+        }
+        let mut fdrv = FeetechArmDriver::new(DummySer(clock.clone()), vec![1]);
+        fdrv.testing_enter_line_quarantine();
+        rt.tap_driver_quarantines_post_call(&fdrv);
+        assert_eq!(rt.pending_len(), 1);
+        let now = clock.now();
+        // Past stop_at -> MUST return 0 without draining/sorting tap buffer into FIFO.
+        let flushed = rt.flush_deferred_steps_bounded(64, Some(now), || now + Duration::from_millis(1));
+        assert_eq!(flushed, 0);
+        assert_eq!(rt.pending_len(), 1);
+    }
+
+    // --- Item 2 & 3b: FashionStar RT partial write -> 0 staging + getter; deferral -> sent_mask 0 ---
+    {
+        struct PartialFs {
+            clock: Arc<MockClock>,
+            short_write: bool,
+        }
+        impl PartialFs {
+            fn read_once(&mut self, _: &mut [u8]) -> Result<usize, TransportError> {
+                Err(TransportError::WouldBlock)
+            }
+            fn write_once(&mut self, data: &[u8]) -> Result<usize, TransportError> {
+                if self.short_write { Ok(data.len().saturating_sub(1).max(1)) } else { Ok(data.len()) }
+            }
+            fn recover(&mut self) -> Result<bool, TransportError> { Ok(true) }
+        }
+        impl Transport for PartialFs {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { self.write_once(d) }
+            fn write_all(&mut self, _: &[u8]) -> Result<(), TransportError> { Ok(()) }
+            fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> { Err(TransportError::WouldBlock) }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.clock.clone() as Arc<dyn DriverClock>) }
+        }
+        let clock = Arc::new(MockClock::new());
+        let mut drv = FashionStarArmDriver::new(
+            PartialFs { clock: clock.clone(), short_write: true },
+            vec![1, 2],
+        )
+        .with_bounded_serial_io(PartialFs::read_once, PartialFs::write_once, PartialFs::recover);
+        drv.set_shadow_enabled(true);
+        let now = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: now + Duration::from_millis(10),
+            rx_remaining: 16,
+            tx_remaining: 8,
+        });
+        let targets = vec![
+            JointTarget { position: 0.0, velocity: None, torque: None, kp: None, kd: None };
+            2
+        ];
+        // Short write triggers `poison_line` in `fashionstar/rt.rs:889` -> MUST NOT push to shadow_staging!
+        let _ = drv.write_joint_targets_bounded(&targets);
+        let mut sbuf = vec![None; DRIVER_SHADOW_STAGING_CAP];
+        let (staged, _) = drv.drain_shadow_observations(&mut sbuf);
+        assert_eq!(staged, 0, "FashionStar RT partial-write poison_line must do 0 in-driver staging");
+        let mut qbuf = [(None, 0u64); 8];
+        let (q_copied, q_seen, q_drop) = drv.copy_line_quarantines_since(0, &mut qbuf);
+        assert_eq!((q_copied, q_seen, q_drop), (1, 1, 0), "poison_line must report via O(1) getter");
+        assert_eq!(
+            drv.tx_ext().unwrap().last_target_tx_sent_mask(),
+            0,
+            "deferred/failed FashionStar write before send must report 0 sent mask, not u64::MAX"
+        );
+        let _ = drv.end_release();
+    }
+
+    // --- Item 3a: Feetech cached terminal disable (0 frames written) MUST NOT emit Sent ---
+    {
+        struct DummySer(Arc<MockClock>);
+        impl Transport for DummySer {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { Ok(d.len()) }
+            fn write_all(&mut self, _: &[u8]) -> Result<(), TransportError> { Ok(()) }
+            fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> { Err(TransportError::WouldBlock) }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.0.clone() as Arc<dyn DriverClock>) }
+        }
+        let clock = Arc::new(MockClock::new());
+        let mut fdrv = FeetechArmDriver::new(DummySer(clock.clone()), vec![1, 2]);
+        let (mut rt, _hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        // Simulate cached terminal completion (`BeginKeyDecision::Terminal`): prev == current == 0.
+        let cached_done = Ok(TorqueProgress::Done(TorqueOutcome::Confirmed));
+        rt.tap_driver_torque_progress_post_call(
+            &mut fdrv,
+            WriteKind::DisableRequested,
+            0,
+            &cached_done,
+            2,
+        );
+        assert_eq!(
+            rt.pending_len(),
+            0,
+            "Feetech cached disable completion with zero frames written must NOT emit Sent WriteResult"
+        );
+    }
+
+    // --- Item 4: RobStride RT missing-timestamp feedback reaches tap as stillness-reset ---
+    {
+        struct MissingTsCan {
+            clock: Arc<MockClock>,
+            rx: VecDeque<(CanFrame, Option<CanRxTime>)>,
+        }
+        impl CanTransport for MissingTsCan {
+            fn transmit(&mut self, _: &CanFrame) -> Result<(), TransportError> { Ok(()) }
+            fn receive(&mut self) -> Result<CanFrame, TransportError> {
+                self.receive_with_rx_time().map(|(f, _)| f)
+            }
+            fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
+                self.rx.pop_front().ok_or(TransportError::WouldBlock)
+            }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.clock.clone() as Arc<dyn DriverClock>) }
+            fn supports_nonblocking_rt(&self) -> bool { true }
+            fn supports_bounded_flush(&self) -> bool { true }
+            fn flush_is_noop(&self) -> bool { true }
+        }
+        let clock = Arc::new(MockClock::new());
+        let fb = CanFrame::new_extended(
+            rs_wire::build_feedback_extended_id(0, 1, 0xFD),
+            &[0x80, 0, 0x80, 0, 0x80, 0, 0, 250],
+        )
+        .unwrap();
+        let mut drv = RobStrideArmDriver::new(
+            MissingTsCan {
+                clock: clock.clone(),
+                rx: VecDeque::from([(fb, None)]),
+            },
+            vec![1],
+        );
+        drv.set_shadow_enabled(true);
+        let now = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: now + Duration::from_millis(10),
+            rx_remaining: 16,
+            tx_remaining: 8,
+        });
+        let mut states = vec![JointState::default(); 1];
+        let _ = drv.read_joint_states_budgeted(&mut states, now + Duration::from_millis(10), 16);
+        let mut staged_buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
+        let (staged, _) = drv.drain_shadow_observations(&mut staged_buf);
+        assert_eq!(staged, 0, "RobStride RT missing-timestamp feedback must do 0 in-driver staging");
+
+        let mut tap = armd::torque::shadow_tap::ReleaseTapBuffer::new();
+        tap.tap_read_post_call(&drv, &states, 1);
+        let mut drained = Vec::new();
+        let _ = tap.sort_and_drain(|ts, k| drained.push((ts, k)));
+        assert_eq!(drained.len(), 1);
+        assert!(
+            matches!(
+                drained[0].1,
+                ShadowInputKind::DriverObs(ShadowDriverObs::CausalSample {
+                    channel: 0,
+                    stamp: RxStampKind::Missing { reset_window: true },
+                    ..
+                })
+            ),
+            "RobStride missing-timestamp feedback must reach tap as RxStampKind::Missing {{ reset_window: true }}, got {:?}",
+            drained[0].1
+        );
+        let _ = drv.end_release();
+    }
+
+    // --- Item 5: Unified ordering merges immediate FIFO Stop with sorted tap buffer ---
+    {
+        struct DummySer(Arc<MockClock>);
+        impl Transport for DummySer {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { Ok(d.len()) }
+            fn write_all(&mut self, _: &[u8]) -> Result<(), TransportError> { Ok(()) }
+            fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> { Err(TransportError::WouldBlock) }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.0.clone() as Arc<dyn DriverClock>) }
+        }
+        let clock = Arc::new(MockClock::new());
+        let t1 = clock.now();
+        let t2 = t1 + Duration::from_millis(5);
+        let mut fdrv = FeetechArmDriver::new(DummySer(clock.clone()), vec![1]);
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        // Immediate Stop enqueued directly into FIFO at t2 = t1 + 5ms.
+        rt.enqueue_at(
+            t2,
+            ShadowInputKind::Stop {
+                kind: StopKind::Stop,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: true,
+            },
+        );
+        // Earlier write tap staged in tap_buf at t1 < t2.
+        rt.tap_driver_write_post_call(&mut fdrv, WriteKind::Motion, 1, 1, MotorWriteOutcome::Sent, t1);
+        let merged = rt.test_commit_and_peek_pending();
+        assert_eq!(merged.len(), 2);
+        assert!(
+            matches!(merged[0].4, ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult { .. })),
+            "tap record at t1 must sort strictly BEFORE immediate Stop at t2 > t1: {merged:?}"
+        );
+        assert!(
+            matches!(merged[1].4, ShadowInputKind::Stop { .. }),
+            "immediate Stop at t2 must sort strictly AFTER tap record at t1: {merged:?}"
+        );
+        assert!(merged[0].0 < merged[1].0, "ShadowInput.seq must stay strictly monotonic after merge");
+        assert_eq!(merged[0].1, t1);
+        assert_eq!(merged[1].1, t2);
+        rt.flush_and_drain_sync();
+        let diag = hub.snapshot();
+        assert!(!diag.ring.interval_unverifiable, "merged ordering must preserve monotonic seq");
+        assert!(diag.events_processed >= 2);
+    }
+
+    // --- Item 6: E-stop & Watchdog Stop dedupe by (cause, lease_generation) ---
+    {
+        let mut tracker = armd::torque::shadow::ShadowTapTracker::default();
+        assert!(tracker.should_emit_stop(ShadowStopCause::EStop, 3));
+        assert!(!tracker.should_emit_stop(ShadowStopCause::EStop, 3));
+        assert!(tracker.should_emit_stop(ShadowStopCause::Watchdog, 3));
+        assert!(!tracker.should_emit_stop(ShadowStopCause::Watchdog, 3));
+        // Advancing lease generation allows re-emission for both EStop and Watchdog.
+        assert!(tracker.should_emit_stop(ShadowStopCause::EStop, 4));
+        assert!(!tracker.should_emit_stop(ShadowStopCause::EStop, 4));
+        assert!(tracker.should_emit_stop(ShadowStopCause::Watchdog, 4));
+        assert!(!tracker.should_emit_stop(ShadowStopCause::Watchdog, 4));
+        // Clearing fault bits resets EStop/Watchdog dedupe even on the same lease generation.
+        tracker.reset_faults(0);
+        assert!(tracker.should_emit_stop(ShadowStopCause::EStop, 4));
+        assert!(tracker.should_emit_stop(ShadowStopCause::Watchdog, 4));
+    }
 }
