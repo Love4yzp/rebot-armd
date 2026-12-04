@@ -1,17 +1,18 @@
 //! Multiview `measurement_ref` parsing, binding verification, quality gating, and pre-motion
 //! recheck shared across REST dry-run, WS dry-run, and live WS grasp preparation.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::grasp::{self, CamModel, GraspRequest};
+use crate::grasp::{self, rescale_frame_to_cam, CamModel, DetectionSource, GraspRequest, MaskFocus, ModeInfo};
 use crate::grasp_select::multiview::{
     oriented_rect_ccw, MultiviewEvidence, MultiviewResolution, FOOTPRINT_BOUND_MARGIN_M,
 };
 use crate::kinematics::Pose;
 use crate::measure_multiview::evidence_store::{
-    max_arm_joint_diff, MultiviewEvidenceRecord, MultiviewEvidenceStore, RETURN_JOINT_TOL_RAD,
+    max_arm_joint_diff, view_association_is_unique, MultiviewEvidenceRecord, MultiviewEvidenceStore,
+    RETURN_JOINT_TOL_RAD,
 };
 use crate::motion::MotionError;
 use crate::supervisor::ArmError;
@@ -86,25 +87,18 @@ pub struct BindingContext {
     pub cam: CamModel,
 }
 
-fn binding_refusal(code: &str, message: String) -> ArmError {
+fn detailed_refusal(status: u16, phase: &str, code: &str, message: String) -> ArmError {
     let br = crate::grasp_select::BestRefusal {
-        candidate_id: None,
-        phase: "evidence".into(),
-        code: code.into(),
-        message: message.clone(),
-        value: None,
-        bound: None,
+        candidate_id: None, phase: phase.into(), code: code.into(), message: message.clone(), value: None, bound: None,
     };
     ArmError::Detailed {
-        status: 422,
-        code: code.into(),
-        message,
-        details: Box::new(json!({
-            "failing_phase": "evidence",
-            "outcome": "infeasible",
-            "best_refusal": br.to_json(),
-        })),
+        status, code: code.into(), message,
+        details: Box::new(json!({ "failing_phase": phase, "outcome": "infeasible", "best_refusal": br.to_json() })),
     }
+}
+
+fn binding_refusal(code: &str, message: String) -> ArmError {
+    detailed_refusal(422, "evidence", code, message)
 }
 
 /// Project the 8 corners of a measured 3D bounding box (footprint rectangle × `[base_z,
@@ -228,30 +222,114 @@ pub fn check_box_against_footprint(
     Ok(())
 }
 
-/// Same footprint-hit + reprojected-box consistency predicate using [`MultiviewEvidence`] (used by
-/// the live orchestrator's fresh-frame check before any gripper opening or arm approach).
-pub fn check_fresh_detection_against_evidence(
-    label: &str,
-    box_norm: &[f64; 4],
-    ref_box_norm: Option<&[f64; 4]>,
-    mv: &MultiviewEvidence,
-    cam: &CamModel,
-    pose_end: &Pose,
-) -> Result<(), String> {
-    check_box_against_footprint(
-        label,
-        box_norm,
-        ref_box_norm,
-        mv.centroid_m,
-        mv.length_m,
-        mv.width_m,
-        mv.yaw_deg,
-        mv.table_base_z_m,
-        mv.height_m,
-        mv.measured_xy_error_m,
-        cam,
-        pose_end,
-    )
+/// Unconditional fresh-target verification payload bound to any grasp carrying a
+/// `measurement_ref`, preserved even when geometry quality gates fall back to single-view planning.
+#[derive(Debug, Clone)]
+pub struct FreshTargetGate {
+    pub label: String,
+    pub hint_box_norm: [f64; 4],
+    pub after_frame_id: Option<u64>,
+    pub rec: MultiviewEvidenceRecord,
+    pub cam: CamModel,
+    pub pose_end: Pose,
+    pub lost_timeout_s: f64,
+}
+
+impl FreshTargetGate {
+    pub fn from_record(rec: &MultiviewEvidenceRecord, req: &GraspRequest, ctx: &BindingContext) -> Self {
+        Self {
+            label: req.label.clone(), hint_box_norm: req.box_norm, after_frame_id: req.frame_id,
+            rec: rec.clone(), cam: ctx.cam.clone(), pose_end: ctx.pose_end, lost_timeout_s: req.setup.lost_timeout_s,
+        }
+    }
+}
+
+/// Unconditional fresh-target gate for ANY grasp carrying a `measurement_ref` (shared by REST
+/// dry-run, WS dry-run, WS live preflight, and live orchestrator guard). Runs before any gripper
+/// or arm command and is never skipped or weakened by geometry quality fallbacks.
+pub async fn verify_fresh_target(
+    source: &dyn DetectionSource,
+    gate: &FreshTargetGate,
+    cached_mode: &mut Option<Result<ModeInfo, String>>,
+) -> Result<u64, ArmError> {
+    let rec = &gate.rec;
+    let Some(expected_inst) = rec.provider_instance_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(binding_refusal("MEASUREMENT_REF_STALE", "multiview measurement has no provider instance_id".into()));
+    };
+    if cached_mode.is_none() {
+        *cached_mode = Some(source.mode_info().await);
+    }
+    let triggered = match cached_mode.as_ref().expect("mode populated") {
+        Ok(m) => m.per_request_pipelines,
+        Err(e) => return Err(detailed_refusal(503, "vision_preflight", "DETECTION_UNAVAILABLE", format!("vision provider unreachable while verifying measurement_ref: {e}"))),
+    };
+    let not_before = Instant::now();
+    let budget_s = gate.lost_timeout_s.clamp(1.5, 3.0);
+    let observe_until = not_before + Duration::from_secs_f64(budget_s);
+    let mut after = gate.after_frame_id;
+    let focus = MaskFocus { label: Some(gate.label.clone()), box_norm: gate.hint_box_norm, ttl_ms: 2000 };
+    let mut frame = loop {
+        let now = Instant::now();
+        if now > observe_until {
+            return Err(binding_refusal("MEASUREMENT_REF_TARGET_MOVED", format!("no post-settle detection frame arrived within {budget_s:.1} s to verify measured target '{}'", gate.label)));
+        }
+        let rem_ms = observe_until.saturating_duration_since(now).as_millis().max(1) as u64;
+        let next = if triggered {
+            source.trigger_with_focus(crate::grasp::GRASP_PIPELINES, rem_ms.min(2500), Some(&focus)).await
+        } else {
+            source.next_frame(after, rem_ms.min(200)).await
+        };
+        let f = match next {
+            Ok(Some(f)) => f,
+            Ok(None) => { tokio::time::sleep(Duration::from_millis(20)).await; continue; }
+            Err(e) => return Err(detailed_refusal(503, "vision_preflight", "DETECTION_UNAVAILABLE", format!("detection source failed verifying measurement_ref: {e}"))),
+        };
+        if after.is_some_and(|a| f.frame_id <= a) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        after = Some(f.frame_id);
+        if f.captured_at < not_before || !f.policy_captured_at.is_some_and(|pt| pt >= not_before) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        break f;
+    };
+
+    match frame.instance_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => return Err(binding_refusal("MEASUREMENT_REF_STALE", "fresh detection frame did not report provider instance_id".into())),
+        Some(actual) if actual != expected_inst => return Err(binding_refusal("MEASUREMENT_REF_STALE", format!("vision provider instance changed since measurement (measured '{expected_inst}', frame '{actual}')"))),
+        Some(_) => {}
+    }
+    if let Some(expected_gen) = rec.model_generation {
+        if frame.model_generation != Some(expected_gen) {
+            return Err(binding_refusal("MEASUREMENT_REF_STALE", format!("vision model generation mismatch (measured {expected_gen}, frame {:?})", frame.model_generation)));
+        }
+    }
+
+    rescale_frame_to_cam(&mut frame, &gate.cam);
+    let base_z = rec.table_plane_z_at_object_m.unwrap_or(rec.table_z_m);
+    let xy_err = measured_xy_error_m(rec.reproj_rms_px, rec.table_mad_mm);
+    let (mut best_match, mut last_err): (Option<(usize, f64)>, Option<String>) = (None, None);
+    for (idx, det) in frame.detections.iter().enumerate() {
+        if !det.label.eq_ignore_ascii_case(&gate.label) || det.score < 0.0
+            || !det.box_norm.iter().all(|v| v.is_finite()) || det.box_norm[2] <= det.box_norm[0] || det.box_norm[3] <= det.box_norm[1]
+        {
+            continue;
+        }
+        match check_box_against_footprint(&gate.label, &det.box_norm, Some(&rec.ref_box_norm), rec.centroid_m, rec.length_m, rec.width_m, rec.yaw_deg, base_z, rec.height_m, xy_err, &gate.cam, &gate.pose_end) {
+            Ok(()) if best_match.is_none_or(|(_, s)| det.score > s) => best_match = Some((idx, det.score)),
+            Ok(()) => {}
+            Err(why) => last_err = Some(why),
+        }
+    }
+    let Some((best_idx, _)) = best_match else {
+        return Err(binding_refusal("MEASUREMENT_REF_TARGET_MOVED", last_err.unwrap_or_else(|| format!("fresh start frame has no matching '{}' detection at measured footprint", gate.label))));
+    };
+    if !view_association_is_unique(&frame.detections, Some(best_idx), &gate.label, 0.0) {
+        return Err(binding_refusal("MEASUREMENT_REF_TARGET_MOVED", format!("ambiguous same-label '{}' detections in fresh start frame", gate.label)));
+    }
+    Ok(frame.frame_id)
 }
 
 /// Hard binding verification (refusal before motion on any stale/mismatched/moved/ambiguous ref).
@@ -460,9 +538,9 @@ pub fn resolve(
     measurement_ref: Option<&str>,
     request: &GraspRequest,
     ctx: &BindingContext,
-) -> Result<MultiviewResolution, ArmError> {
+) -> Result<(MultiviewResolution, Option<FreshTargetGate>), ArmError> {
     let Some(ref_id) = measurement_ref else {
-        return Ok(MultiviewResolution::None);
+        return Ok((MultiviewResolution::None, None));
     };
     let Some(rec) = store.get(ref_id) else {
         return Err(binding_refusal(
@@ -471,8 +549,9 @@ pub fn resolve(
         ));
     };
     verify_binding(&rec, Some(request), ctx, Instant::now())?;
+    let gate = Some(FreshTargetGate::from_record(&rec, request, ctx));
     if let Err(reason) = check_quality_gates(&rec) {
-        return Ok(MultiviewResolution::Fallback { reason });
+        return Ok((MultiviewResolution::Fallback { reason }, gate));
     }
     let table_base_z_m = rec.table_plane_z_at_object_m.unwrap_or(rec.table_z_m);
     let xy_err = measured_xy_error_m(rec.reproj_rms_px, rec.table_mad_mm);
@@ -483,26 +562,29 @@ pub fn resolve(
         rec.yaw_deg,
         FOOTPRINT_BOUND_MARGIN_M,
     );
-    Ok(MultiviewResolution::Applied(MultiviewEvidence {
-        measurement_ref: rec.measurement_ref,
-        height_m: rec.height_m,
-        height_interval_m: rec.height_interval_m,
-        centroid_m: rec.centroid_m,
-        width_m: rec.width_m,
-        length_m: rec.length_m,
-        yaw_deg: rec.yaw_deg,
-        yaw_determinate: rec.yaw_determinate,
-        table_z_m: rec.table_z_m,
-        table_base_z_m,
-        measured_xy_error_m: xy_err,
-        footprint_poly,
-        reproj_rms_px: rec.reproj_rms_px,
-        views_used: rec.views_used,
-        footprint_source: rec.footprint_source,
-        footprint_method: rec.footprint_method,
-        provider_instance_id: rec.provider_instance_id,
-        ref_box_norm: rec.ref_box_norm,
-    }))
+    Ok((
+        MultiviewResolution::Applied(MultiviewEvidence {
+            measurement_ref: rec.measurement_ref,
+            height_m: rec.height_m,
+            height_interval_m: rec.height_interval_m,
+            centroid_m: rec.centroid_m,
+            width_m: rec.width_m,
+            length_m: rec.length_m,
+            yaw_deg: rec.yaw_deg,
+            yaw_determinate: rec.yaw_determinate,
+            table_z_m: rec.table_z_m,
+            table_base_z_m,
+            measured_xy_error_m: xy_err,
+            footprint_poly,
+            reproj_rms_px: rec.reproj_rms_px,
+            views_used: rec.views_used,
+            footprint_source: rec.footprint_source,
+            footprint_method: rec.footprint_method,
+            provider_instance_id: rec.provider_instance_id,
+            ref_box_norm: rec.ref_box_norm,
+        }),
+        gate,
+    ))
 }
 
 /// Re-check binding immediately before motion admission (`begin_executor_inner` / `begin_with_stamp`)

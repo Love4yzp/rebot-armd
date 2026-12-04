@@ -136,9 +136,9 @@ pub struct PendingGrasp {
     /// Legacy requests: the same snapshot state, for the shared admission of the top-down
     /// candidate ([`crate::grasp_select::admission::plan_legacy_top_down`]).
     pub shared: Option<Box<PendingAdaptive>>,
-    /// Provider `instance_id` recorded on the resolved `measurement_ref` (preserved even on
-    /// quality-gate fallback so M2 preflight checks provider identity whenever a ref was supplied).
-    pub measurement_ref_provider_instance_id: Option<String>,
+    /// Unconditional fresh-target verification gate for any request carrying `measurement_ref`
+    /// (preserved across quality-gate and geometry-disagreement fallbacks).
+    pub fresh_target_gate: Option<super::multiview::FreshTargetGate>,
 }
 
 impl PendingGrasp {
@@ -179,8 +179,10 @@ pub struct PlannedGrasp {
     pub evidence_from: &'static str,
     /// Why a supplied `measurement_ref` fell back to single-view evidence, if it did.
     pub multiview_fallback_reason: Option<String>,
-    /// Provider `instance_id` recorded on the resolved `measurement_ref` (for M2 preflight).
-    pub measurement_ref_provider_instance_id: Option<String>,
+    /// Unconditional fresh-target verification gate for any request carrying `measurement_ref`.
+    pub fresh_target_gate: Option<super::multiview::FreshTargetGate>,
+    /// Set to `true` once [`super::multiview::verify_fresh_target`] passed in `preflight`.
+    pub fresh_target_verified: bool,
 }
 
 fn adaptive_prep_err(phase: &'static str, err: ArmError) -> ArmError {
@@ -320,10 +322,8 @@ fn resolve_pending_multiview(
         )
         .into());
     };
-    let res = super::multiview::resolve(store, Some(ref_id), &pending.request, ctx)?;
-    pending.measurement_ref_provider_instance_id = store
-        .get(ref_id)
-        .and_then(|rec| rec.provider_instance_id);
+    let (res, gate) = super::multiview::resolve(store, Some(ref_id), &pending.request, ctx)?;
+    pending.fresh_target_gate = gate;
     attach_multiview_resolution(pending, res);
     Ok(())
 }
@@ -429,7 +429,7 @@ fn prepare_any(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Pend
         physical_contact_end_m: inner.config.effective_physical_contact_end_m(),
         adaptive: None,
         shared: None,
-        measurement_ref_provider_instance_id: None,
+        fresh_target_gate: None,
     })
 }
 
@@ -542,7 +542,7 @@ fn prepare_from_env_parts(
         physical_contact_end_m: env.config.effective_physical_contact_end_m(),
         adaptive: None,
         shared: None,
-        measurement_ref_provider_instance_id: None,
+        fresh_target_gate: None,
     };
     let state = shared_env(env, commanded_positions, &pending, body, adaptive);
     if adaptive {
@@ -671,7 +671,8 @@ pub fn planned_top_down(
         multiview: None,
         evidence_from: "single_view",
         multiview_fallback_reason: None,
-        measurement_ref_provider_instance_id: None,
+        fresh_target_gate: None,
+        fresh_target_verified: false,
     }
 }
 
@@ -695,7 +696,7 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
         physical_contact_end_m: _,
         adaptive,
         shared,
-        measurement_ref_provider_instance_id,
+        fresh_target_gate,
     } = pending;
     if let Some(pa) = adaptive {
         let sel = crate::grasp_select::select_adaptive_route(
@@ -731,7 +732,7 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
                     out.multiview = mv_ev;
                     out.evidence_from = evidence_from;
                     out.multiview_fallback_reason = mv_fallback;
-                    out.measurement_ref_provider_instance_id = measurement_ref_provider_instance_id;
+                    out.fresh_target_gate = fresh_target_gate;
                     return Ok(out);
                 }
                 Some(crate::grasp_select::SelectedRoute::Chord(route)) => {
@@ -756,7 +757,8 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
                         multiview: mv_ev,
                         evidence_from,
                         multiview_fallback_reason: mv_fallback,
-                        measurement_ref_provider_instance_id,
+                        fresh_target_gate,
+                        fresh_target_verified: false,
                     });
                 }
                 None => {}
@@ -806,7 +808,7 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
     out.multiview = mv_ev;
     out.evidence_from = evidence_from;
     out.multiview_fallback_reason = mv_fallback;
-    out.measurement_ref_provider_instance_id = measurement_ref_provider_instance_id;
+    out.fresh_target_gate = fresh_target_gate;
     Ok(out)
 }
 
@@ -998,34 +1000,42 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
         admission,
         evidence_from,
         multiview_fallback_reason,
-        has_mv_ref,
-        mv_provider_instance_id,
+        fresh_target_gate,
     } = dry_run_plan(supervisor, body).await;
 
-    if !reachable {
-        let task = task_refusal.map(|reason| (false, Some(reason)));
+    let mut cached_mode = None;
+    let mut gate_failed = false;
+    if let Some(gate) = fresh_target_gate.as_ref() {
+        if let Err(err) = super::multiview::verify_fresh_target(source, gate, &mut cached_mode).await {
+            let api = ApiError::from(err);
+            let err_code = api.code.unwrap_or(api.error);
+            reachable = false;
+            gate_failed = true;
+            code = Some(err_code.clone());
+            message = Some(api.message.clone());
+            if let Some(Value::Object(ref mut obj)) = adaptive {
+                let br = crate::grasp_select::BestRefusal {
+                    candidate_id: None, phase: "evidence".into(), code: err_code, message: api.message, value: None, bound: None,
+                };
+                obj.insert("outcome".into(), serde_json::json!("infeasible"));
+                obj.insert("failing_phase".into(), serde_json::json!("evidence"));
+                obj.insert("best_refusal".into(), br.to_json());
+            }
+        }
+    }
+
+    if gate_failed || !reachable {
         return DryRun {
-            reachable,
-            code,
-            message,
-            planner,
-            task,
-            needs_model_switch: false,
-            requirement_unverified: None,
-            adaptive,
-            admission,
-            evidence_from,
-            multiview_fallback_reason,
+            reachable, code, message, planner, task: task_refusal.map(|r| (false, Some(r))),
+            needs_model_switch: false, requirement_unverified: None, adaptive, admission, evidence_from, multiview_fallback_reason,
         };
     }
 
     let mut task = None;
     let mut needs_model_switch = false;
     let mut requirement_unverified = None;
-    let mut cached_mode = None;
     if let Some(spec) = preflight_spec {
         if let Ok(outcome) = run_preflight(source, &spec, selected_chord, PreflightMode::DryRun).await {
-            cached_mode = outcome.mode;
             task = outcome.task;
             needs_model_switch = outcome.needs_model_switch;
             requirement_unverified = outcome.requirement_unverified;
@@ -1050,34 +1060,6 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
                     code = Some(refusal.code.to_string());
                     message = Some(refusal.message);
                 }
-            }
-        }
-    }
-    if reachable && has_mv_ref {
-        if let Err(err) = super::tasks::check_measurement_provider_instance(
-            source,
-            &mut cached_mode,
-            mv_provider_instance_id.as_deref(),
-        )
-        .await
-        {
-            let api = ApiError::from(err);
-            let err_code = api.code.unwrap_or(api.error);
-            reachable = false;
-            code = Some(err_code.clone());
-            message = Some(api.message.clone());
-            if let Some(Value::Object(ref mut obj)) = adaptive {
-                let br = crate::grasp_select::BestRefusal {
-                    candidate_id: None,
-                    phase: "evidence".into(),
-                    code: err_code,
-                    message: api.message,
-                    value: None,
-                    bound: None,
-                };
-                obj.insert("outcome".into(), serde_json::json!("infeasible"));
-                obj.insert("failing_phase".into(), serde_json::json!("evidence"));
-                obj.insert("best_refusal".into(), br.to_json());
             }
         }
     }
@@ -1118,8 +1100,7 @@ struct DryRunPlanResult {
     admission: Option<serde_json::Map<String, Value>>,
     evidence_from: Option<&'static str>,
     multiview_fallback_reason: Option<String>,
-    has_mv_ref: bool,
-    mv_provider_instance_id: Option<String>,
+    fresh_target_gate: Option<super::multiview::FreshTargetGate>,
 }
 
 /// The admission evidence of a legacy plan result: `jaw` on a pass, the structured refusal
@@ -1164,8 +1145,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                 admission: None,
                 evidence_from: None,
                 multiview_fallback_reason: None,
-                has_mv_ref: false,
-                mv_provider_instance_id: None,
+                fresh_target_gate: None,
             };
         }
     }
@@ -1185,7 +1165,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
     match pending_res {
         Ok(mut pending) => {
             let has_mv_ref = pending.request.measurement_ref.is_some();
-            let mv_provider_instance_id = pending.measurement_ref_provider_instance_id.clone();
+            let fresh_target_gate = pending.fresh_target_gate.take();
             let planner = (pending.request.planner_source == PlannerSource::Task).then_some(pending.request.planner);
             let preflight_spec = Some(PreflightSpec::from_request(&pending.request));
             let pa = pending.adaptive.take();
@@ -1226,7 +1206,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     DryRunPlanResult {
                         reachable, code, message, planner, selected_chord: false,
                         task_refusal: None, preflight_spec, adaptive: None, admission,
-                        evidence_from, multiview_fallback_reason, has_mv_ref, mv_provider_instance_id,
+                        evidence_from, multiview_fallback_reason, fresh_target_gate,
                     }
                 }
                 Ok((None, Some((snap, sel)))) => {
@@ -1249,7 +1229,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     DryRunPlanResult {
                         reachable, code, message, planner, selected_chord,
                         task_refusal: None, preflight_spec, adaptive: Some(v), admission: None,
-                        evidence_from, multiview_fallback_reason, has_mv_ref, mv_provider_instance_id,
+                        evidence_from, multiview_fallback_reason, fresh_target_gate,
                     }
                 }
                 Ok(_) => DryRunPlanResult {
@@ -1264,8 +1244,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     admission: None,
                     evidence_from: None,
                     multiview_fallback_reason: None,
-                    has_mv_ref: false,
-                    mv_provider_instance_id: None,
+                    fresh_target_gate: None,
                 },
                 Err(e) => DryRunPlanResult {
                     reachable: false,
@@ -1279,8 +1258,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     admission: None,
                     evidence_from: None,
                     multiview_fallback_reason: None,
-                    has_mv_ref: false,
-                    mv_provider_instance_id: None,
+                    fresh_target_gate: None,
                 },
             }
         }
@@ -1333,8 +1311,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                 admission: None,
                 evidence_from: None,
                 multiview_fallback_reason: None,
-                has_mv_ref: false,
-                mv_provider_instance_id: None,
+                fresh_target_gate: None,
             }
         }
     }

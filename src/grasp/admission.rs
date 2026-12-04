@@ -11,66 +11,36 @@ use super::{
 };
 
 fn recheck_multiview_inner(
-    inner: &SupervisorInner,
-    supervisor: &ArmSupervisor,
-    planned: &PlannedGrasp,
-    epoch: u64,
-    lease_generation: Option<u64>,
+    inner: &SupervisorInner, supervisor: &ArmSupervisor, planned: &PlannedGrasp, epoch: u64, lease_generation: Option<u64>,
 ) -> Result<(), ArmError> {
-    let Some(ref_id) = planned.request.measurement_ref.as_deref() else {
-        return Ok(());
-    };
-    let cam = super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam);
-    let pose_end = planned.input.arm.fk(&planned.input.q0);
+    let Some(ref_id) = planned.request.measurement_ref.as_deref() else { return Ok(()); };
     let ctx = super::multiview::BindingContext {
-        boot_id: inner.boot_id.0,
-        epoch,
-        lease_generation,
-        workspace_revision: inner.workspace_revision,
-        calibration_revision: inner.calibration_revision,
-        poses_revision: inner.poses.revision,
-        grasp_setup_revision: inner.grasp_setup_revision,
-        gripper_calib_revision: inner.gripper_calib_revision,
-        power_budget_revision: inner.power_budget_revision,
-        arm_joints: inner.measured_positions.clone(),
-        arm_dof: inner.config.arm_dof(),
-        pose_end,
-        cam,
+        boot_id: inner.boot_id.0, epoch, lease_generation,
+        workspace_revision: inner.workspace_revision, calibration_revision: inner.calibration_revision,
+        poses_revision: inner.poses.revision, grasp_setup_revision: inner.grasp_setup_revision,
+        gripper_calib_revision: inner.gripper_calib_revision, power_budget_revision: inner.power_budget_revision,
+        arm_joints: inner.measured_positions.clone(), arm_dof: inner.config.arm_dof(),
+        pose_end: planned.input.arm.fk(&planned.input.q0),
+        cam: super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam),
     };
     super::multiview::recheck_before_motion(supervisor.multiview_evidence(), Some(ref_id), &ctx)
 }
 
 fn recheck_multiview_executor(
-    supervisor: &ArmSupervisor,
-    planned: &PlannedGrasp,
-    stamp: &crate::supervisor::AdmissionStamp,
+    supervisor: &ArmSupervisor, planned: &PlannedGrasp, stamp: &crate::supervisor::AdmissionStamp,
 ) -> Result<(), ArmError> {
-    let Some(ref_id) = planned.request.measurement_ref.as_deref() else {
-        return Ok(());
-    };
+    let Some(ref_id) = planned.request.measurement_ref.as_deref() else { return Ok(()); };
     let (Some(env), Some(snap)) = (supervisor.hub().prep_env(), supervisor.hub().latest()) else {
-        return Err(ArmError::Rejected {
-            status: 503,
-            code: "EXECUTOR_UNAVAILABLE".into(),
-            message: "RT executor snapshot unavailable to verify measurement_ref".into(),
-        });
+        return Err(ArmError::Rejected { status: 503, code: "EXECUTOR_UNAVAILABLE".into(), message: "RT executor snapshot unavailable to verify measurement_ref".into() });
     };
-    let cam = super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam);
-    let pose_end = planned.input.arm.fk(&planned.input.q0);
     let ctx = super::multiview::BindingContext {
-        boot_id: snap.rt.owner.boot.0,
-        epoch: stamp.estop_epoch,
-        lease_generation: Some(stamp.lease_gen),
-        workspace_revision: env.workspace_revision,
-        calibration_revision: env.calibration_revision,
-        poses_revision: env.poses_revision,
-        grasp_setup_revision: env.grasp_setup_revision,
-        gripper_calib_revision: env.gripper_calib_revision,
-        power_budget_revision: env.power_budget_revision,
-        arm_joints: snap.rt.positions.to_vec(),
-        arm_dof: env.config.arm_dof(),
-        pose_end,
-        cam,
+        boot_id: snap.rt.owner.boot.0, epoch: stamp.estop_epoch, lease_generation: Some(stamp.lease_gen),
+        workspace_revision: env.workspace_revision, calibration_revision: env.calibration_revision,
+        poses_revision: env.poses_revision, grasp_setup_revision: env.grasp_setup_revision,
+        gripper_calib_revision: env.gripper_calib_revision, power_budget_revision: env.power_budget_revision,
+        arm_joints: snap.rt.positions.to_vec(), arm_dof: env.config.arm_dof(),
+        pose_end: planned.input.arm.fk(&planned.input.q0),
+        cam: super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam),
     };
     super::multiview::recheck_before_motion(supervisor.multiview_evidence(), Some(ref_id), &ctx)
 }

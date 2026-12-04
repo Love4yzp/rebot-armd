@@ -389,8 +389,15 @@ impl Orchestrator {
     /// Dispatches either Phase B adaptive execution or legacy visual-servo execution.
     async fn run_selected(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
         self.report_multiview_evidence(planned).await;
-        if let Some(mv) = planned.multiview.as_ref() {
-            let _fresh_id = self.verify_fresh_multiview_target(planned, mv).await?;
+        if let Some(gate) = planned
+            .fresh_target_gate
+            .as_ref()
+            .filter(|_| !planned.fresh_target_verified)
+        {
+            let mut mode = None;
+            crate::grasp::multiview::verify_fresh_target(self.source.as_ref(), gate, &mut mode)
+                .await
+                .map_err(crate::macro_action::arm_fail)?;
         }
         if let Some(pa) = planned.adaptive.as_ref() {
             self.report_tool_tilt(planned.tool_tilt_deg).await;
