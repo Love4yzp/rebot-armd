@@ -20,6 +20,7 @@ const TX_WINDOW: Duration = Duration::from_millis(3);
 pub(super) const MAX_PACKET: usize = 64;
 pub(super) const RX_CAPACITY: usize = 256;
 pub(in crate::driver::bus_servo) const LINE_QUARANTINE_HISTORY_CAP: usize = 32;
+const _: () = assert!(LINE_QUARANTINE_HISTORY_CAP.is_power_of_two());
 
 pub struct Line<T: Transport> {
     pub(super) transport: T,
@@ -237,8 +238,9 @@ impl<T: Transport> Line<T> {
         if self.quarantine_reason.is_none() || reason == QuarantineReason::Reopened {
             self.quarantine_reason = Some(reason);
         }
+        // O(1) fixed-slot circular ring write (power-of-two mask, zero shift/alloc).
         self.quarantine_seq = self.quarantine_seq.saturating_add(1);
-        let slot = ((self.quarantine_seq - 1) as usize) % LINE_QUARANTINE_HISTORY_CAP;
+        let slot = (self.quarantine_seq.wrapping_sub(1) as usize) & (LINE_QUARANTINE_HISTORY_CAP - 1);
         self.quarantine_history[slot] = (Some(at), self.quarantine_seq);
     }
 
@@ -262,7 +264,7 @@ impl<T: Transport> Line<T> {
             if copied >= out.len() {
                 break;
             }
-            let slot = ((seq - 1) as usize) % LINE_QUARANTINE_HISTORY_CAP;
+            let slot = (seq.wrapping_sub(1) as usize) & (LINE_QUARANTINE_HISTORY_CAP - 1);
             if let (Some(at), stored_seq) = self.quarantine_history[slot] {
                 if stored_seq == seq {
                     out[copied] = (Some(at), seq);
