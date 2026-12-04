@@ -52,7 +52,16 @@ impl SupervisorInner {
             }
             self.jog_rt.working_tag = None;
         }
-        let batch_completed = self.classify_tick_output(tick_output, true, has_pending_motion);
+        let batch_completed = {
+            self.last_output_telemetry = classify_output_telemetry(
+                self.driver.is_some(),
+                self.config.dof,
+                &tick_output,
+                driverless_accepted && !self.safety.state().is_stopped(),
+                has_pending_motion,
+            );
+            self.classify_tick_output(tick_output, true, has_pending_motion)
+        };
 
         if self.servo_stream_active
             && self.servo_target.is_none()
@@ -334,5 +343,178 @@ impl SupervisorInner {
         let _ = self.jog_gen_now_with_lease(lease);
         #[cfg(any(test, feature = "testing"))]
         self.assert_jog_key_synced_with_lease(lease);
+    }
+
+    /// Captures read-only per-release timing telemetry from values already present on
+    /// `SupervisorInner` (zero alloc, zero driver locks, zero tick-order changes).
+    pub(in crate::supervisor) fn capture_recorder_telemetry(
+        &self,
+    ) -> crate::recording::RecorderSampleTelemetry {
+        use crate::rt_core::mailbox::MAX_DOF;
+        let dof = self.config.dof.min(MAX_DOF);
+        let (out_submitted_mask, out_disposition) = self.last_output_telemetry;
+        let mut fb_rx_t = [0.0f64; MAX_DOF];
+        let mut fb_rx_valid_mask = 0u8;
+        let mut fb_seq = [0u64; MAX_DOF];
+        let mut fb_seq_valid_mask = 0u8;
+        if self.driver.is_some() {
+            let fb = self.core.feedback();
+            let instants = fb.instants();
+            for j in 0..dof {
+                if let Some(inst) = instants.get(j).copied().flatten() {
+                    let t = match inst.checked_duration_since(self.start_time) {
+                        Some(d) => d.as_secs_f64(),
+                        None => -self.start_time.saturating_duration_since(inst).as_secs_f64(),
+                    };
+                    if t.is_finite() {
+                        fb_rx_t[j] = t;
+                        fb_rx_valid_mask |= 1u8 << j;
+                    }
+                }
+            }
+            if fb.has_driver_seqs() {
+                let seqs = fb.seqs();
+                for j in 0..dof {
+                    if let Some(&s) = seqs.get(j) {
+                        if s > 0 || instants.get(j).copied().flatten().is_some() {
+                            fb_seq[j] = s;
+                            fb_seq_valid_mask |= 1u8 << j;
+                        }
+                    }
+                }
+            }
+        }
+        crate::recording::RecorderSampleTelemetry {
+            fb_rx_t,
+            fb_rx_valid_mask,
+            fb_seq,
+            fb_seq_valid_mask,
+            out_submitted_mask,
+            out_disposition,
+        }
+    }
+
+    /// Pushes one sample (with read-only timing telemetry) to the active recorder path:
+    /// - Executor owner: `Copy` sample over `rt_core/stream` (0 alloc, 0 lock).
+    /// - Legacy owner: `RecordRing` (0 alloc) or direct `EpisodeRecorder`.
+    pub(in crate::supervisor) fn push_recorder_sample(&mut self, timestamp: f64) {
+        if self.rt_executor_owned {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self
+                .sessions
+                .slot(crate::rt_core::session::SessionSlot::Recorder)
+                .is_some_and(crate::rt_core::session::ActiveSession::is_live)
+            {
+                let telemetry = self.capture_recorder_telemetry();
+                let _ = self.rt_recorder.try_push_sample_with_telemetry(
+                    self.control_release_seq,
+                    timestamp,
+                    &self.measured_positions,
+                    &self.commanded_positions,
+                    telemetry,
+                );
+            }
+        } else if self.recording_frame_room() {
+            let telemetry = self.capture_recorder_telemetry();
+            if self.core.recording_active() {
+                let seq = self.core.published_seq() + 1;
+                if self.core.record_sample_with_telemetry(
+                    seq,
+                    self.control_release_seq,
+                    timestamp,
+                    &self.measured_positions,
+                    &self.commanded_positions,
+                    telemetry,
+                ) {
+                    let count = self.recording_frames();
+                    if let Some(r) = &self.recording {
+                        r.note_frame_count(count);
+                    }
+                }
+            } else {
+                let dof = self.measured_positions.len().min(self.commanded_positions.len());
+                let frame_tele = crate::recording::FrameTelemetry::from_rt_sample(
+                    self.control_release_seq,
+                    dof,
+                    &telemetry,
+                );
+                self.recorder.append_frame_with_telemetry(
+                    RecordFrame {
+                        timestamp,
+                        observation_state: self.measured_positions.clone(),
+                        action: self.commanded_positions.clone(),
+                    },
+                    frame_tele,
+                );
+                let count = self.recording_frames();
+                if let Some(r) = &self.recording {
+                    r.note_frame_count(count);
+                }
+            }
+        }
+    }
+}
+
+fn axis_mask_from_sent(sent_mask: u64, is_hold: bool, dof: usize) -> u32 {
+    let n = dof.min(crate::rt_core::mailbox::MAX_DOF);
+    if !is_hold {
+        let full = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+        (sent_mask as u32) & full
+    } else {
+        let mut out = 0u32;
+        for j in 0..n {
+            if j * 2 < 64 && (sent_mask & (0b11u64 << (j * 2))) != 0 {
+                out |= 1u32 << j;
+            }
+        }
+        out
+    }
+}
+
+fn classify_output_telemetry(
+    has_driver: bool,
+    dof: usize,
+    tick_output: &TickOutput,
+    driverless_accepted: bool,
+    has_pending_motion: bool,
+) -> (u32, crate::recording::OutputDisposition) {
+    use crate::recording::OutputDisposition;
+    let n = dof.min(crate::rt_core::mailbox::MAX_DOF);
+    let full = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+    if !has_driver {
+        return if driverless_accepted {
+            (full, OutputDisposition::Submitted)
+        } else {
+            (0, OutputDisposition::None)
+        };
+    }
+    match *tick_output {
+        TickOutput::Complete { is_hold, sent_mask, .. } => {
+            let mask = axis_mask_from_sent(sent_mask, is_hold, n);
+            if mask != 0 {
+                (mask, OutputDisposition::Submitted)
+            } else {
+                (0, OutputDisposition::None)
+            }
+        }
+        TickOutput::Deferred { is_hold, sent_mask, .. } => (
+            axis_mask_from_sent(sent_mask, is_hold, n),
+            OutputDisposition::Deferred,
+        ),
+        TickOutput::None => {
+            if has_pending_motion {
+                (0, OutputDisposition::Deferred)
+            } else {
+                (0, OutputDisposition::None)
+            }
+        }
+        TickOutput::EstopInhibited { .. }
+        | TickOutput::LeaseFenced
+        | TickOutput::ActionDeadlineRefused { .. } => (0, OutputDisposition::Rejected),
+        TickOutput::Expired { is_hold, sent_mask, .. }
+        | TickOutput::Error { is_hold, sent_mask, .. } => (
+            axis_mask_from_sent(sent_mask, is_hold, n),
+            OutputDisposition::Rejected,
+        ),
     }
 }

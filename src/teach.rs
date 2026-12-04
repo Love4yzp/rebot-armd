@@ -1116,8 +1116,7 @@ async fn run_stop_recording_executor(
         return Ok(Stopped::Discarded);
     }
 
-    let frames = collected.frames;
-    let dropped = collected.dropped;
+    let (frames, telemetry, dropped) = (collected.frames, collected.telemetry, collected.dropped);
     if frames.is_empty() {
         let mut st = ctx.recorder.lock_state();
         st.phase = EpisodeState::Discarded;
@@ -1211,9 +1210,10 @@ async fn run_stop_recording_executor(
     let commit_token = Some(rec.op_id);
     let mut cap_slot = capacity_slot;
     let write_res = tokio::task::spawn_blocking(move || {
-        match store.publish_complete_episode_with_slot(
+        match store.publish_complete_episode_with_telemetry(
             &sc,
             &frames,
+            Some(&telemetry),
             writer,
             commit_token,
             enforce_capacity,
@@ -1224,7 +1224,7 @@ async fn run_stop_recording_executor(
                 // If parquet rename already succeeded and sidecar/dir-sync failed transiently,
                 // retry once with the same `commit_token` to complete post-rename recovery.
                 if store.path_of(&sc.id).is_ok_and(|p| p.is_file()) {
-                    store.publish_complete_episode(&sc, &frames, None, commit_token, false)
+                    store.publish_complete_episode_with_telemetry(&sc, &frames, Some(&telemetry), None, commit_token, false, None)
                 } else {
                     Err(first_err)
                 }
@@ -2153,7 +2153,7 @@ async fn stop_recording(
     } else {
         None
     };
-    let (rec, _path, direct_frames, sidecar_base, fence) = {
+    let (rec, _path, direct_frames, direct_telemetry, sidecar_base, fence) = {
         let mut inner = lock.write().await;
         let Some(r) = inner.recording.clone() else {
             return Err(crate::recording::RecordingError::InvalidState {
@@ -2211,7 +2211,7 @@ async fn stop_recording(
         if inner.recording_frames() == 0 {
             return Err(crate::recording::RecordingError::EmptyEpisode.into());
         }
-        let (path, direct) = inner.recorder.begin_finalize()?;
+        let (path, direct, direct_telemetry) = inner.recorder.begin_finalize_with_telemetry()?;
         // stop fence: the ticks up to here; the frames are collected without the guard
         let fence = inner.core.end_recording();
         r.mark_stopped();
@@ -2225,12 +2225,12 @@ async fn stop_recording(
             inner.config.active_tool.id.clone(),
             inner.config.active_tool.config_digest.clone(),
         );
-        (r, path, direct, base, fence)
+        (r, path, direct, direct_telemetry, base, fence)
     };
     // the ring's frames of this session (a recorder without a session kept them itself)
-    let (frames, dropped) = match fence {
+    let (frames, telemetry, dropped) = match fence {
         Some(f) => match collect_fence(Some(f)).await {
-            Ok(done) => (done.frames, done.dropped),
+            Ok(done) => (done.frames, done.telemetry, done.dropped),
             Err(e) => {
                 // the recorder is finalizing: end it as failed so a new recording can start
                 let err_for_recorder =
@@ -2242,7 +2242,7 @@ async fn stop_recording(
                 return Err(e);
             }
         },
-        None => (direct_frames, 0),
+        None => (direct_frames, direct_telemetry, 0),
     };
     if dropped > 0 {
         tracing::warn!(
@@ -2297,9 +2297,10 @@ async fn stop_recording(
     let legacy_token = Some(NEXT_LEGACY_COMMIT_TOKEN.fetch_add(1, Ordering::Relaxed));
     let mut cap_slot = _capacity_slot;
     let (frame_count, result) = tokio::task::spawn_blocking(move || {
-        let result = match st.publish_complete_episode_with_slot(
+        let result = match st.publish_complete_episode_with_telemetry(
             &sc,
             &frames,
+            Some(&telemetry),
             writer,
             legacy_token,
             enforce_capacity,
@@ -2308,7 +2309,7 @@ async fn stop_recording(
             Ok(p) => Ok(p),
             Err(first_err) => {
                 if st.path_of(&sc.id).is_ok_and(|p| p.is_file()) {
-                    st.publish_complete_episode(&sc, &frames, None, legacy_token, false)
+                    st.publish_complete_episode_with_telemetry(&sc, &frames, Some(&telemetry), None, legacy_token, false, None)
                 } else {
                     Err(first_err)
                 }
@@ -2318,6 +2319,7 @@ async fn stop_recording(
         // Drop the frame buffer on the blocking thread so the write lock never frees
         // thousands of `RecordFrame` allocations on the next start/discard.
         drop(frames);
+        drop(telemetry);
         (frame_count, result)
     })
     .await

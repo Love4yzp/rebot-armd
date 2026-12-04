@@ -519,6 +519,8 @@ pub struct SupervisorInner {
     pub sequences: crate::sequences::SequenceStore,
     /// The running recording and its owner (`crate::teach`).
     pub recording: Option<crate::teach::ActiveRecording>,
+    /// Read-only output mask & disposition of the current control release for recorder telemetry.
+    pub(crate) last_output_telemetry: (u32, crate::recording::OutputDisposition),
     /// Length cap of a recording (s); [`crate::recording::store::MAX_EPISODE_S`] (tests lower it).
     pub max_episode_s: f64,
     /// Episode store (`--episodes-dir`, `src/recording/store.rs`).
@@ -2406,44 +2408,8 @@ impl SupervisorInner {
         self.tick_phase(3);
         let timestamp = self.start_time.elapsed().as_secs_f64();
 
-        // 5. Record frame if episode recording is active:
-        //    - Executor owner: streams `Copy` sample over `rt_core/stream` (0 alloc, 0 lock).
-        //    - Legacy owner: appends to `record_ring` or direct `recorder` buffer.
-        if self.rt_executor_owned {
-            #[cfg(not(target_arch = "wasm32"))]
-            if self
-                .sessions
-                .slot(crate::rt_core::session::SessionSlot::Recorder)
-                .is_some_and(crate::rt_core::session::ActiveSession::is_live)
-            {
-                let _ = self.rt_recorder.try_push_sample(
-                    self.control_release_seq,
-                    timestamp,
-                    &self.measured_positions,
-                    &self.commanded_positions,
-                );
-            }
-        } else if self.recording_frame_room() {
-            if self.core.recording_active() {
-                let seq = self.core.published_seq() + 1;
-                if self.core.record_sample(seq, timestamp, &self.measured_positions, &self.commanded_positions) {
-                    let count = self.recording_frames();
-                    if let Some(r) = &self.recording {
-                        r.note_frame_count(count);
-                    }
-                }
-            } else {
-                self.recorder.append_frame(RecordFrame {
-                    timestamp,
-                    observation_state: self.measured_positions.clone(),
-                    action: self.commanded_positions.clone(),
-                });
-                let count = self.recording_frames();
-                if let Some(r) = &self.recording {
-                    r.note_frame_count(count);
-                }
-            }
-        }
+        // 5. Record frame (and read-only timing telemetry) if episode recording is active.
+        self.push_recorder_sample(timestamp);
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mut leg_budget) = legacy_ledger {

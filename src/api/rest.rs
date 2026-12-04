@@ -1134,7 +1134,7 @@ pub async fn episodes_import(
     let result = tokio::task::spawn_blocking(move || -> Result<(crate::recording::EpisodeSidecar, bool), ApiError> {
         let parquet_kv = crate::recording::read_parquet_kv_from_bytes(parquet.clone())
             .map_err(|e| import_invalid("schema", format!("parquet: {e}")))?;
-        let frames = crate::recording::read_frames_from_bytes(parquet).map_err(|e| import_invalid("schema", format!("parquet: {e}")))?;
+        let (frames, telemetry) = crate::recording::read_frames_and_telemetry_from_bytes(parquet).map_err(|e| import_invalid("schema", format!("parquet: {e}")))?;
         let checked = crate::recording::import::check_with_provenance(&ctx, &sidecar, &frames, Some(&parquet_kv))
             .map_err(|e| import_invalid(e.reason, e.message))?;
         let mut sc = checked.sidecar;
@@ -1142,9 +1142,10 @@ pub async fn episodes_import(
         let mut cap_slot = store.reserve_capacity_slot().map_err(ArmError::from)?;
         store.check_free_for_start().map_err(ArmError::from)?;
         let _dataset_pin = store.ensure_and_pin_dataset(&sc.dataset).map_err(ArmError::from)?;
-        if let Err(first_err) = store.publish_complete_episode_with_slot(
+        if let Err(first_err) = store.publish_complete_episode_with_telemetry(
             &sc,
             &frames,
+            telemetry.as_deref(),
             None,
             Some(import_token),
             false,
@@ -1152,7 +1153,7 @@ pub async fn episodes_import(
         ) {
             if store.path_of(&sc.id).is_ok_and(|p| p.is_file()) {
                 store
-                    .publish_complete_episode(&sc, &frames, None, Some(import_token), false)
+                    .publish_complete_episode_with_telemetry(&sc, &frames, telemetry.as_deref(), None, Some(import_token), false, None)
                     .map_err(ArmError::from)?;
             } else {
                 return Err(ArmError::from(first_err).into());
