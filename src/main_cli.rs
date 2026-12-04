@@ -377,8 +377,8 @@ fn resolve_follower_config_with_path(
     if follower == "rebot-dm" {
         armd::driver::validate_damiao_timeout_counts(config.expected_timeout_counts.as_deref(), config.dof)?;
     }
-    config.validate_rsfs_transport_profile(follower)?;
     config.validate_step1_driver_parity(follower)?;
+    config.validate_rsfs_transport_profile(follower)?;
     Ok((config, loaded_profile_path))
 }
 
