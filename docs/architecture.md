@@ -105,8 +105,12 @@ IK 2e-12 rad, gravity 1e-14 N·m). What each feature needs:
 
 The tip frame is the frame of the workspace check points and Cartesian targets; with a chain
 the camera mount (`cam_mount`) uses the second-to-last joint as the wrist axis. Profiles:
-[`profiles/rebot_b601_rs.json`](../profiles/rebot_b601_rs.json) (B601-RS, not verified on
-hardware), template [`kits/_template/profile/example_urdf.json`](../kits/_template/profile/example_urdf.json).
+[`profiles/rebot_b601_rs.json`](../profiles/rebot_b601_rs.json) (B601-RS, `doc_based_unqualified`,
+not verified on hardware), [`profiles/star_arm102.json`](../profiles/star_arm102.json)
+(FashionStar / Star ARM102, `doc_based_unqualified`, placeholder URDF in
+[`kits/fashionstar/profile/star_arm102.placeholder.urdf`](../kits/fashionstar/profile/star_arm102.placeholder.urdf)),
+and template [`kits/_template/profile/example_urdf.json`](../kits/_template/profile/example_urdf.json).
+Bring-up and first power-on checklists: [rs_fs_bringup.md](rs_fs_bringup.md).
 - The grasp setup can also come from `ARMD_GRASP_SETUP` (runtime changes, persisted).
 - Runtime keep-out boxes (`ARMD_KEEPOUT`, default `/userdata/rebot-teleop/keepout.json`)
   are added to `workspace.keepout_boxes` (they cannot remove a profile box); named poses are stored in `ARMD_POSES`
@@ -277,6 +281,9 @@ kits/
     hardware/                camera mount CAD, CERN-OHL-W-2.0 (own LICENSE)
     calibration/             camera tilt per mount, placeholder intrinsics, grasp setup defaults
     docs/                    wiring, assembly, verified capabilities
+  recamera-soarm101/         SO-ARM101 kit (qualification)
+  robstride/                 RobStride (reBot B601-RS) kit guide and profile symlink (doc_based_unqualified)
+  fashionstar/               FashionStar (Star ARM102) kit guide, profile symlink, and URDF placeholder (doc_based_unqualified)
 ```
 
 ## Making a third-party kit

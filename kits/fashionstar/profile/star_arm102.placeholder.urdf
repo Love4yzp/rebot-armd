@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PLACEHOLDER URDF — DO NOT USE FOR HARDWARE MOTION, WORKSPACE CHECKS, OR GRAVITY COMPENSATION.
+
+  Target: FashionStar / Star ARM102 (6-DOF serial bus servo arm, doc_based_unqualified).
+  Status: Every link length, joint origin (xyz/rpy), joint axis/sign, joint limit, zero pose,
+          inertial (mass/COM/inertia), and end-effector clearance below is a synthetic placeholder.
+
+  MEASURE BEFORE MOTION:
+    1. Replace all joint origins (xyz/rpy) and axes with measured CAD / physical arm geometry.
+    2. Measure physical hard stops and update <limit lower upper> and profiles/star_arm102.json limits[].
+    3. Verify each joint's positive rotation direction (axis sign or profile chain.joints[].sign).
+    4. Record the physical zero pose (profile chain.joints[].offset_rad and home_positions).
+    5. Weigh links / estimate inertia tensors before setting gravity_model: "Urdf".
+    6. Measure end-effector envelope and base/table clearances for workspace.check_points_end_m
+       and workspace.link_capsules.
+    7. Recompute sha256sum and set urdf_sha256 in your unit profile before enabling kinematics: "Urdf".
+-->
+<robot name="star_arm102_placeholder">
+  <link name="base_link">
+    <!-- MEASURE BEFORE MOTION: base mass, COM, and pedestal clearance -->
+    <inertial>
+      <origin xyz="0 0 0.03" rpy="0 0 0" />
+      <mass value="0.5" />
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001" />
+    </inertial>
+  </link>
+
+  <link name="link1">
+    <!-- MEASURE BEFORE MOTION: link1 mass, COM, and inertia -->
+    <inertial>
+      <origin xyz="0 0 0.03" rpy="0 0 0" />
+      <mass value="0.2" />
+      <inertia ixx="0.0002" ixy="0" ixz="0" iyy="0.0002" iyz="0" izz="0.0002" />
+    </inertial>
+  </link>
+  <joint name="joint1" type="revolute">
+    <!-- MEASURE BEFORE MOTION: J1 origin, axis sign, zero pose, and mechanical limits -->
+    <origin xyz="0 0 0.06" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="link1" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.57" upper="1.57" effort="1.0" velocity="1.0" />
+  </joint>
+
+  <link name="link2">
+    <!-- MEASURE BEFORE MOTION: link2 length, mass, COM, and inertia -->
+    <inertial>
+      <origin xyz="0 0 0.06" rpy="0 0 0" />
+      <mass value="0.2" />
+      <inertia ixx="0.0003" ixy="0" ixz="0" iyy="0.0003" iyz="0" izz="0.0002" />
+    </inertial>
+  </link>
+  <joint name="joint2" type="revolute">
+    <!-- MEASURE BEFORE MOTION: J2 origin, axis sign, zero pose, and mechanical limits -->
+    <origin xyz="0 0 0.05" rpy="0 0 0" />
+    <parent link="link1" />
+    <child link="link2" />
+    <axis xyz="0 1 0" />
+    <limit lower="-1.57" upper="1.57" effort="1.0" velocity="1.0" />
+  </joint>
+
+  <link name="link3">
+    <!-- MEASURE BEFORE MOTION: link3 length, mass, COM, and inertia -->
+    <inertial>
+      <origin xyz="0 0 0.06" rpy="0 0 0" />
+      <mass value="0.15" />
+      <inertia ixx="0.0002" ixy="0" ixz="0" iyy="0.0002" iyz="0" izz="0.0001" />
+    </inertial>
+  </link>
+  <joint name="joint3" type="revolute">
+    <!-- MEASURE BEFORE MOTION: J3 origin, axis sign, zero pose, and mechanical limits -->
+    <origin xyz="0 0 0.12" rpy="0 0 0" />
+    <parent link="link2" />
+    <child link="link3" />
+    <axis xyz="0 1 0" />
+    <limit lower="-1.57" upper="1.57" effort="1.0" velocity="1.0" />
+  </joint>
+
+  <link name="link4">
+    <!-- MEASURE BEFORE MOTION: link4 length, mass, COM, and inertia -->
+    <inertial>
+      <origin xyz="0 0 0.04" rpy="0 0 0" />
+      <mass value="0.1" />
+      <inertia ixx="0.0001" ixy="0" ixz="0" iyy="0.0001" iyz="0" izz="0.0001" />
+    </inertial>
+  </link>
+  <joint name="joint4" type="revolute">
+    <!-- MEASURE BEFORE MOTION: J4 origin, axis sign, zero pose, and mechanical limits -->
+    <origin xyz="0 0 0.12" rpy="0 0 0" />
+    <parent link="link3" />
+    <child link="link4" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.57" upper="1.57" effort="1.0" velocity="1.0" />
+  </joint>
+
+  <link name="link5">
+    <!-- MEASURE BEFORE MOTION: link5 length, mass, COM, and inertia -->
+    <inertial>
+      <origin xyz="0 0 0.03" rpy="0 0 0" />
+      <mass value="0.1" />
+      <inertia ixx="0.0001" ixy="0" ixz="0" iyy="0.0001" iyz="0" izz="0.0001" />
+    </inertial>
+  </link>
+  <joint name="joint5" type="revolute">
+    <!-- MEASURE BEFORE MOTION: J5 origin, axis sign, zero pose, and mechanical limits -->
+    <origin xyz="0 0 0.08" rpy="0 0 0" />
+    <parent link="link4" />
+    <child link="link5" />
+    <axis xyz="0 1 0" />
+    <limit lower="-1.57" upper="1.57" effort="1.0" velocity="1.0" />
+  </joint>
+
+  <link name="link6">
+    <!-- MEASURE BEFORE MOTION: link6 flange/wrist mass, COM, and inertia -->
+    <inertial>
+      <origin xyz="0 0 0.02" rpy="0 0 0" />
+      <mass value="0.08" />
+      <inertia ixx="0.00005" ixy="0" ixz="0" iyy="0.00005" iyz="0" izz="0.00005" />
+    </inertial>
+  </link>
+  <joint name="joint6" type="revolute">
+    <!-- MEASURE BEFORE MOTION: J6 origin, axis sign, zero pose, and mechanical limits -->
+    <origin xyz="0 0 0.06" rpy="0 0 0" />
+    <parent link="link5" />
+    <child link="link6" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.57" upper="1.57" effort="1.0" velocity="1.0" />
+  </joint>
+
+  <link name="tool_link">
+    <!-- MEASURE BEFORE MOTION: end-effector / gripper mass, COM, and clearance envelope -->
+    <inertial>
+      <origin xyz="0 0 0.02" rpy="0 0 0" />
+      <mass value="0.05" />
+      <inertia ixx="0.00005" ixy="0" ixz="0" iyy="0.00005" iyz="0" izz="0.00005" />
+    </inertial>
+  </link>
+  <joint name="j_tool_link" type="fixed">
+    <!-- MEASURE BEFORE MOTION: flange-to-tip offset and orientation -->
+    <origin xyz="0 0 0.05" rpy="0 0 0" />
+    <parent link="link6" />
+    <child link="tool_link" />
+  </joint>
+</robot>

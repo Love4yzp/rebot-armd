@@ -155,6 +155,7 @@ fn every_shipped_profile_loads_and_resolves_expected_modes() {
         "profiles/rebot_b601_rs.json",
         "profiles/so_arm100.json",
         "profiles/so_arm101.json",
+        "profiles/star_arm102.json",
     ]
     .into_iter()
     .map(String::from)
@@ -276,6 +277,30 @@ fn every_shipped_profile_loads_and_resolves_expected_modes() {
                     );
                     assert!(jm.runtime_modes.is_empty());
                 }
+                assert_eq!(cfg.resolve_control_modes_for_follower("mock").unwrap(), resolved);
+            }
+            "profiles/star_arm102.json" => {
+                let mut cfg = ArmConfig::from_profile_file(&path).unwrap();
+                cfg.validate().unwrap();
+                assert_eq!(cfg.infer_vendor_binding(), Some(VendorBinding::FashionStar));
+                let resolved = cfg.validate_step1_driver_parity("fashionstar").unwrap();
+                assert_eq!(resolved.len(), 6);
+                for (i, jm) in resolved.iter().enumerate() {
+                    assert_eq!(jm.joint, i);
+                    assert_eq!(jm.vendor, Some(VendorBinding::FashionStar));
+                    assert_eq!(jm.mode, ControlMode::Position);
+                    assert_eq!(
+                        jm.limits,
+                        ModeLimits::Position(PositionLimits {
+                            max_velocity_rad_s: None,
+                            step_range: None,
+                            interval_ms: Some(FASHIONSTAR_DEFAULT_INTERVAL_MS),
+                            power_limit: Some(FASHIONSTAR_DEFAULT_POWER),
+                        })
+                    );
+                    assert!(jm.runtime_modes.is_empty());
+                }
+                assert_eq!(cfg.validate_step1_driver_parity("star-arm102").unwrap(), resolved);
                 assert_eq!(cfg.resolve_control_modes_for_follower("mock").unwrap(), resolved);
             }
             "kits/_template/profile/example.json" => {
