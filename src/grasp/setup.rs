@@ -24,6 +24,11 @@ pub const DEFAULT_SETUP_PATH: &str = "/userdata/rebot-teleop/grasp_setup.json";
 pub struct GraspSetup {
     /// Table surface height in the base frame (m).
     pub table_z_m: f64,
+    /// Origin of `table_z_m`: `"tcp_touch"` (`table_z_from_tcp`), `"manual"` (explicit patch),
+    /// or `None` for the unset profile default. Only an explicitly set `table_z_m` feeds the
+    /// effective workspace floor (`source = "grasp_setup"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_z_source: Option<String>,
     /// TCP (end_link origin = jaw tips) height above the table for approach and centring (m).
     pub approach_height_m: f64,
     /// TCP height above the table when the jaws close (m).
@@ -229,6 +234,7 @@ impl Default for GraspSetup {
     fn default() -> Self {
         Self {
             table_z_m: 0.0,
+            table_z_source: None,
             approach_height_m: 0.15,
             grasp_height_m: 0.015,
             lift_height_m: 0.12,
@@ -302,6 +308,10 @@ impl GraspSetup {
         let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(msg.to_string()) };
         check((0.0..=20.0).contains(&self.max_tool_tilt_deg), "max_tool_tilt_deg must be in [0, 20]")?;
         check((-0.5..=0.5).contains(&self.table_z_m), "table_z_m must be in [-0.5, 0.5] m")?;
+        check(
+            self.table_z_source.as_deref().is_none_or(|s| matches!(s, "tcp_touch" | "manual")),
+            "table_z_source must be null, \"tcp_touch\", or \"manual\"",
+        )?;
         // >= TABLE_CLEARANCE_M: the jaw tips (TCP) at the grasp height are within the clearance rule
         check(self.grasp_height_m >= TABLE_CLEARANCE_M && self.grasp_height_m <= 0.2, "grasp_height_m must be in [0.005, 0.2] m")?;
         check(self.approach_height_m >= self.grasp_height_m + 0.02 && self.approach_height_m <= 0.4,
@@ -444,7 +454,7 @@ impl GraspSetup {
 }
 
 /// Setup fields left out of the JSON while unset (`null` in a patch unsets them).
-const OPTIONAL_FIELDS: [&str; 2] = ["cx_px", "cy_px"];
+const OPTIONAL_FIELDS: [&str; 3] = ["cx_px", "cy_px", "table_z_source"];
 
 /// Setup file path: `ARMD_GRASP_SETUP` or [`DEFAULT_SETUP_PATH`].
 pub fn setup_path_from_env() -> PathBuf {
@@ -650,9 +660,11 @@ pub fn prepare_setup_update(
     }
     let mut patch = obj.clone();
     patch.remove("expected_revision");
+    let mut table_z_from_tcp = false;
     match patch.remove("table_z_from_tcp") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => {}
         Some(Value::Bool(true)) => {
+            table_z_from_tcp = true;
             if inner.config.kinematics.is_none() {
                 return Err(MotionError::Unsupported("table_z_from_tcp requires kinematics".into()).into());
             }
@@ -692,8 +704,12 @@ pub fn prepare_setup_update(
             let contact_world = end_pose.transform_point(&contact_end);
             let z = contact_world[2];
             patch.insert("table_z_m".into(), serde_json::json!((z * 1e4).round() / 1e4));
+            patch.insert("table_z_source".into(), serde_json::json!("tcp_touch"));
         }
         Some(_) => return Err(MotionError::InvalidCommand("table_z_from_tcp must be boolean".into()).into()),
+    }
+    if !table_z_from_tcp && patch.contains_key("table_z_m") && !patch.contains_key("table_z_source") {
+        patch.insert("table_z_source".into(), serde_json::json!("manual"));
     }
     if inner.camera_calibrated() {
         refuse_calibrated_fields(&base, &patch, "")?;

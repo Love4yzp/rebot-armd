@@ -990,7 +990,7 @@ async fn commit_software_zero_via_worker(
     existing_marker: Option<std::path::PathBuf>,
 ) -> Result<(crate::rt_core::requests::config::ConfigCommitOutcome, Value), CalibError> {
     use crate::calibration::{
-        effective_floor_for_with_legacy, file_fingerprints, legacy_file_fingerprint,
+        effective_floor_for_with_grasp, file_fingerprints, legacy_file_fingerprint,
         CalibrationFile, CalibrationStale,
     };
     use crate::rt_core::config_iface::ConfigDomain;
@@ -1140,12 +1140,13 @@ async fn commit_software_zero_via_worker(
         );
         let legacy_fp =
             legacy_file_fingerprint(file.as_ref(), &pub_cfg.config.camera_mount, new_offsets);
-        let (eff, src, _) = effective_floor_for_with_legacy(
+        let (eff, src, _) = effective_floor_for_with_grasp(
             profile,
             file.as_ref(),
             &fp,
             Some(&legacy_fp),
             &pub_cfg.config.active_tool,
+            pub_cfg.config.grasp.as_ref(),
         );
         (eff, src)
     });
