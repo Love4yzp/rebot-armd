@@ -472,6 +472,125 @@ fn clamp_joint_step(
     (q_c, scale, lim)
 }
 
+#[derive(Clone, Copy)]
+struct CartCandidate {
+    q_c: [f64; JOG_MAX_DOF],
+    scale: f64,
+    bound_lim: u32,
+    singular: bool,
+    dp_i: Vec3,
+    dr_i: Vec3,
+    yaw: YawRule,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_cartesian_candidate(
+    m: &JogModel,
+    q_ref: &[f64; JOG_MAX_DOF],
+    tcp_ref: &k::Pose,
+    inp: &JogInput,
+    dt: f64,
+    v_b: Vec3,
+    w_b: Vec3,
+    z_lift: f64,
+) -> Option<CartCandidate> {
+    let n = m.arm_dof;
+    let dp_i = scale3(&v_b, dt);
+    let dr_i = scale3(&w_b, dt);
+    let p_g = [
+        tcp_ref.p[0] + dp_i[0],
+        tcp_ref.p[1] + dp_i[1],
+        tcp_ref.p[2] + dp_i[2] + z_lift,
+    ];
+    let r_g = k::mat_mul(&k::exp_r(&dr_i), &tcp_ref.r);
+    let yaw = YawRule::new(n, inp.frame, w_b[2], &r_g, &p_g);
+    let task_rows = if yaw.z_weight == 0.0 { 5 } else { 6 };
+    let (q, singular) = solve_cartesian_ik(m, q_ref, &p_g, &r_g, &yaw, task_rows)?;
+    let mut dq = [0.0f64; JOG_MAX_DOF];
+    for j in 0..n {
+        dq[j] = q[j] - q_ref[j];
+        if !dq[j].is_finite() || dq[j].abs() > BRANCH_RAD {
+            return None;
+        }
+    }
+    let (q_c, scale, bound_lim) = clamp_joint_step(m, q_ref, &dq, inp, dt);
+    if !all_finite(&q_c[..n]) {
+        return None;
+    }
+    Some(CartCandidate { q_c, scale, bound_lim, singular, dp_i, dr_i, yaw })
+}
+
+fn check_cartesian_residual(m: &JogModel, tcp_ref: &k::Pose, c: &CartCandidate) -> (bool, f64) {
+    let n = m.arm_dof;
+    let f_c = m.frames(&c.q_c);
+    let tcp_c = m.tcp_of(&f_c.end);
+    let dp_a = k::sub(&tcp_c.p, &tcp_ref.p);
+    let dr_a = k::log_v(&k::mul_t(&tcp_c.r, &tcp_ref.r));
+    let n_dp = k::norm(&c.dp_i);
+    let residual;
+    let mut ok = true;
+    if n_dp >= TRANS_MIN_M {
+        let sp = c.scale * n_dp;
+        if sp < TRANS_MIN_M {
+            residual = k::norm(&k::sub(&dp_a, &scale3(&c.dp_i, c.scale)));
+            ok &= residual <= LATERAL_MIN_M;
+        } else {
+            let u = scale3(&c.dp_i, 1.0 / n_dp);
+            let along = k::dot(&dp_a, &u);
+            let n_a = k::norm(&dp_a);
+            let cos = if n_a > 0.0 { along / n_a } else { 0.0 };
+            residual = k::norm(&k::sub(&dp_a, &scale3(&u, along)));
+            ok &= cos >= COS_MIN && residual <= LATERAL_MIN_M.max(REL_TOL * sp);
+        }
+    } else {
+        residual = k::norm(&dp_a);
+        ok &= residual <= ROT_ONLY_DRIFT_M;
+    }
+    let rot_err = k::norm(&c.yaw.weigh(&k::sub(&scale3(&c.dr_i, c.scale), &dr_a)));
+    let rot_tol = ROT_MIN_RAD.max(REL_TOL * c.scale * k::norm(&c.yaw.weigh(&c.dr_i)));
+    ok &= rot_err <= rot_tol && all_finite(&c.q_c[..n]);
+    (ok, residual)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_floor_candidate(
+    fl: &super::floor::FloorLimits,
+    m: &JogModel,
+    q_ref: &[f64; JOG_MAX_DOF],
+    tcp_ref: &k::Pose,
+    inp: &JogInput,
+    dt: f64,
+    v_try: Vec3,
+    w_try: Vec3,
+) -> Option<CartCandidate> {
+    let mut cand = solve_cartesian_candidate(m, q_ref, tcp_ref, inp, dt, v_try, w_try, 0.0)?;
+    let intr = fl.intrusion(m, &m.frames(&cand.q_c));
+    if intr > super::floor::FLOOR_EPS_M {
+        let pure_lat = v_try[0] * v_try[0] + v_try[1] * v_try[1] > 0.0
+            && v_try[2] >= 0.0
+            && k::norm(&w_try) == 0.0;
+        if pure_lat && intr <= super::floor::MAX_LATERAL_BOW_COMP_M && cand.scale > 1e-6 {
+            let lift = (intr / cand.scale.max(0.25)).min(super::floor::MAX_LATERAL_BOW_COMP_M);
+            if let Some(c2) = solve_cartesian_candidate(m, q_ref, tcp_ref, inp, dt, v_try, w_try, lift) {
+                if fl.intrusion(m, &m.frames(&c2.q_c)) <= super::floor::FLOOR_EPS_M {
+                    cand = c2;
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if check_cartesian_residual(m, tcp_ref, &cand).0 {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
 impl JogState {
     /// Committed target.
     pub fn q_ref(&self) -> &[f64; JOG_MAX_DOF] { &self.q_ref }
@@ -660,97 +779,89 @@ impl JogState {
                 lim |= limited::FLOOR;
             }
         }
-        // 3. goal
-        let dp_i = scale3(&v_b, dt);
-        let dr_i = scale3(&w_b, dt);
-        let p_g = k::add(&tcp_ref.p, &dp_i);
-        let r_g = k::mat_mul(&k::exp_r(&dr_i), &tcp_ref.r);
-        let yaw = YawRule::new(n, inp.frame, w_b[2], &r_g, &p_g);
-        let task_rows = if yaw.z_weight == 0.0 { 5 } else { 6 };
-        // 4.-5. damped least squares, ≤ MAX_ITERS iterations
-        let Some((q, singular)) = solve_cartesian_ik(m, &q_ref, &p_g, &r_g, &yaw, task_rows) else {
+        // 3.-7. goal, damped least squares IK, branch check, and uniform velocity / lag / echo / limit bounds
+        let Some(mut cand) = solve_cartesian_candidate(m, &q_ref, &tcp_ref, inp, dt, v_b, w_b, 0.0) else {
             return self.reject(m, status::BRANCH, lim, inp);
         };
-        // 6.-7. branch check on the raw solve, then uniform velocity / lag / echo / limit / floor bounds
-        let mut dq = [0.0f64; JOG_MAX_DOF];
-        for j in 0..n {
-            dq[j] = q[j] - q_ref[j];
-            if !dq[j].is_finite() || dq[j].abs() > BRANCH_RAD {
-                return self.reject(m, status::BRANCH, lim, inp);
-            }
-        }
-        let (mut q_c, mut scale, mut bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
         if let Some(fl) = &floor_limits {
-            let intr = fl.intrusion(m, &m.frames(&q_c));
+            let intr = fl.intrusion(m, &m.frames(&cand.q_c));
             if intr > super::floor::FLOOR_EPS_M {
-                // Compensate tiny downward FK/scaling bowing on pure lateral motion at the floor.
-                let has_lateral = v_b[0] * v_b[0] + v_b[1] * v_b[1] > 0.0;
-                if has_lateral && v_b[2] >= 0.0 && intr <= super::floor::MAX_LATERAL_BOW_COMP_M && scale > 1e-6 {
-                    let lift = (intr / scale.max(0.25)).min(super::floor::MAX_LATERAL_BOW_COMP_M);
-                    let p_g_comp = [p_g[0], p_g[1], p_g[2] + lift];
-                    if let Some((q_sol_c, _)) = solve_cartesian_ik(m, &q_ref, &p_g_comp, &r_g, &yaw, task_rows) {
-                        let mut dq_c = [0.0f64; JOG_MAX_DOF];
-                        let mut ok_c = true;
-                        for j in 0..n {
-                            dq_c[j] = q_sol_c[j] - q_ref[j];
-                            if !dq_c[j].is_finite() || dq_c[j].abs() > BRANCH_RAD {
-                                ok_c = false;
-                                break;
-                            }
-                        }
-                        if ok_c {
-                            let (qc2, sc2, bl2) = clamp_joint_step(m, &q_ref, &dq_c, inp, dt);
-                            if all_finite(&qc2[..n]) && fl.intrusion(m, &m.frames(&qc2)) <= super::floor::FLOOR_EPS_M {
-                                q_c = qc2;
-                                scale = sc2;
-                                bound_lim = bl2;
-                            }
+                let has_xy = v_b[0] * v_b[0] + v_b[1] * v_b[1] > 0.0;
+                let has_rot = k::norm(&w_b) > 0.0;
+                let pure_lat = has_xy && v_b[2] >= 0.0 && !has_rot;
+                let mut resolved = false;
+
+                // Pure horizontal translation with tiny FK/scaling bowing: lift goal slightly.
+                if pure_lat && intr <= super::floor::MAX_LATERAL_BOW_COMP_M && cand.scale > 1e-6 {
+                    let lift = (intr / cand.scale.max(0.25)).min(super::floor::MAX_LATERAL_BOW_COMP_M);
+                    if let Some(c2) = solve_cartesian_candidate(m, &q_ref, &tcp_ref, inp, dt, v_b, w_b, lift) {
+                        if fl.intrusion(m, &m.frames(&c2.q_c)) <= super::floor::FLOOR_EPS_M
+                            && check_cartesian_residual(m, &tcp_ref, &c2).0
+                        {
+                            cand = c2;
+                            resolved = true;
                         }
                     }
                 }
-                let (q_f, t_f, clamped) = fl.bisect_to_floor(m, &q_ref, &q_c);
-                if clamped {
-                    q_c = q_f;
-                    scale *= t_f;
-                    lim |= limited::FLOOR;
+
+                // Fallback ladder: (a) downward Z removed, (b) XY only, (c) upward component only.
+                if !resolved && v_b[2] < 0.0 {
+                    let v_a = [v_b[0], v_b[1], 0.0];
+                    if has_xy || has_rot {
+                        if let Some(ca) = try_floor_candidate(fl, m, &q_ref, &tcp_ref, inp, dt, v_a, w_b) {
+                            cand = ca;
+                            lim |= limited::FLOOR;
+                            resolved = true;
+                        }
+                    }
+                }
+                if !resolved && has_xy && (v_b[2] != 0.0 || has_rot) {
+                    let v_xy = [v_b[0], v_b[1], 0.0];
+                    if let Some(cb) = try_floor_candidate(fl, m, &q_ref, &tcp_ref, inp, dt, v_xy, [0.0; 3]) {
+                        cand = cb;
+                        lim |= limited::FLOOR;
+                        resolved = true;
+                    }
+                }
+                if !resolved && v_b[2] > 0.0 {
+                    let is_pure_up = !has_xy && !has_rot;
+                    let up_cand = if is_pure_up {
+                        Some(cand)
+                    } else {
+                        solve_cartesian_candidate(m, &q_ref, &tcp_ref, inp, dt, [0.0, 0.0, v_b[2]], [0.0; 3], 0.0)
+                    };
+                    if let Some(cc) = up_cand {
+                        let f_cc = m.frames(&cc.q_c);
+                        let ok_floor = fl.intrusion(m, &f_cc) <= super::floor::FLOOR_EPS_M
+                            || !fl.all_elements_lower(m, &f_cc);
+                        if ok_floor && check_cartesian_residual(m, &tcp_ref, &cc).0 {
+                            cand = cc;
+                            if !is_pure_up {
+                                lim |= limited::FLOOR;
+                            }
+                            resolved = true;
+                        }
+                    }
+                }
+                if !resolved {
+                    let (q_f, t_f, clamped) = fl.bisect_to_floor(m, &q_ref, &cand.q_c);
+                    if clamped {
+                        cand.q_c = q_f;
+                        cand.scale *= t_f;
+                        lim |= limited::FLOOR;
+                    }
                 }
             }
         }
-        lim |= bound_lim;
+        lim |= cand.bound_lim;
         // 8. residual after all scaling
-        let f_c = m.frames(&q_c);
-        let tcp_c = m.tcp_of(&f_c.end);
-        let dp_a = k::sub(&tcp_c.p, &tcp_ref.p);
-        let dr_a = k::log_v(&k::mul_t(&tcp_c.r, &tcp_ref.r));
-        let n_dp = k::norm(&dp_i);
-        let residual;
-        let mut ok = true;
-        if n_dp >= TRANS_MIN_M {
-            let sp = scale * n_dp;
-            if sp < TRANS_MIN_M {
-                residual = k::norm(&k::sub(&dp_a, &scale3(&dp_i, scale)));
-                ok &= residual <= LATERAL_MIN_M;
-            } else {
-                let u = scale3(&dp_i, 1.0 / n_dp);
-                let along = k::dot(&dp_a, &u);
-                let n_a = k::norm(&dp_a);
-                let cos = if n_a > 0.0 { along / n_a } else { 0.0 };
-                residual = k::norm(&k::sub(&dp_a, &scale3(&u, along)));
-                ok &= cos >= COS_MIN && residual <= LATERAL_MIN_M.max(REL_TOL * sp);
-            }
-        } else {
-            residual = k::norm(&dp_a);
-            ok &= residual <= ROT_ONLY_DRIFT_M;
-        }
-        let rot_err = k::norm(&yaw.weigh(&k::sub(&scale3(&dr_i, scale), &dr_a)));
-        let rot_tol = ROT_MIN_RAD.max(REL_TOL * scale * k::norm(&yaw.weigh(&dr_i)));
-        ok &= rot_err <= rot_tol && all_finite(&q_c[..n]);
+        let (ok, residual) = check_cartesian_residual(m, &tcp_ref, &cand);
         if !ok {
             return self.reject(m, status::REFUSED, lim, inp);
         }
-        self.q_cand = q_c;
-        let st = if singular { status::SINGULAR } else { status::OK };
-        self.output(m, &q_c, st, lim, scale, residual, &inp.q_meas)
+        self.q_cand = cand.q_c;
+        let st = if cand.singular { status::SINGULAR } else { status::OK };
+        self.output(m, &cand.q_c, st, lim, cand.scale, residual, &inp.q_meas)
     }
 }
 

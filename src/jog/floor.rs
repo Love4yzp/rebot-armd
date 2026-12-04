@@ -29,6 +29,7 @@ pub(crate) struct FloorLimits {
     pub floor_z: f64,
     pub z_ref_min: f64,
     limits: [f64; MAX_FLOOR_ITEMS],
+    z_refs: [f64; MAX_FLOOR_ITEMS],
     pt_count: usize,
     cap_count: usize,
 }
@@ -46,10 +47,10 @@ fn capsule_min_z(cap: &super::snapshot::FloorCapsule, f: &ChainFrames) -> f64 {
     za.min(zb) - cap.radius_m
 }
 
-/// Small clearance above `workspace.floor_z_m` for end-rigid tool capsules (m) so WASM jog
-/// prevents `armd` `WORKSPACE_VIOLATION` on bulky gripper-housing capsules (e.g. SO `gripper_link`)
-/// without stopping `check_points_end_m` prematurely above `floor_z_m + jog_floor_margin_m`.
-const END_CAPSULE_CLEARANCE_M: f64 = 0.002;
+/// Clearance above `workspace.floor_z_m` for non-base link capsules (m) so WASM jog clamps
+/// every capsule checked by `armd`'s hard floor (`src/chain.rs:755`) before any daemon
+/// `WORKSPACE_VIOLATION`, without shifting the end-point stop plane (`floor_z_m + jog_floor_margin_m`).
+const CAPSULE_FLOOR_CLEARANCE_M: f64 = 0.002;
 
 /// Lowest world-Z across end origin and `check_points_end_m` for `f` (m).
 pub(crate) fn min_pose_z(m: &JogModel, f: &ChainFrames) -> f64 {
@@ -67,48 +68,60 @@ pub(crate) fn min_pose_z(m: &JogModel, f: &ChainFrames) -> f64 {
     z_min
 }
 
+/// Lowest world-Z across all non-base `workspace.link_capsules` for `f` (m), or `None` if none.
+pub(crate) fn min_capsule_pose_z(m: &JogModel, f: &ChainFrames) -> Option<f64> {
+    let mut z_min = f64::INFINITY;
+    for cap in m.floor_capsules.iter().take(MAX_LINK_CAPSULES) {
+        let z = capsule_min_z(cap, f);
+        if z < z_min {
+            z_min = z;
+        }
+    }
+    z_min.is_finite().then_some(z_min)
+}
+
 impl FloorLimits {
     /// Compute per-element lower bounds `min(bound, z_ref[i])` at `f_ref`.
     /// End origin and `check_points_end_m` use `jog_floor_z_m = floor_z_m + jog_floor_margin_m`;
-    /// end-rigid capsules use `min(jog_floor_z_m, hard_floor_z_m + 2 mm)` as a backstop against
-    /// `armd` hard-floor rejects without shifting the end-point stop plane.
+    /// every non-base link capsule checked by `armd`'s hard floor uses
+    /// `min(jog_floor_z_m, hard_floor_z_m + 2 mm)` so the client clamps before any daemon refusal.
     /// Returns `None` when the model has no workspace floor.
     pub fn compute(m: &JogModel, f_ref: &ChainFrames) -> Option<Self> {
         let floor_z = m.jog_floor_z_m?;
         let capsule_floor = m
             .hard_floor_z_m
-            .map_or(floor_z, |hf| (hf + END_CAPSULE_CLEARANCE_M).min(floor_z));
+            .map_or(floor_z, |hf| (hf + CAPSULE_FLOOR_CLEARANCE_M).min(floor_z));
         let pt_count = m.floor_check_points.len().min(MAX_FLOOR_CHECK_POINTS);
         let mut limits = [floor_z; MAX_FLOOR_ITEMS];
+        let mut z_refs = [0.0f64; MAX_FLOOR_ITEMS];
         let mut z_ref_min = f64::INFINITY;
         for (i, pt) in m.floor_check_points.iter().enumerate().take(pt_count) {
             let z = point_world_z(&f_ref.end, pt);
             if z < z_ref_min {
                 z_ref_min = z;
             }
+            z_refs[i] = z;
             limits[i] = floor_z.min(z);
         }
         let base_idx = if pt_count == 0 {
             let z = f_ref.end.p[2];
             z_ref_min = z;
+            z_refs[0] = z;
             limits[0] = floor_z.min(z);
             1
         } else {
             pt_count
         };
-        let mut cap_count = 0usize;
-        for cap in m.floor_capsules.iter().take(MAX_LINK_CAPSULES) {
-            if !cap.is_end_rigid {
-                continue;
-            }
+        let cap_count = m.floor_capsules.len().min(MAX_LINK_CAPSULES);
+        for (ci, cap) in m.floor_capsules.iter().enumerate().take(cap_count) {
             let z = capsule_min_z(cap, f_ref);
-            limits[base_idx + cap_count] = capsule_floor.min(z);
-            cap_count += 1;
+            z_refs[base_idx + ci] = z;
+            limits[base_idx + ci] = capsule_floor.min(z);
         }
-        Some(Self { floor_z, z_ref_min, limits, pt_count, cap_count })
+        Some(Self { floor_z, z_ref_min, limits, z_refs, pt_count, cap_count })
     }
 
-    /// Maximum downward intrusion below `limits[i]` across all check points and end-rigid capsules (m, >= 0).
+    /// Maximum downward intrusion below `limits[i]` across all check points and non-base capsules (m, >= 0).
     pub fn intrusion(&self, m: &JogModel, f: &ChainFrames) -> f64 {
         let mut worst = 0.0f64;
         let base_idx = if self.pt_count == 0 {
@@ -126,18 +139,37 @@ impl FloorLimits {
             }
             self.pt_count
         };
-        let mut ci = 0usize;
-        for cap in m.floor_capsules.iter().take(MAX_LINK_CAPSULES) {
-            if !cap.is_end_rigid || ci >= self.cap_count {
-                continue;
-            }
+        for (ci, cap) in m.floor_capsules.iter().enumerate().take(self.cap_count) {
             let d = self.limits[base_idx + ci] - capsule_min_z(cap, f);
             if d > worst {
                 worst = d;
             }
-            ci += 1;
         }
         worst
+    }
+
+    /// True iff every checked element (end origin / check points and all non-base capsules)
+    /// moved strictly lower than its `q_ref` height by more than `FLOOR_EPS_M`.
+    pub fn all_elements_lower(&self, m: &JogModel, f: &ChainFrames) -> bool {
+        let base_idx = if self.pt_count == 0 {
+            if f.end.p[2] >= self.z_refs[0] - FLOOR_EPS_M {
+                return false;
+            }
+            1
+        } else {
+            for (i, pt) in m.floor_check_points.iter().enumerate().take(self.pt_count) {
+                if point_world_z(&f.end, pt) >= self.z_refs[i] - FLOOR_EPS_M {
+                    return false;
+                }
+            }
+            self.pt_count
+        };
+        for (ci, cap) in m.floor_capsules.iter().enumerate().take(self.cap_count) {
+            if capsule_min_z(cap, f) >= self.z_refs[base_idx + ci] - FLOOR_EPS_M {
+                return false;
+            }
+        }
+        true
     }
 
     /// Clamp a negative base-frame vertical velocity `v_b[2]` so the commanded step stays at or

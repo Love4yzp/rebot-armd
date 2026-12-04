@@ -315,8 +315,6 @@ pub(crate) struct FloorCapsule {
     pub a_m: [f64; 3],
     pub b_m: [f64; 3],
     pub radius_m: f64,
-    /// True when attached to `End` or the last arm joint (`arm_dof - 1`, i.e., rigid with the tool).
-    pub is_end_rigid: bool,
 }
 
 /// The jog's view of one arm, rebuilt from a [`KinSnapshot`]. Every method is alloc-free.
@@ -488,9 +486,7 @@ impl JogModel {
                             if caps_out.len() >= crate::model::MAX_LINK_CAPSULES {
                                 return Err(format!("workspace.link_capsules exceeds limit {}", crate::model::MAX_LINK_CAPSULES));
                             }
-                            let is_end_rigid = matches!(frame, crate::chain::FrameRef::End)
-                                || matches!(frame, crate::chain::FrameRef::SegRel(j, _, _) if j + 1 == arm_dof);
-                            caps_out.push(FloorCapsule { frame, a_m, b_m, radius_m, is_end_rigid });
+                            caps_out.push(FloorCapsule { frame, a_m, b_m, radius_m });
                         }
                     }
                 }
@@ -518,10 +514,16 @@ impl JogModel {
     pub fn r_end_cam(&self) -> &Mat3 { &self.r_end_cam }
     pub fn jog_floor_z_m(&self) -> Option<f64> { self.jog_floor_z_m }
     pub fn floor_check_points(&self) -> &[[f64; 3]] { &self.floor_check_points }
-    /// Lowest world-Z across end origin, check points, and non-base link capsules at `q` (m).
+    /// Lowest world-Z across end origin and `check_points_end_m` at `q` (m).
     pub fn min_floor_z(&self, q: &[f64]) -> f64 {
         let f = self.frames(q);
         super::floor::min_pose_z(self, &f)
+    }
+
+    /// Lowest world-Z across all non-base `workspace.link_capsules` at `q` (m), or `None` if none.
+    pub fn min_capsule_z(&self, q: &[f64]) -> Option<f64> {
+        let f = self.frames(q);
+        super::floor::min_capsule_pose_z(self, &f)
     }
 
     /// World frames of the end link for armd angles `q` (at least `arm_dof` entries).
