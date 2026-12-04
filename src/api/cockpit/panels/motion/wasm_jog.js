@@ -21,7 +21,7 @@ const WJ = {
   g: null, endedAt: null, endedBoot: null, endedWs: null, lastEnd: null, restart: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
   otherStopPending: 0, unknownStopScope: null,
   fallbackPending: false, reclaim: false, needReseed: true, obsSeen: null, obsIntervalMs: 20, lastObsAt: 0,
-  stepNote: '', log: [],           // recent gesture events (tests, diagnostics)
+  stepNote: '', stepNoteVars: null, log: [], // recent gesture events (tests, diagnostics)
   trace: QS.has('wj_trace') ? [] : null, // ?wj_trace: per-frame {t, seq, st, limited, scale} (Playwright A4)
 };
 if (WJ_CART.includes('legacy')) { WJ.flag = false; WJ.owns = false; }
@@ -662,7 +662,7 @@ function wjArm(o) {
   const io = WJ.mod.io();
   for (let i = 0; i < 8; i++) io[i] = i < seed.length ? seed[i] : 0;
   io[33] = 1; io[wjIoMode()] = wjStepModes().CARTESIAN; WJ.needReseed = false;
-  WJ.state = 'Active'; WJ.stepNote = '';
+  WJ.state = 'Active'; WJ.stepNote = ''; WJ.stepNoteVars = null;
   wjReason('');
   if (S.grip == null && o.positions.length > GRIP) S.grip = gripFrac(o.positions[GRIP]);
   wjNote('arm', { armed: o.jog_gen, stop_generation: o.stop_generation });
@@ -691,11 +691,23 @@ function wjOnObs(o, now) {
   g.divSince03 = d > 0.03 ? (g.divSince03 || now) : 0;
   if ((g.divSince10 && now - g.divSince10 >= 300) || (g.divSince03 && now - g.divSince03 >= 1500)) return wjEnd('diverge');
 }
+function wjLimitJoints(lim) {
+  const n = Math.max(0, Math.min(8, WJ.armDof || 8));
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (lim & (1 << i)) out.push((typeof ARM === 'object' && ARM && ARM.joints && ARM.joints[i] && ARM.joints[i].key) || ('J' + (i + 1)));
+  }
+  return out;
+}
 function wjStepNote(st, lim = 0) {
-  if (st === 2) return 'wj.st.refused';
-  if (st === 3) return 'wj.st.branch';
-  if (lim & WJ_LIM.FLOOR) return 'wj.st.floor';
-  return st === 1 ? 'wj.st.singular' : '';
+  if (st === 2) return { key: 'wj.st.refused', vars: null };
+  if (st === 3) return { key: 'wj.st.branch', vars: null };
+  if (lim & WJ_LIM.POSITION_LIMIT) {
+    const js = wjLimitJoints(lim);
+    return js.length ? { key: 'wj.st.limit', vars: { j: js.join(', ') } } : { key: 'wj.st.refused', vars: null };
+  }
+  if (lim & WJ_LIM.FLOOR) return { key: 'wj.st.floor', vars: null };
+  return st === 1 ? { key: 'wj.st.singular', vars: null } : { key: '', vars: null };
 }
 function wjActiveTick(inp, now) {
   const g = WJ.g, o = S.obs;
@@ -847,7 +859,8 @@ function wjActiveTick(inp, now) {
     wjNote('trap', { msg: String(e && e.message) });
     return wjFail('wj.r.trap', { msg: String(e && e.message) });
   }
-  WJ.stepNote = wjStepNote(st, g.limited);
+  const note = wjStepNote(st, g.limited);
+  WJ.stepNote = note.key; WJ.stepNoteVars = note.vars;
   const seq = g.seq + 1;
   let sent = false;
   try {
@@ -869,9 +882,7 @@ function wjActiveTick(inp, now) {
       WJ.tap.waitTarget = isTurn ? [out[0]] : [out[3], out[4]];
       WJ.tap.waitSince = now;
     }
-    const hitPosLimit = isTurn
-      ? ((g.limited & WJ_LIM.POSITION_LIMIT) !== 0 && ((g.limited & 1) !== 0 || !moved))
-      : ((g.limited & WJ_LIM.POSITION_LIMIT) !== 0 && Math.abs(out[j] - (prevQ[j] + g.scale * tw[j] * scale * dtEff)) > 1e-9);
+    const hitPosLimit = (g.limited & WJ_LIM.POSITION_LIMIT) !== 0 && ((g.limited & (1 << j)) !== 0 || !moved);
     const hitFloor = (g.limited & WJ_LIM.FLOOR) !== 0 && !moved;
     if (st >= 2 || hitPosLimit || hitFloor) {
       WJ.tap.rem = 0;
@@ -986,13 +997,14 @@ function wjStatusText() {
   if (WJ.fallbackPending) return { cls: 'is-warn', badge: t('wj.badge.wasm'), msg: t(WJ.reason, WJ.reasonVars || {}) + sp + t('wj.r.switch'), rearm: false };
   const closed = WJ.gate === 'Closed';
   let msg = '';
-  if (WJ.state === 'Active') msg = WJ.stepNote ? t(WJ.stepNote) : t('wj.st.active');
+  if (WJ.state === 'Active') msg = WJ.stepNote ? t(WJ.stepNote, WJ.stepNoteVars || {}) : t('wj.st.active');
   else if (WJ.state === 'Stopping') msg = t('wj.st.stopping');
   else if (WJ.reason) msg = t(WJ.reason, WJ.reasonVars || {});
   else if (WJ.lastEnd && WJ_END_KEYS[WJ.lastEnd.cause] && wjNow() - WJ.lastEnd.at < 8000) msg = t(WJ_END_KEYS[WJ.lastEnd.cause], WJ.lastEnd.vars || {});
   if (closed && WJ.state !== 'Active') msg = (msg ? msg + sp : '') + t(wjAnyDown() ? 'wj.gate.closed' : 'wj.gate.wait');
   const badge = WJ.state === 'Active' ? t('wj.badge.active') : WJ.load === 'ready' ? t('wj.badge.ready') : t('wj.badge.wasm');
-  return { cls: WJ.state === 'Active' ? (WJ.stepNote === 'wj.st.floor' ? 'is-warn' : 'is-info') : (WJ.reason || closed) ? 'is-warn' : 'is-ok', badge, msg, rearm: closed && wjAnyDown() };
+  const warnNote = WJ.stepNote === 'wj.st.floor' || WJ.stepNote === 'wj.st.limit';
+  return { cls: WJ.state === 'Active' ? (warnNote ? 'is-warn' : 'is-info') : (WJ.reason || closed) ? 'is-warn' : 'is-ok', badge, msg, rearm: closed && wjAnyDown() };
 }
 function wjRender() {
   const s = wjStatusText();

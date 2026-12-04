@@ -822,6 +822,7 @@ Object.assign(I18N.en, {
   'wj.st.refused': 'This direction cannot be followed from this pose. Try another direction.',
   'wj.st.branch': 'This step would flip the arm configuration. Move in another direction.',
   'wj.st.floor': 'Table floor reached. Move up or along the table.',
+  'wj.st.limit': '{j} at its limit. Move in another direction.',
   'wj.e.no_echo': 'armd did not confirm the jog targets in time; the arm was stopped. Check the connection, then press again.',
   'wj.e.diverge': 'The arm did not follow the jog target; it was stopped. Check for an obstacle, then press again.',
   'wj.e.jog_gen': 'armd ended the move ({code}). Press again to continue.',

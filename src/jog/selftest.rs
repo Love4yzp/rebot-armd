@@ -224,6 +224,13 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> R
     if !ws_match {
         return fail("floor", "workspace floor_z_m or check_points_end_m differ");
     }
+    let want_limit_mode = super::snapshot::resolve_jog_limit_mode(cfg);
+    if back.jog_limit_mode != want_limit_mode {
+        return fail(
+            "jog_limit_mode",
+            format!("live {want_limit_mode:?}, snapshot {:?}", back.jog_limit_mode),
+        );
+    }
     Ok(())
 }
 

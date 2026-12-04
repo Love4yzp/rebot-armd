@@ -10,6 +10,8 @@ const assert = require('node:assert/strict');
 const ROOT = path.resolve(__dirname, '..');
 const armUiSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/shared/arm_ui.js'), 'utf8');
 const wasmJogSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/panels/motion/wasm_jog.js'), 'utf8');
+const enSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/i18n/en.js'), 'utf8');
+const zhSrc = fs.readFileSync(path.join(ROOT, 'src/api/cockpit/i18n/zh.js'), 'utf8');
 const jogWasmLib = require(path.join(ROOT, 'src/api/jog_wasm.js'));
 
 assert.equal(jogWasmLib.KIN_ABI, 3);
@@ -36,7 +38,12 @@ function makeHarness(dof = 6, armDof = 5) {
     CLIENT_ID: 'test-client',
     LANG: 'en',
     i18nHooks: [],
-    t: (k) => k,
+    t: (k, v) => {
+      const dict = ctx.I18N[ctx.LANG] || ctx.I18N.en;
+      let s = (dict && dict[k]) || k;
+      if (v) for (const [p, val] of Object.entries(v)) s = s.replaceAll('{' + p + '}', String(val));
+      return s;
+    },
     toast: () => {},
     $: () => null,
     api: () => Promise.resolve({}),
@@ -90,6 +97,9 @@ function makeHarness(dof = 6, armDof = 5) {
 
   vm.createContext(ctx);
   vm.runInContext(`
+${zhSrc}
+${enSrc}
+this.I18N = I18N;
 ${armUiSrc}
 ${wasmJogSrc}
 armSendFrame = () => true;
@@ -98,6 +108,7 @@ this.setArm = (d) => { ARM = d; };
 this.WJ = WJ;
 this.wjArm = wjArm;
 this.wjActiveTick = wjActiveTick;
+this.wjStatusText = wjStatusText;
 this.wjEnd = wjEnd;
 `, ctx);
 
@@ -203,15 +214,42 @@ this.wjEnd = wjEnd;
   assert.equal(h.ctx.WJ.stepNote, 'wj.st.floor');
   assert.equal(h.ctx.WJ.g.unsafeObs, false, 'FLOOR must not mark gesture unsafeObs');
 
-  // 5. Velocity cap vs uncapped.
+  // 5. Joint position limit (bit 13 + joint bits): names the joint in EN/ZH, sets is-warn, and latches unsafeObs (P4 veto).
+  h.ctx.WJ.g.unsafeObs = false;
+  h.setLimited(jogWasmLib.LIMITED.POSITION_LIMIT | (1 << 4));
+  h.tick();
+  assert.equal(h.ctx.WJ.g.wasmBound, 'position_limit');
+  assert.equal(h.ctx.WJ.g.limitBound, 'position_limit');
+  assert.equal(h.ctx.WJ.stepNote, 'wj.st.limit');
+  assert.equal(h.ctx.WJ.stepNoteVars && h.ctx.WJ.stepNoteVars.j, 'J5');
+  assert.equal(h.ctx.WJ.g.unsafeObs, true, 'POSITION_LIMIT must keep P4 unsafeObs stall-restart veto');
+  h.ctx.LANG = 'en';
+  let stTxt = h.ctx.wjStatusText();
+  assert.equal(stTxt.cls, 'is-warn');
+  assert.equal(stTxt.msg, 'J5 at its limit. Move in another direction.');
+  h.ctx.LANG = 'zh';
+  stTxt = h.ctx.wjStatusText();
+  assert.equal(stTxt.msg, 'J5 已到限位，请换个方向移动。');
+  h.ctx.LANG = 'en';
+
+  // J1 turn limit and multi-joint tie formatting.
+  h.setLimited(jogWasmLib.LIMITED.POSITION_LIMIT | (1 << 0));
+  h.tick();
+  assert.equal(h.ctx.wjStatusText().msg, 'J1 at its limit. Move in another direction.');
+  h.setLimited(jogWasmLib.LIMITED.POSITION_LIMIT | (1 << 1) | (1 << 2));
+  h.tick();
+  assert.equal(h.ctx.wjStatusText().msg, 'J2, J3 at its limit. Move in another direction.');
+
+  // 6. Velocity cap vs uncapped clears stepNote / stepNoteVars.
   h.setLimited(jogWasmLib.LIMITED.VELOCITY | 2);
   h.tick();
   assert.equal(h.ctx.WJ.g.limitBound, 'velocity');
   assert.equal(h.ctx.WJ.stepNote, '');
+  assert.equal(h.ctx.WJ.stepNoteVars, null);
   assert.equal(h.ctx.WJ.g.armdLead, false);
   h.setLimited(0);
   h.tick();
   assert.equal(h.ctx.WJ.g.limitBound, '');
 }
 
-console.log('PASS test_cockpit_wasm_jog_bounds: raw q_meas passthrough, lag_cap/lag_hold/floor/armd_lead/velocity bound attribution');
+console.log('PASS test_cockpit_wasm_jog_bounds: raw q_meas passthrough, lag_cap/lag_hold/floor/position_limit/armd_lead/velocity bound attribution');

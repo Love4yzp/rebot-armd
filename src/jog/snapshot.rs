@@ -43,6 +43,21 @@ pub const FEETECH_JOG_FLOOR_MARGIN_M: f64 = 0.010;
 /// Upper bound on profile `jog_floor_margin_m` (m).
 pub const MAX_JOG_FLOOR_MARGIN_M: f64 = 0.25;
 
+/// Joint-limit mode for the WASM jog step (1.6.5 A4; "stop" only for now).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JogLimitMode {
+    /// Uniform directional scaling (`scale <= room_j / |dq_j|`) with speed taper inside 0.10 rad;
+    /// step ends on the limit with `POSITION_LIMIT | joint`.
+    #[default]
+    Stop,
+}
+
+/// Resolve `jog.limit_mode` (defaults to [`JogLimitMode::Stop`]).
+pub fn resolve_jog_limit_mode(cfg: &ArmConfig) -> JogLimitMode {
+    cfg.jog.as_ref().and_then(|j| j.limit_mode).unwrap_or_default()
+}
+
 /// Allocation-free resolution of `jog_floor_margin_m` for RT hashing (`kin_content_hash`).
 pub(crate) fn resolve_jog_floor_margin_inline(cfg: &ArmConfig) -> Result<f64, ()> {
     match cfg.jog.as_ref().and_then(|j| j.floor_margin_m) {
@@ -108,6 +123,9 @@ pub struct JogProfileConfig {
     /// Jog-only clearance above `workspace.floor_z_m` (m, >= 0); None = 0.010 on Feetech arms, 0.005 otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_margin_m: Option<f64>,
+    /// Joint-limit behaviour in the WASM jog step ("stop" only for now; None defaults to "stop").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_mode: Option<JogLimitMode>,
 }
 
 impl JogProfileConfig {
@@ -234,6 +252,9 @@ pub struct KinSnapshot {
     pub jog_lag: ResolvedJogLag,
     /// Jog-only clearance above `workspace.floor_z_m` (m, >= 0; 1.6.5 A3).
     pub jog_floor_margin_m: f64,
+    /// Joint-limit behaviour in the WASM jog step (1.6.5 A4; "stop" only for now).
+    #[serde(default)]
+    pub jog_limit_mode: JogLimitMode,
 }
 
 /// Period at which the profile expects servo targets to be served: the Feetech release grid
@@ -281,6 +302,7 @@ impl KinSnapshot {
         let servo = cfg.servo_limits();
         let jog_lag = ResolvedJogLag::from_config(cfg, served_period_s)?;
         let jog_floor_margin_m = resolve_jog_floor_margin_m(cfg)?;
+        let jog_limit_mode = resolve_jog_limit_mode(cfg);
         Ok(Self {
             schema: SNAPSHOT_SCHEMA,
             kin_abi: KIN_ABI,
@@ -307,6 +329,7 @@ impl KinSnapshot {
             tuning: JogTuning { rot_weight: k::PAR.w, sigma0: DEFAULT_SIGMA0 },
             jog_lag,
             jog_floor_margin_m,
+            jog_limit_mode,
         })
     }
 }
@@ -347,6 +370,8 @@ pub struct JogModel {
     pub(crate) floor_check_points: Vec<[f64; 3]>,
     /// Pre-resolved non-base link capsules checked against `jog_floor_z_m` (matches armd's floor rule).
     pub(crate) floor_capsules: Vec<FloorCapsule>,
+    /// Joint-limit behaviour mode ("stop").
+    pub(crate) limit_mode: JogLimitMode,
 }
 
 fn finite(v: f64, what: &str) -> Result<f64, String> {
@@ -497,7 +522,7 @@ impl JogModel {
             }
             None => (None, None, Vec::new(), Vec::new()),
         };
-        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, dead_band, lead, period, caps: c, tuning: t, jog_floor_z_m, hard_floor_z_m, floor_check_points, floor_capsules })
+        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, dead_band, lead, period, caps: c, tuning: t, jog_floor_z_m, hard_floor_z_m, floor_check_points, floor_capsules, limit_mode: s.jog_limit_mode })
     }
 
     /// Parse JSON and rebuild.
@@ -516,6 +541,7 @@ impl JogModel {
     pub(crate) fn has_dead_band(&self) -> bool { self.dead_band[..self.arm_dof].iter().any(|&b| b > 0.0) }
     pub fn r_end_cam(&self) -> &Mat3 { &self.r_end_cam }
     pub fn jog_floor_z_m(&self) -> Option<f64> { self.jog_floor_z_m }
+    pub fn jog_limit_mode(&self) -> JogLimitMode { self.limit_mode }
     pub fn floor_check_points(&self) -> &[[f64; 3]] { &self.floor_check_points }
     /// Lowest world-Z across end origin and `check_points_end_m` at `q` (m).
     pub fn min_floor_z(&self, q: &[f64]) -> f64 {

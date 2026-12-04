@@ -12,7 +12,10 @@ pub mod step;
 
 pub use lag::{JogLagPolicy, ResolvedJogLag};
 pub use selftest::{self_test, LiveState, SelfTestFailure};
-pub use snapshot::{served_period_s, JogCartConfig, JogModel, JogProfileConfig, JogViewConfig, KinSnapshot, KIN_ABI};
+pub use snapshot::{
+    served_period_s, JogCartConfig, JogLimitMode, JogModel, JogProfileConfig, JogViewConfig,
+    KinSnapshot, KIN_ABI,
+};
 pub use step::{JogInput, JogOutput, JogState};
 
 /// `ui.wasm_jog` of the observation schema.
