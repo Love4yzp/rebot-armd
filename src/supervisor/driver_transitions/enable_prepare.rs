@@ -126,10 +126,14 @@ impl SupervisorInner {
                 "CONFIG_BUSY: configuration or hardware commissioning reconciliation is active; rearm is blocked".into(),
             ));
         }
-        if self.core.scan_admission_blocked() {
-            return Err(SafetyError::ClearFaultRejected(
-                "MOTION_ADMISSION_BLOCKED: motor identity scan failed closed (model mismatch, ambiguous/late reply, or bus RX error); run a clean motor scan before enabling torque".into(),
-            ));
+        if self.is_doc_based_unqualified() {
+            let status = self.core.unqualified_scan_status();
+            if let Some(code) = status.refusal_code() {
+                return Err(SafetyError::ClearFaultRejected(format!(
+                    "{code}: {}",
+                    status.message()
+                )));
+            }
         }
         if let Some(ref err) = self.driver_config_error {
             return Err(SafetyError::MotionForbiddenInFaultState(format!("Driver limit configuration error: {err}")));
@@ -375,8 +379,10 @@ impl SupervisorInner {
         if self.core.motion_inhibited_by_config() {
             return Err("CONFIG_BUSY");
         }
-        if self.core.scan_admission_blocked() {
-            return Err("MOTION_ADMISSION_BLOCKED");
+        if self.is_doc_based_unqualified() {
+            if let Some(code) = self.core.unqualified_scan_status().refusal_code() {
+                return Err(code);
+            }
         }
         if self.torque_transition.is_some() {
             return Err("TRANSITION_BUSY");

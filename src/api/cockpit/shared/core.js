@@ -716,8 +716,8 @@ function rpcError(response) {
     message = formatMotorNoReply(response);
   } else if (response.code === 'ADAPTER_UNQUALIFIED') {
     message = t('err.adapter_unqualified');
-  } else if (response.code === 'MOTION_ADMISSION_BLOCKED') {
-    message = t('err.motion_admission_blocked');
+  } else if (['SCAN_REQUIRED', 'SCAN_RX_ERROR', 'SCAN_STALE_OR_DUPLICATE', 'SCAN_MODEL_MISMATCH', 'SCAN_BUDGET_EXHAUSTED', 'SCAN_AXIS_NO_REPLY'].includes(response.code)) {
+    message = t('err.' + response.code.toLowerCase());
   } else {
     message = response.message || response.error || t('err.rejected');
   }

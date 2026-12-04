@@ -11,6 +11,7 @@ mod kinematics_model;
 mod lease_preemption;
 mod owner_auto;
 mod protocol_vectors;
+mod rsfs_safety_r2;
 mod sf_launcher_argv;
 mod tool_info_cli;
 mod upgrade_compat;

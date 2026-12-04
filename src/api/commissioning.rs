@@ -54,11 +54,11 @@ pub const MOTOR_SCAN_JOINT_ERROR_CODES: &[&str] = &[
     "invalid_motor_id",
 ];
 
-/// Maps `SafetyError::ClearFaultRejected` messages with typed prefixes (`MOTION_ADMISSION_BLOCKED`,
+/// Maps `SafetyError::ClearFaultRejected` messages with typed prefixes (`SCAN_*`,
 /// `ADAPTER_UNQUALIFIED`) onto their canonical API error code while preserving legacy behavior.
 pub(crate) fn map_clear_fault_rejected(msg: String) -> ApiError {
-    if msg.starts_with("MOTION_ADMISSION_BLOCKED") {
-        return ApiError(StatusCode::CONFLICT, msg, "MOTION_ADMISSION_BLOCKED".into());
+    if let Some(code) = crate::driver::UnqualifiedScanStatus::match_refusal_prefix(&msg) {
+        return ApiError(StatusCode::CONFLICT, msg, code.into());
     }
     if msg.starts_with("ADAPTER_UNQUALIFIED") {
         return ApiError(StatusCode::CONFLICT, msg, "ADAPTER_UNQUALIFIED".into());
@@ -124,6 +124,7 @@ pub struct MotorScanResponse {
     pub torque_state: String,
     pub daemon_torque_intent: bool,
     pub motion_admission_blocked: bool,
+    pub admission_block_reason: Option<String>,
     pub doc_based_unqualified: bool,
     pub startup_notice: Option<String>,
     pub software_zero: ScanSupportInfo,
@@ -285,6 +286,7 @@ fn build_response(
         torque_state: torque_state.to_string(),
         daemon_torque_intent: snapshot.daemon_torque_intent,
         motion_admission_blocked: snapshot.motion_admission_blocked,
+        admission_block_reason: snapshot.admission_block_reason.map(str::to_string),
         doc_based_unqualified: snapshot.doc_based_unqualified,
         startup_notice: notice,
         software_zero,

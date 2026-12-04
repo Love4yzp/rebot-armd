@@ -93,8 +93,8 @@ impl SupervisorInner {
                 slot.voltage_v = None;
                 slot.error = None;
             }
-            self.core.set_scan_admission_blocked(false);
             snapshot.motion_admission_blocked = false;
+            snapshot.admission_block_reason = None;
             return Ok(snapshot);
         };
 
@@ -114,9 +114,15 @@ impl SupervisorInner {
         match scan_res {
             Ok(Ok(mut snapshot)) => {
                 snapshot.daemon_torque_intent = self.is_torqued;
-                let blocked = snapshot.requires_admission_interlock();
-                self.core.set_scan_admission_blocked(blocked);
-                snapshot.motion_admission_blocked = blocked;
+                if snapshot.doc_based_unqualified {
+                    let status = snapshot.unqualified_scan_status();
+                    self.core.set_unqualified_scan_status(status);
+                    snapshot.motion_admission_blocked = !status.is_clean();
+                    snapshot.admission_block_reason = status.refusal_code();
+                } else {
+                    snapshot.motion_admission_blocked = false;
+                    snapshot.admission_block_reason = None;
+                }
                 Ok(snapshot)
             }
             Ok(Err("MOTOR_SCAN_ARMED")) => Err(MotorScanRefusal::Armed),

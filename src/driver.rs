@@ -47,7 +47,7 @@ pub use handshake::{TorqueOutcome, TorqueProgress};
 pub use ext::{
     BoundedTxExt, BusRecoveryExt, CommissioningExt, JointModeExt, JointZeroExt, MitExt, ModeSwitchExt,
     MotorScanJointSlot, MotorScanKind, MotorScanSnapshot, MotorScanTorqueState, MotorScanVendor,
-    NoExt, PosForceExt,
+    NoExt, PosForceExt, UnqualifiedScanStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use ext::ShadowExt;

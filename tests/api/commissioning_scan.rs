@@ -330,7 +330,8 @@ async fn robstride_type0_scan_over_mock_can_and_partial_no_reply() {
     assert!(body.get("torque_enabled").is_none());
     assert_eq!(body["torque_state"], "unknown");
     assert_eq!(body["daemon_torque_intent"], false);
-    assert_eq!(body["motion_admission_blocked"], false);
+    assert_eq!(body["motion_admission_blocked"], true);
+    assert_eq!(body["admission_block_reason"], "SCAN_AXIS_NO_REPLY");
     assert_eq!(body["doc_based_unqualified"], true);
     assert_eq!(
         body["startup_notice"],
@@ -458,7 +459,8 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
     assert!(body.get("torque_enabled").is_none());
     assert_eq!(body["torque_state"], "unknown");
     assert_eq!(body["daemon_torque_intent"], false);
-    assert_eq!(body["motion_admission_blocked"], false);
+    assert_eq!(body["motion_admission_blocked"], true);
+    assert_eq!(body["admission_block_reason"], "SCAN_AXIS_NO_REPLY");
     assert_eq!(body["doc_based_unqualified"], true);
     assert_eq!(body["hardware_zero"]["supported"], false);
     assert_eq!(body["hardware_zero"]["reason_code"], "HW_ZERO_UNSUPPORTED");
@@ -1117,10 +1119,11 @@ async fn fashionstar_idle_drain_hard_rx_error_aborts_tx_and_latches_interlock() 
     assert_eq!(body["joints"][0]["responded"], false);
     assert_eq!(body["joints"][0]["error"], "transport_error");
 
-    // Enable is refused with MOTION_ADMISSION_BLOCKED while interlock is latched.
+    // Enable is refused with SCAN_RX_ERROR while scan failed on hard RX error.
+    assert_eq!(body["admission_block_reason"], "SCAN_RX_ERROR");
     assert_eq!(
         try_enable_legacy_code(&sup).await,
-        Err(Some("MOTION_ADMISSION_BLOCKED".to_string()))
+        Err(Some("SCAN_RX_ERROR".to_string()))
     );
 
     // Clear RX fault and run clean rescan -> interlock clears.
@@ -1128,13 +1131,14 @@ async fn fashionstar_idle_drain_hard_rx_error_aborts_tx_and_latches_interlock() 
     let (st2, body2) = get_motor_scan(&router, None).await;
     assert_eq!(st2, StatusCode::OK, "body={body2}");
     assert_eq!(body2["motion_admission_blocked"], false);
+    assert!(body2["admission_block_reason"].is_null());
     assert_eq!(body2["joints"][0]["responded"], true);
     assert!(body2["joints"][0]["error"].is_null());
 
-    // Enable is no longer blocked by MOTION_ADMISSION_BLOCKED.
+    // Enable is no longer blocked by any SCAN_* refusal.
     assert_ne!(
         try_enable_legacy_code(&sup).await,
-        Err(Some("MOTION_ADMISSION_BLOCKED".to_string()))
+        Err(Some("SCAN_RX_ERROR".to_string()))
     );
 }
 
@@ -1188,7 +1192,8 @@ async fn fashionstar_model_mismatch_and_ambiguous_reply_latch_interlock_until_cl
     let allocs_before = handle.stats().total_allocs();
     let en_res = try_enable_rt_code(&sup, &handle, 1, lease_gen, 2).await;
     let allocs_delta = handle.stats().total_allocs().delta_since(allocs_before);
-    assert_eq!(en_res, Err("MOTION_ADMISSION_BLOCKED".to_string()));
+    assert_eq!(body["admission_block_reason"], "SCAN_MODEL_MISMATCH");
+    assert_eq!(en_res, Err("SCAN_MODEL_MISMATCH".to_string()));
     assert_eq!(allocs_delta, AllocCounts::ZERO);
 
     // Fix model reply -> clean rescan clears interlock -> enable no longer blocked.
@@ -1212,16 +1217,17 @@ async fn fashionstar_model_mismatch_and_ambiguous_reply_latch_interlock_until_cl
     let (st2, body2) = get_motor_scan(&router, None).await;
     assert_eq!(st2, StatusCode::OK, "body={body2}");
     assert_eq!(body2["motion_admission_blocked"], false);
+    assert!(body2["admission_block_reason"].is_null());
     assert_eq!(body2["joints"][0]["model"], "fashionstar");
     assert!(body2["joints"][0]["error"].is_null());
 
     assert_ne!(
         try_enable_rt_code(&sup, &handle, 1, lease_gen, 3).await,
-        Err("MOTION_ADMISSION_BLOCKED".to_string())
+        Err("SCAN_MODEL_MISMATCH".to_string())
     );
     handle.stop_and_join();
 
-    // 2. Ambiguous / duplicate reply inside request window -> ambiguous_reply + interlock latched!
+    // 2. Ambiguous / duplicate reply inside request window -> ambiguous_reply + SCAN_STALE_OR_DUPLICATE!
     let mut mock_amb = MockTransport::new().with_clock(MockClock::new());
     let mut dup_reply = fashionstar_response(1, CMD_PING, &[]);
     dup_reply.extend_from_slice(&fashionstar_response(2, CMD_PING, &[])); // stray/conflicting reply!
@@ -1234,12 +1240,13 @@ async fn fashionstar_model_mismatch_and_ambiguous_reply_latch_interlock_until_cl
     let (st_a, body_a) = get_motor_scan(&router_amb, None).await;
     assert_eq!(st_a, StatusCode::OK, "body={body_a}");
     assert_eq!(body_a["motion_admission_blocked"], true);
+    assert_eq!(body_a["admission_block_reason"], "SCAN_STALE_OR_DUPLICATE");
     assert_eq!(body_a["joints"][0]["responded"], false);
     assert_eq!(body_a["joints"][0]["error"], "ambiguous_reply");
 
     assert_eq!(
         try_enable_legacy_code(&sup_amb).await,
-        Err(Some("MOTION_ADMISSION_BLOCKED".to_string()))
+        Err(Some("SCAN_STALE_OR_DUPLICATE".to_string()))
     );
 
     // 3. Pre-staged stale Ping reply sitting in RX before quiet drain MUST NOT be accepted as fresh reply!

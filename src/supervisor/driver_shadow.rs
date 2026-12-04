@@ -431,6 +431,8 @@ impl SupervisorInner {
         }
         self.core
             .set_doc_based_unqualified(driver.is_doc_based_unqualified());
+        self.core
+            .set_unqualified_scan_status(crate::driver::UnqualifiedScanStatus::NotScanned);
         self.driver = Some(crate::supervisor_lock::DriverSlot::legacy_with_counter(
             driver,
             Arc::clone(&self.driver_lock_attempts),

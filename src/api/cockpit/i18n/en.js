@@ -905,6 +905,11 @@ Object.assign(I18N.en, {
   'ms.cap.wd.unavail_fallback': 'Startup watchdog restore is disabled until hardware verification is complete (or unsupported by this driver).',
   'ms.cap.telem.label': 'Motor telemetry',
   'ms.cap.telem.avail': 'Available: cached or live readings received.',
-  'err.adapter_unqualified': 'Blocked in bench-only mode (ADAPTER_UNQUALIFIED): this motor adapter is doc_based_unqualified. Only enable/disable, stop/E-stop, motor scan, and single-joint joint-space jog (speed_scale <= 0.1, step <= 0.1 rad) are permitted. Complete hardware bench and assembled-arm qualification evidence (causal torque feedback, fault/status bit verification, and bring-up checklist Stage 6) to lift this restriction.',
-  'err.motion_admission_blocked': 'Enable refused (MOTION_ADMISSION_BLOCKED): the last motor identity scan observed a model mismatch, ambiguous/late reply, or bus RX error. Run a clean motor scan before enabling torque.',
+  'err.adapter_unqualified': 'Blocked in bench-only mode (ADAPTER_UNQUALIFIED): this motor adapter is doc_based_unqualified. Only enable/disable, stop/E-stop, motor scan, and single-joint joint-space jog (speed_scale <= 0.1, step <= 0.1 rad, one axis at a time) are permitted. Complete hardware bench and assembled-arm qualification evidence (causal torque feedback, fault/status bit verification, and bring-up checklist Stage 6) to lift this restriction.',
+  'err.scan_required': 'Enable refused (SCAN_REQUIRED): unqualified adapters require a complete, clean motor scan before enabling torque.',
+  'err.scan_rx_error': 'Enable refused (SCAN_RX_ERROR): the last motor scan aborted on a hard bus RX/transport error. Resolve the bus error and run a clean motor scan.',
+  'err.scan_stale_or_duplicate': 'Enable refused (SCAN_STALE_OR_DUPLICATE): the last motor scan observed a stale, late, or duplicate reply. Run a clean motor scan before enabling torque.',
+  'err.scan_model_mismatch': 'Enable refused (SCAN_MODEL_MISMATCH): the last motor scan failed model verification. Check hardware/config and run a clean motor scan.',
+  'err.scan_budget_exhausted': 'Enable refused (SCAN_BUDGET_EXHAUSTED): the last motor scan did not finish within deadline/budget or was stop-inhibited. Run a complete clean motor scan.',
+  'err.scan_axis_no_reply': 'Enable refused (SCAN_AXIS_NO_REPLY): at least one configured axis did not reply cleanly during the last motor scan. Verify all axes and run a clean motor scan.',
 });

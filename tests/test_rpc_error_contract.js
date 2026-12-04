@@ -67,17 +67,19 @@ ${source('disableTorque')}
   assert.equal(vm.runInContext('messages.length', context), 1);
   assert.match(vm.runInContext('messages[0][0]', context), /未启动收纳/);
   assert.equal(vm.runInContext('messages[0][2]', context), 'UNSUPPORTED');
-  // ADAPTER_UNQUALIFIED and MOTION_ADMISSION_BLOCKED decode cleanly in both zh and en
+  // ADAPTER_UNQUALIFIED and SCAN_* interlock codes decode cleanly in both zh and en
   const unqZh = vm.runInContext("LANG = 'zh'; rpcError({ status: 409, code: 'ADAPTER_UNQUALIFIED', message: 'raw' }).message", context);
   assert.match(unqZh, /ADAPTER_UNQUALIFIED/);
   assert.match(unqZh, /阶段 6/);
   const unqEn = vm.runInContext("LANG = 'en'; rpcError({ status: 409, code: 'ADAPTER_UNQUALIFIED', message: 'raw' }).message", context);
   assert.match(unqEn, /ADAPTER_UNQUALIFIED/);
   assert.match(unqEn, /Stage 6/);
-  const blkZh = vm.runInContext("LANG = 'zh'; rpcError({ status: 409, code: 'MOTION_ADMISSION_BLOCKED', message: 'raw' }).message", context);
-  assert.match(blkZh, /MOTION_ADMISSION_BLOCKED/);
-  const blkEn = vm.runInContext("LANG = 'en'; rpcError({ status: 409, code: 'MOTION_ADMISSION_BLOCKED', message: 'raw' }).message", context);
-  assert.match(blkEn, /MOTION_ADMISSION_BLOCKED/);
+  for (const scanCode of ['SCAN_REQUIRED', 'SCAN_RX_ERROR', 'SCAN_STALE_OR_DUPLICATE', 'SCAN_MODEL_MISMATCH', 'SCAN_BUDGET_EXHAUSTED', 'SCAN_AXIS_NO_REPLY']) {
+    const zhMsg = vm.runInContext(`LANG = 'zh'; rpcError({ status: 409, code: '${scanCode}', message: 'raw' }).message`, context);
+    assert.ok(zhMsg.includes(scanCode), `zh missing ${scanCode}: ${zhMsg}`);
+    const enMsg = vm.runInContext(`LANG = 'en'; rpcError({ status: 409, code: '${scanCode}', message: 'raw' }).message`, context);
+    assert.ok(enMsg.includes(scanCode), `en missing ${scanCode}: ${enMsg}`);
+  }
   vm.runInContext("LANG = 'zh';", context);
   console.log('PASS: typed RPC errors drive unload fallback and business-error UI; no network misclassification');
 

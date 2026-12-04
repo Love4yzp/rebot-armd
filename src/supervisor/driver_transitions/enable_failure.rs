@@ -46,14 +46,16 @@ pub(super) fn torque_error_code(e: &SafetyError) -> &'static str {
         SafetyError::FaultActive(_) => "FAULT_ACTIVE",
         SafetyError::NotArmed(_) => "NOT_ARMED",
         SafetyError::TorqueOffWouldDrop { .. } => "TORQUE_OFF_WOULD_DROP",
-        SafetyError::ClearFaultRejected(msg) if msg.starts_with("WATCHDOG_BUDGET_INSUFFICIENT") => {
-            "WATCHDOG_BUDGET_INSUFFICIENT"
-        }
-        SafetyError::ClearFaultRejected(msg) if msg.starts_with("MOTION_ADMISSION_BLOCKED") => {
-            "MOTION_ADMISSION_BLOCKED"
-        }
-        SafetyError::ClearFaultRejected(msg) if msg.starts_with("ADAPTER_UNQUALIFIED") => {
-            "ADAPTER_UNQUALIFIED"
+        SafetyError::ClearFaultRejected(msg) => {
+            if let Some(code) = crate::driver::UnqualifiedScanStatus::match_refusal_prefix(msg) {
+                code
+            } else if msg.starts_with("WATCHDOG_BUDGET_INSUFFICIENT") {
+                "WATCHDOG_BUDGET_INSUFFICIENT"
+            } else if msg.starts_with("ADAPTER_UNQUALIFIED") {
+                "ADAPTER_UNQUALIFIED"
+            } else {
+                "ENABLE_FAILED"
+            }
         }
         _ => "ENABLE_FAILED",
     }

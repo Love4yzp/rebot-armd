@@ -101,9 +101,8 @@ pub struct ArmCore {
     pub(crate) adapter_release: Option<super::executor::driver_release::AdapterRelease>,
     /// The terminal record of the last macro action that ended.
     last_macro: Option<MacroTerminal>,
-    /// Interlock latched by a failed motor identity scan (wrong model, ambiguous/late reply, or
-    /// hard bus RX error); blocks torque enable until a clean rescan passes.
-    scan_admission_blocked: bool,
+    /// Positive scan-gate state for `doc_based_unqualified` adapters; enable requires `Clean`.
+    unqualified_scan_status: crate::driver::UnqualifiedScanStatus,
     /// True when the attached motor driver is `doc_based_unqualified` (enforces bench-only mode).
     doc_based_unqualified: bool,
 }
@@ -139,7 +138,7 @@ impl ArmCore {
             #[cfg(not(target_arch = "wasm32"))]
             adapter_release: None,
             last_macro: None,
-            scan_admission_blocked: false,
+            unqualified_scan_status: crate::driver::UnqualifiedScanStatus::NotScanned,
             doc_based_unqualified: false,
         }
     }
@@ -413,13 +412,16 @@ impl ArmCore {
     /// reconciling): checked at motion admission and at commit.
     pub fn motion_inhibited_by_config(&self) -> bool { self.config.motion_inhibited() }
 
-    /// True when the latest motor identity scan latched a fail-closed admission interlock
-    /// (wrong model, ambiguous/late reply, or hard RX abort); cleared only by a clean rescan.
-    pub fn scan_admission_blocked(&self) -> bool { self.scan_admission_blocked }
+    /// Most recent `motor_scan` status for `doc_based_unqualified` enable admission (0 alloc).
+    #[inline]
+    pub fn unqualified_scan_status(&self) -> crate::driver::UnqualifiedScanStatus {
+        self.unqualified_scan_status
+    }
 
-    /// Sets or clears the motor-scan admission interlock.
-    pub fn set_scan_admission_blocked(&mut self, blocked: bool) {
-        self.scan_admission_blocked = blocked;
+    /// Updates the `doc_based_unqualified` motor-scan admission gate state.
+    #[inline]
+    pub fn set_unqualified_scan_status(&mut self, status: crate::driver::UnqualifiedScanStatus) {
+        self.unqualified_scan_status = status;
     }
 
     /// True when the attached motor driver is `doc_based_unqualified` (bench-only mode).

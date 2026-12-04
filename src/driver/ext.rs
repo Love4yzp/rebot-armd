@@ -485,6 +485,80 @@ impl MotorScanJointSlot {
     };
 }
 
+/// Positive admission gate state for `doc_based_unqualified` adapters (RobStride, FashionStar).
+///
+/// Enable is permitted only when the most recent `motor_scan` was [`Self::Clean`] (every
+/// configured axis replied within its window, no RX error, no stale/duplicate reply, and model
+/// check passed if configured). Qualified adapters (Damiao, Feetech) do not use this gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnqualifiedScanStatus {
+    /// No `motor_scan` has run since startup or driver installation.
+    #[default]
+    NotScanned,
+    /// The most recent `motor_scan` was complete and clean.
+    Clean,
+    /// The most recent `motor_scan` aborted on a hard bus RX or transport error.
+    RxError,
+    /// The most recent `motor_scan` observed a stale, late, or duplicate/ambiguous reply.
+    StaleOrDuplicateReply,
+    /// The most recent `motor_scan` observed a model mismatch or invalid model-check config.
+    ModelMismatch,
+    /// The most recent `motor_scan` hit a deadline, TX/RX budget, or stop inhibition.
+    IncompleteBudget,
+    /// At least one configured axis did not reply or reported a per-axis error.
+    AxisSilentOrError,
+}
+
+impl UnqualifiedScanStatus {
+    /// Returns `true` iff the most recent scan was complete and clean.
+    #[inline]
+    pub const fn is_clean(self) -> bool {
+        matches!(self, Self::Clean)
+    }
+
+    /// Canonical refusal code naming why torque enable is blocked, or `None` when [`Self::Clean`].
+    #[inline]
+    pub const fn refusal_code(self) -> Option<&'static str> {
+        match self {
+            Self::Clean => None,
+            Self::NotScanned => Some("SCAN_REQUIRED"),
+            Self::RxError => Some("SCAN_RX_ERROR"),
+            Self::StaleOrDuplicateReply => Some("SCAN_STALE_OR_DUPLICATE"),
+            Self::ModelMismatch => Some("SCAN_MODEL_MISMATCH"),
+            Self::IncompleteBudget => Some("SCAN_BUDGET_EXHAUSTED"),
+            Self::AxisSilentOrError => Some("SCAN_AXIS_NO_REPLY"),
+        }
+    }
+
+    /// Operator-facing English explanation for why enable is blocked.
+    #[inline]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Clean => "motor identity scan is complete and clean",
+            Self::NotScanned => "unqualified adapter requires a complete, clean motor_scan before enabling torque",
+            Self::RxError => "last motor_scan aborted on a hard bus RX/transport error; resolve bus fault and run a clean motor_scan",
+            Self::StaleOrDuplicateReply => "last motor_scan observed a stale, late, or duplicate reply; run a clean motor_scan before enabling torque",
+            Self::ModelMismatch => "last motor_scan failed model_check (mismatch or invalid config); verify hardware/config and run a clean motor_scan",
+            Self::IncompleteBudget => "last motor_scan did not finish within deadline/budget or was stop-inhibited; run a complete clean motor_scan",
+            Self::AxisSilentOrError => "last motor_scan had at least one silent or errored configured axis; verify all axes and run a clean motor_scan",
+        }
+    }
+
+    /// Matches a prefixed error message (e.g. `"SCAN_REQUIRED: ..."`) to its canonical static code.
+    #[inline]
+    pub fn match_refusal_prefix(msg: &str) -> Option<&'static str> {
+        const CODES: &[&str] = &[
+            "SCAN_REQUIRED",
+            "SCAN_RX_ERROR",
+            "SCAN_STALE_OR_DUPLICATE",
+            "SCAN_MODEL_MISMATCH",
+            "SCAN_BUDGET_EXHAUSTED",
+            "SCAN_AXIS_NO_REPLY",
+        ];
+        CODES.iter().copied().find(|c| msg.starts_with(c))
+    }
+}
+
 /// Zero-allocation, stack-only vendor-neutral motor identity scan snapshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotorScanSnapshot {
@@ -494,12 +568,14 @@ pub struct MotorScanSnapshot {
     pub read_only: bool,
     pub daemon_torque_intent: bool,
     pub doc_based_unqualified: bool,
+    pub model_check_required: bool,
     pub watchdog_restore_supported: bool,
     pub watchdog_restore_reason_code: Option<&'static str>,
     pub watchdog_restore_reason: Option<&'static str>,
     pub aborted_on_rx_error: bool,
     pub late_or_ambiguous_reply: bool,
     pub motion_admission_blocked: bool,
+    pub admission_block_reason: Option<&'static str>,
     pub joints: [MotorScanJointSlot; crate::rt_core::mailbox::MAX_DOF],
 }
 
@@ -520,30 +596,65 @@ impl MotorScanSnapshot {
             read_only: true,
             daemon_torque_intent: false,
             doc_based_unqualified,
+            model_check_required: false,
             watchdog_restore_supported,
             watchdog_restore_reason_code,
             watchdog_restore_reason,
             aborted_on_rx_error: false,
             late_or_ambiguous_reply: false,
             motion_admission_blocked: false,
+            admission_block_reason: None,
             joints: [MotorScanJointSlot::EMPTY; crate::rt_core::mailbox::MAX_DOF],
         }
     }
 
-    /// True when the scan observed a fail-closed integrity violation (wrong model, ambiguous/late
-    /// reply, invalid model-check config, or hard RX abort) that must interlock motion/enable
-    /// admission until a clean rescan passes.
-    pub fn requires_admission_interlock(&self) -> bool {
-        if self.aborted_on_rx_error || self.late_or_ambiguous_reply {
-            return true;
+    /// Evaluates whether this scan is COMPLETE and CLEAN for `doc_based_unqualified` enable
+    /// admission (0 alloc): every configured axis replied within its window, no RX error, no
+    /// stale/duplicate reply, and model check passed if configured.
+    pub fn unqualified_scan_status(&self) -> UnqualifiedScanStatus {
+        if self.aborted_on_rx_error {
+            return UnqualifiedScanStatus::RxError;
         }
-        let n = self.dof.min(self.joints.len());
-        self.joints[..n].iter().any(|j| {
+        if self.late_or_ambiguous_reply {
+            return UnqualifiedScanStatus::StaleOrDuplicateReply;
+        }
+        if self.dof == 0 || self.dof > self.joints.len() {
+            return UnqualifiedScanStatus::AxisSilentOrError;
+        }
+        let joints = &self.joints[..self.dof];
+        if joints.iter().any(|j| {
+            matches!(j.error, Some("model_mismatch" | "invalid_model_check"))
+        }) {
+            return UnqualifiedScanStatus::ModelMismatch;
+        }
+        if joints.iter().any(|j| {
+            matches!(j.error, Some("ambiguous_reply" | "late_reply"))
+        }) {
+            return UnqualifiedScanStatus::StaleOrDuplicateReply;
+        }
+        if joints.iter().any(|j| matches!(j.error, Some("transport_error"))) {
+            return UnqualifiedScanStatus::RxError;
+        }
+        if joints.iter().any(|j| {
             matches!(
                 j.error,
-                Some("model_mismatch" | "ambiguous_reply" | "late_reply" | "invalid_model_check")
+                Some(
+                    "deadline_exceeded"
+                        | "tx_budget_exhausted"
+                        | "rx_budget_exhausted"
+                        | "stop_inhibited"
+                )
             )
-        })
+        }) {
+            return UnqualifiedScanStatus::IncompleteBudget;
+        }
+        if joints.iter().any(|j| !j.responded || j.error.is_some()) {
+            return UnqualifiedScanStatus::AxisSilentOrError;
+        }
+        if self.model_check_required && joints.iter().any(|j| j.model_name.is_none()) {
+            return UnqualifiedScanStatus::ModelMismatch;
+        }
+        UnqualifiedScanStatus::Clean
     }
 }
 
