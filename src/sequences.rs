@@ -39,6 +39,112 @@ pub enum PoseGripper { #[default] Keep, Pose }
 #[serde(rename_all = "lowercase")]
 pub enum GripperAction { Open, Close, Move }
 
+/// External tool I/O action inside a sequence step (e.g. Electronic-Sucker vacuum engage/release).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolIoAction { Engage, Release, EmergencyCut }
+
+/// Target zone for a `Step::ToolIo` step (`"all"`, `"1"`, `"2"`, or integer `1` / `2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolIoZoneSpec {
+    #[default]
+    All,
+    Zone1,
+    Zone2,
+}
+
+impl ToolIoZoneSpec {
+    pub const fn as_str(self) -> &'static str {
+        match self { Self::All => "all", Self::Zone1 => "1", Self::Zone2 => "2" }
+    }
+
+    pub const fn into_ee_zone(self) -> crate::tool_io::EndEffectorZone {
+        match self {
+            Self::All => crate::tool_io::EndEffectorZone::All,
+            Self::Zone1 => crate::tool_io::EndEffectorZone::Zone(1),
+            Self::Zone2 => crate::tool_io::EndEffectorZone::Zone(2),
+        }
+    }
+}
+
+impl Serialize for ToolIoZoneSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolIoZoneSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ZoneVisitor;
+        impl serde::de::Visitor<'_> for ZoneVisitor {
+            type Value = ToolIoZoneSpec;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("'all', '1', '2', 1, or 2")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "" | "all" => Ok(ToolIoZoneSpec::All),
+                    "1" => Ok(ToolIoZoneSpec::Zone1),
+                    "2" => Ok(ToolIoZoneSpec::Zone2),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+                }
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                match v {
+                    1 => Ok(ToolIoZoneSpec::Zone1),
+                    2 => Ok(ToolIoZoneSpec::Zone2),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Unsigned(v), &self)),
+                }
+            }
+        }
+        deserializer.deserialize_any(ZoneVisitor)
+    }
+}
+
+pub const MAX_TOOL_IO_HOLD_MS: u32 = 60_000;
+pub const MAX_TOOL_IO_VENT_MS: u32 = 60_000;
+
+/// Shared validation for `Step::ToolIo` across legacy (`check_steps`) and executor
+/// (`check_sequence_steps_published`) save paths.
+pub fn validate_tool_io_step(
+    active_tool_kind: &str,
+    action: ToolIoAction,
+    zone: ToolIoZoneSpec,
+    hold_ms: Option<u32>,
+    vent_ms: Option<u32>,
+) -> Result<(), String> {
+    if active_tool_kind != "suction" {
+        return Err(format!("tool_io step requires an active suction tool (active kind='{active_tool_kind}')"));
+    }
+    match action {
+        ToolIoAction::Engage => {
+            if vent_ms.is_some() { return Err("vent_ms is only valid for release".into()); }
+            if let Some(ms) = hold_ms {
+                if ms > MAX_TOOL_IO_HOLD_MS {
+                    return Err(format!("hold_ms must be <= {MAX_TOOL_IO_HOLD_MS}"));
+                }
+            }
+        }
+        ToolIoAction::Release => {
+            if hold_ms.is_some() { return Err("hold_ms is only valid for engage".into()); }
+            if let Some(ms) = vent_ms {
+                if ms == 0 || ms > MAX_TOOL_IO_VENT_MS {
+                    return Err(format!("vent_ms must be in [1, {MAX_TOOL_IO_VENT_MS}]"));
+                }
+            }
+        }
+        ToolIoAction::EmergencyCut => {
+            if hold_ms.is_some() || vent_ms.is_some() {
+                return Err("emergency_cut does not accept hold_ms or vent_ms".into());
+            }
+            if zone != ToolIoZoneSpec::All {
+                return Err("emergency_cut only supports zone 'all'".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn one() -> f64 { 1.0 }
 fn half() -> f64 { crate::replay::DEFAULT_REPLAY_SPEED }
 fn yes() -> bool { true }
@@ -58,6 +164,15 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fraction: Option<f64>,
     },
+    ToolIo {
+        action: ToolIoAction,
+        #[serde(default)]
+        zone: ToolIoZoneSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vent_ms: Option<u32>,
+    },
     Wait { s: f64 },
     Replay {
         episode_id: String,
@@ -70,7 +185,13 @@ pub enum Step {
 
 impl Step {
     pub fn kind(&self) -> &'static str {
-        match self { Self::Pose { .. } => "pose", Self::Gripper { .. } => "gripper", Self::Wait { .. } => "wait", Self::Replay { .. } => "replay" }
+        match self {
+            Self::Pose { .. } => "pose",
+            Self::Gripper { .. } => "gripper",
+            Self::ToolIo { .. } => "tool_io",
+            Self::Wait { .. } => "wait",
+            Self::Replay { .. } => "replay",
+        }
     }
 
     /// Steps that move the arm (rechecks before each one).
@@ -345,6 +466,10 @@ pub fn check_steps(inner: &SupervisorInner, steps: &Value) -> Result<Vec<Step>, 
                     _ => {}
                 }
             }
+            Step::ToolIo { action, zone, hold_ms, vent_ms } => {
+                validate_tool_io_step(&inner.config.active_tool.kind, *action, *zone, *hold_ms, *vent_ms)
+                    .map_err(bad)?;
+            }
             Step::Wait { s } => {
                 if !s.is_finite() || !(0.0..=MAX_WAIT_S).contains(s) { return Err(bad(format!("s must be in [0, {MAX_WAIT_S}]"))); }
             }
@@ -586,13 +711,27 @@ pub fn parse_run(body: &Value) -> Result<RunRequest, ArmError> {
 pub enum PinnedStep {
     Pose { positions: Vec<f32>, speed_scale: f64, gripper: PoseGripper, pose_id: String },
     Gripper { action: GripperAction, fraction: Option<f64> },
+    ToolIo { action: ToolIoAction, zone: ToolIoZoneSpec, hold_ms: Option<u32>, vent_ms: Option<u32> },
     Wait { s: f64 },
     Replay { episode_id: String, speed: f64, gripper: bool },
 }
 
 impl PinnedStep {
     fn kind(&self) -> &'static str {
-        match self { Self::Pose { .. } => "pose", Self::Gripper { .. } => "gripper", Self::Wait { .. } => "wait", Self::Replay { .. } => "replay" }
+        match self {
+            Self::Pose { .. } => "pose",
+            Self::Gripper { .. } => "gripper",
+            Self::ToolIo { .. } => "tool_io",
+            Self::Wait { .. } => "wait",
+            Self::Replay { .. } => "replay",
+        }
+    }
+}
+
+fn tool_io_step_duration_s(action: ToolIoAction, vent_ms: Option<u32>) -> f64 {
+    match action {
+        ToolIoAction::Engage | ToolIoAction::EmergencyCut => 1.0,
+        ToolIoAction::Release => 1.0 + f64::from(vent_ms.unwrap_or(crate::tool_io::DEFAULT_VENT_MS)) / 1000.0,
     }
 }
 
@@ -650,6 +789,15 @@ pub fn prepare_run(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<
                 PinnedStep::Pose { positions: p.positions.clone(), speed_scale: *speed_scale, gripper: *gripper, pose_id: pose_id.clone() }
             }
             Step::Gripper { action, fraction } => PinnedStep::Gripper { action: *action, fraction: *fraction },
+            Step::ToolIo { action, zone, hold_ms, vent_ms } => {
+                if inner.config.active_tool.kind != "suction" {
+                    return Err(rejected(409, "TOOL_MISMATCH", format!(
+                        "step {i}: tool_io step requires an active suction tool (active '{}' kind='{}')",
+                        inner.config.active_tool.id, inner.config.active_tool.kind
+                    )));
+                }
+                PinnedStep::ToolIo { action: *action, zone: *zone, hold_ms: *hold_ms, vent_ms: *vent_ms }
+            }
             Step::Wait { s } => PinnedStep::Wait { s: *s },
             Step::Replay { episode_id, speed, gripper } => {
                 let e = inner.episodes.get(episode_id).ok_or_else(|| missing(format!("no episode '{episode_id}'")))?;
@@ -794,6 +942,15 @@ fn prepare_run_from_snapshot_inner(
                 PinnedStep::Pose { positions: p.positions.clone(), speed_scale: *speed_scale, gripper: *gripper, pose_id: pose_id.clone() }
             }
             Step::Gripper { action, fraction } => PinnedStep::Gripper { action: *action, fraction: *fraction },
+            Step::ToolIo { action, zone, hold_ms, vent_ms } => {
+                if snap.env.config.active_tool.kind != "suction" {
+                    return Err(rejected(409, "TOOL_MISMATCH", format!(
+                        "step {i}: tool_io step requires an active suction tool (active '{}' kind='{}')",
+                        snap.env.config.active_tool.id, snap.env.config.active_tool.kind
+                    )));
+                }
+                PinnedStep::ToolIo { action: *action, zone: *zone, hold_ms: *hold_ms, vent_ms: *vent_ms }
+            }
             Step::Wait { s } => PinnedStep::Wait { s: *s },
             Step::Replay { episode_id, speed, gripper } => {
                 let e = snap.env.episodes.get(episode_id).ok_or_else(|| missing(format!("no episode '{episode_id}'")))?;
@@ -917,6 +1074,9 @@ fn expected_duration_from_snapshot(
                         _ => 0.0,
                     };
                 }
+                PinnedStep::ToolIo { action, vent_ms, .. } => {
+                    once += tool_io_step_duration_s(*action, *vent_ms);
+                }
                 PinnedStep::Wait { s } => once += s,
                 PinnedStep::Replay { episode_id, speed, gripper } => {
                     let e = snap.env.episodes.get(episode_id);
@@ -984,6 +1144,9 @@ pub fn expected_duration(inner: &SupervisorInner, steps: &[(usize, PinnedStep)],
                         }
                         _ => 0.0,
                     };
+                }
+                PinnedStep::ToolIo { action, vent_ms, .. } => {
+                    once += tool_io_step_duration_s(*action, *vent_ms);
                 }
                 PinnedStep::Wait { s } => once += s,
                 PinnedStep::Replay { episode_id, speed, gripper } => {
@@ -1443,22 +1606,37 @@ async fn run(
     let owner = crate::teach::RecorderOwner::Sequence { action_id: id };
     // the step that ran last (failed_step when the run ends between steps)
     let mut current: Option<usize> = None;
+    let mut tool_io_engaged_in_run = false;
+    if let Some((first_io_idx, _)) = plan.steps.iter().find(|(_, s)| matches!(s, PinnedStep::ToolIo { .. })) {
+        let ready = sup
+            .tool_io()
+            .is_some_and(|rt| rt.handle().state().link == crate::tool_io::EndEffectorLinkState::Ready);
+        if !ready {
+            return end(
+                &ctx,
+                Err(fail("TOOL_IO_NOT_READY", "External suction controller is not attached or not ready")),
+                Some(*first_io_idx),
+                false,
+            )
+            .await;
+        }
+    }
     for r in 0..plan.repeats {
         if let Some((dataset, task)) = &plan.request.record {
             let options = crate::teach::RecordOptions {
                 dataset: dataset.clone(), task: task.clone().unwrap_or_else(|| plan.sequence.name.clone()), source: "sequence".into(),
                 sequence_id: Some(plan.sequence.id.clone()), repeat_index: Some(r),
             };
-            if !ctx.alive().await { return end(&ctx, Err(Stop::Cancelled), current).await; }
+            if !ctx.alive().await { return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await; }
             if let Err(e) = sup.start_recording_as(owner.clone(), options, None, None).await {
-                return end(&ctx, Err(arm_fail(e)), plan.steps.first().map(|s| s.0)).await;
+                return end(&ctx, Err(arm_fail(e)), plan.steps.first().map(|s| s.0), tool_io_engaged_in_run).await;
             }
         }
         for (k, (index, step)) in plan.steps.iter().enumerate() {
             let progress = (r as f32 * plan.steps.len() as f32 + k as f32) / total;
             if !ctx.is_executor() {
                 let mut inner = sup.inner().write().await;
-                if !inner.macro_alive(id) { drop(inner); return end(&ctx, Err(Stop::Cancelled), current).await; }
+                if !inner.macro_alive(id) { drop(inner); return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await; }
                 inner.update_action(id, |a| {
                     a.step_index = Some(*index);
                     a.step_type = Some(step.kind().into());
@@ -1467,7 +1645,7 @@ async fn run(
                 inner.set_action_phase(id, step.kind(), progress, None, None);
             } else {
                 if !ctx.alive().await {
-                    return end(&ctx, Err(Stop::Cancelled), current).await;
+                    return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await;
                 }
                 sup.update_sequence_rich_status_off_rt(id, |a| {
                     a.step_index = Some(*index);
@@ -1477,10 +1655,15 @@ async fn run(
                 ctx.publish_executor_phase(step.kind(), progress);
             }
             current = Some(*index);
-            if let Err(stop) = run_step(&ctx, &plan, step).await { return end(&ctx, Err(stop), current).await; }
+            if matches!(step, PinnedStep::ToolIo { action: ToolIoAction::Engage, .. }) {
+                tool_io_engaged_in_run = true;
+            }
+            if let Err(stop) = run_step(&ctx, &plan, step).await {
+                return end(&ctx, Err(stop), current, tool_io_engaged_in_run).await;
+            }
         }
         if plan.request.record.is_some() {
-            if !ctx.alive().await { return end(&ctx, Err(Stop::Cancelled), current).await; }
+            if !ctx.alive().await { return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await; }
             match sup.stop_recording_as(crate::teach::Stopper::Owner(owner.clone()), true, Some("ok"), None).await {
                 Ok(crate::teach::Stopped::Saved { sidecar, .. }) => {
                     // On executor, `run_stop_recording_executor` attaches `sidecar.id` to
@@ -1491,19 +1674,26 @@ async fn run(
                 }
                 Ok(_) => {}
                 Err(ArmError::Safety(crate::safety::SafetyError::Stopped)) => {
-                    return end(&ctx, Err(Stop::Cancelled), current).await;
+                    return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await;
                 }
-                Err(e) => return end(&ctx, Err(arm_fail(e)), current).await,
+                Err(e) => return end(&ctx, Err(arm_fail(e)), current, tool_io_engaged_in_run).await,
             }
         }
     }
-    end(&ctx, Ok(()), None).await
+    end(&ctx, Ok(()), None, false).await
 }
 
 /// End the run; a run that did not finish records `failed_step` (also when a stop, lease loss
 /// or fault ended it while the step ran).
-async fn end(ctx: &MacroCtx, result: Result<(), Stop>, step: Option<usize>) {
+async fn end(ctx: &MacroCtx, result: Result<(), Stop>, step: Option<usize>, cleanup_tool_io: bool) {
     use crate::rt_core::requests::actions::{FinishState, HeldUpdate};
+    if result.is_err() && cleanup_tool_io {
+        if let Some(rt) = ctx.sup.tool_io() {
+            if rt.handle().state().is_holding_output() {
+                rt.cleanup_after_failure(&ctx.sup, rt.config().vent_ms).await;
+            }
+        }
+    }
     match result {
         Ok(()) => {
             ctx.finish(FinishState::Done, None, None, None, None, HeldUpdate::Unchanged)
@@ -1611,6 +1801,34 @@ async fn run_step(ctx: &MacroCtx, plan: &RunPlan, step: &PinnedStep) -> Result<(
                 GripperAction::Open => ctx.gripper("gripper", crate::motion::GripperCommand::Open).await.map(|_| ()),
                 GripperAction::Close => ctx.gripper("gripper", crate::motion::GripperCommand::Close).await.map(|_| ()),
                 GripperAction::Move => ctx.gripper_move("gripper", fraction.unwrap_or(0.0)).await.map(|_| ()),
+            }
+        }
+        PinnedStep::ToolIo { action, zone, hold_ms, vent_ms } => {
+            recheck(ctx, plan).await?;
+            let rt = ctx.sup.tool_io().ok_or_else(|| {
+                fail("TOOL_IO_NOT_READY", "External suction controller is not attached")
+            })?;
+            let map_err = |e: crate::tool_io::EndEffectorError| {
+                let (_, code, msg) = crate::api::ws::tool_io::map_ee_error(e);
+                fail(code, msg)
+            };
+            match action {
+                ToolIoAction::Engage => {
+                    if rt.handle().state().link != crate::tool_io::EndEffectorLinkState::Ready {
+                        return Err(fail("TOOL_IO_NOT_READY", "External suction controller is not ready"));
+                    }
+                    rt.engage(zone.into_ee_zone(), *hold_ms).await.map_err(map_err)?;
+                    ctx.check().await
+                }
+                ToolIoAction::Release => {
+                    let ms = vent_ms.unwrap_or_else(|| rt.config().vent_ms).max(1);
+                    rt.release_zone_and_wait_vent(zone.into_ee_zone(), ms).await.map_err(map_err)?;
+                    ctx.check().await
+                }
+                ToolIoAction::EmergencyCut => {
+                    rt.emergency_cut().await.map_err(map_err)?;
+                    ctx.check().await
+                }
             }
         }
         PinnedStep::Replay { episode_id, speed, gripper } => {

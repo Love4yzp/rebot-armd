@@ -332,6 +332,21 @@ impl ToolIoRuntime {
         self.release_all_and_wait_vent_locked(vent_ms).await
     }
 
+    /// Release `zone` with a physical vent pulse and wait the full `vent_ms`, serialized with
+    /// safety decisions. Whole-tool (`All`) release marks `SafetyMode::Released` and disables
+    /// keepalive; single-zone release preserves keepalive for the remaining zone.
+    pub async fn release_zone_and_wait_vent(
+        &self,
+        zone: EndEffectorZone,
+        vent_ms: u32,
+    ) -> Result<(), EndEffectorError> {
+        let _command = self.commands.lock().await;
+        if zone == EndEffectorZone::All {
+            return self.release_all_and_wait_vent_locked(vent_ms).await;
+        }
+        release_and_wait_vent(self.ee.as_ref(), zone, vent_ms.max(1)).await
+    }
+
     async fn release_all_and_wait_vent_locked(&self, vent_ms: u32) -> Result<(), EndEffectorError> {
         self.safety.lock().unwrap_or_else(|e| e.into_inner()).mode = SafetyMode::Released;
         self.ee.set_keepalive_enabled(false);

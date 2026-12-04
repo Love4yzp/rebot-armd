@@ -1211,4 +1211,6 @@ For suction `grasp`, `adaptive` is unsupported; use the default top-down strateg
 unready tool I/O returns `TOOL_IO_NOT_READY`; an uncommissioned tool returns
 `COMMISSIONING_REQUIRED`. Unknown sealing dimensions select compensated Zone 1 rather than
 dual suction; known undersized parts return `OBJECT_TOO_SMALL_FOR_SUCTION`. Suction `place`
-waits the configured vent duration before retreat. See [the suction design](suction_end_effector_design.md).
+waits the configured vent duration before retreat.
+
+Sequences (`run_sequence`) also accept `{"type": "tool_io", "action": "engage"|"release"|"emergency_cut", "zone": "all"|"1"|"2", "hold_ms": ..., "vent_ms": ...}` steps when an active suction tool is loaded (mutually exclusive with `gripper` steps). A `release` step waits the full `vent_ms` before advancing; sequence cancellation vents cleanly while E-Stop/Fault/SAFE-HOLD enters bounded retention. See [the suction design](suction_end_effector_design.md).
