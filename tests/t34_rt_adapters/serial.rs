@@ -1,3 +1,7 @@
+mod half_duplex;
+#[cfg(target_os = "linux")]
+mod pty;
+
 use super::*;
 use crate::rt_contract_conformance::{zero_tx_allowance, Rig};
 use armd::driver::rt_contract::{ExemptTxClass, RtDriverExt, StopOutput};
