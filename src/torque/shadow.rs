@@ -3023,9 +3023,11 @@ impl ShadowRuntime {
                     && !sent_or_ambig.is_empty()
                     && sent_or_ambig != target_mask;
                 let live_intent = self.state_ref().groups[0].torque_intent;
+                let all_deferred = !target_mask.is_empty()
+                    && target_mask.iter().all(|c| outcomes[c as usize] == MotorWriteOutcome::Deferred);
                 let feetech_internal_defer = self.vendor == VendorKind::Feetech
                     && kind == WriteKind::DisableRequested
-                    && sent_or_ambig.is_empty();
+                    && sent_or_ambig.is_empty() && all_deferred;
                 let is_comparable = !feetech_internal_defer
                     && (live_disable_kind.is_some()
                         || matches!(kind, WriteKind::Enable | WriteKind::Motion | WriteKind::Hold));
