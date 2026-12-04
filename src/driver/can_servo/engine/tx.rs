@@ -284,6 +284,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let effective_bypass = continuity_bypass.for_tx_kind(tx_kind);
         #[cfg(not(target_arch = "wasm32"))]
         let mut built_frame_for_shadow: Option<CanFrame> = None;
+        let mut build_opt = Some(build);
         let res = 'send_body: {
             let expected_lease_gen = self.send_lease_gen;
             let has_pos_force_token = kind.pos_force_token().is_some();
@@ -341,7 +342,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     break 'send_body Err(TxRefusal::BuildRefused);
                 }
             }
-            let Some(frame) = build(self) else {
+            let Some(frame) = build_opt.take().and_then(|b| b(self)) else {
                 if let TxKind::RollbackHold(joint) = kind {
                     if self.active_pos_force_joint() == Some(joint)
                         && !self.pos_force_feedback_valid(joint, self.now())
@@ -893,9 +894,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Err(ref refusal) = res {
             if !self.defer_disable_shadow {
+                let frame_for_scope = built_frame_for_shadow
+                    .or_else(|| build_opt.take().and_then(|b| b(self)));
                 let target_idx = match tx_kind {
                     TxKind::RollbackHold(j) | TxKind::MeasuredHold(j) => Some(j),
-                    _ => built_frame_for_shadow.and_then(|f| {
+                    _ => frame_for_scope.and_then(|f| {
                         self.motor_ids
                             .iter()
                             .position(|&id| u32::from(id) == f.id)

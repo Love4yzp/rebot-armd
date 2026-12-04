@@ -15,6 +15,9 @@ use crate::transport::{CanFrame, CanRxTime, CanTransport, TransportError};
 
 #[path = "rt.rs"]
 mod rt;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "rt_shadow.rs"]
+mod rt_shadow;
 
 pub struct RobStrideArmDriver<C: CanTransport> {
     can: C,

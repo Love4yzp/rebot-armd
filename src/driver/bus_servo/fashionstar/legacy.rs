@@ -13,6 +13,9 @@ use crate::transport::{Transport, TransportError};
 
 #[path = "rt.rs"]
 mod rt;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "rt_shadow.rs"]
+mod rt_shadow;
 
 pub struct FashionStarArmDriver<T: Transport> {
     transport: T,
