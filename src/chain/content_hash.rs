@@ -23,6 +23,15 @@ impl KinematicChain {
             row.map(f64::to_bits).hash(&mut h);
         }
         self.tip.1.map(f64::to_bits).hash(&mut h);
+        h.write_usize(self.link_frames.len());
+        for (name, seg, (r, p)) in &self.link_frames {
+            name.hash(&mut h);
+            h.write_usize(*seg);
+            for row in r {
+                row.map(f64::to_bits).hash(&mut h);
+            }
+            p.map(f64::to_bits).hash(&mut h);
+        }
         h.finish()
     }
 

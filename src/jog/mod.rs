@@ -4,6 +4,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod content_hash;
+pub mod floor;
 pub mod lag;
 pub mod selftest;
 pub mod snapshot;

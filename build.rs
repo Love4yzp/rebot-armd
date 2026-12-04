@@ -86,6 +86,7 @@ fn gzip_file(rel: &str, out_gz: &Path) -> (String, String) {
 /// Sources whose content defines the jog's numerical behaviour and ABI.
 const JOG_SOURCES: &[&str] = &[
     "src/jog/mod.rs",
+    "src/jog/floor.rs",
     "src/jog/lag.rs",
     "src/jog/snapshot.rs",
     "src/jog/step.rs",

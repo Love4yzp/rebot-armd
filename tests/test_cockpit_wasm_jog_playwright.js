@@ -25,7 +25,7 @@ try { ({ chromium } = require('playwright')); } catch (_) { ({ chromium } = requ
 const ROOT = path.resolve(__dirname, '..');
 const ARMD_BIN = process.env.ARMD_BIN || path.join(ROOT, 'target', 'debug', 'armd');
 const SHOT_DIR = process.env.SHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'armd-wasmjog-shots-'));
-const CASES = new Set((process.env.CASES || 'a4,a5,a7,a8,t12,t16,t17,t18,u1,shots').split(','));
+const CASES = new Set((process.env.CASES || 'a4,a5,a7,a8,floor,t12,t16,t17,t18,u1,shots').split(','));
 const FORBIDDEN_PORTS = new Set([18765, 18001, 18990, 8001, 8090, 8765]);
 const PROFILES = { so: path.join(ROOT, 'profiles', 'so_arm101.json'), dm: path.join(ROOT, 'kits', 'recamera-b601dm', 'profile', 'rebot-b601dm.json') };
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
@@ -43,16 +43,16 @@ async function waitFor(fn, ms, label) {
 async function freePort() {
   for (;;) {
     const port = await new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
-    if (!FORBIDDEN_PORTS.has(port)) return port;
+    if (port >= 19000 && !FORBIDDEN_PORTS.has(port)) return port;
   }
 }
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-wasmjog-'));
 
-async function startArmd(config, { operatorPin = null } = {}) {
+async function startArmd(config, { operatorPin = null, extraEnv = {} } = {}) {
   const port = await freePort();
   const child = spawn(ARMD_BIN, ['--follower', 'mock', '--config', config, '--port', String(port), ...(operatorPin ? ['--operator-pin', operatorPin] : ['--no-operator-auth']), '--log-dir', 'off', '--blackbox-dir', 'off', '--episodes-dir', 'off'], {
     cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, RUST_LOG: 'warn', ARMD_APP_CONFIG: 'off', ARMD_POSES: path.join(tmp, `poses-${port}.json`), ARMD_SEQUENCES: path.join(tmp, `seq-${port}.json`) },
+    env: { ...process.env, RUST_LOG: 'warn', ARMD_APP_CONFIG: 'off', ARMD_POSES: path.join(tmp, `poses-${port}.json`), ARMD_SEQUENCES: path.join(tmp, `seq-${port}.json`), ARMD_CALIBRATION: path.join(tmp, `calib-${port}.json`), ARMD_GRASP_SETUP: path.join(tmp, `grasp-${port}.json`), ...extraEnv },
   });
   const pid = child.pid; // killed by this recorded child only
   const out = []; child.stdout.on('data', (c) => out.push(String(c))); child.stderr.on('data', (c) => out.push(String(c)));
@@ -672,6 +672,201 @@ async function caseShots(browser) {
   }
 }
 
+/* ---------- Floor (1.6.5 A3): calibrated table floor + jog_floor_margin_m ---------- */
+async function caseFloor(browser, prof) {
+  const tableZ = prof === 'dm' ? 0.0098 : 0.025;
+  const wantMargin = prof === 'dm' ? 0.005 : 0.010;
+  // Over-table inspect poses (tool pointing down over the table, matching real-world table approach).
+  const floorStart = prof === 'dm' ? [0.0, -1.167, -1.565, 1.435, 0.0, 0.0, 0.0] : [0.0, -0.45, 0.45, 1.35, 0.0, 0.0];
+  const calibPath = path.join(tmp, `calib-floor-${prof}.json`);
+  const camOffset = prof === 'dm' ? [-0.07693966, 0.0050158147, 0.06891869] : [-0.047563, -0.0079, 0.043112];
+  fs.writeFileSync(calibPath, JSON.stringify({
+    camera_mount: {
+      flip: false, rot_deg: 0.0, tilt_deg: -36.99534,
+      offset_m: camOffset,
+      q_end_cam: [0.3046742640999801, -0.6364661370609692, 0.6289449528719083, -0.32636282788757687],
+    },
+    intrinsics: { fx: 803.8447, fy: 802.1145, cx: 320.4257, cy: 184.8627, k1: 0.0, k2: 0.0, p1: 0.0, p2: 0.0, k3: 0.0, width: 640, height: 360 },
+    table_z_m: tableZ,
+    table_z_source: 'camera',
+  }));
+  const armd = await startArmd(PROFILES[prof], { extraEnv: { ARMD_CALIBRATION: calibPath } });
+  const c = await openCockpit(browser, armd, prof, { lang: 'en', width: 1280, height: 900 });
+  const P = c.page;
+  const minCpZ = () => P.evaluate(() => {
+    const tcp = S.obs && S.obs.tcp;
+    const pts = [[0, 0, 0], ...((WJ.body && WJ.body.snapshot && WJ.body.snapshot.workspace && WJ.body.snapshot.workspace.check_points_end_m) || [])];
+    const [x, y, z] = tcp.xyz_m;
+    const [r, p, yaw] = tcp.rpy_rad;
+    const R = wjRpyR(r, p, yaw);
+    let best = Infinity;
+    for (const pt of pts) {
+      const pz = z + R[2][0] * pt[0] + R[2][1] * pt[1] + R[2][2] * pt[2];
+      if (pz < best) best = pz;
+    }
+    return { minZ: best, tcpZ: z, tcpY: y };
+  });
+  try {
+    await prepare(c, prof);
+    await P.evaluate(() => setMode('joint'));
+    await P.evaluate((q) => api('/api/v1/motion/jog', { target_positions: q, epoch_id: S.epoch }), floorStart);
+    await waitFor(() => P.evaluate((q) => S.obs.positions.every((x, i) => Math.abs(x - q[i]) < 0.02) && S.obs.action?.state !== 'running', floorStart), 15000, `${prof} floor start pose`);
+    await P.evaluate(() => { setMode('cart'); setSpeed(2); });
+    await sleep(300);
+    const cal = await (await fetch(`http://127.0.0.1:${armd.port}/api/v1/calibration`)).json();
+    const effFloor = cal.floor && cal.floor.effective_floor_z_m;
+    const margin = await P.evaluate(() => WJ.body.snapshot.jog_floor_margin_m);
+    const jogFloor = effFloor + margin;
+    check(cal.floor && cal.floor.source === 'calibration_camera', `Floor ${prof}: calibration floor source=${cal.floor && cal.floor.source}`);
+    check(Math.abs(effFloor - (tableZ - 0.003)) < 1e-4, `Floor ${prof}: effective_floor_z_m=${effFloor} vs ${tableZ - 0.003}`);
+    check(Math.abs(margin - wantMargin) < 1e-9, `Floor ${prof}: jog_floor_margin_m=${margin} vs ${wantMargin}`);
+
+    // 1. Jog down over the table until FLOOR bit binds and holds steadily.
+    await waitArmable(P);
+    const tr0 = await P.evaluate(() => WJ.trace.length);
+    await holdUntilActive(P, 'ArrowDown');
+    await waitFor(() => P.evaluate((i0) => WJ.trace.slice(i0).some((x) => (x.limited & (1 << 15)) !== 0), tr0), 8000, `${prof} reach floor`);
+    await sleep(600);
+    const activeAtFloor = await P.evaluate(() => ({ state: WJ.state, stepNote: WJ.stepNote, msg: document.querySelector('#wj-line .wj-msg')?.textContent || '', zhMsg: I18N.zh['wj.st.floor'] || '' }));
+    const zStop = await minCpZ();
+    const downTrace = await P.evaluate((i0) => WJ.trace.slice(i0), tr0);
+    const lagHoldCount = downTrace.filter((x) => (x.limited & (1 << 14)) !== 0).length;
+    const floorFrames = downTrace.filter((x) => (x.limited & (1 << 15)) !== 0).length;
+    const zone = P.locator('#cart-zone');
+    await zone.scrollIntoViewIfNeeded();
+    const shotPath = path.join(SHOT_DIR, `wasm-jog-floor-${prof}-en.png`);
+    await zone.screenshot({ path: shotPath });
+    log('shot', shotPath);
+    await P.keyboard.up('ArrowDown');
+    await waitIdle(P);
+
+    const errMm = (zStop.minZ - jogFloor) * 1000;
+    check(activeAtFloor.state === 'Active', `Floor ${prof}: stayed Active at floor (state=${activeAtFloor.state})`);
+    check(activeAtFloor.stepNote === 'wj.st.floor' && /table floor/i.test(activeAtFloor.msg), `Floor ${prof}: refusal text visible "${activeAtFloor.msg}" (zh="${activeAtFloor.zhMsg}")`);
+    check(Math.abs(errMm) <= 2.0, `Floor ${prof}: min_cp_z=${zStop.minZ.toFixed(5)} m vs floor+margin=${jogFloor.toFixed(5)} m (err ${errMm.toFixed(2)} mm <= 2 mm)`);
+    check(lagHoldCount === 0, `Floor ${prof}: zero LAG_HOLD frames (${lagHoldCount}) and ${floorFrames} FLOOR frames`);
+    const unexpectedRejects = c.px.serverRejects.filter((r) => r.code !== 'STOPPED');
+    check(unexpectedRejects.length === 0, `Floor ${prof}: zero unexpected server rejects (${unexpectedRejects.length})`);
+
+    // 2. Lateral motion (+Y) at the floor continues without dropping below floor+margin.
+    await waitArmable(P);
+    const lat0 = await minCpZ();
+    await holdUntilActive(P, 'KeyA');
+    await sleep(900);
+    const lat1 = await minCpZ();
+    const latState = await P.evaluate(() => WJ.state);
+    await P.keyboard.up('KeyA');
+    await waitIdle(P);
+    const latDyMm = (lat1.tcpY - lat0.tcpY) * 1000;
+    check(latState === 'Active' && Math.abs(latDyMm) >= 10.0, `Floor ${prof}: lateral motion at floor continued (dy=${latDyMm.toFixed(1)} mm)`);
+    check(lat1.minZ >= jogFloor - 0.002, `Floor ${prof}: lateral motion stayed above floor (minZ=${lat1.minZ.toFixed(5)} m)`);
+
+    // 2b. Lateral at floor WITH pitch (Base frame: KeyD + KeyE held together) makes lateral progress
+    // instead of stalling to zero when pitch would dip into the floor.
+    await P.evaluate(() => { if (typeof setCartFrame === 'function') setCartFrame('base'); else C.frame = 'base'; });
+    await waitArmable(P);
+    const lp0 = await minCpZ();
+    await P.keyboard.down('KeyE');
+    await holdUntilActive(P, 'KeyD');
+    await sleep(900);
+    const lp1 = await minCpZ();
+    const lpState = await P.evaluate(() => WJ.state);
+    await P.keyboard.up('KeyD');
+    await P.keyboard.up('KeyE');
+    await waitIdle(P);
+    const lpDyMm = (lp1.tcpY - lp0.tcpY) * 1000;
+    check(lpState === 'Active' && Math.abs(lpDyMm) >= 10.0, `Floor ${prof}: lateral+pitch at floor continued (dy=${lpDyMm.toFixed(1)} mm)`);
+    check(lp1.minZ >= jogFloor - 0.002, `Floor ${prof}: lateral+pitch stayed above floor (minZ=${lp1.minZ.toFixed(5)} m)`);
+
+    // 3. Up WITH pitch at floor (Base frame: ArrowUp + KeyE held together) lifts cleanly off floor.
+    await waitArmable(P);
+    const upP0 = await minCpZ();
+    await P.keyboard.down('KeyE');
+    await holdUntilActive(P, 'ArrowUp');
+    await sleep(800);
+    const upP1 = await minCpZ();
+    const upPState = await P.evaluate(() => WJ.state);
+    await P.keyboard.up('ArrowUp');
+    await P.keyboard.up('KeyE');
+    await waitIdle(P);
+    const upPDzMm = (upP1.tcpZ - upP0.tcpZ) * 1000;
+    check(upPState === 'Active' && upPDzMm >= 10.0, `Floor ${prof}: up+pitch at floor lifted (tcp_dz=+${upPDzMm.toFixed(1)} mm)`);
+    check(upP1.minZ >= jogFloor - 0.002, `Floor ${prof}: up+pitch stayed above floor (minZ=${upP1.minZ.toFixed(5)} m)`);
+
+    // 3b. Pure UP always works and clears FLOOR bit.
+    await waitArmable(P);
+    const up0 = await minCpZ();
+    const trUp0 = await P.evaluate(() => WJ.trace.length);
+    await holdUntilActive(P, 'ArrowUp');
+    await sleep(700);
+    const up1 = await minCpZ();
+    const upTrace = await P.evaluate((i0) => WJ.trace.slice(i0), trUp0);
+    await P.keyboard.up('ArrowUp');
+    await waitIdle(P);
+    const upDzMm = (up1.minZ - up0.minZ) * 1000;
+    check(upDzMm >= 10.0 && upTrace.every((x) => (x.limited & (1 << 15)) === 0), `Floor ${prof}: up motion worked (dz=+${upDzMm.toFixed(1)} mm, floor_bits=${upTrace.filter((x) => (x.limited & (1 << 15)) !== 0).length})`);
+
+    // 4. SO wrist-low pose at floor: non-end capsule (`wrist_link`/`lower_arm_link`) hits floor
+    // while TCP/check_points are still well above jog_floor -> client FLOOR fires before any daemon refusal.
+    let wristLow = null;
+    if (prof === 'so') {
+      const wristWaypoints = [
+        [0.0, -0.20, 0.40, 0.50, 0.0, 0.0],
+        [0.0, 0.30, -0.20, -0.20, 0.0, 0.0],
+        [0.0, 0.75, -0.75, -0.70, 0.0, 0.0],
+      ];
+      await waitFor(() => P.evaluate(() => (S.obs.velocities || []).every((v) => Math.abs(v) < 0.02)), 3000, 'so zero velocity before wrist-low');
+      await P.evaluate(() => setMode('joint'));
+      for (const wp of wristWaypoints) {
+        await P.evaluate((q) => api('/api/v1/motion/jog', { target_positions: q, epoch_id: S.epoch }), wp);
+        await waitFor(() => P.evaluate((q) => S.obs.positions.every((x, i) => Math.abs(x - q[i]) < 0.02) && S.obs.action?.state !== 'running', wp), 15000, 'so wrist-low staging pose');
+      }
+      await P.evaluate(() => { setMode('cart'); setSpeed(2); });
+      await sleep(300);
+      await waitArmable(P);
+      const trW0 = await P.evaluate(() => WJ.trace.length);
+      await holdUntilActive(P, 'ArrowDown');
+      await waitFor(() => P.evaluate((i0) => WJ.trace.slice(i0).some((x) => (x.limited & (1 << 15)) !== 0), trW0), 8000, 'so wrist-low reach floor');
+      await sleep(500);
+      const wState = await P.evaluate(() => ({ state: WJ.state, stepNote: WJ.stepNote }));
+      const wPos = await minCpZ();
+      const wTrace = await P.evaluate((i0) => WJ.trace.slice(i0), trW0);
+      await P.keyboard.up('ArrowDown');
+      await waitIdle(P);
+      const wFloorFrames = wTrace.filter((x) => (x.limited & (1 << 15)) !== 0).length;
+      const wLagHold = wTrace.filter((x) => (x.limited & (1 << 14)) !== 0).length;
+      check(wState.state === 'Active' && wState.stepNote === 'wj.st.floor' && wFloorFrames > 0, `Floor so wrist-low: client FLOOR fired (state=${wState.state}, note=${wState.stepNote}, frames=${wFloorFrames})`);
+      check(wLagHold === 0, `Floor so wrist-low: zero LAG_HOLD (${wLagHold})`);
+      check(wPos.minZ > jogFloor + 0.015, `Floor so wrist-low: clamped by non-end capsule while check_points stayed high (min_cp_z=${wPos.minZ.toFixed(5)} m > ${(jogFloor + 0.015).toFixed(5)} m)`);
+      wristLow = { floor_frames: wFloorFrames, lag_hold_frames: wLagHold, min_cp_z_m: +wPos.minZ.toFixed(5) };
+    }
+
+    const totalUnexpectedRejects = c.px.serverRejects.filter((r) => r.code !== 'STOPPED');
+    check(totalUnexpectedRejects.length === 0, `Floor ${prof}: zero unexpected server rejects across all checks (${totalUnexpectedRejects.length})`);
+    check(c.errors.length === 0, `Floor ${prof}: no page errors (${c.errors.join(' | ')})`);
+    results.metrics[`floor_${prof}`] = {
+      table_z_m: tableZ,
+      effective_floor_z_m: +effFloor.toFixed(5),
+      jog_floor_margin_m: margin,
+      floor_plus_margin_m: +jogFloor.toFixed(5),
+      stop_min_cp_z_m: +zStop.minZ.toFixed(5),
+      stop_tcp_z_m: +zStop.tcpZ.toFixed(5),
+      stop_err_mm: +errMm.toFixed(2),
+      floor_frames: floorFrames,
+      lag_hold_frames: lagHoldCount,
+      lateral_dy_mm: +latDyMm.toFixed(2),
+      lateral_pitch_dy_mm: +lpDyMm.toFixed(2),
+      up_pitch_tcp_dz_mm: +upPDzMm.toFixed(2),
+      up_dz_mm: +upDzMm.toFixed(2),
+      ...(wristLow ? { wrist_low: wristLow } : {}),
+      msg_en: activeAtFloor.msg,
+      msg_zh: activeAtFloor.zhMsg,
+      screenshot: shotPath,
+    };
+    results.consoleErrors.push(...c.consoleErrors.map((e) => `floor_${prof}: ${e}`));
+  } finally { await dumpLog(c); await c.ctx.close(); await armd.stop(); }
+}
+
 /* ---------- A8: pre-gzipped assets, WebAssembly.instantiateStreaming, uncompressed digest ---------- */
 function rawGet(port, reqPath, headers = {}) {
   return new Promise((res, rej) => {
@@ -751,7 +946,7 @@ if (require.main === module) (async () => {
   const browser = await chromium.launch(LAUNCH);
   try {
     for (const prof of ['so', 'dm']) {
-      for (const [name, fn] of [['a4', caseA4], ['a5', caseA5], ['t12', caseT12], ['t17', caseT17], ['t18', caseT18], ['a7', caseA7], ['t16', caseT16], ['u1', caseU1]]) {
+      for (const [name, fn] of [['a4', caseA4], ['a5', caseA5], ['floor', caseFloor], ['t12', caseT12], ['t17', caseT17], ['t18', caseT18], ['a7', caseA7], ['t16', caseT16], ['u1', caseU1]]) {
         if (!CASES.has(name)) continue;
         log(`== ${name} ${prof}`);
         try { await fn(browser, prof); } catch (e) { fails++; log(`FAIL ${name} ${prof}: ${e.stack || e.message}`); }

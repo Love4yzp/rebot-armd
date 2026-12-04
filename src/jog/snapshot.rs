@@ -36,6 +36,37 @@ pub const MAX_BASE_LOOK_WMAX_RPS: f64 = MAX_VIEW_LOOK_WMAX_RPS;
 /// Damping threshold on the smallest singular value of the weighted task Jacobian (§1.2 item 5).
 /// Placeholder until measured per profile in sim (open question 1).
 pub const DEFAULT_SIGMA0: f64 = 0.02;
+/// Default jog-only clearance above `workspace.floor_z_m` for non-Feetech arms (DM, m).
+pub const DEFAULT_JOG_FLOOR_MARGIN_M: f64 = 0.005;
+/// Default jog-only clearance above `workspace.floor_z_m` for Feetech arms (SO, m).
+pub const FEETECH_JOG_FLOOR_MARGIN_M: f64 = 0.010;
+/// Upper bound on profile `jog_floor_margin_m` (m).
+pub const MAX_JOG_FLOOR_MARGIN_M: f64 = 0.25;
+
+/// Allocation-free resolution of `jog_floor_margin_m` for RT hashing (`kin_content_hash`).
+pub(crate) fn resolve_jog_floor_margin_inline(cfg: &ArmConfig) -> Result<f64, ()> {
+    match cfg.jog_floor_margin_m {
+        Some(m) if m.is_finite() && (0.0..=MAX_JOG_FLOOR_MARGIN_M).contains(&m) => Ok(m),
+        Some(_) => Err(()),
+        None => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if cfg.feetech.is_some() {
+                return Ok(FEETECH_JOG_FLOOR_MARGIN_M);
+            }
+            Ok(DEFAULT_JOG_FLOOR_MARGIN_M)
+        }
+    }
+}
+
+/// Resolve and validate `jog_floor_margin_m` (m).
+pub fn resolve_jog_floor_margin_m(cfg: &ArmConfig) -> Result<f64, String> {
+    resolve_jog_floor_margin_inline(cfg).map_err(|()| {
+        format!(
+            "jog_floor_margin_m must be finite in [0, {MAX_JOG_FLOOR_MARGIN_M:.2}] m (got {:?})",
+            cfg.jog_floor_margin_m
+        )
+    })
+}
 
 fn default_view_wmax() -> f64 { DEFAULT_VIEW_LOOK_WMAX_RPS }
 fn default_cart_wmax() -> f64 { DEFAULT_BASE_LOOK_WMAX_RPS }
@@ -198,6 +229,8 @@ pub struct KinSnapshot {
     pub tuning: JogTuning,
     /// Resolved per-arm-joint servo lag model and derived speed caps (1.6.5 A2).
     pub jog_lag: ResolvedJogLag,
+    /// Jog-only clearance above `workspace.floor_z_m` (m, >= 0; 1.6.5 A3).
+    pub jog_floor_margin_m: f64,
 }
 
 /// Period at which the profile expects servo targets to be served: the Feetech release grid
@@ -244,6 +277,7 @@ impl KinSnapshot {
         }
         let servo = cfg.servo_limits();
         let jog_lag = ResolvedJogLag::from_config(cfg, served_period_s)?;
+        let jog_floor_margin_m = resolve_jog_floor_margin_m(cfg)?;
         Ok(Self {
             schema: SNAPSHOT_SCHEMA,
             kin_abi: KIN_ABI,
@@ -269,8 +303,18 @@ impl KinSnapshot {
             caps,
             tuning: JogTuning { rot_weight: k::PAR.w, sigma0: DEFAULT_SIGMA0 },
             jog_lag,
+            jog_floor_margin_m,
         })
     }
+}
+
+/// Pre-resolved non-base link capsule for alloc-free floor checks in `JogState::step`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FloorCapsule {
+    pub frame: crate::chain::FrameRef,
+    pub a_m: [f64; 3],
+    pub b_m: [f64; 3],
+    pub radius_m: f64,
 }
 
 /// The jog's view of one arm, rebuilt from a [`KinSnapshot`]. Every method is alloc-free.
@@ -292,6 +336,14 @@ pub struct JogModel {
     pub(crate) period: f64,
     pub(crate) caps: JogCaps,
     pub(crate) tuning: JogTuning,
+    /// Effective jog floor plane (`workspace.floor_z_m + jog_floor_margin_m`), `None` without a workspace.
+    pub(crate) jog_floor_z_m: Option<f64>,
+    /// Underlying workspace hard floor (`workspace.floor_z_m`), `None` without a workspace.
+    pub(crate) hard_floor_z_m: Option<f64>,
+    /// End-frame check points checked against `jog_floor_z_m` (always starts with `[0, 0, 0]`).
+    pub(crate) floor_check_points: Vec<[f64; 3]>,
+    /// Pre-resolved non-base link capsules checked against `jog_floor_z_m` (matches armd's floor rule).
+    pub(crate) floor_capsules: Vec<FloorCapsule>,
 }
 
 fn finite(v: f64, what: &str) -> Result<f64, String> {
@@ -378,7 +430,71 @@ impl JogModel {
         let v_lag = s.jog_lag.validate_and_extract(arm_dof, lead)?;
         let mut dead_band = [0.0; JOG_MAX_DOF];
         dead_band[..arm_dof].copy_from_slice(&s.jog_lag.dead_band_rad[..arm_dof]);
-        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, dead_band, lead, period, caps: c, tuning: t })
+        if !s.jog_floor_margin_m.is_finite() || !(0.0..=MAX_JOG_FLOOR_MARGIN_M).contains(&s.jog_floor_margin_m) {
+            return Err(format!(
+                "jog_floor_margin_m must be finite in [0, {MAX_JOG_FLOOR_MARGIN_M:.2}] m (got {})",
+                s.jog_floor_margin_m
+            ));
+        }
+        let (jog_floor_z_m, hard_floor_z_m, floor_check_points, floor_capsules) = match &s.workspace {
+            Some(ws) => {
+                let floor_z = finite(f64::from(ws.floor_z_m), "workspace.floor_z_m")?;
+                let mut pts: Vec<[f64; 3]> = Vec::with_capacity(1 + ws.check_points_end_m.len());
+                pts.push([0.0, 0.0, 0.0]);
+                let mut push_unique = |raw: [f64; 3], what: &str| -> Result<(), String> {
+                    if !raw.iter().all(|v| v.is_finite()) {
+                        return Err(format!("{what} is not finite"));
+                    }
+                    let dup = pts.iter().any(|p| {
+                        (p[0] - raw[0]).abs() <= 1e-9
+                            && (p[1] - raw[1]).abs() <= 1e-9
+                            && (p[2] - raw[2]).abs() <= 1e-9
+                    });
+                    if !dup {
+                        if pts.len() >= super::floor::MAX_FLOOR_CHECK_POINTS {
+                            return Err(format!(
+                                "floor check points exceed limit {}",
+                                super::floor::MAX_FLOOR_CHECK_POINTS
+                            ));
+                        }
+                        pts.push(raw);
+                    }
+                    Ok(())
+                };
+                for p in &ws.check_points_end_m {
+                    push_unique(p.map(f64::from), "workspace.check_points_end_m")?;
+                }
+                if s.tcp_offset != [0.0; 3] {
+                    push_unique(s.tcp_offset, "tcp_offset")?;
+                }
+                for p in &s.permanent_tool_check_points_end_m {
+                    push_unique(p.map(f64::from), "permanent_tool_check_points_end_m")?;
+                }
+                for p in &s.transient_payload_check_points_end_m {
+                    push_unique(p.map(f64::from), "transient_payload_check_points_end_m")?;
+                }
+                let mut caps_out = Vec::with_capacity(ws.link_capsules.len());
+                for cap in &ws.link_capsules {
+                    let a_m = cap.a_m.map(f64::from);
+                    let b_m = cap.b_m.map(f64::from);
+                    let radius_m = finite(f64::from(cap.radius_m), "workspace.link_capsules.radius_m")?;
+                    if !a_m.iter().chain(&b_m).all(|v| v.is_finite()) || radius_m < 0.0 {
+                        return Err("workspace.link_capsules must have finite endpoints and non-negative radius".into());
+                    }
+                    if let Some(frame) = model.resolve_frame(&cap.frame) {
+                        if !matches!(frame, crate::chain::FrameRef::BaseRel(_, _)) {
+                            if caps_out.len() >= crate::model::MAX_LINK_CAPSULES {
+                                return Err(format!("workspace.link_capsules exceeds limit {}", crate::model::MAX_LINK_CAPSULES));
+                            }
+                            caps_out.push(FloorCapsule { frame, a_m, b_m, radius_m });
+                        }
+                    }
+                }
+                (Some(floor_z + s.jog_floor_margin_m), Some(floor_z), pts, caps_out)
+            }
+            None => (None, None, Vec::new(), Vec::new()),
+        };
+        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, dead_band, lead, period, caps: c, tuning: t, jog_floor_z_m, hard_floor_z_m, floor_check_points, floor_capsules })
     }
 
     /// Parse JSON and rebuild.
@@ -396,6 +512,19 @@ impl JogModel {
     pub fn dead_band_rad(&self) -> &[f64; JOG_MAX_DOF] { &self.dead_band }
     pub(crate) fn has_dead_band(&self) -> bool { self.dead_band[..self.arm_dof].iter().any(|&b| b > 0.0) }
     pub fn r_end_cam(&self) -> &Mat3 { &self.r_end_cam }
+    pub fn jog_floor_z_m(&self) -> Option<f64> { self.jog_floor_z_m }
+    pub fn floor_check_points(&self) -> &[[f64; 3]] { &self.floor_check_points }
+    /// Lowest world-Z across end origin and `check_points_end_m` at `q` (m).
+    pub fn min_floor_z(&self, q: &[f64]) -> f64 {
+        let f = self.frames(q);
+        super::floor::min_pose_z(self, &f)
+    }
+
+    /// Lowest world-Z across all non-base `workspace.link_capsules` at `q` (m), or `None` if none.
+    pub fn min_capsule_z(&self, q: &[f64]) -> Option<f64> {
+        let f = self.frames(q);
+        super::floor::min_capsule_pose_z(self, &f)
+    }
 
     /// World frames of the end link for armd angles `q` (at least `arm_dof` entries).
     pub fn frames(&self, q: &[f64]) -> ChainFrames {

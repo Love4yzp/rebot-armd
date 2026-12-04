@@ -218,6 +218,9 @@ fn self_test_rejects_each_altered_row() {
             ).unwrap();
         }, 0),
         ("servo_velocity_limits", |s| s.servo_max_velocity[1] = f32::from_bits(s.servo_max_velocity[1].to_bits() + 1), 0),
+        ("floor", |s| s.jog_floor_margin_m += 0.002, 0),
+        ("floor", |s| s.workspace.as_mut().unwrap().floor_z_m += 0.01, 0),
+        ("floor", |s| s.workspace.as_mut().unwrap().check_points_end_m[0][2] -= 0.005, 0),
     ];
     for cfg in [b601_modified(), so101_modified()] {
         let is_builtin = cfg.arm_model.chain().is_none();
@@ -500,9 +503,16 @@ fn lcg(seed: &mut u64) -> f64 {
 fn parity_vectors() -> Value {
     let mut profiles = Vec::new();
     // the last profile lifts the caps and lowers σ0 so the stretched seed makes solver steps
-    // above BRANCH_RAD (a BRANCH vector)
+    // above BRANCH_RAD (a BRANCH vector); the floor profiles place a calibrated table just below
+    // the start pose so native/WASM parity covers FLOOR clamping, lateral sliding, and upward escape.
+    let mut b601_floor = b601();
+    b601_floor.workspace.as_mut().unwrap().floor_z_m = 0.095;
+    let mut so101_floor = so101();
+    so101_floor.workspace.as_mut().unwrap().floor_z_m = 0.090;
     for (name, cfg, fast) in [("b601_dm", b601_modified(), false), ("so_arm101", so101_modified(), false),
-        ("b601_dm_stock", b601(), false), ("so_arm101_stock", so101(), false), ("b601_dm_branch", b601(), true)] {
+        ("b601_dm_stock", b601(), false), ("so_arm101_stock", so101(), false),
+        ("b601_dm_floor", b601_floor, false), ("so_arm101_floor", so101_floor, false),
+        ("b601_dm_branch", b601(), true)] {
         let mut snap = snapshot(&cfg);
         if fast {
             snap.caps.linear_mps = 3.0;
@@ -602,6 +612,16 @@ fn parity_vectors() -> Value {
                             frame = FRAME_BASE;
                             twist = [0.0, 0.0, 0.0, 0.0, 0.1, 0.0];
                         }
+                    }
+                } else if name.ends_with("_floor") && (26..36).contains(&i) {
+                    // Deterministically exercise FLOOR downward clamp, diagonal slide, lateral slide,
+                    // upward escape, and MODE_JOINT_RATE wrist pitch floor bisection.
+                    frame = FRAME_BASE;
+                    match i {
+                        26..=31 => twist = [0.0, 0.0, -0.25, 0.0, 0.0, 0.0],
+                        32..=33 => twist = [0.0, 0.08, -0.10, 0.0, 0.0, 0.0],
+                        34 => twist = [0.0, 0.08, 0.0, 0.0, 0.0, 0.0],
+                        _ => twist = [0.0, 0.0, 0.12, 0.0, 0.0, 0.0],
                     }
                 }
                 let speed_scale = if !fast && (22..26).contains(&i) {
@@ -704,6 +724,7 @@ fn parity_vectors_are_deterministic_and_exercise_statuses() {
         ("VELOCITY", armd::jog::step::limited::VELOCITY),
         ("LAG_CAP", armd::jog::step::limited::LAG_CAP),
         ("LAG_HOLD", armd::jog::step::limited::LAG_HOLD),
+        ("FLOOR", armd::jog::step::limited::FLOOR),
     ] {
         assert_ne!(seen_limited & bit, 0, "limited flag {name} missing from parity vectors ({seen_limited:#b})");
     }

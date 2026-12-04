@@ -125,6 +125,7 @@ fn snapshot_field_mutations_change_the_kin_content_hash() {
     });
     m.check("workspace presence", |x| x.cfg.workspace = None);
     m.check("workspace floor", |x| x.ws().floor_z_m += 0.01);
+    m.check("jog floor margin", |x| x.cfg.jog_floor_margin_m = Some(0.015));
     m.check("workspace minimum", |x| x.ws().box_min_m[0] -= 0.01);
     m.check("workspace maximum", |x| x.ws().box_max_m[0] += 0.01);
     m.check("workspace max reach", |x| x.ws().max_reach_m = None);
@@ -285,6 +286,16 @@ fn chain_geometry_mutations_change_the_kin_content_hash() {
     m.check_geometry("canonical end frame rotation", |g| g.tip_rot[0][0] += 0.01);
     m.check_geometry("canonical end frame flag", |g| {
         g.canonical_end_frame ^= true
+    });
+    assert!(!g.link_frames.is_empty(), "so_arm101 should export URDF link frames");
+    m.check_geometry("link frame name", |g| g.link_frames[0].name.push('_'));
+    m.check_geometry("link frame segment", |g| {
+        g.link_frames[0].seg = usize::from(g.link_frames[0].seg == 0);
+    });
+    m.check_geometry("link frame rotation", |g| g.link_frames[0].r[0][0] += 0.01);
+    m.check_geometry("link frame position", |g| g.link_frames[0].p[0] += 0.01);
+    m.check_geometry("oversized link frame name uses cached digest", |g| {
+        g.link_frames[0].name = "link".repeat(MAX_LABEL_BYTES + 1);
     });
 }
 

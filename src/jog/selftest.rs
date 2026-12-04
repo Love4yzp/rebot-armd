@@ -194,6 +194,36 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> R
     if !lag_match {
         return fail("jog_lag", format!("live {want_lag:?}, snapshot {:?}", back.jog_lag));
     }
+    let want_margin = super::snapshot::resolve_jog_floor_margin_m(cfg)
+        .map_err(|e| SelfTestFailure { check: "floor", detail: e })?;
+    if !f64_close(back.jog_floor_margin_m, want_margin) {
+        return fail("floor", format!("jog_floor_margin_m live {want_margin}, snapshot {}", back.jog_floor_margin_m));
+    }
+    let ws_match = match (&cfg.workspace, &back.workspace) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.floor_z_m.to_bits() == b.floor_z_m.to_bits()
+                && a.check_points_end_m.len() == b.check_points_end_m.len()
+                && a.check_points_end_m
+                    .iter()
+                    .zip(&b.check_points_end_m)
+                    .all(|(p, q)| (0..3).all(|i| p[i].to_bits() == q[i].to_bits()))
+                && a.link_capsules.len() == b.link_capsules.len()
+                && a.link_capsules.iter().zip(&b.link_capsules).all(|(x, y)| {
+                    x.id == y.id
+                        && x.frame == y.frame
+                        && x.radius_m.to_bits() == y.radius_m.to_bits()
+                        && (0..3).all(|i| {
+                            x.a_m[i].to_bits() == y.a_m[i].to_bits()
+                                && x.b_m[i].to_bits() == y.b_m[i].to_bits()
+                        })
+                })
+        }
+        _ => false,
+    };
+    if !ws_match {
+        return fail("floor", "workspace floor_z_m or check_points_end_m differ");
+    }
     Ok(())
 }
 

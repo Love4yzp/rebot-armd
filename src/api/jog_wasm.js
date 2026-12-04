@@ -20,6 +20,7 @@
     ECHO_HOLD: 1 << 12,
     POSITION_LIMIT: 1 << 13,
     LAG_HOLD: 1 << 14,
+    FLOOR: 1 << 15,
   };
   const STATUS = ['OK', 'SINGULAR', 'REFUSED', 'BRANCH', 'INVALID_INPUT', 'INVALID_HANDLE'];
   const enc = new TextEncoder();
