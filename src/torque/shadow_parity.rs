@@ -3,8 +3,95 @@
 
 use super::pr3_model::{envelope_blocks_rest_gate, partial_disable_covers_channels};
 use super::reducer::is_rest_gate_participant;
-use super::shadow::{DivergenceCategory, ShadowRecord};
+use super::shadow::{DivergenceCategory, ShadowOwner, ShadowRecord};
+use super::shadow_metrics::ShadowEventKind;
 use super::types::*;
+
+/// Maximum number of subsequent control releases allowed for live `SafetyState::Moving`
+/// to settle after a user `Stop` or `LeaseLoss` before flagging a real stop parity divergence.
+pub(crate) const STOP_SETTLE_MAX_TICKS: u8 = 3;
+
+/// Maximum elapsed time (µs) allowed for live `SafetyState::Moving` to settle after a user
+/// `Stop` or `LeaseLoss` before flagging a real stop parity divergence (100 ms).
+pub(crate) const STOP_SETTLE_MAX_US: u64 = 100 * US_PER_MS;
+
+/// Deferred stop-settle obligation tracked off-thread by `TorqueShadowConsumer` (S3):
+/// when live is still `SafetyState::Moving` at Stop/LeaseLoss enqueue time (intent already agrees),
+/// wait up to `STOP_SETTLE_MAX_TICKS` releases / `STOP_SETTLE_MAX_US` for live to leave `Moving`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingStopSettle {
+    pub stop_now_us: u64,
+    pub owner: ShadowOwner,
+    pub ev_kind: ShadowEventKind,
+    pub stop_kind: StopKind,
+    pub pred_drive_state: DriveState,
+    pub pred_intent: TorqueIntent,
+    pub ticks_observed: u8,
+}
+
+/// Evaluate Stop / LeaseLoss settle progression on a subsequent `Event::Release`.
+/// Returns `Some((pending, detail))` when live remains `Moving` past the settle bound.
+pub(crate) fn step_pending_stop_settle(
+    slot: &mut Option<PendingStopSettle>,
+    rec: &ShadowRecord,
+) -> Option<(PendingStopSettle, String)> {
+    let mut pending = (*slot)?;
+    if rec.live.live_stopped {
+        *slot = None;
+        return None;
+    }
+    pending.ticks_observed = pending.ticks_observed.saturating_add(1);
+    let elapsed_us = rec.now_us.saturating_sub(pending.stop_now_us);
+    if pending.ticks_observed > STOP_SETTLE_MAX_TICKS || elapsed_us > STOP_SETTLE_MAX_US {
+        *slot = None;
+        let detail = format!(
+            "stop parity mismatch ({:?}): live remained Moving after {} ticks ({} us > bound); pred=(state={:?}, stopped=true, intent={:?})",
+            pending.stop_kind,
+            pending.ticks_observed,
+            elapsed_us,
+            pending.pred_drive_state,
+            pending.pred_intent
+        );
+        return Some((pending, detail));
+    }
+    *slot = Some(pending);
+    None
+}
+
+/// Check if an `Event::Stop` mismatch is solely live still being in `SafetyState::Moving`
+/// (with matching `torque_intent`) and should be deferred via `PendingStopSettle` instead of
+/// immediately flagging a divergence. Returns `true` if deferred into `slot`.
+pub(crate) fn try_defer_stop_settle(
+    slot: &mut Option<PendingStopSettle>,
+    rec: &ShadowRecord,
+    ev_kind: ShadowEventKind,
+) -> bool {
+    let Some(Event::Stop { kind, .. }) = rec.event else {
+        return false;
+    };
+    if !matches!(kind, StopKind::Stop | StopKind::LeaseLoss) {
+        return false;
+    }
+    let pred_stopped = !matches!(
+        rec.post_drive_state,
+        DriveState::OperationEnabled | DriveState::ReadyToSwitchOn
+    );
+    if rec.post_intent == rec.live.live_intent && pred_stopped && !rec.live.live_stopped {
+        if slot.is_none() {
+            *slot = Some(PendingStopSettle {
+                stop_now_us: rec.now_us,
+                owner: rec.owner,
+                ev_kind,
+                stop_kind: kind,
+                pred_drive_state: rec.post_drive_state,
+                pred_intent: rec.post_intent,
+                ticks_observed: 0,
+            });
+        }
+        return true;
+    }
+    false
+}
 
 /// Structured parity mismatch returned by PR3 parity checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +129,7 @@ pub(crate) fn check_pr3_event_parity(
             WriteKind::Hold => check_write_hold_parity(rec, wr, st),
             _ => None,
         },
-        Event::SerialTimeout { device, now_us } => check_serial_timeout_parity(device, now_us, st),
+        Event::SerialTimeout { device, now_us } => check_serial_timeout_parity(rec, device, now_us, st),
         Event::CausalSample(sample) => check_causal_sample_parity(rec, sample, st, prev_state),
         Event::HandshakeResult {
             group,
@@ -214,6 +301,7 @@ fn check_write_hold_parity(
 }
 
 fn check_serial_timeout_parity(
+    rec: &ShadowRecord,
     device: u8,
     now_us: u64,
     st: &TorqueState,
@@ -223,6 +311,16 @@ fn check_serial_timeout_parity(
     }
     let d = device as usize;
     let silence = st.config.devices[d].poison_silence_us;
+    if let Some(live_q) = rec.live.live_quarantine_us {
+        if live_q < silence {
+            return Some(ParityMismatch {
+                category: DivergenceCategory::CausalTimingOrder,
+                detail: format!(
+                    "serial_timeout device {device} live quarantine duration ({live_q} us) < reducer poison_silence_us ({silence} us)"
+                ),
+            });
+        }
+    }
     if silence > 0 {
         let min_until = now_us.saturating_add(silence);
         if st.devices[d].poisoned_until_us < min_until {
@@ -301,6 +399,18 @@ fn check_causal_sample_parity(
 
     let rec_idx = ch_cfg.recipient as usize;
     if invalid {
+        if rec.live.live_sample_accepted == Some(true) {
+            return Some(ParityMismatch {
+                category: DivergenceCategory::CausalTimingOrder,
+                detail: format!(
+                    "live accepted invalid causal_sample on ch {} rejected by reducer (rx={} now={} drift={})",
+                    sample.channel,
+                    sample.rx_timestamp_us,
+                    sample.now_us,
+                    sample.clock_offset_drift_us
+                ),
+            });
+        }
         if rec_idx < st.config.recipient_count as usize && st.rest_windows[rec_idx].count != 0 {
             return Some(ParityMismatch {
                 category: DivergenceCategory::CausalTimingOrder,

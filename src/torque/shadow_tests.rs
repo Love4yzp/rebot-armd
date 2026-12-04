@@ -216,6 +216,7 @@ fn grouped_hand_topology_runs_through_shadow_on_both_owners() {
         });
         rt.enqueue(ShadowInputKind::EnableStart {
             live_op_id: op,
+            enable_window_us: None,
             live_refusal: None,
             live_intent: TorqueIntent::On,
             live_is_torqued: true,

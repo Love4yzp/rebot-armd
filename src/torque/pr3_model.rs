@@ -12,21 +12,15 @@ use serde::{Deserialize, Serialize};
 use super::reducer::{group_active_channels, is_sample_fresh, predict_group_hold_mask};
 use super::types::*;
 
-/// Feetech RT qualification enable window (`QUALIFICATION_ENABLE_WINDOW = 750 ms`) plus one
-/// 50 Hz release boundary margin (50 ms) so valid qualification enables never falsely expire
-/// in the reducer before live finishes.
-pub const FEETECH_QUALIFICATION_ENABLE_DEADLINE_US: u64 = 800 * US_PER_MS;
+/// Exact Feetech RT qualification enable window matching `QUALIFICATION_ENABLE_WINDOW` (750 ms).
+/// Non-qualification Feetech and all other vendors default to `DEFAULT_ENABLE_DEADLINE_US` (500 ms);
+/// each live attempt carries its exact effective window via `Event::EnableStart::enable_window_us`.
+pub const FEETECH_QUALIFICATION_ENABLE_DEADLINE_US: u64 = 750 * US_PER_MS;
 
-/// Vendor-aware enable handshake deadline (µs) matching live driver qualification windows.
+/// Default enable handshake deadline (µs) when an attempt does not supply an explicit window.
 #[inline]
-pub const fn enable_deadline_us_for_vendor(vendor: VendorKind) -> u64 {
-    match vendor {
-        VendorKind::Feetech => FEETECH_QUALIFICATION_ENABLE_DEADLINE_US,
-        VendorKind::Damiao
-        | VendorKind::FashionStar
-        | VendorKind::RobStride
-        | VendorKind::GenericGrouped => DEFAULT_ENABLE_DEADLINE_US,
-    }
+pub const fn enable_deadline_us_for_vendor(_vendor: VendorKind) -> u64 {
+    DEFAULT_ENABLE_DEADLINE_US
 }
 
 /// Shared rest-envelope verdict derived from `RestPoseEnvelope::check_arm_sample` (`stopped_disable.rs`).

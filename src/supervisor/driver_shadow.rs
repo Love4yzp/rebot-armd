@@ -705,18 +705,6 @@ impl SupervisorInner {
         }
     }
 
-    /// True when live motion is stopped for Stop / LeaseLoss parity: either `SafetyState` is not
-    /// `Moving`, OR live has just cancelled active motion (`stop_motion()` clears trajectory/servo
-    /// before the next tick transitions `SafetyState::Moving -> Armed`), OR a guard hold is active.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    fn shadow_motion_stopped_for_stop(&self) -> bool {
-        !matches!(self.safety.state(), SafetyState::Moving)
-            || (self.active_trajectory.is_none() && self.servo_target.is_none())
-            || self.collision.hold.is_some()
-            || self.torque_guard.hold.is_some()
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn shadow_record_user_stop_for(
@@ -733,7 +721,7 @@ impl SupervisorInner {
             {
                 return;
             }
-            let live_stopped = self.shadow_motion_stopped_for_stop();
+            let live_stopped = !matches!(self.safety.state(), SafetyState::Moving);
             self.torque_shadow.tap_tracker_mut().clear_grasp_dedup();
             self.torque_shadow
                 .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
@@ -804,7 +792,7 @@ impl SupervisorInner {
             {
                 return;
             }
-            let live_stopped = self.shadow_motion_stopped_for_stop();
+            let live_stopped = !matches!(self.safety.state(), SafetyState::Moving);
             self.torque_shadow.tap_tracker_mut().clear_grasp_dedup();
             self.torque_shadow
                 .enqueue(crate::torque::shadow::ShadowInputKind::Stop {

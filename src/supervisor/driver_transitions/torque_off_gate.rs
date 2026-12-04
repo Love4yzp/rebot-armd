@@ -604,6 +604,7 @@ impl SupervisorInner {
                     self.torque_shadow
                         .enqueue(crate::torque::shadow::ShadowInputKind::EnableStart {
                             live_op_id,
+                            enable_window_us: None,
                             live_refusal: Some(live_refusal),
                             live_intent: self.shadow_live_intent(),
                             live_is_torqued: self.is_torqued,

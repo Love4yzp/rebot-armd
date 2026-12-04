@@ -1923,7 +1923,12 @@ pub enum Event {
         confirmed_mask: ChannelMask,
         outcome: HandshakeOutcome,
     },
-    EnableStart { group: u8, now_us: u64 },
+    EnableStart {
+        group: u8,
+        now_us: u64,
+        #[serde(default)]
+        enable_window_us: Option<u64>,
+    },
     EnableCancelledPreTx {
         group: u8,
         #[serde(default)]
