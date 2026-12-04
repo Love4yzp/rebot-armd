@@ -153,9 +153,11 @@ fn every_shipped_profile_loads_and_resolves_expected_modes() {
         "kits/_template/profile/example_urdf.json",
         "kits/recamera-b601dm/profile/rebot-b601dm.json",
         "profiles/rebot_b601_rs.json",
+        "profiles/rebot_b601_rs_bench1.json",
         "profiles/so_arm100.json",
         "profiles/so_arm101.json",
         "profiles/star_arm102.json",
+        "profiles/star_arm102_bench1.json",
     ]
     .into_iter()
     .map(String::from)
@@ -231,13 +233,14 @@ fn every_shipped_profile_loads_and_resolves_expected_modes() {
                 assert_eq!(cfg.resolve_control_modes_for_follower("sim").unwrap(), resolved);
                 assert_eq!(cfg.resolve_control_modes_for_follower("mock").unwrap(), resolved);
             }
-            "profiles/rebot_b601_rs.json" => {
+            "profiles/rebot_b601_rs.json" | "profiles/rebot_b601_rs_bench1.json" => {
                 let mut cfg = ArmConfig::from_profile_file(&path).unwrap();
                 cfg.validate().unwrap();
                 assert_eq!(cfg.infer_vendor_binding(), Some(VendorBinding::RobStride));
 
+                let expected_dof = if rel.ends_with("_bench1.json") { 1 } else { 6 };
                 let resolved = cfg.resolve_control_modes_for_follower("rebot-rs").unwrap();
-                assert_eq!(resolved.len(), 6);
+                assert_eq!(resolved.len(), expected_dof);
                 for (i, jm) in resolved.iter().enumerate() {
                     assert_eq!(jm.joint, i);
                     assert_eq!(jm.vendor, Some(VendorBinding::RobStride));
@@ -279,12 +282,13 @@ fn every_shipped_profile_loads_and_resolves_expected_modes() {
                 }
                 assert_eq!(cfg.resolve_control_modes_for_follower("mock").unwrap(), resolved);
             }
-            "profiles/star_arm102.json" => {
+            "profiles/star_arm102.json" | "profiles/star_arm102_bench1.json" => {
                 let mut cfg = ArmConfig::from_profile_file(&path).unwrap();
                 cfg.validate().unwrap();
                 assert_eq!(cfg.infer_vendor_binding(), Some(VendorBinding::FashionStar));
+                let expected_dof = if rel.ends_with("_bench1.json") { 1 } else { 6 };
                 let resolved = cfg.validate_step1_driver_parity("fashionstar").unwrap();
-                assert_eq!(resolved.len(), 6);
+                assert_eq!(resolved.len(), expected_dof);
                 for (i, jm) in resolved.iter().enumerate() {
                     assert_eq!(jm.joint, i);
                     assert_eq!(jm.vendor, Some(VendorBinding::FashionStar));

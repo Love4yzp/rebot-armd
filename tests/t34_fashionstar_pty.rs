@@ -119,8 +119,8 @@ fn pty_from_serial_transport_port_baud_check_discovery_status_and_profile_params
         },
         status_poll: FashionStarStatusPollConfig::default(),
         model_check: Some(FashionStarModelCheckConfig {
-            cmd_id: 0x03,
-            request_payload: vec![0x01],
+            cmd_id: wire::CMD_QUERY_RAW_MAGNETIC,
+            request_payload: vec![],
             expected_response_content: vec![0x42, 0x10],
             measure_note: Some("measure on hardware".into()),
         }),
@@ -160,11 +160,11 @@ fn pty_from_serial_transport_port_baud_check_discovery_status_and_profile_params
                                 );
                                 let _ = master.write_all(&resp);
                             }
-                            0x03 => {
+                            wire::CMD_QUERY_RAW_MAGNETIC => {
                                 let resp = wire::build_packet_with_header(
                                     wire::FASHIONSTAR_RESPONSE_HEADER,
                                     pkt.id,
-                                    0x03,
+                                    wire::CMD_QUERY_RAW_MAGNETIC,
                                     &[0x42, 0x10],
                                 );
                                 let _ = master.write_all(&resp);
