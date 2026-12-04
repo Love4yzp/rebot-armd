@@ -211,10 +211,25 @@ pub struct Budget {
 
 pub const DEFAULT_BUDGET_MS: u64 = 2000;
 pub const MAX_BUDGET_MS: u64 = 10_000;
-/// Sim-only benchmark knob: when set to `"1"` on `--follower sim`, adaptive grasp planning
-/// skips the `-top` vertical route and admits only checked chord candidates through normal
-/// admission (no admissible chord fails). Ignored on real hardware and non-sim followers.
+/// TEST-ONLY / SIM-ONLY benchmark flag: when set to `"1"` under `--follower sim`, adaptive grasp
+/// planning skips the `-top` vertical route and admits only checked chord candidates through normal
+/// admission (no admissible chord fails). Not for production use: `armd` refuses to start if this
+/// env var is set with any follower other than `--follower sim`.
 pub const SIM_CHORD_ONLY_ENV: &str = "ARMD_SIM_CHORD_ONLY";
+
+/// Startup guard for [`SIM_CHORD_ONLY_ENV`]: refuses to load unless `--follower sim`.
+/// Unset or empty values are allowed; any non-empty value on a non-sim follower returns an error.
+pub fn validate_sim_chord_only_env(follower: &str, env_val: Option<&str>) -> Result<(), String> {
+    let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if follower != "sim" {
+        return Err(format!(
+            "{SIM_CHORD_ONLY_ENV} is a test-only benchmark flag and is only permitted with '--follower sim' (got '--follower {follower}', value {raw:?})"
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) fn sim_chord_only_from_val(is_sim_follower: bool, strict: bool, env_val: Option<&str>) -> bool {
     is_sim_follower && strict && env_val == Some("1")
@@ -480,6 +495,9 @@ pub struct Target {
     /// Single-view OBB orientation preserved for the carried-object box so multiview never rotates
     /// or shrinks `ObjectBox` relative to single-view.
     pub carried_axis: V2,
+    /// Conservative lower height bound (m) for off-pad / finger-shank collision sampling:
+    /// `min(measured lower bound, single-view lower bound)`.
+    pub collision_height_lo_m: f64,
     /// Conservative upper height bound (m) for all collision/clearance volumes:
     /// `max(measured upper bound, single-view upper bound)`.
     pub collision_height_hi_m: f64,
@@ -601,6 +619,7 @@ fn target_with_multiview(s: &Snapshot, mv: &super::multiview::MultiviewEvidence)
     if g::signed_area(&raw_poly) < 1e-8 { return Err("the projected footprint has no area".into()); }
     let poly = super::multiview::narrow_footprint(&raw_poly, mv)?;
     // Rule 2: collision/clearance volumes NEVER shrink below single-view.
+    let collision_height_lo_m = height[0].min(sv.height[0]);
     let collision_height_hi_m = height[1].max(sv.height[1]);
     let mv_col = mv.collision_rect_ccw();
     let collision_polys = vec![sv.poly, raw_poly, mv_col.clone()];
@@ -628,7 +647,7 @@ fn target_with_multiview(s: &Snapshot, mv: &super::multiview::MultiviewEvidence)
     let margin = super::margin::margin(&s.calib, hard_error_m, contour_e, dist, cam_tan);
     Ok(Target {
         poly, collision_polys, carried_lo, carried_hi, carried_axis: sv.axis,
-        collision_height_hi_m, collision_hard_error_m,
+        collision_height_lo_m, collision_height_hi_m, collision_hard_error_m,
         poly_lo: lo, poly_hi: hi, source,
         fallback_reason: if source == FootprintSource::Contour { None } else { fallback },
         table_z: table, height, height_source: "multiview", centroid: c, axis, aspect,
@@ -683,7 +702,7 @@ fn target_single_view(s: &Snapshot, multiview_fallback_reason: Option<String>) -
     let carried_hi = vec![hi.clone()];
     Ok(Target {
         poly, collision_polys, carried_lo, carried_hi, carried_axis: axis,
-        collision_height_hi_m: height[1], collision_hard_error_m: hard_error_m,
+        collision_height_lo_m: height[0], collision_height_hi_m: height[1], collision_hard_error_m: hard_error_m,
         poly_lo: lo, poly_hi: hi, source, fallback_reason: if source == FootprintSource::Contour { None } else { fallback }, table_z: table, height, height_source,
         centroid: c, axis, aspect, axis_ambiguous: source == FootprintSource::Box || aspect < 1.2,
         axis_from_multiview: false,
@@ -761,5 +780,21 @@ mod tests {
         assert!(!sim_chord_only_from_val(true, false, Some("1")));
         assert!(!sim_chord_only_from_val(true, true, Some("0")));
         assert!(!sim_chord_only_from_val(true, true, None));
+    }
+
+    #[test]
+    fn sim_chord_only_env_refuses_non_sim_followers() {
+        assert!(validate_sim_chord_only_env("sim", Some("1")).is_ok());
+        assert!(validate_sim_chord_only_env("sim", Some("0")).is_ok());
+        assert!(validate_sim_chord_only_env("sim", None).is_ok());
+        assert!(validate_sim_chord_only_env("mock", None).is_ok());
+        assert!(validate_sim_chord_only_env("rebot-dm", Some("")).is_ok());
+        assert!(validate_sim_chord_only_env("rebot-dm", Some("   ")).is_ok());
+        let err_mock = validate_sim_chord_only_env("mock", Some("1")).unwrap_err();
+        assert!(err_mock.contains(SIM_CHORD_ONLY_ENV) && err_mock.contains("--follower sim"), "{err_mock}");
+        let err_hw = validate_sim_chord_only_env("rebot-dm", Some("1")).unwrap_err();
+        assert!(err_hw.contains("rebot-dm"), "{err_hw}");
+        let err_zero = validate_sim_chord_only_env("so-arm101", Some("0")).unwrap_err();
+        assert!(err_zero.contains("so-arm101"), "{err_zero}");
     }
 }

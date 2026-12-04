@@ -422,6 +422,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
     )?;
     validate_test_fail_executor_startup(cli.test_fail_executor_startup, follower)?;
+    match std::env::var(armd::grasp_select::snapshot::SIM_CHORD_ONLY_ENV) {
+        Ok(raw) => {
+            armd::grasp_select::snapshot::validate_sim_chord_only_env(follower, Some(&raw))?;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!(
+                "{} must be valid UTF-8 and is only permitted with '--follower sim'",
+                armd::grasp_select::snapshot::SIM_CHORD_ONLY_ENV
+            )
+            .into());
+        }
+    }
     let feetech_opt_in = cli.feetech_qualification
         || std::env::var_os("ARMD_FEETECH_QUALIFICATION").is_some_and(|value| value == "1");
     use armd::rt_core::executor::FollowerRefusal;

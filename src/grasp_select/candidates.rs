@@ -354,15 +354,26 @@ pub fn sweep_hits_union(
     None
 }
 
-/// Object footprint vertices (union of single-view and measured footprints, at three heights)
-/// inside the finger boxes beyond the pads at contact width `w`: contact off the pads during
-/// closure. Returns the deepest such vertex's jaw-frame x (m) or None.
+/// Object footprint vertices (union of single-view and measured footprints) inside the finger
+/// boxes beyond the pads at contact width `w`: contact off the pads during closure.
+/// Samples heights from the table base through the union range
+/// `[min(lower bounds), max(upper bounds)]` of single-view and measured heights.
+/// Returns the deepest such vertex's jaw-frame x (m) or None.
 pub fn off_pad_contact(tool: &ToolVolumes, t: &Target, pose: &Pose, w: f64) -> Option<f64> {
     let rt = kinematics::transpose(&pose.r);
-    let top = t.table_z + t.height[0];
+    let z_bot = t.table_z + 0.002;
+    let z_lo = (t.table_z + t.collision_height_lo_m).max(z_bot);
+    let z_hi = (t.table_z + t.collision_height_hi_m).max(z_lo);
+    let mut zs = vec![z_bot, (t.table_z + z_lo) / 2.0, z_lo];
+    if z_hi > z_lo + 1e-6 {
+        let steps = ((z_hi - z_lo) / 0.005).ceil().max(2.0) as usize;
+        for k in 1..=steps {
+            zs.push(z_lo + (z_hi - z_lo) * (k as f64 / steps as f64));
+        }
+    }
     let half = w / 2.0;
     let mut hit: Option<f64> = None;
-    for z in [t.table_z + 0.002, (t.table_z + top) / 2.0, top] {
+    for z in zs {
         for v in t.collision_polys.iter().flatten() {
             let q = kinematics::mat_vec(&rt, &kinematics::sub(&[v[0], v[1], z], &pose.p));
             let in_finger_x = q[0] >= -tool.finger_length_m && q[0] < -tool.pad_length_m;
@@ -546,6 +557,7 @@ mod tests {
             carried_lo: vec![poly.clone()],
             carried_hi: vec![poly.clone()],
             carried_axis: axis,
+            collision_height_lo_m: 0.03,
             collision_height_hi_m: 0.04,
             collision_hard_error_m: 0.005,
             poly_lo: poly.clone(), poly_hi: poly.clone(), poly, source: FootprintSource::Contour, fallback_reason: None, table_z: 0.0, height: [0.03, 0.04], height_source: "evidence",
@@ -607,5 +619,36 @@ mod tests {
         assert!(pr.contains(&[0.011, 0.0, 0.01]));
         assert!(!pr.contains(&[0.013, 0.0, 0.01]));
         assert!(!pr.contains(&[0.0, 0.0, 0.031]));
+    }
+
+    #[test]
+    fn off_pad_contact_samples_union_height_range_sv_60mm_measured_30mm() {
+        // Single-view lower bound 60 mm (e.g. [0.06, 0.08]), measured lower bound 30 mm ([0.03, 0.04]):
+        // union height range is [30 mm, 80 mm]. A vertex in the finger shank at z = 50 mm or 60 mm
+        // (above measured height[0] = 30 mm and up through SV bounds) must be caught.
+        let mut poly = vec![[0.25, -0.025], [0.29, -0.025], [0.29, 0.025], [0.25, 0.025]];
+        g::ensure_ccw(&mut poly);
+        let mut t = target_of(poly);
+        t.height = [0.030, 0.040];
+        t.collision_height_lo_m = 0.030;
+        t.collision_height_hi_m = 0.080;
+
+        let tool = ToolVolumes::b601dm_assumed(0.09, 0.075);
+        // Grasp pose approaching horizontally along +x with finger shank centred at z = 0.055 m:
+        // jaw x = +world_x, jaw y = +world_y, jaw z = +world_z.
+        // At w = 0.040 m (half = 0.020 m), vertex y = ±0.025 m sits inside [half+0.001, half+thickness].
+        // Place TCP at x = 0.325 m so vertex at x = 0.29 m has q[0] = -0.035 m (in finger shank:
+        // [-finger_length_m, -pad_length_m) = [-0.070, -0.025)).
+        for shank_z in [0.030, 0.050, 0.060, 0.075] {
+            let pose = Pose::new(kinematics::IDENTITY, [0.325, 0.0, shank_z]);
+            let hit = off_pad_contact(&tool, &t, &pose, 0.040);
+            assert!(
+                hit.is_some(),
+                "expected off_pad_contact hit at shank_z = {shank_z:.3} m inside union [0.030, 0.080]"
+            );
+        }
+        // Well above union upper bound (0.11 m > 0.08 m + finger_width/2): no contact.
+        let clear_pose = Pose::new(kinematics::IDENTITY, [0.325, 0.0, 0.110]);
+        assert!(off_pad_contact(&tool, &t, &clear_pose, 0.040).is_none());
     }
 }
