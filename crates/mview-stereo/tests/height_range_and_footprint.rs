@@ -148,3 +148,82 @@ fn reconstruct_measures_tall_200mm_object_and_reports_sweep_range() {
     let high_pts = rec_cap.points.iter().filter(|q| q.in_box && q.x[2] > 0.15).count();
     assert_eq!(high_pts, 0, "capped sweep must not match above 0.12 m");
 }
+
+#[test]
+fn top_band_footprint_isolates_top_outline_of_tall_box_and_falls_back_when_sparse() {
+    use mview_stereo::footprint::{
+        top_band_footprint, top_band_thickness_m, PlaneFrame, TOP_BAND_MIN_M,
+    };
+    use mview_stereo::Point;
+
+    let pt = |x: f64, y: f64, z: f64| Point {
+        x: [x, y, z],
+        ref_px: [0.0; 2],
+        reproj_rms_px: 0.2,
+        views: 3,
+        in_box: true,
+        edge: false,
+        consistent: true,
+    };
+
+    // Band rule: top 15 %, at least 10 mm.
+    assert!((top_band_thickness_m(0.03) - TOP_BAND_MIN_M).abs() < 1e-12);
+    assert!((top_band_thickness_m(0.12) - 0.018).abs() < 1e-12);
+    assert!((top_band_thickness_m(0.20) - 0.030).abs() < 1e-12);
+
+    // Tall 50 x 50 x 120 mm upright box rotated by 30 deg, PLUS smeared lower side-face points
+    // extending +45 mm along +x at mid-height (simulating oblique side-face smear).
+    let yaw = 30f64.to_radians();
+    let (c, s) = (yaw.cos(), yaw.sin());
+    let mut pts = Vec::new();
+    for i in 0..=4 {
+        for j in 0..=4 {
+            let u = -0.025 + 0.0125 * f64::from(i);
+            let v = -0.025 + 0.0125 * f64::from(j);
+            pts.push(pt(0.30 + u * c - v * s, 0.05 + u * s + v * c, 0.120));
+        }
+    }
+    // Add lower smeared points at z = 0.06 m stretching out to x = 0.37 m (outside top band).
+    for i in 0..20 {
+        pts.push(pt(0.30 + 0.004 * f64::from(i), 0.05 + 0.001 * f64::from(i % 5), 0.060));
+    }
+
+    let p = Params::new(0.0);
+    let m = mview_stereo::measure(&pts, &p).unwrap();
+    assert_eq!(m.footprint_method, "top_band");
+    assert_eq!(m.n_top_band_points, 25);
+    assert!((m.height_m - 0.120).abs() < 1e-6);
+    assert!((m.width_m - 0.050).abs() < 1e-3, "width {:.4}", m.width_m);
+    assert!((m.length_m - 0.050).abs() < 1e-3, "length {:.4}", m.length_m);
+    assert!((m.centroid_m[0] - 0.30).abs() < 1e-3 && (m.centroid_m[1] - 0.05).abs() < 1e-3);
+
+    // Rectangular 60 x 30 x 120 mm box rotated 35 deg recovers yaw accurately.
+    let yaw_r = 35f64.to_radians();
+    let (cr, sr) = (yaw_r.cos(), yaw_r.sin());
+    let mut rpts = Vec::new();
+    for i in 0..=6 {
+        for j in 0..=3 {
+            let u = -0.030 + 0.010 * f64::from(i);
+            let v = -0.015 + 0.010 * f64::from(j);
+            rpts.push(pt(0.28 + u * cr - v * sr, -0.02 + u * sr + v * cr, 0.120));
+        }
+    }
+    let refs: Vec<&Point> = rpts.iter().collect();
+    let tb = top_band_footprint(&refs, &PlaneFrame::horizontal(0.0), 0.120, 0.10).unwrap();
+    assert!((tb.length_m - 0.060).abs() < 1e-3 && (tb.width_m - 0.030).abs() < 1e-3);
+    assert!(tb.yaw_determinate);
+    let dy = ((tb.yaw_deg - 35.0) + 90.0).rem_euclid(180.0) - 90.0;
+    assert!(dy.abs() < 0.5, "yaw {}", tb.yaw_deg);
+
+    // Sparse top band (< TOP_BAND_MIN_POINTS = 6): falls back to all_points.
+    let mut sparse = Vec::new();
+    for i in 0..4 {
+        sparse.push(pt(0.30 + 0.005 * f64::from(i), 0.0, 0.120));
+    }
+    for i in 0..10 {
+        sparse.push(pt(0.28 + 0.006 * f64::from(i), -0.01 + 0.002 * f64::from(i % 4), 0.050));
+    }
+    let ms = mview_stereo::measure(&sparse, &p).unwrap();
+    assert_eq!(ms.footprint_method, "all_points");
+    assert_eq!(ms.n_top_band_points, 0);
+}

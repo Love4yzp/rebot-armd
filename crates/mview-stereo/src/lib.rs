@@ -55,8 +55,10 @@
 //!   reference pixel lies in the object box are object points, less isolated ones (false matches,
 //!   [`ISOLATION_K`]). The top is the median height of the highest cluster of corners and
 //!   consistent edge points ([`TOP_CLUSTER_MIN`] within [`TOP_CLUSTER_DZ_M`] and
-//!   [`TOP_CLUSTER_XY_M`]), else the p90 of their locally median-filtered heights; the footprint is
-//!   the oriented extent (PCA of x, y, 2nd to 98th percentile) of all object points. Points within
+//!   [`TOP_CLUSTER_XY_M`]), else the p90 of their locally median-filtered heights; the stereo
+//!   footprint uses the top-band outline ([`footprint::top_band_footprint`], points within the
+//!   top 15 % or at least 10 mm of the measured height projected onto the table plane) with a
+//!   fallback to PCA of all object points when the top band has too few points. Points within
 //!   [-0.05, `object_min_h_m`] m of the plane are table points (`table_check`).
 use std::time::Instant;
 
@@ -1697,6 +1699,10 @@ pub struct ObjectMeasure {
     /// How the top was found: `cluster` (the highest top cluster) or `p90` (no cluster: the p90
     /// of the locally median-filtered heights).
     pub top_method: &'static str,
+    /// How the stereo footprint was estimated: `top_band` or `all_points` (fallback).
+    pub footprint_method: &'static str,
+    /// Number of top-band points used when `footprint_method == "top_band"` (0 otherwise).
+    pub n_top_band_points: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1784,37 +1790,26 @@ pub fn measure(points: &[Point], p: &Params) -> Result<ObjectMeasure, &'static s
     z.sort_by(f64::total_cmp);
     let top_h = cluster.unwrap_or_else(|| quantile(&z, 0.9));
     let n = obj.len() as f64;
-    let (mx, my) = (obj.iter().map(|q| q.x[0]).sum::<f64>() / n, obj.iter().map(|q| q.x[1]).sum::<f64>() / n);
-    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
-    for q in &obj {
-        let (dx, dy) = (q.x[0] - mx, q.x[1] - my);
-        sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
-    }
-    let theta = 0.5 * (2.0 * sxy).atan2(sxx - syy);
-    let (c, s) = (theta.cos(), theta.sin());
-    let mut u: Vec<f64> = obj.iter().map(|q| (q.x[0] - mx) * c + (q.x[1] - my) * s).collect();
-    let mut v: Vec<f64> = obj.iter().map(|q| -(q.x[0] - mx) * s + (q.x[1] - my) * c).collect();
-    u.sort_by(f64::total_cmp);
-    v.sort_by(f64::total_cmp);
-    let (u0, u1, v0, v1) = (quantile(&u, 0.02), quantile(&u, 0.98), quantile(&v, 0.02), quantile(&v, 0.98));
-    let (uc, vc) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
-    let centre = [mx + uc * c - vc * s, my + uc * s + vc * c];
-    let yaw = (theta.to_degrees() + 90.0).rem_euclid(180.0) - 90.0;
     let rms = (obj.iter().map(|q| q.reproj_rms_px * q.reproj_rms_px).sum::<f64>() / n).sqrt();
-    let tz = p.table_z_at(centre[0], centre[1]);
+    let frame = p.plane.and_then(footprint::PlaneFrame::new).unwrap_or_else(|| footprint::PlaneFrame::horizontal(p.table_z_m));
+    let (centroid_m, top_z_m, width_m, length_m, yaw_deg, footprint_method, n_top_band_points) =
+        match footprint::top_band_footprint(&obj, &frame, top_h, footprint::FootprintParams::default().square_ratio) {
+            Some(tb) => (tb.centroid_m, tb.top_z_m, tb.width_m, tb.length_m, tb.yaw_deg, "top_band", tb.n_points),
+            None => {
+                let (c, tz, w, l, y) = footprint::pca_all_points_footprint(&obj, top_h, |x, y| p.table_z_at(x, y));
+                (c, tz, w, l, y, "all_points", 0)
+            }
+        };
     Ok(ObjectMeasure {
-        centroid_m: [centre[0], centre[1], tz + 0.5 * top_h],
-        top_z_m: tz + top_h,
-        height_m: top_h,
-        width_m: v1 - v0,
-        length_m: u1 - u0,
-        yaw_deg: yaw,
+        centroid_m, top_z_m, height_m: top_h, width_m, length_m, yaw_deg,
         n_points: obj.len(),
         n_edge_points: obj.iter().filter(|q| q.edge).count(),
         n_top_points: top_pts.len(),
         reproj_rms_px: rms,
         points: idx,
         top_method: if cluster.is_some() { "cluster" } else { "p90" },
+        footprint_method,
+        n_top_band_points,
     })
 }
 
