@@ -127,15 +127,22 @@
 //!    back into `step()`.
 
 pub mod invariants;
+pub mod pr3_model;
 pub mod reducer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shadow;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shadow_metrics;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod shadow_parity;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod shadow_tap;
 pub mod types;
 
 pub use invariants::{check_invariants, Violation, ViolationKind};
+pub use pr3_model::{
+    enable_deadline_us_for_vendor, predict_group_hold_mask_with_partial_disable, BootSyncParams,
+    RestEnvelopeVerdict, FEETECH_QUALIFICATION_ENABLE_DEADLINE_US,
+};
 pub use reducer::{compute_thermal_derate_scale, event_now_us, is_disable_authorized, step};
 pub use types::*;

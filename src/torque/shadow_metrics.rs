@@ -162,8 +162,13 @@ impl ShadowEventKind {
             Some(Event::ParkAccepted { .. }) => Self::ParkAccepted,
             Some(Event::ParkSettled { .. }) => Self::ParkSettled,
             Some(Event::Panic { .. }) => Self::Panic,
-            Some(Event::ProcessExit { .. }) => Self::ProcessExit,
+            Some(Event::ProcessExit { .. } | Event::ProcessExitDeferred { .. }) => Self::ProcessExit,
             Some(Event::BusLoss { .. }) => Self::BusLoss,
+            Some(
+                Event::BootSync { .. }
+                | Event::AxisFenceUpdate { .. }
+                | Event::RestEnvelopeUpdate { .. },
+            ) => Self::Other,
             None => {
                 if matches!(rec.kind, ShadowRecordKind::CoverageGapOnly) && rec.live.comparable {
                     Self::LiveHoldCheckpoint
