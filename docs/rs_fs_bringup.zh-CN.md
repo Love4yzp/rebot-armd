@@ -31,6 +31,8 @@ armd --follower mock --config profiles/star_arm102.json --port 19102
 
 ## 两阶段首次上电门禁
 
+整合后的分步首次上电清单（断电检查 → `motor_scan` → 台架抓包 → 断链/看门狗/掉电重启 → 整臂慢速小幅运动 → Stop/Park/Release → 解除 `doc_based_unqualified` 所需证据）见 [`rs_fs_first_power_on.zh-CN.md`](rs_fs_first_power_on.zh-CN.md)。
+
 详细接线、供电、终端电阻、ID 配置与分步清单见各厂商套件 README：
 
 - **RobStride**：[`kits/robstride/README.md`](../kits/robstride/README.md#first-power-on-checklist)

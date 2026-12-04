@@ -31,6 +31,8 @@ armd --follower mock --config profiles/star_arm102.json --port 19102
 
 ## Two-Stage First Power-On Gate
 
+For the consolidated, ordered step-by-step bring-up checklist (power-off → `motor_scan` → bench capture → link-loss/watchdog/power-cycle → assembled arm → stop/park/release → evidence to lift `doc_based_unqualified`), see [`rs_fs_first_power_on.md`](rs_fs_first_power_on.md).
+
 Detailed wiring, power, termination, ID setup, and step-by-step checklists live in each vendor kit README:
 
 - **RobStride**: [`kits/robstride/README.md`](../kits/robstride/README.md#first-power-on-checklist)
