@@ -569,7 +569,6 @@ pub enum MotorScanRefusal {
     Armed,
     MotionBusy,
     ConfigBusy,
-    UnsupportedFashionStar,
     UnsupportedDriver,
     DriverContended,
     DriverError(&'static str),

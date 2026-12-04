@@ -70,11 +70,6 @@ fn refusal_to_api_error(refusal: MotorScanRefusal) -> ApiError {
             "Motor identity scan refused while calibration or commissioning is busy.".into(),
             "CONFIG_BUSY".into(),
         ),
-        MotorScanRefusal::UnsupportedFashionStar => ApiError(
-            StatusCode::NOT_IMPLEMENTED,
-            "FashionStar identity scan is unsupported until its adapter lands.".into(),
-            "UNSUPPORTED".into(),
-        ),
         MotorScanRefusal::UnsupportedDriver => ApiError(
             StatusCode::NOT_IMPLEMENTED,
             "Motor identity scan is unsupported for this motor driver.".into(),

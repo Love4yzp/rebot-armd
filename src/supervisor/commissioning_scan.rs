@@ -3,7 +3,6 @@
 use std::time::{Duration, Instant};
 
 use crate::driver::{MotorScanKind, MotorScanSnapshot, MotorScanVendor};
-use crate::motor_mode::VendorBinding;
 use crate::rt_core::requests::config::MotorScanRefusal;
 use crate::SupervisorInner;
 
@@ -61,18 +60,8 @@ impl SupervisorInner {
             return Err(MotorScanRefusal::ConfigBusy);
         }
 
-        // 4. FashionStar binding or attached driver dispatch.
-        let is_fashionstar = self.config.infer_vendor_binding() == Some(VendorBinding::FashionStar)
-            || self
-                .follower
-                .as_deref()
-                .and_then(VendorBinding::from_follower_name)
-                == Some(VendorBinding::FashionStar);
-
+        // 4. Mock or attached driver dispatch.
         let Some(ref mut drv_slot) = self.driver else {
-            if is_fashionstar {
-                return Err(MotorScanRefusal::UnsupportedFashionStar);
-            }
             let dof = self.config.dof.min(crate::rt_core::mailbox::MAX_DOF);
             let mut snapshot = MotorScanSnapshot::new(
                 MotorScanVendor::Mock,
@@ -104,18 +93,9 @@ impl SupervisorInner {
         } else {
             LEGACY_SCAN_BUDGET
         };
-        let mut driver_is_fashionstar = is_fashionstar;
         let scan_res = drv_slot.try_with_mut(|drv| {
             if drv.is_enabled() || drv.has_any_joint_enabled() || drv.torque_transition_pending() {
                 return Err("MOTOR_SCAN_ARMED");
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if drv
-                .shadow_ext()
-                .is_some_and(|s| s.shadow_vendor_kind() == crate::torque::VendorKind::FashionStar)
-            {
-                driver_is_fashionstar = true;
-                return Err("UNSUPPORTED");
             }
             let deadline = drv.clock_now() + budget;
             drv.commissioning_mut().scan_motor_identities(deadline)
@@ -124,11 +104,7 @@ impl SupervisorInner {
         match scan_res {
             Ok(Ok(snapshot)) => Ok(snapshot),
             Ok(Err("MOTOR_SCAN_ARMED")) => Err(MotorScanRefusal::Armed),
-            Ok(Err("UNSUPPORTED")) => Err(if driver_is_fashionstar {
-                MotorScanRefusal::UnsupportedFashionStar
-            } else {
-                MotorScanRefusal::UnsupportedDriver
-            }),
+            Ok(Err("UNSUPPORTED")) => Err(MotorScanRefusal::UnsupportedDriver),
             Ok(Err(code)) => Err(MotorScanRefusal::DriverError(code)),
             Err(_) => Err(MotorScanRefusal::DriverContended),
         }

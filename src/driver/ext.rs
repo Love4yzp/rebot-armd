@@ -392,6 +392,7 @@ pub trait ModeSwitchExt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotorScanVendor {
     RobStride,
+    FashionStar,
     Damiao,
     Feetech,
     Mock,
@@ -401,6 +402,7 @@ impl MotorScanVendor {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RobStride => "robstride",
+            Self::FashionStar => "fashionstar",
             Self::Damiao => "damiao",
             Self::Feetech => "feetech",
             Self::Mock => "mock",
@@ -412,6 +414,7 @@ impl MotorScanVendor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotorScanKind {
     RobStrideType0,
+    FashionStarPing,
     DamiaoRegisters,
     FeetechRegisters,
     Mock,
@@ -421,6 +424,7 @@ impl MotorScanKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RobStrideType0 => "robstride_type0",
+            Self::FashionStarPing => "fashionstar_ping",
             Self::DamiaoRegisters => "damiao_registers",
             Self::FeetechRegisters => "feetech_registers",
             Self::Mock => "mock",

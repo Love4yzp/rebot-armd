@@ -13,6 +13,10 @@ use armd::driver::{
     ArmDriver, DamiaoArmDriver, FashionStarArmDriver, FeetechArmDriver, RobStrideArmDriver,
 };
 use armd::protocol::damiao;
+use armd::protocol::fashionstar::{
+    self, FashionStarModelCheckConfig, CMD_PING, CMD_QUERY_SERVO_ANGLE, CMD_QUERY_STATUS,
+    FASHIONSTAR_RESPONSE_HEADER,
+};
 use armd::protocol::feetech;
 use armd::protocol::robstride::{
     self, build_feedback_extended_id_with_mode, build_get_device_id_frame,
@@ -172,6 +176,46 @@ fn feetech_read_u8_response(id: u8, val: u8) -> Vec<u8> {
     let err = 0u8;
     let sum = feetech::calculate_checksum(id, len, err, &[val]);
     vec![0xFF, 0xFF, id, len, err, val, sum]
+}
+
+fn fashionstar_response(id: u8, cmd_id: u8, content: &[u8]) -> Vec<u8> {
+    fashionstar::build_packet_with_header(FASHIONSTAR_RESPONSE_HEADER, id, cmd_id, content)
+}
+
+fn fashionstar_status_content(voltage_mv: u16, temp_c: u8, current_ma: u16, status: u8) -> [u8; 6] {
+    let [v0, v1] = voltage_mv.to_le_bytes();
+    let [c0, c1] = current_ma.to_le_bytes();
+    [v0, v1, temp_c, c0, c1, status]
+}
+
+fn shared_serial_bounded_read(
+    t: &mut SharedSerial,
+    buf: &mut [u8],
+) -> Result<usize, TransportError> {
+    match t.read(buf) {
+        Ok(n) => Ok(n),
+        Err(TransportError::Timeout | TransportError::WouldBlock) => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
+fn shared_serial_bounded_write(
+    t: &mut SharedSerial,
+    buf: &[u8],
+) -> Result<usize, TransportError> {
+    t.write(buf)
+}
+
+fn shared_serial_bounded_recover(t: &mut SharedSerial) -> Result<bool, TransportError> {
+    let mut drain = [0u8; 64];
+    loop {
+        match t.read(&mut drain) {
+            Ok(0) | Err(TransportError::Timeout | TransportError::WouldBlock) => break,
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 fn build_robstride_test_driver(
@@ -349,34 +393,203 @@ async fn robstride_type0_scan_over_mock_can_and_partial_no_reply() {
 }
 
 #[tokio::test]
-async fn fashionstar_returns_501_unsupported_for_driver_and_profile() {
-    // 1. Real FashionStarArmDriver on generic config -> 501 UNSUPPORTED with 0 serial writes.
-    let serial = SharedSerial::with_mock(MockTransport::new());
-    let fs_drv = FashionStarArmDriver::new(serial.clone(), vec![0, 1, 2, 3, 4, 5]);
-    let sup_drv = Arc::new(ArmSupervisor::new(ArmConfig::default()).with_driver(Box::new(fs_drv)));
-    let router_drv = create_router(sup_drv, OperatorAuth::disabled());
-    let (status, body) = get_motor_scan(&router_drv, None).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "body={body}");
-    assert_eq!(body["code"], "UNSUPPORTED");
-    assert!(body["message"]
-        .as_str()
-        .unwrap()
-        .to_ascii_lowercase()
-        .contains("fashionstar"));
-    assert_eq!(serial.0.lock().unwrap().tx_len(), 0);
+async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
+    // 1. Bounded Ping discovery with local TX echo, partial no-reply (ID 3 silent),
+    //    cached angle + fresh status telemetry, and strict read-only TX audit.
+    let clock = MockClock::new();
+    let mut mock = MockTransport::new().with_clock(clock.clone());
+    for id in 1u8..=6 {
+        let angle_tenth = (i16::from(id) * 100).to_le_bytes(); // 10..60 deg
+        mock.respond_to_write(
+            &fashionstar::build_query_angle(id),
+            &fashionstar_response(id, CMD_QUERY_SERVO_ANGLE, &angle_tenth),
+        );
+        mock.respond_to_write(
+            &fashionstar::build_packet(id, CMD_QUERY_STATUS, &[]),
+            &fashionstar_response(
+                id,
+                CMD_QUERY_STATUS,
+                &fashionstar_status_content(12_400, 32, 180, 0),
+            ),
+        );
+        if id != 3 {
+            // Prepend local TX echo ([0x12, 0x4C]) ahead of servo Ping reply ([0x05, 0x1C]).
+            let mut echoed_reply = fashionstar::build_ping(id);
+            echoed_reply.extend_from_slice(&fashionstar_response(id, CMD_PING, &[]));
+            mock.respond_to_write(&fashionstar::build_ping(id), &echoed_reply);
+        }
+    }
 
-    // 2. star_arm102 profile in mock mode -> 501 UNSUPPORTED.
+    let serial = SharedSerial::with_mock(mock);
+    let mut fs_drv = FashionStarArmDriver::new(serial.clone(), vec![1, 2, 3, 4, 5, 6])
+        .with_bounded_serial_io(
+            shared_serial_bounded_read,
+            shared_serial_bounded_write,
+            shared_serial_bounded_recover,
+        );
+    // Seed cached angle + status telemetry before scanning.
+    let _ = fs_drv.read_joint_states().unwrap();
+    let _ = fs_drv
+        .poll_status_bounded(0, clock.now() + Duration::from_millis(20), 16)
+        .unwrap();
+    serial.0.lock().unwrap().clear();
+    clock.advance(Duration::from_millis(12));
+
+    let cfg = load_profile("profiles/star_arm102.json");
+    let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(fs_drv)));
+    let router = create_router(sup, OperatorAuth::disabled());
+
+    let (status, body) = get_motor_scan(&router, None).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["vendor"], "fashionstar");
+    assert_eq!(body["scan_kind"], "fashionstar_ping");
+    assert_eq!(body["profile_id"], "star_arm102");
+    assert_eq!(body["read_only"], true);
+    assert_eq!(body["torque_enabled"], false);
+    assert_eq!(body["doc_based_unqualified"], true);
+    assert_eq!(body["hardware_zero"]["supported"], false);
+    assert_eq!(body["watchdog_restore"]["supported"], false);
+
+    let joints = body["joints"].as_array().unwrap();
+    assert_eq!(joints.len(), 6);
+    assert_eq!(joints[0]["motor_id"], 1);
+    assert_eq!(joints[0]["responded"], true);
+    assert!(joints[0]["model"].is_null()); // unconfigured model_check stays null
+    assert!((joints[0]["position_rad"].as_f64().unwrap() - fashionstar::tenth_deg_to_rad(100) as f64).abs() < 1e-2);
+    let j0_age_ms = joints[0]["feedback_age_ms"].as_u64().unwrap();
+    assert!((12..=30).contains(&j0_age_ms), "unexpected feedback_age_ms={j0_age_ms}");
+    assert!((joints[0]["temperature_c"].as_f64().unwrap() - 32.0).abs() < 1e-2);
+    assert!((joints[0]["voltage_v"].as_f64().unwrap() - 12.4).abs() < 1e-2);
+    assert!(joints[0]["error"].is_null());
+
+    // Servo 3 silent: scan continues through servos 4..=6.
+    assert_eq!(joints[2]["motor_id"], 3);
+    assert_eq!(joints[2]["responded"], false);
+    assert_eq!(joints[2]["error"], "no_reply");
+    assert_eq!(joints[3]["responded"], true);
+    assert_eq!(joints[5]["responded"], true);
+
+    // Audit serial TX: strictly CMD_PING frames only, ZERO torque/angle/reset commands.
+    let tx_bytes = serial.0.lock().unwrap().take_tx();
+    assert!(!tx_bytes.is_empty());
+    let mut off = 0usize;
+    while off < tx_bytes.len() {
+        let (pkt, consumed) = fashionstar::parse_packet(&tx_bytes[off..]).expect("valid FS frame");
+        assert_eq!(pkt.cmd_id, CMD_PING, "non-read-only FashionStar cmd 0x{:02X} sent during scan", pkt.cmd_id);
+        off += consumed;
+    }
+
+    // 2. Configured read-only model check: J1 matches, J2 mismatches, J3 silent on model check.
+    const CMD_MODEL_READ: u8 = 0x05;
+    let model_check = FashionStarModelCheckConfig {
+        cmd_id: CMD_MODEL_READ,
+        request_payload: vec![0x01],
+        expected_response_content: vec![0xAA, 0x55],
+        measure_note: None,
+    };
+    let mut mock_mc = MockTransport::new().with_clock(MockClock::new());
+    for id in 1u8..=3 {
+        mock_mc.respond_to_write(&fashionstar::build_ping(id), &fashionstar_response(id, CMD_PING, &[]));
+    }
+    mock_mc.respond_to_write(
+        &fashionstar::build_packet(1, CMD_MODEL_READ, &[0x01]),
+        &fashionstar_response(1, CMD_MODEL_READ, &[0xAA, 0x55]),
+    );
+    mock_mc.respond_to_write(
+        &fashionstar::build_packet(2, CMD_MODEL_READ, &[0x01]),
+        &fashionstar_response(2, CMD_MODEL_READ, &[0xDE, 0xAD]),
+    );
+    let serial_mc = SharedSerial::with_mock(mock_mc);
+    let fs_mc = FashionStarArmDriver::new(serial_mc.clone(), vec![1, 2, 3])
+        .with_model_check(Some(model_check))
+        .unwrap();
+    let sup_mc = Arc::new(ArmSupervisor::new(default_config_dof(3)).with_driver(Box::new(fs_mc)));
+    let router_mc = create_router(sup_mc, OperatorAuth::disabled());
+    let (status_mc, body_mc) = get_motor_scan(&router_mc, None).await;
+    assert_eq!(status_mc, StatusCode::OK, "body={body_mc}");
+    let mc_joints = body_mc["joints"].as_array().unwrap();
+    assert_eq!(mc_joints[0]["responded"], true);
+    assert_eq!(mc_joints[0]["model"], "fashionstar");
+    assert!(mc_joints[0]["error"].is_null());
+    assert_eq!(mc_joints[1]["responded"], true);
+    assert_eq!(mc_joints[1]["model"], "unknown");
+    assert_eq!(mc_joints[1]["error"], "model_mismatch");
+    assert_eq!(mc_joints[2]["responded"], true);
+    assert_eq!(mc_joints[2]["error"], "model_check_no_reply");
+
+    let tx_mc = serial_mc.0.lock().unwrap().take_tx();
+    let mut off_mc = 0usize;
+    while off_mc < tx_mc.len() {
+        let (pkt, consumed) = fashionstar::parse_packet(&tx_mc[off_mc..]).expect("valid FS frame");
+        assert!(
+            pkt.cmd_id == CMD_PING || pkt.cmd_id == CMD_MODEL_READ,
+            "unexpected FashionStar cmd 0x{:02X} sent during model-check scan",
+            pkt.cmd_id
+        );
+        off_mc += consumed;
+    }
+
+    // 3. star_arm102 profile in mock mode -> 200 OK mock snapshot.
     let cfg_fs = load_profile("profiles/star_arm102.json");
     let sup_prof = Arc::new(ArmSupervisor::new(cfg_fs));
     let router_prof = create_router(sup_prof, OperatorAuth::disabled());
     let (status_p, body_p) = get_motor_scan(&router_prof, None).await;
-    assert_eq!(status_p, StatusCode::NOT_IMPLEMENTED, "body={body_p}");
-    assert_eq!(body_p["code"], "UNSUPPORTED");
-    assert!(body_p["message"]
-        .as_str()
+    assert_eq!(status_p, StatusCode::OK, "body={body_p}");
+    assert_eq!(body_p["vendor"], "mock");
+    assert_eq!(body_p["profile_id"], "star_arm102");
+
+    // 4. FashionStar 6-DOF on RT Executor -> 200 OK with 0 RT heap allocs!
+    let clock_rt = MockClock::new();
+    let mut mock_rt = MockTransport::new().with_clock(clock_rt.clone());
+    for id in 1u8..=6 {
+        mock_rt.respond_to_write(
+            &fashionstar::build_packet(id, CMD_QUERY_STATUS, &[]),
+            &fashionstar_response(
+                id,
+                CMD_QUERY_STATUS,
+                &fashionstar_status_content(12_000, 30, 120, 0),
+            ),
+        );
+        mock_rt.respond_to_write(
+            &fashionstar::build_ping(id),
+            &fashionstar_response(id, CMD_PING, &[]),
+        );
+    }
+    let serial_rt = SharedSerial::with_mock(mock_rt);
+    let fs_rt = FashionStarArmDriver::new(serial_rt.clone(), vec![1, 2, 3, 4, 5, 6])
+        .with_bounded_serial_io(
+            shared_serial_bounded_read,
+            shared_serial_bounded_write,
+            shared_serial_bounded_recover,
+        );
+    let sup_rt = Arc::new(
+        ArmSupervisor::new(load_profile("profiles/star_arm102.json"))
+            .with_driver(Box::new(fs_rt)),
+    );
+    let handle_rt = sup_rt
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start FashionStar RT executor");
+    let router_rt = create_router(sup_rt.clone(), OperatorAuth::disabled());
+    let locks_before = sup_rt.inner().control_thread_attempts();
+    let allocs_before = handle_rt.stats().total_allocs();
+
+    let (st_rt, body_rt) = get_motor_scan(&router_rt, None).await;
+
+    let allocs_delta = handle_rt.stats().total_allocs().delta_since(allocs_before);
+    let locks_delta = sup_rt.inner().control_thread_attempts() - locks_before;
+    assert_eq!(st_rt, StatusCode::OK, "body={body_rt}");
+    assert_eq!(body_rt["vendor"], "fashionstar");
+    assert_eq!(body_rt["scan_kind"], "fashionstar_ping");
+    assert_eq!(body_rt["joints"].as_array().unwrap().len(), 6);
+    assert!(body_rt["joints"]
+        .as_array()
         .unwrap()
-        .to_ascii_lowercase()
-        .contains("fashionstar"));
+        .iter()
+        .all(|j| j["responded"] == true && j["error"].is_null()));
+    assert_eq!(allocs_delta, AllocCounts::ZERO, "FashionStar RT scan must do 0 allocs/frees");
+    assert_eq!(locks_delta, 0);
+    handle_rt.stop_and_join();
 }
 
 #[tokio::test]

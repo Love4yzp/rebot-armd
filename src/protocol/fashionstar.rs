@@ -104,13 +104,26 @@ pub fn build_packet_with_header(header: [u8; 2], id: u8, cmd_id: u8, content: &[
 pub(crate) fn encode_request<'a>(
     out: &'a mut [u8; 12], id: u8, cmd: u8, payload: &[u8],
 ) -> &'a [u8] {
+    encode_request_slice(out, id, cmd, payload).expect("FashionStar request fits in 12-byte buffer")
+}
+
+/// Encode a FashionStar request frame into a caller-owned slice without heap allocation.
+pub(crate) fn encode_request_slice<'a>(
+    out: &'a mut [u8],
+    id: u8,
+    cmd: u8,
+    payload: &[u8],
+) -> Option<&'a [u8]> {
+    if payload.len() > 254 || out.len() < 6 + payload.len() {
+        return None;
+    }
     let header = FASHIONSTAR_REQUEST_HEADER;
     let length = (payload.len() + 1) as u8;
     let end = 5 + payload.len();
     out[..5].copy_from_slice(&[header[0], header[1], cmd, length, id]);
     out[5..end].copy_from_slice(payload);
     out[end] = calculate_checksum(header, cmd, length, id, payload);
-    &out[..=end]
+    Some(&out[..=end])
 }
 
 pub(crate) fn angle_content(angle: i16, interval: u16, power: u16) -> [u8; 6] {
