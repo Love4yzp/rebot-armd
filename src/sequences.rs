@@ -610,94 +610,6 @@ pub struct RunPlan {
     pub expected_duration_s: f64,
 }
 
-/// Check a run under the lock: sequence, steps, references (pinned), stale data, recorder,
-/// motion preconditions; computes the duration bound.
-pub fn prepare_run(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<RunPlan, ArmError> {
-    inner.check_commissioning_for_ordinary_motion("run_sequence")?;
-    let request = parse_run(body)?;
-    if epoch != inner.safety.epoch_id() {
-        return Err(crate::safety::SafetyError::EpochMismatch { expected: inner.safety.epoch_id(), received: epoch }.into());
-    }
-    let sequence = inner.sequences.get(&request.id).cloned()
-        .ok_or_else(|| rejected(404, "SEQUENCE_NOT_FOUND", format!("No sequence with id '{}'", request.id)))?;
-    if sequence.steps.is_empty() { return Err(invalid("the sequence has no steps")); }
-    if request.from_step >= sequence.steps.len() {
-        return Err(invalid(format!("from_step must be below {}", sequence.steps.len())));
-    }
-    let end = if request.single_step { request.from_step + 1 } else { sequence.steps.len() };
-    let repeats = if request.single_step { 1 } else { request.repeat };
-    let mut steps = Vec::new();
-    let mut stale = Vec::new();
-    for i in request.from_step..end {
-        let missing = |m: String| ArmError::detailed(422, "SEQUENCE_REF_MISSING", format!("step {i}: {m}"), json!({"step": i}));
-        let pinned = match &sequence.steps[i] {
-            Step::Pose { pose_id, speed_scale, gripper } => {
-                let p = inner.poses.by_id(pose_id).ok_or_else(|| missing(format!("no pose with id '{pose_id}'")))?;
-                if p.stale.is_some() { stale.push(i); }
-                if p.positions.len() != inner.config.dof { return Err(invalid(format!("step {i}: pose '{}' has {} joints", p.name, p.positions.len()))); }
-                if *gripper == PoseGripper::Pose
-                    && inner.config.gripper_index().is_some()
-                    && !inner
-                        .config
-                        .active_tool
-                        .matches_record(p.tool_id.as_deref(), p.tool_config_digest.as_deref())
-                {
-                    return Err(rejected(409, "TOOL_MISMATCH", format!(
-                        "step {i}: pose '{}' gripper position was saved with tool {:?} ({:?}), which does not match active tool '{}' ({})",
-                        p.name, p.tool_id, p.tool_config_digest, inner.config.active_tool.id, inner.config.active_tool.config_digest
-                    )));
-                }
-                PinnedStep::Pose { positions: p.positions.clone(), speed_scale: *speed_scale, gripper: *gripper, pose_id: pose_id.clone() }
-            }
-            Step::Gripper { action, fraction } => PinnedStep::Gripper { action: *action, fraction: *fraction },
-            Step::Wait { s } => PinnedStep::Wait { s: *s },
-            Step::Replay { episode_id, speed, gripper } => {
-                let e = inner.episodes.get(episode_id).ok_or_else(|| missing(format!("no episode '{episode_id}'")))?;
-                if e.joint_zero.stale_against(&inner.joint_zero_offsets) { stale.push(i); }
-                if *gripper {
-                    let gripper_involved = e.has_gripper_motion == Some(true)
-                        || inner.config.gripper_index().is_some_and(|g| {
-                            e.first_state
-                                .as_ref()
-                                .and_then(|fs| fs.get(g).copied())
-                                .zip(inner.commanded_positions.get(g).copied())
-                                .is_some_and(|(fg, cg)| (fg - cg).abs() > 1e-3)
-                        });
-                    if gripper_involved
-                        && !inner
-                            .config
-                            .active_tool
-                            .matches_record(e.tool_id.as_deref(), e.tool_config_digest.as_deref())
-                    {
-                        return Err(rejected(409, "TOOL_MISMATCH", format!(
-                            "step {i}: episode '{episode_id}' contains gripper motion from tool {:?} ({:?}), which does not match active tool '{}' ({})",
-                            e.tool_id, e.tool_config_digest, inner.config.active_tool.id, inner.config.active_tool.config_digest
-                        )));
-                    }
-                }
-                PinnedStep::Replay { episode_id: episode_id.clone(), speed: *speed, gripper: *gripper }
-            }
-        };
-        steps.push((i, pinned));
-    }
-    if !stale.is_empty() && !request.allow_stale {
-        return Err(ArmError::detailed(409, "DATA_STALE", format!("steps {stale:?} use poses / episodes taught with another joint zero; check them, then run with allow_stale: true"),
-            json!({"steps": stale})));
-    }
-    if let Some((dataset, _)) = &request.record {
-        if !inner.episodes.enabled() { return Err(crate::recording::StoreError::Disabled.into()); }
-        inner.recorder_idle()?;
-        if !inner.episodes.has_dataset(dataset) { return Err(crate::recording::StoreError::DatasetNotFound(dataset.clone()).into()); }
-    }
-    inner.action_preconditions()?;
-    inner.gravity_comp_motion_busy()?;
-    let expected_duration_s = expected_duration(inner, &steps, repeats, request.record.is_some());
-    Ok(RunPlan {
-        request, sequence, steps, repeats, epoch,
-        workspace_revision: inner.workspace_revision, calibration_revision: inner.calibration_revision, expected_duration_s,
-    })
-}
-
 /// Prepare a `run_sequence` plan from a published [`ActionSnapshot`] (0 `SupervisorLock` on
 /// `OWNER_EXECUTOR`). Validates recording preconditions (`episodes.enabled()`, dataset existence);
 /// callers with an [`ArmSupervisor`] should also validate `check_recorder_idle()` via
@@ -858,7 +770,7 @@ fn prepare_run_from_snapshot_inner(
     })
 }
 
-fn expected_duration_from_snapshot(
+pub fn expected_duration_from_snapshot(
     snap: &crate::rt_core::requests::actions::ActionSnapshot,
     steps: &[(usize, PinnedStep)],
     repeats: u32,
@@ -935,75 +847,6 @@ fn expected_duration_from_snapshot(
         (once + if record { 1.0 } else { 0.0 }, q)
     };
     let (first, end) = pass(Some(snap.commanded_positions.clone()));
-    let next = if repeats > 1 { pass(end).0 } else { 0.0 };
-    first + next * f64::from(repeats.saturating_sub(1)) + 1.0
-}
-
-/// Upper bound of a run (s): per pose step the quintic from the previous target (from the
-/// joint-limit extremes when unknown, after a replay) plus the settle limit; gripper steps
-/// their expected duration + 1 s; waits; replays a worst-case approach + recorded duration /
-/// speed + 0.5 s; 1 s per repeat for saving an episode. Power-budget slowdowns are not included.
-pub fn expected_duration(inner: &SupervisorInner, steps: &[(usize, PinnedStep)], repeats: u32, record: bool) -> f64 {
-    let dof = inner.config.dof;
-    let limits = inner.planning_limits();
-    let lo: Vec<f32> = inner.config.limits.iter().map(|l| l.min_position).collect();
-    let hi: Vec<f32> = inner.config.limits.iter().map(|l| l.max_position).collect();
-    let quintic = |a: &[f32], b: &[f32], lim: &[crate::model::JointLimit]| -> f64 {
-        crate::trajectory::TrajectoryPlanner::plan(a, &vec![0.0; dof], b, &vec![0.0; dof], None, lim).map_or(10.0, |t| t.duration)
-    };
-    let worst = quintic(&lo, &hi, &limits);
-    let gripper_idx = inner.config.gripper_index();
-    // one pass from `q`: (duration, end state)
-    let pass = |mut q: Option<Vec<f32>>| -> (f64, Option<Vec<f32>>) {
-        let mut once = 0.0;
-        for (_, step) in steps {
-            match step {
-                PinnedStep::Pose { positions, speed_scale, gripper, .. } => {
-                    let mut lim = limits.clone();
-                    for (i, l) in lim.iter_mut().enumerate() { if Some(i) != gripper_idx { l.max_velocity *= *speed_scale as f32; } }
-                    let mut target = q.clone().unwrap_or_else(|| positions.clone());
-                    for i in (0..dof).filter(|i| Some(*i) != gripper_idx) { target[i] = positions[i]; }
-                    if let (PoseGripper::Pose, Some(g)) = (gripper, gripper_idx) { target[g] = positions[g]; }
-                    once += match &q { Some(a) => quintic(a, &target, &lim), None => quintic(&lo, &hi, &lim) } + crate::motion::SETTLE_MAX_S;
-                    q = Some(target);
-                }
-                PinnedStep::Gripper { action, fraction } => {
-                    once += 1.0 + match (gripper_idx, inner.config.gripper_policy.clone()) {
-                        (Some(g), Some(policy)) => {
-                            let request = gripper_request(*action, *fraction, policy.close_speed());
-                            let start = q.as_ref().map_or(inner.commanded_positions[g], |q| q[g]);
-                            match crate::motion::GripperMotion::try_with_close_speed_limit(
-                                request, policy, inner.config.limits[g].clone(), start, g, inner.gripper_close_speed_limit(),
-                            ) {
-                                Ok(m) => {
-                                    if let Some(q) = q.as_mut() { q[g] = m.target; }
-                                    m.expected_duration()
-                                }
-                                Err(_) => 0.0,
-                            }
-                        }
-                        _ => 0.0,
-                    };
-                }
-                PinnedStep::Wait { s } => once += s,
-                PinnedStep::Replay { episode_id, speed, gripper } => {
-                    let e = inner.episodes.get(episode_id);
-                    let recorded = e.as_ref().map_or(crate::recording::store::MAX_EPISODE_S, |e| e.duration_s);
-                    let (first, last) = e.map_or((None, None), |e| (e.first_state, e.last_state));
-                    let hold = |mut f: Vec<f32>, q: &[f32]| { if let (false, Some(g)) = (gripper, gripper_idx) { f[g] = q[g]; } f };
-                    let approach = match (&q, first.filter(|f| f.len() == dof)) {
-                        (Some(a), Some(f)) => quintic(a, &hold(f, a), &limits),
-                        _ => worst,
-                    };
-                    once += approach + recorded / speed + 0.5;
-                    q = match (q, last.filter(|l| l.len() == dof)) { (Some(a), Some(l)) => Some(hold(l, &a)), _ => None };
-                }
-            }
-        }
-        (once + if record { 1.0 } else { 0.0 }, q)
-    };
-    // the first repeat starts at the commanded position, later ones where the previous ended
-    let (first, end) = pass(Some(inner.commanded_positions.clone()));
     let next = if repeats > 1 { pass(end).0 } else { 0.0 };
     first + next * f64::from(repeats.saturating_sub(1)) + 1.0
 }
@@ -1112,101 +955,6 @@ fn run_pins_for_plan(plan: &RunPlan, action_id: u64) -> RunPins {
         pose_ids,
         episode_ids,
     }
-}
-
-fn finish_begin_setup(
-    inner: &mut SupervisorInner,
-    sup: &Arc<ArmSupervisor>,
-    id: u64,
-    plan: RunPlan,
-    stamp: crate::supervisor::AdmissionStamp,
-    deadline: Instant,
-) -> (u64, f64) {
-    let sequence_id = plan.sequence.id.clone();
-    inner.sequences.pins = Some(run_pins_for_plan(&plan, id));
-    let first = plan.steps.first().map(|(i, s)| (*i, s.kind()));
-    inner.update_action(id, |a| {
-        a.sequence_id = Some(plan.sequence.id.clone());
-        a.repeats = Some(plan.repeats);
-        a.repeat_index = Some(0);
-        a.step_index = first.map(|f| f.0);
-        a.step_type = first.map(|f| f.1.to_string());
-    });
-    let duration = plan.expected_duration_s;
-    tracing::info!("Sequence '{}' started (action {id}, {} steps x {}, record {}, bound {duration:.1} s)",
-        plan.sequence.name, plan.steps.len(), plan.repeats, plan.request.record.is_some());
-    let sup = sup.clone();
-    tokio::spawn(async move {
-        let worker = { let sup = sup.clone(); tokio::spawn(async move { run(sup, id, plan, stamp, deadline).await }) };
-        let outcome = worker.await;
-        cleanup(&sup, id, &sequence_id, stamp, deadline, outcome.err().map(|e| e.to_string())).await;
-    });
-    (id, duration)
-}
-
-/// Begin the parent action under a short write lock through the single owner-side
-/// [`crate::rt_core::requests::actions::install_begin_macro`] function and spawn its orchestrator.
-pub fn begin_with_stamp(
-    inner: &mut SupervisorInner,
-    stamp: crate::supervisor::AdmissionStamp,
-    sup: &Arc<ArmSupervisor>,
-    plan: RunPlan,
-) -> Result<(u64, f64), ArmError> {
-    use crate::rt_core::requests::actions::{
-        install_begin_macro, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
-    };
-    let deadline = Instant::now() + Duration::from_secs_f64(plan.expected_duration_s * 2.0 + 30.0);
-    let spec = begin_macro_spec(&plan, inner.boot_id, deadline);
-    let action_stamp = ActionStamp {
-        arm: inner.core.id(),
-        boot: inner.boot_id,
-        admission: stamp,
-        config_revision: plan.workspace_revision,
-        calibration_revision: Some(plan.calibration_revision),
-        poses_revision: None,
-        sequences_revision: None,
-        grasp_setup_revision: None,
-        gripper_calib_revision: None,
-        power_budget_revision: None,
-        parent_generation: 0,
-        deadline: Instant::now() + DEFAULT_ACTION_DEADLINE,
-    };
-    let owner_ctx = OwnerCheckCtx::for_legacy(inner);
-    let id = install_begin_macro(
-        inner,
-        &action_stamp,
-        &owner_ctx,
-        &spec,
-        plan.request.tag.clone(),
-        None,
-    )
-    .map_err(|r| r.into_arm_error(inner))?;
-    Ok(finish_begin_setup(inner, sup, id, plan, stamp, deadline))
-}
-
-/// Begin the parent action and spawn its orchestrator. Returns (action id, expected duration).
-pub fn begin(admitted: crate::supervisor::Admitted<'_>, sup: &Arc<ArmSupervisor>, plan: RunPlan) -> Result<(u64, f64), ArmError> {
-    let deadline = Instant::now() + Duration::from_secs_f64(plan.expected_duration_s * 2.0 + 30.0);
-    let (inner, proof) = admitted.consume()?;
-    let stamp = proof.stamp();
-    if inner.safety.epoch_id() != plan.epoch {
-        return Err(crate::safety::SafetyError::EpochMismatch {
-            expected: inner.safety.epoch_id(),
-            received: plan.epoch,
-        }
-        .into());
-    }
-    let spec = begin_macro_spec(&plan, inner.boot_id, deadline);
-    let ws_rev = plan.workspace_revision;
-    let id = crate::rt_core::requests::actions::install_begin_macro_with_proof(
-        inner,
-        &proof,
-        &spec,
-        Some(ws_rev),
-        plan.request.tag.clone(),
-        None,
-    )?;
-    Ok(finish_begin_setup(inner, sup, id, plan, stamp, deadline))
 }
 
 /// Production broker-to-worker handoff for `run_sequence` on `OWNER_EXECUTOR` (A7 / Majors 11 & 13):

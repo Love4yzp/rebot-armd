@@ -77,7 +77,7 @@ use crate::kinematics::{self, Pose, Vec3};
 use crate::macro_action::{arm_fail, fail, MacroCtx, Stop, POLL};
 use crate::motion::{self, MotionError, PathOpts};
 use crate::mview_stereo::{self, Camera, Gray, Params, View};
-use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
+use crate::supervisor::{ArmError, ArmSupervisor};
 
 pub const PATH: &str = "/api/v1/action/measure_multiview";
 pub const MIN_VIEWS: usize = 2;
@@ -561,41 +561,6 @@ pub struct Plan {
     pub deadline_s: f64,
 }
 
-/// Check the run under the lock.
-pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Plan, ArmError> {
-    inner.check_commissioning_for_ordinary_motion("measure_multiview")?;
-    let request = parse_request(body)?;
-    if epoch != inner.safety.epoch_id() {
-        return Err(crate::safety::SafetyError::EpochMismatch { expected: inner.safety.epoch_id(), received: epoch }.into());
-    }
-    let Some(setup) = inner.grasp_setup() else {
-        return Err(MotionError::Unsupported("measure_multiview needs a profile with kinematics, a gripper policy and a grasp setup (camera intrinsics)".into()).into());
-    };
-    inner.plan_input()?;
-    if !inner.is_torqued { return Err(crate::safety::SafetyError::NotArmed(inner.safety.state().clone()).into()); }
-    crate::motion::check_start_planning_limits_f32(
-        &inner.commanded_positions,
-        &inner.config.limits,
-        crate::model::PlanningScope::arm_only(&inner.config),
-        Some(0.0),
-    )?;
-    let cam = CamModel::assumed(&inner.config.arm_model, &setup, &inner.config.camera_mount);
-    // bound: per view one joint move (up to 2 rad at the slowest planning speed), settle, captures
-    let vmin = inner.planning_limits().iter().take(inner.config.arm_dof()).map(|l| l.max_velocity).fold(f32::INFINITY, f32::min).max(0.05);
-    let move_s = 2.0 / (f64::from(vmin) * request.speed_scale) + crate::motion::SETTLE_MAX_S;
-    // a snapshot takes at most 3 s (3.5 s budgeted); per try: the triggers, the refresh polls
-    // (the last one may start just before REFRESH_MAX) and the retry gap
-    let try_s = SNAPSHOT_GAP_RETRY.as_secs_f64() + TRIGGERS as f64 * (TRIGGER_WAIT_MS as f64 / 1000.0 + 2.0)
-        + 3.5 + REFRESH_MAX.as_secs_f64() + 3.5;
-    let capture_s = max_settle_s(request.settle_min_s) + 3.5 + SNAPSHOT_TRIES as f64 * try_s;
-    let moves = request.views + 1 + 2 * FALLBACK_SCALES.len();
-    let deadline_s = moves as f64 * move_s + request.views as f64 * capture_s + 30.0;
-    Ok(Plan {
-        request, epoch, workspace_revision: inner.workspace_revision, calibration_revision: inner.calibration_revision,
-        setup, cam, tcp_offset: inner.config.tcp_offset, start: inner.commanded_positions.clone(), arm_dof: inner.config.arm_dof(), deadline_s,
-    })
-}
-
 /// Prepare a `measure_multiview` run from a published [`ActionSnapshot`] (0 `SupervisorLock` on
 /// `OWNER_EXECUTOR`).
 pub fn prepare_from_snapshot(
@@ -818,67 +783,6 @@ fn spawn_measure_worker(
         }
     });
     (id, deadline_s)
-}
-
-/// Begin the action under a short write lock through the single owner-side
-/// [`crate::rt_core::requests::actions::install_begin_macro`] function and spawn its orchestrator.
-pub fn begin_with_stamp(
-    inner: &mut SupervisorInner,
-    stamp: crate::supervisor::AdmissionStamp,
-    sup: &Arc<ArmSupervisor>,
-    plan: Plan,
-    source: Arc<dyn DetectionSource>,
-) -> Result<(u64, f64), ArmError> {
-    use crate::rt_core::requests::actions::{
-        install_begin_macro, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
-    };
-    let vision_guard = crate::vision_detector::try_begin_vision_action()?;
-    let deadline_at = Instant::now() + Duration::from_secs_f64(plan.deadline_s);
-    let spec = begin_macro_spec(&plan, inner.boot_id, deadline_at);
-    let action_stamp = ActionStamp {
-        arm: inner.core.id(),
-        boot: inner.boot_id,
-        admission: stamp,
-        config_revision: plan.workspace_revision,
-        calibration_revision: Some(plan.calibration_revision),
-        poses_revision: None,
-        sequences_revision: None,
-        grasp_setup_revision: None,
-        gripper_calib_revision: None,
-        power_budget_revision: None,
-        parent_generation: 0,
-        deadline: Instant::now() + DEFAULT_ACTION_DEADLINE,
-    };
-    let owner_ctx = OwnerCheckCtx::for_legacy(inner);
-    let id = install_begin_macro(inner, &action_stamp, &owner_ctx, &spec, None, None)
-        .map_err(|r| r.into_arm_error(inner))?;
-    Ok(spawn_measure_worker(sup, id, plan, source, stamp, deadline_at, vision_guard))
-}
-
-/// Begin the action and spawn its orchestrator. Returns (action id, deadline bound s).
-pub fn begin(admitted: crate::supervisor::Admitted<'_>, sup: &Arc<ArmSupervisor>, plan: Plan, source: Arc<dyn DetectionSource>) -> Result<(u64, f64), ArmError> {
-    let deadline_at = Instant::now() + Duration::from_secs_f64(plan.deadline_s);
-    let (inner, proof) = admitted.consume()?;
-    let stamp = proof.stamp();
-    if inner.safety.epoch_id() != plan.epoch {
-        return Err(crate::safety::SafetyError::EpochMismatch {
-            expected: inner.safety.epoch_id(),
-            received: plan.epoch,
-        }
-        .into());
-    }
-    let vision_guard = crate::vision_detector::try_begin_vision_action()?;
-    let spec = begin_macro_spec(&plan, inner.boot_id, deadline_at);
-    let ws_rev = plan.workspace_revision;
-    let id = crate::rt_core::requests::actions::install_begin_macro_with_proof(
-        inner,
-        &proof,
-        &spec,
-        Some(ws_rev),
-        None,
-        None,
-    )?;
-    Ok(spawn_measure_worker(sup, id, plan, source, stamp, deadline_at, vision_guard))
 }
 
 /// Alive, nothing the run was checked against changed, telemetry fresh, torque on.
@@ -2713,6 +2617,7 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SupervisorInner;
 
     #[test]
     fn request_parsing_and_bounds() {

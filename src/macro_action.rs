@@ -453,19 +453,6 @@ impl MacroCtx {
         inner.arm_macro_child(self.id, self.child_deadline(limit_s), self.timeout_code, format!("Phase {phase} did not finish in time"))
     }
 
-    /// Wait for the installed sub-motion for at most `limit_s` (arms its RT deadline first; an
-    /// install site that holds the guard uses [`arm_child`](Self::arm_child) and
-    /// [`wait_child`](Self::wait_child) instead).
-    pub async fn wait_sub(&self, phase: &str, limit_s: f64) -> Result<SubDone, Stop> {
-        let ticket = {
-            let mut inner = self.sup.inner().write().await;
-            if !inner.macro_alive(self.id) { return Err(Stop::Cancelled); }
-            self.arm_child(&mut inner, phase, limit_s)
-        };
-        let Some(ticket) = ticket else { return Err(Stop::Cancelled); };
-        self.wait_child(ticket).await
-    }
-
     /// Wait for child `ticket`:
     /// - On `OWNER_EXECUTOR`: polls published `StateHub` snapshots with zero `SupervisorLock`.
     /// - On `OWNER_LEGACY`: polls under read lock and expires overdue children only after
