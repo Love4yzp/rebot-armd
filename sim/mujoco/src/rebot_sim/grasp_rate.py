@@ -513,21 +513,36 @@ class SimRig:
         self._ports.clear()
         self._tmp.cleanup()
 
-    def reset_for_trial(self, seed: int, poses: list[list[float]] | None = None) -> dict:
+    def reset_for_trial(
+        self,
+        seed: int,
+        poses: list[list[float]] | None = None,
+        scan_q: list[float] | None = None,
+    ) -> dict:
         assert self.client is not None
         obs = self.client.observation()
         if obs.get("fault") or not obs.get("is_torqued"):
             raise RuntimeError(f"armd unhealthy before reset: fault={obs.get('fault')} torqued={obs.get('is_torqued')}")
-        # Release any held object (also clears armd's held state) before returning home.
+        # Release any held object (also clears armd's held state) before repositioning the arm.
         positions = obs.get("positions") or []
         need_open = obs.get("held") is not None or (len(positions) > 6 and abs(float(positions[6])) > 0.25)
         if need_open:
             ack = self.client.send_command("/api/v1/action/gripper", {"command": "open", "speed": 2.0, "timeout_s": 8.0})
             if ack["type"] == "command_ack":
                 self.client.wait_action(ack["action_id"], timeout=15.0)
-        rec = self.client.wait_action(self.client.command("/api/v1/motion/home", {})["action_id"], timeout=30.0)
-        if rec["state"] != "done":
-            raise RuntimeError(f"reset home failed: {rec}")
+        # Move the arm up to the high scan posture (TCP z >= 0.39 m) BEFORE calling /sim/reset
+        # so tall objects (e.g. 200 mm bottle at x = 0.22 m) never spawn inside the folded arm.
+        if scan_q is not None:
+            mv = self.client.send_command("/api/v1/motion/jog", {"target_positions": scan_q, "speed_scale": 1.0})
+            if mv["type"] != "command_ack":
+                raise RuntimeError(f"reset scan jog rejected: {mv}")
+            rec = self.client.wait_action(mv["action_id"], timeout=30.0)
+            if rec["state"] != "done":
+                raise RuntimeError(f"reset scan jog failed: {rec}")
+        else:
+            rec = self.client.wait_action(self.client.command("/api/v1/motion/home", {})["action_id"], timeout=30.0)
+            if rec["state"] != "done":
+                raise RuntimeError(f"reset home failed: {rec}")
         reset_body: dict[str, Any] = {"seed": seed}
         if poses is not None:
             reset_body["poses"] = poses
@@ -650,7 +665,8 @@ def _probe_shape_topdown_ik_at(
 ) -> tuple[bool, str | None]:
     """Move to the scan posture for `(x, y, target_z)` and run an empty-evidence vertical legacy dry-run."""
     assert rig.client is not None and rig._scan_solver is not None
-    http_json(rig.sim_base + "/sim/reset", {"seed": 0, "poses": [[x, y, 0.0]]}, timeout=10.0)
+    # Move to the high scan posture FIRST (TCP z >= 0.39 m) so tall objects never spawn inside
+    # the folded arm at home (x ~ 0.26, z ~ 0.19).
     scan_q = rig._scan_solver.solve((x, y, target_z))
     mv = rig.client.send_command("/api/v1/motion/jog", {"target_positions": scan_q, "speed_scale": 1.0})
     if mv["type"] != "command_ack" and mv.get("code") == "TRAJECTORY_ERROR":
@@ -661,7 +677,8 @@ def _probe_shape_topdown_ik_at(
     rec = rig.client.wait_action(mv["action_id"], timeout=25.0)
     if rec["state"] != "done":
         return False, f"JOG_{rec.get('code', 'FAILED')}"
-    time.sleep(0.12)
+    http_json(rig.sim_base + "/sim/reset", {"seed": 0, "poses": [[x, y, 0.0]]}, timeout=10.0)
+    time.sleep(0.15)
     det_frame = None
     det_match = None
     for _ in range(3):
@@ -822,13 +839,18 @@ def run_single_trial(
     variant: str = "single_view",
     placement_region: dict[str, Any] | None = None,
 ) -> TrialResult:
+    from rebot_sim.scene import parse_objects
+
     assert rig.client is not None and rig._scan_solver is not None
     t_start = time.monotonic()
     explicit_poses = None
+    pre_scan_q: list[float] | None = None
     if placement_region is not None:
         px, py, pyaw = sample_reachable_pose(shape, seed, placement_region)
         explicit_poses = [[px, py, pyaw]]
-    st0 = rig.reset_for_trial(seed, poses=explicit_poses)
+        est_h = float(parse_objects(scene_kind)[0].height_m)
+        pre_scan_q = rig._scan_solver.solve((px, py, min(est_h * 0.5, 0.10)))
+    st0 = rig.reset_for_trial(seed, poses=explicit_poses, scan_q=pre_scan_q)
     obj0 = next(o for o in st0["objects"] if o["name"] == scene_kind)
     obj_xy = (float(obj0["pos"][0]), float(obj0["pos"][1]))
     quat = obj0["quat"]
@@ -841,48 +863,49 @@ def run_single_trial(
             round(min(0.5, true_h + ORACLE_HEIGHT_HALF_WINDOW_M), 5),
         ]
 
-    # Move arm in joint space to the scan pose centred on the object (0 IK flips, TCP z >= 0.39 m).
-    target_z = min(true_h * 0.5, 0.10)
-    scan_q = rig._scan_solver.solve((obj_xy[0], obj_xy[1], target_z))
-    mv_reply = rig.client.send_command(
-        "/api/v1/motion/jog",
-        {"target_positions": scan_q, "speed_scale": 1.0},
-    )
-    if mv_reply["type"] != "command_ack" and mv_reply.get("code") == "TRAJECTORY_ERROR":
-        time.sleep(0.3)
+    # When `pre_scan_q` was not used (legacy sampling), jog to the scan pose now.
+    if pre_scan_q is None:
+        target_z = min(true_h * 0.5, 0.10)
+        scan_q = rig._scan_solver.solve((obj_xy[0], obj_xy[1], target_z))
         mv_reply = rig.client.send_command(
             "/api/v1/motion/jog",
-            {"target_positions": scan_q, "speed_scale": 0.7},
+            {"target_positions": scan_q, "speed_scale": 1.0},
         )
-    if mv_reply["type"] != "command_ack":
-        return TrialResult(
-            run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
-            object_xy=[round(obj_xy[0], 5), round(obj_xy[1], 5)], object_yaw_rad=round(obj_yaw, 5),
-            route_selected="none", outcome_code=f"VIEW_{mv_reply.get('code', 'REJECTED')}",
-            success=False, holding=False, dry_run_reachable=False,
-            dry_run_code=mv_reply.get("code"), selected_candidate_id=None,
-            approach_class=None, tilt_deg=None, rejection_codes={},
-            min_lifted_m=None, hold_ok_samples=0, hold_samples=0,
-            armd_state=None, armd_holding=None, elapsed_s=round(time.monotonic() - t_start, 3),
-            note=f"scan jog rejected: {mv_reply.get('message')}",
-            variant=variant, height_evidence_m=height_ev,
-        )
-    mv_rec = rig.client.wait_action(mv_reply["action_id"], timeout=30.0)
-    if mv_rec["state"] != "done":
-        return TrialResult(
-            run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
-            object_xy=[round(obj_xy[0], 5), round(obj_xy[1], 5)], object_yaw_rad=round(obj_yaw, 5),
-            route_selected="none", outcome_code=f"VIEW_{mv_rec.get('code', 'FAILED')}",
-            success=False, holding=False, dry_run_reachable=False,
-            dry_run_code=mv_rec.get("code"), selected_candidate_id=None,
-            approach_class=None, tilt_deg=None, rejection_codes={},
-            min_lifted_m=None, hold_ok_samples=0, hold_samples=0,
-            armd_state=mv_rec.get("state"), armd_holding=None,
-            elapsed_s=round(time.monotonic() - t_start, 3),
-            note=f"scan jog failed: {mv_rec.get('message')}",
-            variant=variant, height_evidence_m=height_ev,
-        )
-    time.sleep(0.2)
+        if mv_reply["type"] != "command_ack" and mv_reply.get("code") == "TRAJECTORY_ERROR":
+            time.sleep(0.3)
+            mv_reply = rig.client.send_command(
+                "/api/v1/motion/jog",
+                {"target_positions": scan_q, "speed_scale": 0.7},
+            )
+        if mv_reply["type"] != "command_ack":
+            return TrialResult(
+                run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
+                object_xy=[round(obj_xy[0], 5), round(obj_xy[1], 5)], object_yaw_rad=round(obj_yaw, 5),
+                route_selected="none", outcome_code=f"VIEW_{mv_reply.get('code', 'REJECTED')}",
+                success=False, holding=False, dry_run_reachable=False,
+                dry_run_code=mv_reply.get("code"), selected_candidate_id=None,
+                approach_class=None, tilt_deg=None, rejection_codes={},
+                min_lifted_m=None, hold_ok_samples=0, hold_samples=0,
+                armd_state=None, armd_holding=None, elapsed_s=round(time.monotonic() - t_start, 3),
+                note=f"scan jog rejected: {mv_reply.get('message')}",
+                variant=variant, height_evidence_m=height_ev,
+            )
+        mv_rec = rig.client.wait_action(mv_reply["action_id"], timeout=30.0)
+        if mv_rec["state"] != "done":
+            return TrialResult(
+                run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
+                object_xy=[round(obj_xy[0], 5), round(obj_xy[1], 5)], object_yaw_rad=round(obj_yaw, 5),
+                route_selected="none", outcome_code=f"VIEW_{mv_rec.get('code', 'FAILED')}",
+                success=False, holding=False, dry_run_reachable=False,
+                dry_run_code=mv_rec.get("code"), selected_candidate_id=None,
+                approach_class=None, tilt_deg=None, rejection_codes={},
+                min_lifted_m=None, hold_ok_samples=0, hold_samples=0,
+                armd_state=mv_rec.get("state"), armd_holding=None,
+                elapsed_s=round(time.monotonic() - t_start, 3),
+                note=f"scan jog failed: {mv_rec.get('message')}",
+                variant=variant, height_evidence_m=height_ev,
+            )
+        time.sleep(0.2)
 
     # Single-view detection trigger through armd proxy.
     det_frame = None
