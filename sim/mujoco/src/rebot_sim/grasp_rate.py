@@ -53,7 +53,30 @@ BENCHMARK_SHAPES: dict[str, tuple[str, str]] = {
     "box": ("box", "box"),
     "banana": ("banana", "banana"),
 }
+# Nominal graspable cross-section width (m) per benchmark shape (for width-margin reporting).
+SHAPE_NOMINAL_WIDTH_M: dict[str, float] = {
+    "bottle": 0.065,
+    "cup": 0.080,
+    "box": 0.050,
+    "banana": 0.034,
+}
+# Conservative radial inset (m) inside the empty-evidence top-down IK boundary so rotated
+# silhouettes (especially curved lying banana) stay strictly inside the reachable region.
+SHAPE_REACH_MARGIN_M: dict[str, float] = {
+    "bottle": 0.005,
+    "cup": 0.005,
+    "box": 0.005,
+    "banana": 0.010,
+}
 RUN_TYPES: tuple[str, ...] = ("top_down", "adaptive", "chord_only")
+VARIANTS: tuple[str, ...] = ("single_view", "oracle_height")
+ORACLE_HEIGHT_HALF_WINDOW_M = 0.005
+PLACEMENT_X_MIN_M = 0.22
+PLACEMENT_Y_HALF_M = 0.14
+PLACEMENT_R_MIN_M = 0.22
+PROBE_R_MIN_M = 0.18
+PROBE_R_MAX_M = 0.36
+PROBE_AZIMUTH_CHECK_DEG: tuple[float, ...] = (-30.0, 0.0, 30.0)
 FORBIDDEN_PORTS = frozenset({18765, 18001, 18990})
 MIN_PORT = 19000
 HOLD_LIFT_THRESHOLD_M = 0.05
@@ -91,6 +114,9 @@ class TrialResult:
     armd_holding: bool | None
     elapsed_s: float
     note: str | None = None
+    variant: str = "single_view"
+    height_evidence_m: list[float] | None = None
+    opening_reserve_m: float | None = None
 
 
 _PORT_LOCK = threading.Lock()
@@ -246,17 +272,25 @@ class WsClient:
         return payload
 
     def send_command(self, path: str, body: dict, timeout: float = 10.0) -> dict:
-        self.request_id += 1
-        epoch = self.observation()["epoch_id"]
-        self.send({
-            "type": "command",
-            "request_id": self.request_id,
-            "generation": self.generation,
-            "epoch_id": epoch,
-            "path": path,
-            "body": body,
-        })
-        return self.reply({"command_ack", "command_reject"}, timeout=timeout)
+        last_reply: dict = {}
+        for attempt in range(4):
+            self.request_id += 1
+            epoch = self.observation()["epoch_id"]
+            self.send({
+                "type": "command",
+                "request_id": self.request_id,
+                "generation": self.generation,
+                "epoch_id": epoch,
+                "path": path,
+                "body": body,
+            })
+            reply = self.reply({"command_ack", "command_reject"}, timeout=timeout)
+            last_reply = reply
+            if reply["type"] == "command_reject" and reply.get("code") in ("EPOCH_MISMATCH", "PLAN_STALE") and attempt < 3:
+                time.sleep(0.08)
+                continue
+            return reply
+        return last_reply
 
     def command(self, path: str, body: dict, timeout: float = 10.0) -> dict:
         msg = self.send_command(path, body, timeout=timeout)
@@ -478,7 +512,7 @@ class SimRig:
         self._ports.clear()
         self._tmp.cleanup()
 
-    def reset_for_trial(self, seed: int) -> dict:
+    def reset_for_trial(self, seed: int, poses: list[list[float]] | None = None) -> dict:
         assert self.client is not None
         obs = self.client.observation()
         if obs.get("fault") or not obs.get("is_torqued"):
@@ -493,7 +527,10 @@ class SimRig:
         rec = self.client.wait_action(self.client.command("/api/v1/motion/home", {})["action_id"], timeout=30.0)
         if rec["state"] != "done":
             raise RuntimeError(f"reset home failed: {rec}")
-        status, state = http_json(self.sim_base + "/sim/reset", {"seed": seed}, timeout=10.0)
+        reset_body: dict[str, Any] = {"seed": seed}
+        if poses is not None:
+            reset_body["poses"] = poses
+        status, state = http_json(self.sim_base + "/sim/reset", reset_body, timeout=10.0)
         if status != 200 or "error" in state:
             raise RuntimeError(f"/sim/reset failed ({status}): {state}")
         time.sleep(0.2)
@@ -577,6 +614,200 @@ def verify_hold_1s(sim_base: str, target_name: str) -> tuple[bool, str, float | 
     return False, "LOW_LIFT", min_lifted, ok_samples, samples
 
 
+def sample_reachable_pose(
+    shape: str,
+    seed: int,
+    region: dict[str, Any],
+) -> tuple[float, float, float]:
+    """Deterministically sample `(x, y, yaw)` inside `region` for `(shape, seed)`."""
+    rng = np.random.default_rng(seed)
+    x_lo, x_hi = float(region["x_range_m"][0]), float(region["x_range_m"][1])
+    y_lo, y_hi = float(region["y_range_m"][0]), float(region["y_range_m"][1])
+    r_lo, r_hi = float(region["r_range_m"][0]), float(region["r_range_m"][1])
+    x, y = x_lo, 0.0
+    for _ in range(2000):
+        cx = float(rng.uniform(x_lo, x_hi))
+        cy = float(rng.uniform(y_lo, y_hi))
+        r = math.hypot(cx, cy)
+        if r_lo <= r <= r_hi:
+            x, y = cx, cy
+            break
+    else:
+        raise RuntimeError(f"failed to sample XY in reachable region {region} for {shape} seed {seed}")
+    yaw_bound = math.pi if shape == "banana" else math.pi / 2.0
+    yaw = float(rng.uniform(-yaw_bound, yaw_bound))
+    return (round(x, 5), round(y, 5), round(yaw, 5))
+
+
+def _probe_shape_topdown_ik_at(
+    rig: SimRig,
+    label: str,
+    target_z: float,
+    x: float,
+    y: float,
+    overrides: dict[str, Any],
+) -> tuple[bool, str | None]:
+    """Move to the scan posture for `(x, y, target_z)` and run an empty-evidence vertical legacy dry-run."""
+    assert rig.client is not None and rig._scan_solver is not None
+    http_json(rig.sim_base + "/sim/reset", {"seed": 0, "poses": [[x, y, 0.0]]}, timeout=10.0)
+    scan_q = rig._scan_solver.solve((x, y, target_z))
+    mv = rig.client.send_command("/api/v1/motion/jog", {"target_positions": scan_q, "speed_scale": 1.0})
+    if mv["type"] != "command_ack":
+        return False, f"JOG_{mv.get('code', 'REJECTED')}"
+    rec = rig.client.wait_action(mv["action_id"], timeout=25.0)
+    if rec["state"] != "done":
+        return False, f"JOG_{rec.get('code', 'FAILED')}"
+    time.sleep(0.12)
+    det_frame = None
+    det_match = None
+    for _ in range(3):
+        status, det = http_json(
+            rig.client.base + "/api/v1/detection/trigger?wait_ms=2000",
+            {"pipelines": ["yolo"]},
+            timeout=10.0,
+        )
+        if status == 200:
+            det_frame = det
+            matches = [d for d in det.get("detections") or [] if d.get("class_name") == label]
+            if matches:
+                det_match = max(matches, key=lambda item: item.get("pixels", 0))
+                break
+        time.sleep(0.08)
+    if det_match is None or det_frame is None:
+        return False, "NOT_DETECTED"
+    cx, cy = float(det_match["x"]), float(det_match["y"])
+    tiny_box = [
+        max(0.0, cx - 0.005),
+        max(0.0, cy - 0.005),
+        min(1.0, cx + 0.005),
+        min(1.0, cy + 0.005),
+    ]
+    _, dry = http_json(
+        rig.client.base + "/api/v1/action/grasp",
+        {
+            "label": label,
+            "box_norm": tiny_box,
+            "frame_id": det_frame["frame_id"],
+            "overrides": {**overrides, "max_tool_tilt_deg": 0.0},
+            "strategy": "legacy",
+            "dry_run": True,
+        },
+        timeout=15.0,
+    )
+    return bool(dry.get("reachable")), dry.get("code")
+
+
+def _probe_one_shape_region(
+    shape: str,
+    binary_str: str,
+    use_mesa: bool,
+    slot_idx: int,
+) -> tuple[str, dict[str, Any]]:
+    from rebot_sim.scene import parse_objects
+
+    scene_kind, label = BENCHMARK_SHAPES[shape]
+    height_m = float(parse_objects(scene_kind)[0].height_m)
+    target_z = min(height_m * 0.5, 0.10)
+    port_lo = 19200 + slot_idx * 400
+    port_hi = port_lo + 350
+    rig = SimRig(
+        scene_kind=scene_kind,
+        armd_bin=Path(binary_str),
+        chord_only=False,
+        use_mesa=use_mesa,
+        port_range=(port_lo, port_hi),
+    )
+    rig.start()
+    try:
+        overrides = {"fx_px": rig.cam["fx_px"], "fy_px": rig.cam["fx_px"]}
+        ok_lo, code_lo = _probe_shape_topdown_ik_at(rig, label, target_z, PLACEMENT_R_MIN_M, 0.0, overrides)
+        if not ok_lo:
+            raise RuntimeError(f"inner reach bound r={PLACEMENT_R_MIN_M} unreachable for {shape}: {code_lo}")
+        # Binary-search outer vertical top-down IK boundary to 2 mm precision.
+        lo, hi = PLACEMENT_R_MIN_M, PROBE_R_MAX_M
+        ok_hi, _ = _probe_shape_topdown_ik_at(rig, label, target_z, hi, 0.0, overrides)
+        if ok_hi:
+            probe_r_max = hi
+        else:
+            for _ in range(7):
+                mid = 0.5 * (lo + hi)
+                ok_mid, _ = _probe_shape_topdown_ik_at(rig, label, target_z, mid, 0.0, overrides)
+                if ok_mid:
+                    lo = mid
+                else:
+                    hi = mid
+            probe_r_max = lo
+        inset = SHAPE_REACH_MARGIN_M.get(shape, 0.005)
+        r_max_safe = round(max(PLACEMENT_R_MIN_M + 0.02, probe_r_max - inset), 4)
+        # Verify radial symmetry across azimuths at r_max_safe.
+        az_checks: dict[str, bool] = {}
+        for deg in PROBE_AZIMUTH_CHECK_DEG:
+            rad = math.radians(deg)
+            ok_az, _ = _probe_shape_topdown_ik_at(
+                rig, label, target_z, r_max_safe * math.cos(rad), r_max_safe * math.sin(rad), overrides
+            )
+            az_checks[f"{deg:+.0f}deg"] = ok_az
+        return shape, {
+            "shape": shape,
+            "scene_kind": scene_kind,
+            "height_m": round(height_m, 4),
+            "scan_target_z_m": round(target_z, 4),
+            "probe_method": "armd_empty_evidence_legacy_vertical_dry_run",
+            "probe_r_max_m": round(probe_r_max, 4),
+            "inset_margin_m": inset,
+            "r_range_m": [PLACEMENT_R_MIN_M, r_max_safe],
+            "x_range_m": [PLACEMENT_X_MIN_M, r_max_safe],
+            "y_range_m": [-PLACEMENT_Y_HALF_M, PLACEMENT_Y_HALF_M],
+            "azimuth_checks_at_r_max": az_checks,
+        }
+    finally:
+        rig.close()
+
+
+def precompute_reachable_regions(
+    shapes: list[str],
+    armd_bin: Path,
+    use_mesa: bool = True,
+    workers: int = 4,
+) -> dict[str, dict[str, Any]]:
+    """Precompute top-down IK-reachable XY placement regions per shape using `armd` dry-run probes."""
+    eff_workers = max(1, min(int(workers), len(shapes)))
+    regions: dict[str, dict[str, Any]] = {}
+    if eff_workers == 1:
+        for idx, shape in enumerate(shapes):
+            sh, reg = _probe_one_shape_region(shape, str(armd_bin), use_mesa, idx)
+            regions[sh] = reg
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=eff_workers) as pool:
+            futs = [
+                pool.submit(_probe_one_shape_region, shape, str(armd_bin), use_mesa, idx)
+                for idx, shape in enumerate(shapes)
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                sh, reg = fut.result()
+                regions[sh] = reg
+    return {sh: regions[sh] for sh in shapes}
+
+
+def compute_width_margins(shapes: list[str], profile_path: Path = PROFILE) -> dict[str, dict[str, Any]]:
+    """Report per-shape nominal width vs profile `max_grasp_width_m` and `pre_open_margin_m`."""
+    prof = json.loads(profile_path.read_text())
+    grasp_cfg = prof.get("grasp") or {}
+    max_w = float(grasp_cfg.get("max_grasp_width_m", 0.075))
+    pre_open_m = float(grasp_cfg.get("pre_open_margin_m", 0.015))
+    out: dict[str, dict[str, Any]] = {}
+    for sh in shapes:
+        nom = float(SHAPE_NOMINAL_WIDTH_M.get(sh, 0.0))
+        margin = max_w - nom
+        out[sh] = {
+            "nominal_width_mm": round(nom * 1000.0, 1),
+            "max_grasp_width_mm": round(max_w * 1000.0, 1),
+            "width_margin_mm": round(margin * 1000.0, 1),
+            "pre_open_margin_mm": round(pre_open_m * 1000.0, 1),
+        }
+    return out
+
+
 def run_single_trial(
     rig: SimRig,
     run_type: str,
@@ -584,17 +815,30 @@ def run_single_trial(
     scene_kind: str,
     label: str,
     seed: int,
+    variant: str = "single_view",
+    placement_region: dict[str, Any] | None = None,
 ) -> TrialResult:
     assert rig.client is not None and rig._scan_solver is not None
     t_start = time.monotonic()
-    st0 = rig.reset_for_trial(seed)
+    explicit_poses = None
+    if placement_region is not None:
+        px, py, pyaw = sample_reachable_pose(shape, seed, placement_region)
+        explicit_poses = [[px, py, pyaw]]
+    st0 = rig.reset_for_trial(seed, poses=explicit_poses)
     obj0 = next(o for o in st0["objects"] if o["name"] == scene_kind)
     obj_xy = (float(obj0["pos"][0]), float(obj0["pos"][1]))
     quat = obj0["quat"]
     obj_yaw = 2.0 * math.atan2(float(quat[3]), float(quat[0]))
+    true_h = float(obj0["height_m"])
+    height_ev: list[float] | None = None
+    if variant == "oracle_height":
+        height_ev = [
+            round(max(0.001, true_h - ORACLE_HEIGHT_HALF_WINDOW_M), 5),
+            round(min(0.5, true_h + ORACLE_HEIGHT_HALF_WINDOW_M), 5),
+        ]
 
     # Move arm in joint space to the scan pose centred on the object (0 IK flips, TCP z >= 0.39 m).
-    target_z = min(float(obj0["height_m"]) * 0.5, 0.10)
+    target_z = min(true_h * 0.5, 0.10)
     scan_q = rig._scan_solver.solve((obj_xy[0], obj_xy[1], target_z))
     mv_reply = rig.client.send_command(
         "/api/v1/motion/jog",
@@ -611,6 +855,7 @@ def run_single_trial(
             min_lifted_m=None, hold_ok_samples=0, hold_samples=0,
             armd_state=None, armd_holding=None, elapsed_s=round(time.monotonic() - t_start, 3),
             note=f"scan jog rejected: {mv_reply.get('message')}",
+            variant=variant, height_evidence_m=height_ev,
         )
     mv_rec = rig.client.wait_action(mv_reply["action_id"], timeout=30.0)
     if mv_rec["state"] != "done":
@@ -625,6 +870,7 @@ def run_single_trial(
             armd_state=mv_rec.get("state"), armd_holding=None,
             elapsed_s=round(time.monotonic() - t_start, 3),
             note=f"scan jog failed: {mv_rec.get('message')}",
+            variant=variant, height_evidence_m=height_ev,
         )
     time.sleep(0.2)
 
@@ -656,6 +902,7 @@ def run_single_trial(
             min_lifted_m=None, hold_ok_samples=0, hold_samples=0,
             armd_state=None, armd_holding=None, elapsed_s=round(time.monotonic() - t_start, 3),
             note=f"no detection for label {label!r}",
+            variant=variant, height_evidence_m=height_ev,
         )
 
     box = [
@@ -674,6 +921,8 @@ def run_single_trial(
         evidence["angle_deg"] = det_match["angle_deg"]
     if det_match.get("angle_conf") is not None:
         evidence["angle_conf"] = det_match["angle_conf"]
+    if height_ev is not None:
+        evidence["height_m"] = height_ev
 
     overrides: dict[str, Any] = {
         "fx_px": rig.cam["fx_px"],
@@ -695,6 +944,9 @@ def run_single_trial(
     rejection_codes = extract_rejection_codes(run_type, dry)
     dry_reachable = bool(dry.get("reachable"))
     dry_code = dry.get("code")
+    margins_obj = dry.get("margins") if isinstance(dry.get("margins"), dict) else {}
+    raw_reserve = margins_obj.get("opening_reserve_m")
+    opening_reserve_m = round(float(raw_reserve), 5) if isinstance(raw_reserve, (int, float)) else None
 
     # Live grasp through normal admission.
     reply = rig.client.send_command("/api/v1/action/grasp", request, timeout=15.0)
@@ -711,6 +963,7 @@ def run_single_trial(
             hold_ok_samples=0, hold_samples=0, armd_state="rejected",
             armd_holding=False, elapsed_s=round(time.monotonic() - t_start, 3),
             note=reply.get("message"),
+            variant=variant, height_evidence_m=height_ev, opening_reserve_m=opening_reserve_m,
         )
 
     rec = rig.client.wait_action(reply["action_id"], timeout=120.0)
@@ -729,6 +982,7 @@ def run_single_trial(
             hold_ok_samples=0, hold_samples=0, armd_state=armd_state,
             armd_holding=armd_holding, elapsed_s=round(time.monotonic() - t_start, 3),
             note=rec.get("message"),
+            variant=variant, height_evidence_m=height_ev, opening_reserve_m=opening_reserve_m,
         )
 
     ok, hold_code, min_lifted, ok_samples, total_samples = verify_hold_1s(rig.sim_base, scene_kind)
@@ -745,6 +999,7 @@ def run_single_trial(
         armd_state=armd_state, armd_holding=armd_holding,
         elapsed_s=round(time.monotonic() - t_start, 3),
         note=None if ok else f"armd done (holding={armd_holding}) but sim hold failed ({hold_code}, min_lifted={min_lifted})",
+        variant=variant, height_evidence_m=height_ev, opening_reserve_m=opening_reserve_m,
     )
 
 
@@ -752,60 +1007,92 @@ def summarize_results(
     trials: list[TrialResult],
     shapes: list[str],
     runs: list[str],
-    wall_time_by_group: dict[tuple[str, str], float] | None = None,
+    variants: list[str] | None = None,
+    wall_time_by_group: dict[tuple[str, str, str], float] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate per-(shape x run) success rates, 95 % Wilson CIs, routes, and refusal/rejection codes."""
+    """Aggregate per-(variant x shape x run) success rates, Wilson 95% CIs, routes, refusals,
+    and per-shape dry-run rejection counts by code for chord candidates."""
+    eff_variants = list(variants) if variants is not None else sorted({t.variant for t in trials} or {"single_view"})
     rows: list[dict[str, Any]] = []
     overall_refusals: collections.Counter[str] = collections.Counter()
     overall_rejections: collections.Counter[str] = collections.Counter()
+    chord_rej_by_variant_shape: dict[str, dict[str, dict[str, int]]] = {}
+    chord_rej_by_shape: dict[str, collections.Counter[str]] = {sh: collections.Counter() for sh in shapes}
+    adaptive_rej_by_variant_shape: dict[str, dict[str, dict[str, int]]] = {}
 
-    for shape in shapes:
-        for run_type in runs:
-            group = [t for t in trials if t.shape == shape and t.run_type == run_type]
-            n = len(group)
-            succ = sum(1 for t in group if t.success)
-            lo, hi = wilson_interval(succ, n)
-            route_counts = collections.Counter(t.route_selected for t in group)
-            outcome_counts = collections.Counter(t.outcome_code for t in group)
-            refusal_counts = collections.Counter(t.outcome_code for t in group if not t.success)
-            rej_totals: collections.Counter[str] = collections.Counter()
-            for t in group:
-                for k, v in t.rejection_codes.items():
-                    rej_totals[k] += int(v)
-                    overall_rejections[k] += int(v)
-            overall_refusals.update(refusal_counts)
-            wall_s = (
-                wall_time_by_group.get((shape, run_type))
-                if wall_time_by_group is not None
-                else sum(t.elapsed_s for t in group)
-            )
-            rows.append({
-                "shape": shape,
-                "run_type": run_type,
-                "successes": succ,
-                "trials": n,
-                "rate": round(succ / n, 4) if n else 0.0,
-                "wilson_95": [round(lo, 4), round(hi, 4)],
-                "routes": dict(sorted(route_counts.items())),
-                "outcomes": dict(outcome_counts.most_common()),
-                "top_refusals": [[k, v] for k, v in refusal_counts.most_common(5)],
-                "top_rejection_codes": [[k, v] for k, v in rej_totals.most_common(5)],
-                "wall_time_s": round(float(wall_s or 0.0), 2),
-            })
+    for variant in eff_variants:
+        chord_rej_by_variant_shape[variant] = {}
+        adaptive_rej_by_variant_shape[variant] = {}
+        for shape in shapes:
+            for run_type in runs:
+                group = [
+                    t for t in trials
+                    if t.variant == variant and t.shape == shape and t.run_type == run_type
+                ]
+                n = len(group)
+                succ = sum(1 for t in group if t.success)
+                lo, hi = wilson_interval(succ, n)
+                route_counts = collections.Counter(t.route_selected for t in group)
+                outcome_counts = collections.Counter(t.outcome_code for t in group)
+                refusal_counts = collections.Counter(t.outcome_code for t in group if not t.success)
+                rej_totals: collections.Counter[str] = collections.Counter()
+                reserves = [t.opening_reserve_m for t in group if t.opening_reserve_m is not None]
+                for t in group:
+                    for k, v in t.rejection_codes.items():
+                        rej_totals[k] += int(v)
+                        overall_rejections[k] += int(v)
+                overall_refusals.update(refusal_counts)
+                if run_type == "chord_only":
+                    chord_rej_by_variant_shape[variant][shape] = dict(rej_totals.most_common())
+                    chord_rej_by_shape[shape].update(rej_totals)
+                elif run_type == "adaptive":
+                    adaptive_rej_by_variant_shape[variant][shape] = dict(rej_totals.most_common())
+                wall_s = (
+                    wall_time_by_group.get((variant, shape, run_type))
+                    if wall_time_by_group is not None
+                    else sum(t.elapsed_s for t in group)
+                )
+                rows.append({
+                    "variant": variant,
+                    "shape": shape,
+                    "run_type": run_type,
+                    "successes": succ,
+                    "trials": n,
+                    "rate": round(succ / n, 4) if n else 0.0,
+                    "wilson_95": [round(lo, 4), round(hi, 4)],
+                    "routes": dict(sorted(route_counts.items())),
+                    "outcomes": dict(outcome_counts.most_common()),
+                    "top_refusals": [[k, v] for k, v in refusal_counts.most_common(5)],
+                    "top_rejection_codes": [[k, v] for k, v in rej_totals.most_common(5)],
+                    "all_rejection_codes": dict(rej_totals.most_common()),
+                    "opening_reserve_min_mm": round(min(reserves) * 1000.0, 2) if reserves else None,
+                    "opening_reserve_median_mm": round(float(np.median(reserves)) * 1000.0, 2) if reserves else None,
+                    "wall_time_s": round(float(wall_s or 0.0), 2),
+                })
 
     return {
         "rows": rows,
-        "overall_top_refusals": [[k, v] for k, v in overall_refusals.most_common(10)],
-        "overall_top_rejection_codes": [[k, v] for k, v in overall_rejections.most_common(10)],
+        "overall_top_refusals": [[k, v] for k, v in overall_refusals.most_common(12)],
+        "overall_top_rejection_codes": [[k, v] for k, v in overall_rejections.most_common(12)],
+        "chord_rejections_by_shape": {sh: dict(chord_rej_by_shape[sh].most_common()) for sh in shapes},
+        "chord_rejections_by_variant_shape": chord_rej_by_variant_shape,
+        "adaptive_rejections_by_variant_shape": adaptive_rej_by_variant_shape,
     }
 
 
 def format_summary_table(summary: dict[str, Any]) -> str:
     """Format a Markdown summary table with Wilson 95 % CIs, route counts, and top refusal codes."""
-    lines = [
-        "| Shape | Run | Success / Trials | Rate | 95% Wilson CI | Routes (top_down / chord / none) | Top Refusal / Failure Codes | Wall (s) |",
-        "| --- | --- | ---: | ---: | --- | --- | --- | ---: |",
-    ]
+    multi_variant = len({r.get("variant", "single_view") for r in summary["rows"]}) > 1
+    if multi_variant:
+        lines = [
+            "| Variant | Shape | Run | Success / Trials | Rate | 95% Wilson CI | Routes (top_down / chord / none) | Top Refusal / Failure Codes | Wall (s) |",
+            "| --- | --- | --- | ---: | ---: | --- | --- | --- | ---: |",
+        ]
+    else:
+        lines = [
+            "| Shape | Run | Success / Trials | Rate | 95% Wilson CI | Routes (top_down / chord / none) | Top Refusal / Failure Codes | Wall (s) |",
+            "| --- | --- | ---: | ---: | --- | --- | --- | ---: |",
+        ]
     for r in summary["rows"]:
         n = r["trials"]
         succ = r["successes"]
@@ -815,22 +1102,41 @@ def format_summary_table(summary: dict[str, Any]) -> str:
         routes = r["routes"]
         route_str = f"{routes.get('top_down', 0)} / {routes.get('chord', 0)} / {routes.get('none', 0)}"
         top_ref = ", ".join(f"{k}({v})" for k, v in r["top_refusals"][:3]) or "-"
-        lines.append(
-            f"| {r['shape']} | {r['run_type']} | {succ}/{n} | {rate_str} | {ci_str} | {route_str} | {top_ref} | {r['wall_time_s']:.1f} |"
-        )
+        if multi_variant:
+            lines.append(
+                f"| {r['variant']} | {r['shape']} | {r['run_type']} | {succ}/{n} | {rate_str} | {ci_str} | {route_str} | {top_ref} | {r['wall_time_s']:.1f} |"
+            )
+        else:
+            lines.append(
+                f"| {r['shape']} | {r['run_type']} | {succ}/{n} | {rate_str} | {ci_str} | {route_str} | {top_ref} | {r['wall_time_s']:.1f} |"
+            )
+    return "\n".join(lines)
+
+
+def format_chord_rejection_table(summary: dict[str, Any]) -> str:
+    """Format per-(variant x shape) dry-run rejection counts by code for chord_only candidates."""
+    by_vs = summary.get("chord_rejections_by_variant_shape") or {}
+    lines = [
+        "| Variant | Shape | Chord Dry-Run Rejection Counts by Code |",
+        "| --- | --- | --- |",
+    ]
+    for variant, shape_map in by_vs.items():
+        for shape, counts in shape_map.items():
+            txt = ", ".join(f"{k}={v}" for k, v in counts.items()) or "-"
+            lines.append(f"| {variant} | {shape} | {txt} |")
     return "\n".join(lines)
 
 
 _PRINT_LOCK = threading.Lock()
 
 
-def _trial_key(t: dict[str, Any] | TrialResult) -> tuple[str, str, int]:
+def _trial_key(t: dict[str, Any] | TrialResult) -> tuple[str, str, str, int]:
     if isinstance(t, TrialResult):
-        return (t.shape, t.run_type, int(t.seed))
-    return (str(t["shape"]), str(t["run_type"]), int(t["seed"]))
+        return (t.variant, t.shape, t.run_type, int(t.seed))
+    return (str(t.get("variant", "single_view")), str(t["shape"]), str(t["run_type"]), int(t["seed"]))
 
 
-def load_existing_trials(path: Path | None) -> dict[tuple[str, str, int], TrialResult]:
+def load_existing_trials(path: Path | None) -> dict[tuple[str, str, str, int], TrialResult]:
     """Load already-completed trials from an existing JSON output for resumable runs."""
     if path is None or not path.is_file():
         return {}
@@ -838,7 +1144,7 @@ def load_existing_trials(path: Path | None) -> dict[tuple[str, str, int], TrialR
         raw = json.loads(path.read_text())
     except Exception:
         return {}
-    out: dict[tuple[str, str, int], TrialResult] = {}
+    out: dict[tuple[str, str, str, int], TrialResult] = {}
     for item in raw.get("trials") or []:
         try:
             tr = TrialResult(**item)
@@ -846,6 +1152,17 @@ def load_existing_trials(path: Path | None) -> dict[tuple[str, str, int], TrialR
             continue
         out[_trial_key(tr)] = tr
     return out
+
+
+def _load_existing_regions(path: Path | None) -> dict[str, dict[str, Any]] | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text())
+    except Exception:
+        return None
+    regs = (raw.get("meta") or {}).get("reachable_regions")
+    return regs if isinstance(regs, dict) and regs else None
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -856,29 +1173,36 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _build_payload(
-    trials_map: dict[tuple[str, str, int], TrialResult],
+    trials_map: dict[tuple[str, str, str, int], TrialResult],
     shapes: list[str],
     runs: list[str],
     seeds: list[int],
     workers: int,
     total_wall: float,
-    wall_by_group: dict[tuple[str, str], float] | None = None,
+    variants: list[str] | None = None,
+    reachable_regions: dict[str, dict[str, Any]] | None = None,
+    wall_by_group: dict[tuple[str, str, str], float] | None = None,
 ) -> dict[str, Any]:
+    eff_variants = list(variants) if variants is not None else ["single_view"]
     ordered: list[TrialResult] = []
-    seen: set[tuple[str, str, int]] = set()
-    for shape in shapes:
-        for run_type in runs:
-            for seed in seeds:
-                key = (shape, run_type, seed)
-                if key in trials_map:
-                    ordered.append(trials_map[key])
-                    seen.add(key)
+    seen: set[tuple[str, str, str, int]] = set()
+    for variant in eff_variants:
+        for shape in shapes:
+            for run_type in runs:
+                for seed in seeds:
+                    key = (variant, shape, run_type, seed)
+                    if key in trials_map:
+                        ordered.append(trials_map[key])
+                        seen.add(key)
     for key in sorted(trials_map):
         if key not in seen:
             ordered.append(trials_map[key])
 
-    summary = summarize_results(ordered, shapes, runs, wall_time_by_group=wall_by_group)
+    summary = summarize_results(
+        ordered, shapes, runs, variants=eff_variants, wall_time_by_group=wall_by_group
+    )
     table = format_summary_table(summary)
+    chord_table = format_chord_rejection_table(summary)
     sum_group_wall = (
         sum(wall_by_group.values())
         if wall_by_group is not None
@@ -888,25 +1212,30 @@ def _build_payload(
     wall_per_30 = total_wall * (30.0 / num_seeds) if num_seeds > 0 else 0.0
     return {
         "meta": {
+            "variants": eff_variants,
             "shapes": shapes,
             "runs": runs,
             "num_seeds": num_seeds,
             "seed_start": seeds[0] if seeds else 0,
             "seeds": seeds,
             "completed_trials": len(ordered),
-            "expected_trials": len(shapes) * len(runs) * num_seeds,
+            "expected_trials": len(eff_variants) * len(shapes) * len(runs) * num_seeds,
             "workers": workers,
             "profile": str(PROFILE),
             "camera_mount": {"rot_deg": DEFAULT_MOUNT_ROT_DEG, "tilt_deg": DEFAULT_MOUNT_TILT_DEG},
             "scan_posture": {"j2_rad": SCAN_J2_RAD, "j3_rad": SCAN_J3_RAD},
             "hold_lift_threshold_m": HOLD_LIFT_THRESHOLD_M,
             "hold_duration_s": HOLD_DURATION_S,
+            "oracle_height_half_window_m": ORACLE_HEIGHT_HALF_WINDOW_M,
+            "reachable_regions": reachable_regions,
+            "width_margins": compute_width_margins(shapes),
             "total_wall_time_s": round(total_wall, 2),
             "sum_group_wall_time_s": round(sum_group_wall, 2),
             "wall_time_per_30_seeds_s": round(wall_per_30, 2),
         },
         "summary": summary,
         "summary_table": table,
+        "chord_rejection_table": chord_table,
         "trials": [asdict(t) for t in ordered],
     }
 
@@ -919,6 +1248,8 @@ def save_checkpoint_locked(
     seeds: list[int],
     workers: int,
     t_run_start: float,
+    variants: list[str] | None = None,
+    reachable_regions: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Atomically upsert `new_trial` into `out_path` under an inter-process advisory file lock."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -935,6 +1266,8 @@ def save_checkpoint_locked(
                 seeds=seeds,
                 workers=workers,
                 total_wall=max(0.0, time.time() - t_run_start),
+                variants=variants,
+                reachable_regions=reachable_regions,
                 wall_by_group=None,
             )
             _atomic_write_json(out_path, payload)
@@ -942,16 +1275,18 @@ def save_checkpoint_locked(
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
-def _group_schedule_priority(shape: str, run_type: str) -> tuple[int, int]:
+def _group_schedule_priority(variant: str, shape: str, run_type: str) -> tuple[int, int, int]:
     """Longest-processing-time-first ordering so slow groups start first across workers."""
     run_prio = {"top_down": 0, "adaptive": 1, "chord_only": 2}.get(run_type, 3)
     shape_prio = {"banana": 0, "box": 1, "cup": 2, "bottle": 3}.get(shape, 4)
+    var_prio = {"oracle_height": 0, "single_view": 1}.get(variant, 2)
     if run_type == "chord_only":
-        return (2, shape_prio)
-    return (shape_prio // 2, shape_prio * 3 + run_prio)
+        return (2, var_prio, shape_prio)
+    return (shape_prio // 2, var_prio, shape_prio * 3 + run_prio)
 
 
 def _run_group(
+    variant: str,
     shape: str,
     run_type: str,
     todo_seeds: list[int],
@@ -960,21 +1295,24 @@ def _run_group(
     verbose: bool,
     slot_idx: int = 0,
     out_path_str: str | None = None,
+    all_variants: list[str] | None = None,
     all_shapes: list[str] | None = None,
     all_runs: list[str] | None = None,
     all_seeds: list[int] | None = None,
     workers: int = 1,
     t_run_start: float = 0.0,
-) -> tuple[tuple[str, str], list[dict[str, Any]], float]:
+    reachable_regions: dict[str, dict[str, Any]] | None = None,
+) -> tuple[tuple[str, str, str], list[dict[str, Any]], float]:
     if not todo_seeds:
-        return (shape, run_type), [], 0.0
+        return (variant, shape, run_type), [], 0.0
     scene_kind, label = BENCHMARK_SHAPES[shape]
     binary = Path(binary_str)
     out_path = Path(out_path_str) if out_path_str else None
-    port_lo = 20000 + slot_idx * 2000
-    port_hi = port_lo + 1800
+    port_lo = 20000 + slot_idx * 1000
+    port_hi = port_lo + 900
     t_grp = time.monotonic()
     group_trials: list[TrialResult] = []
+    placement_region = reachable_regions.get(shape) if reachable_regions else None
 
     def make_rig() -> SimRig:
         last_exc: Exception | None = None
@@ -1002,7 +1340,10 @@ def _run_group(
             res: TrialResult | None = None
             for attempt in range(2):
                 try:
-                    cand = run_single_trial(rig, run_type, shape, scene_kind, label, seed)
+                    cand = run_single_trial(
+                        rig, run_type, shape, scene_kind, label, seed,
+                        variant=variant, placement_region=placement_region,
+                    )
                 except Exception as exc:
                     cand = TrialResult(
                         run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
@@ -1013,7 +1354,7 @@ def _run_group(
                         approach_class=None, tilt_deg=None, rejection_codes={},
                         min_lifted_m=None, hold_ok_samples=0, hold_samples=0,
                         armd_state=None, armd_holding=None, elapsed_s=0.0,
-                        note=str(exc),
+                        note=str(exc), variant=variant,
                     )
                 if cand.outcome_code in ("HARNESS_ERROR", "STOPPED", "VIEW_STOPPED") and attempt < 1:
                     rig.close()
@@ -1024,17 +1365,20 @@ def _run_group(
             assert res is not None
             group_trials.append(res)
             if out_path is not None and all_shapes is not None and all_runs is not None and all_seeds is not None:
-                save_checkpoint_locked(out_path, res, all_shapes, all_runs, all_seeds, workers, t_run_start)
+                save_checkpoint_locked(
+                    out_path, res, all_shapes, all_runs, all_seeds, workers, t_run_start,
+                    variants=all_variants, reachable_regions=reachable_regions,
+                )
             if verbose:
                 print(
-                    f"[{shape:6s} | {run_type:10s} | seed={seed:3d}] "
+                    f"[{variant:13s} | {shape:6s} | {run_type:10s} | seed={seed:3d}] "
                     f"route={res.route_selected:8s} outcome={res.outcome_code:22s} "
                     f"ok={int(res.success)} lift={res.min_lifted_m} ({res.elapsed_s:.1f}s)",
                     flush=True,
                 )
     finally:
         rig.close()
-    return (shape, run_type), [asdict(t) for t in group_trials], time.monotonic() - t_grp
+    return (variant, shape, run_type), [asdict(t) for t in group_trials], time.monotonic() - t_grp
 
 
 def run_benchmark(
@@ -1042,13 +1386,20 @@ def run_benchmark(
     runs: list[str],
     num_seeds: int,
     seed_start: int = 0,
+    variants: list[str] | None = None,
     armd_bin: Path | None = None,
     out_path: Path | None = None,
     use_mesa: bool = True,
     workers: int = 1,
     resume: bool = True,
+    reachable_sampling: bool = True,
+    reachable_regions: dict[str, dict[str, Any]] | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
+    eff_variants = list(variants) if variants is not None else ["single_view"]
+    for variant in eff_variants:
+        if variant not in VARIANTS:
+            raise ValueError(f"unknown variant {variant!r} (valid: {', '.join(VARIANTS)})")
     for shape in shapes:
         if shape not in BENCHMARK_SHAPES:
             raise ValueError(f"unknown shape {shape!r} (valid: {', '.join(BENCHMARK_SHAPES)})")
@@ -1057,41 +1408,60 @@ def run_benchmark(
             raise ValueError(f"unknown run type {run_type!r} (valid: {', '.join(RUN_TYPES)})")
 
     seeds = list(range(seed_start, seed_start + num_seeds))
-    groups = [(shape, run_type) for shape in shapes for run_type in runs]
+    groups = [(variant, shape, run_type) for variant in eff_variants for shape in shapes for run_type in runs]
     existing_map = load_existing_trials(out_path) if resume else {}
-    todo_by_group: dict[tuple[str, str], list[int]] = {
-        (shape, run_type): [s for s in seeds if (shape, run_type, s) not in existing_map]
-        for shape, run_type in groups
+    todo_by_group: dict[tuple[str, str, str], list[int]] = {
+        (v, sh, rt): [s for s in seeds if (v, sh, rt, s) not in existing_map]
+        for (v, sh, rt) in groups
     }
     pending_groups = [g for g in groups if todo_by_group[g]]
-    pending_groups.sort(key=lambda g: _group_schedule_priority(g[0], g[1]))
+    pending_groups.sort(key=lambda g: _group_schedule_priority(g[0], g[1], g[2]))
 
     if verbose and existing_map:
         skipped = sum(len(seeds) - len(todo_by_group[g]) for g in groups)
         if skipped:
             print(f"Resuming from {out_path}: skipping {skipped} already-completed trial(s).", flush=True)
 
+    regions = reachable_regions
+    if regions is None and resume:
+        regions = _load_existing_regions(out_path)
+
     effective_workers = max(1, min(int(workers), max(1, len(pending_groups))))
-    trials_map: dict[tuple[str, str, int], TrialResult] = dict(existing_map)
-    wall_by_group: dict[tuple[str, str], float] = {
-        (shape, run_type): sum(
-            existing_map[(shape, run_type, s)].elapsed_s
+    trials_map: dict[tuple[str, str, str, int], TrialResult] = dict(existing_map)
+    wall_by_group: dict[tuple[str, str, str], float] = {
+        (v, sh, rt): sum(
+            existing_map[(v, sh, rt, s)].elapsed_s
             for s in seeds
-            if (shape, run_type, s) in existing_map
+            if (v, sh, rt, s) in existing_map
         )
-        for shape, run_type in groups
+        for (v, sh, rt) in groups
     }
     t_all_mono = time.monotonic()
     t_run_start = time.time()
 
     if pending_groups:
         binary = resolve_armd_binary(armd_bin)
+        if reachable_sampling and (regions is None or not all(sh in regions for sh in shapes)):
+            if verbose:
+                print(f"Precomputing top-down IK-reachable XY regions for {shapes}...", flush=True)
+            regions = precompute_reachable_regions(
+                shapes, armd_bin=binary, use_mesa=use_mesa, workers=min(effective_workers, len(shapes))
+            )
+            if verbose:
+                for sh, reg in regions.items():
+                    print(
+                        f"  region[{sh:6s}]: probe_r_max={reg['probe_r_max_m']:.4f} m -> "
+                        f"r={reg['r_range_m']} x={reg['x_range_m']} y={reg['y_range_m']} "
+                        f"az={reg['azimuth_checks_at_r_max']}",
+                        flush=True,
+                    )
         out_str = str(out_path) if out_path is not None else None
         if effective_workers == 1:
-            for slot_idx, (shape, run_type) in enumerate(pending_groups):
+            for slot_idx, (variant, shape, run_type) in enumerate(pending_groups):
                 key, gt_dicts, wt = _run_group(
-                    shape, run_type, todo_by_group[(shape, run_type)], str(binary),
-                    use_mesa, verbose, slot_idx, out_str, shapes, runs, seeds, effective_workers, t_run_start,
+                    variant, shape, run_type, todo_by_group[(variant, shape, run_type)], str(binary),
+                    use_mesa, verbose, slot_idx, out_str, eff_variants, shapes, runs, seeds,
+                    effective_workers, t_run_start, regions,
                 )
                 for d in gt_dicts:
                     tr = TrialResult(**d)
@@ -1102,10 +1472,11 @@ def run_benchmark(
                 futs = [
                     pool.submit(
                         _run_group,
-                        shape, run_type, todo_by_group[(shape, run_type)], str(binary),
-                        use_mesa, verbose, slot_idx, out_str, shapes, runs, seeds, effective_workers, t_run_start,
+                        variant, shape, run_type, todo_by_group[(variant, shape, run_type)], str(binary),
+                        use_mesa, verbose, slot_idx, out_str, eff_variants, shapes, runs, seeds,
+                        effective_workers, t_run_start, regions,
                     )
-                    for slot_idx, (shape, run_type) in enumerate(pending_groups)
+                    for slot_idx, (variant, shape, run_type) in enumerate(pending_groups)
                 ]
                 for fut in concurrent.futures.as_completed(futs):
                     key, gt_dicts, wt = fut.result()
@@ -1122,6 +1493,8 @@ def run_benchmark(
         seeds=seeds,
         workers=effective_workers,
         total_wall=total_wall,
+        variants=eff_variants,
+        reachable_regions=regions,
         wall_by_group=wall_by_group,
     )
     if out_path is not None:
@@ -1136,34 +1509,40 @@ def run_benchmark(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="MuJoCo single-view grasp success-rate benchmark harness")
-    ap.add_argument("--seeds", type=int, default=30, help="paired seeds per shape (default: 30; use 100 for full)")
+    ap = argparse.ArgumentParser(description="MuJoCo grasp success-rate benchmark harness")
+    ap.add_argument("--seeds", type=int, default=30, help="paired seeds per shape (default: 30)")
     ap.add_argument("--seed-start", type=int, default=0, help="first seed integer (default: 0)")
     ap.add_argument("--shapes", default=",".join(BENCHMARK_SHAPES), help="comma-separated shapes")
     ap.add_argument("--runs", default=",".join(RUN_TYPES), help="comma-separated runs")
-    ap.add_argument("--workers", type=int, default=6, help="parallel (shape x run) workers (default: 6)")
+    ap.add_argument("--variants", default=",".join(VARIANTS), help="comma-separated variants (single_view,oracle_height)")
+    ap.add_argument("--workers", type=int, default=6, help="parallel workers (default: 6)")
     ap.add_argument("--armd-bin", type=Path, default=None, help="path to armd binary")
     ap.add_argument("--out", type=Path, default=Path("grasp_rate_results.json"), help="JSON output path")
     ap.add_argument("--no-resume", action="store_true", help="ignore existing trials in --out and run fresh")
+    ap.add_argument("--legacy-sampling", action="store_true", help="use scene default XY box instead of IK-reachable sampling")
     ap.add_argument("--no-mesa", action="store_true", help="do not force Mesa EGL vendor file")
     ap.add_argument("--quiet", action="store_true", help="suppress per-trial progress lines")
     args = ap.parse_args(argv)
 
     shapes = [s.strip() for s in args.shapes.split(",") if s.strip()]
     runs = [r.strip() for r in args.runs.split(",") if r.strip()]
+    variants = [v.strip() for v in args.variants.split(",") if v.strip()]
     payload = run_benchmark(
         shapes=shapes,
         runs=runs,
         num_seeds=args.seeds,
         seed_start=args.seed_start,
+        variants=variants,
         armd_bin=args.armd_bin,
         out_path=args.out,
         use_mesa=not args.no_mesa,
         workers=args.workers,
         resume=not args.no_resume,
+        reachable_sampling=not args.legacy_sampling,
         verbose=not args.quiet,
     )
     print("\n" + payload["summary_table"])
+    print("\n" + payload["chord_rejection_table"])
     print(f"\nTotal wall time ({payload['meta']['workers']} workers): {payload['meta']['total_wall_time_s']:.2f} s "
           f"(per 30 seeds: {payload['meta']['wall_time_per_30_seeds_s']:.2f} s; "
           f"sum of group wall times: {payload['meta']['sum_group_wall_time_s']:.2f} s)")
