@@ -821,3 +821,148 @@ async fn robstride_scan_preflight_rx_error_tx_error_and_duplicate_type0() {
         );
     }
 }
+
+#[tokio::test]
+async fn fashionstar_post_final_reply_quiet_window_budget_fail_closed_and_tx_error() {
+    // 1. Delayed duplicate arriving AFTER the per-axis 1ms post-match quiet window but DURING
+    //    the post-final-reply quiet drain MUST mark the scan unclean (SCAN_STALE_OR_DUPLICATE).
+    {
+        #[derive(Clone)]
+        struct DelayedDupSerial {
+            clock: MockClock,
+            tx_at: Arc<Mutex<Option<Instant>>>,
+            first_sent: Arc<Mutex<bool>>,
+            dup_sent: Arc<Mutex<bool>>,
+            ping_req: Vec<u8>,
+            reply: Vec<u8>,
+        }
+        impl Transport for DelayedDupSerial {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+                let Some(t0) = *self.tx_at.lock().unwrap() else {
+                    return Err(TransportError::WouldBlock);
+                };
+                let mut first = self.first_sent.lock().unwrap();
+                if !*first {
+                    *first = true;
+                    let n = self.reply.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.reply[..n]);
+                    return Ok(n);
+                }
+                let elapsed = self.clock.now().saturating_duration_since(t0);
+                let mut dup = self.dup_sent.lock().unwrap();
+                if !*dup && elapsed >= Duration::from_micros(1500) {
+                    *dup = true;
+                    let n = self.reply.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.reply[..n]);
+                    return Ok(n);
+                }
+                Err(TransportError::WouldBlock)
+            }
+            fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
+                if buf == self.ping_req.as_slice() {
+                    *self.tx_at.lock().unwrap() = Some(self.clock.now());
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> Result<(), TransportError> {
+                Ok(())
+            }
+            fn clock(&self) -> Option<Arc<dyn armd::transport::DriverClock>> {
+                Some(Arc::new(self.clock.clone()))
+            }
+        }
+
+        let clock = MockClock::new();
+        let serial = DelayedDupSerial {
+            clock,
+            tx_at: Arc::new(Mutex::new(None)),
+            first_sent: Arc::new(Mutex::new(false)),
+            dup_sent: Arc::new(Mutex::new(false)),
+            ping_req: fashionstar::build_ping(1),
+            reply: fs_resp(1, CMD_PING, &[]),
+        };
+        let drv = FashionStarArmDriver::new(serial, vec![1]);
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_STALE_OR_DUPLICATE");
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_STALE_OR_DUPLICATE".to_string()))
+        );
+    }
+
+    // 2. Exhausting max_rx_packets right on the matched reply MUST NOT return Matched early
+    //    before quiet drain — fails closed with SCAN_BUDGET_EXHAUSTED.
+    {
+        let mut mock = MockTransport::new().with_clock(MockClock::new());
+        let mut burst = Vec::new();
+        let echo = fashionstar::build_ping(1); // Echo packets count toward rx_packets (max 16)
+        for _ in 0..15 {
+            burst.extend_from_slice(&echo);
+        }
+        burst.extend_from_slice(&fs_resp(1, CMD_PING, &[])); // 16th packet hits max_rx_packets!
+        mock.respond_to_write(&fashionstar::build_ping(1), &burst);
+        let drv = FashionStarArmDriver::new(SharedSerial::with_mock(mock), vec![1]);
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_BUDGET_EXHAUSTED");
+        assert_eq!(body["joints"][0]["responded"], false);
+        assert_eq!(body["joints"][0]["error"], "rx_budget_exhausted");
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_BUDGET_EXHAUSTED".to_string()))
+        );
+    }
+
+    // 3. Hard TX / flush failure during FashionStar scan reports SCAN_TX_ERROR (distinct from RX).
+    for fail_flush in [false, true] {
+        #[derive(Clone)]
+        struct TxFailSerial {
+            fail_flush: bool,
+        }
+        impl Transport for TxFailSerial {
+            fn read(&mut self, _buf: &mut [u8]) -> Result<usize, TransportError> {
+                Err(TransportError::WouldBlock)
+            }
+            fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
+                if !self.fail_flush {
+                    Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                        libc::EIO,
+                    )))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> Result<(), TransportError> {
+                if self.fail_flush {
+                    Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                        libc::EIO,
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let drv = FashionStarArmDriver::new(TxFailSerial { fail_flush }, vec![1]);
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "fail_flush={fail_flush} body={body}");
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_TX_ERROR");
+        assert_eq!(body["joints"][0]["error"], "tx_error");
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_TX_ERROR".to_string()))
+        );
+    }
+}

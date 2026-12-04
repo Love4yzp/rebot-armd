@@ -607,11 +607,14 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
     assert_eq!(body_rt["vendor"], "fashionstar");
     assert_eq!(body_rt["scan_kind"], "fashionstar_ping");
     assert_eq!(body_rt["joints"].as_array().unwrap().len(), 6);
-    assert!(body_rt["joints"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|j| j["responded"] == true && j["error"].is_null()));
+    assert!(
+        body_rt["joints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["responded"] == true && j["error"].is_null()),
+        "body_rt={body_rt}"
+    );
     assert_eq!(allocs_delta, AllocCounts::ZERO, "FashionStar RT scan must do 0 allocs/frees");
     assert_eq!(locks_delta, 0);
     handle_rt.stop_and_join();
