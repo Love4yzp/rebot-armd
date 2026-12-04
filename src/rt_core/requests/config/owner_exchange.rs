@@ -207,6 +207,9 @@ pub fn handle_config_exchange(
             core.operator_auth_enforced = enforced;
             ConfigReply::OperatorAuthEnforced(enforced)
         }
+        ConfigRequest::MotorIdentityScan => {
+            ConfigReply::MotorIdentityScanned(core.scan_motor_identities(ctx.now))
+        }
         ConfigRequest::CommitIntermediateCalibration {
             mut reservation,
             auth,

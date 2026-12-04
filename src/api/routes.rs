@@ -24,7 +24,7 @@ use axum::{
 use crate::supervisor::ArmSupervisor;
 
 use super::ws::dispatch::{self as ws_dispatch, FrameKind};
-use super::{diagnostics, proxy, rest, sandbox};
+use super::{commissioning, diagnostics, proxy, rest, sandbox};
 
 /// HTTP method key normalized for the route capability registry (`HEAD` maps to `Get`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -401,6 +401,7 @@ static REST_ROUTES: &[RestRouteEntry] = &[
     rr!(GET    "/api/v1/gripper/calibration",       rest::get_gripper_calibration,      ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(GET    "/api/v1/tool/commissioning",        rest::get_tool_commissioning,       ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(POST   "/api/v1/tool/commissioning/confirm", rest::post_tool_commissioning_confirm, ExecutorRequest, Required, None,           Fenced, Fenced),
+    rr!(GET    "/api/v1/commissioning/motor_scan",  commissioning::get_motor_scan,      ExecutorRequest, Required,  None,              Fenced, Fenced),
     rr!(GET    "/api/v1/grasp/setup",               rest::get_grasp_setup,              ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(POST   crate::depth_measure::PATH,          rest::post_grasp_measure,           ExecutorRequest, Required,  None,              Fenced, Fenced),
     rr!(GET    "/api/v1/workspace/keepout",         rest::get_keepout,                  ExecutorRequest, None,      None,              Allowed, Allowed),

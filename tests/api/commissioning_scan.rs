@@ -1,0 +1,715 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use serde_json::Value;
+use tower::ServiceExt;
+
+use armd::diagnostics::alloc::AllocCounts;
+use armd::driver::zero_offset::ZeroOffsetDriver;
+use armd::driver::{
+    ArmDriver, DamiaoArmDriver, FashionStarArmDriver, FeetechArmDriver, RobStrideArmDriver,
+};
+use armd::protocol::damiao;
+use armd::protocol::feetech;
+use armd::protocol::robstride::{
+    self, build_feedback_extended_id_with_mode, build_get_device_id_frame,
+    build_get_device_id_reply_frame, build_param_read_frame, build_param_read_reply_frame,
+    float_to_uint, RobStrideDriverConfig, RobStrideJointConfig, RobStrideLimits,
+    RobStrideModeStatus, RobStrideModel, RobStrideParamValue, PARAM_VBUS, TYPE_GET_DEVICE_ID,
+    TYPE_PARAM_READ,
+};
+use armd::rt_core::executor::ExecutorConfig;
+use armd::transport::{
+    CanFrame, CanRxTime, CanTransport, DriverClock, MockCanTransport, MockClock, MockTransport,
+    Transport, TransportError,
+};
+use armd::{create_router, ArmConfig, ArmSupervisor, OperatorAuth};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn load_profile(rel: &str) -> ArmConfig {
+    let mut cfg = ArmConfig::from_profile_file(repo_root().join(rel)).unwrap();
+    cfg.validate().unwrap();
+    cfg
+}
+
+fn default_config_dof(dof: usize) -> ArmConfig {
+    let mut cfg = ArmConfig::default();
+    cfg.dof = dof;
+    cfg.joint_names = (1..=dof).map(|i| format!("joint_{i}")).collect();
+    cfg.limits = (1..=dof)
+        .map(|i| armd::JointLimit::new(format!("joint_{i}"), -2.0, 2.0, 2.0, 5.0))
+        .collect();
+    cfg.home_positions = vec![0.0; dof];
+    cfg.validate().unwrap();
+    cfg
+}
+
+#[derive(Clone, Default)]
+struct SharedCan(Arc<Mutex<MockCanTransport>>);
+
+impl SharedCan {
+    fn with_mock(mock: MockCanTransport) -> Self {
+        Self(Arc::new(Mutex::new(mock)))
+    }
+}
+
+impl CanTransport for SharedCan {
+    fn clock(&self) -> Option<Arc<dyn DriverClock>> {
+        CanTransport::clock(&*self.0.lock().unwrap())
+    }
+    fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
+        self.0.lock().unwrap().transmit(frame)
+    }
+    fn receive(&mut self) -> Result<CanFrame, TransportError> {
+        self.0.lock().unwrap().receive()
+    }
+    fn receive_timestamped(&mut self) -> Result<(CanFrame, Option<Instant>), TransportError> {
+        self.0.lock().unwrap().receive_timestamped()
+    }
+    fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
+        self.0.lock().unwrap().receive_with_rx_time()
+    }
+    fn flush(&mut self) -> Result<(), TransportError> {
+        self.0.lock().unwrap().flush()
+    }
+    fn supports_bounded_flush(&self) -> bool {
+        self.0.lock().unwrap().supports_bounded_flush()
+    }
+    fn flush_is_noop(&self) -> bool {
+        self.0.lock().unwrap().flush_is_noop()
+    }
+    fn supports_nonblocking_rt(&self) -> bool {
+        self.0.lock().unwrap().supports_nonblocking_rt()
+    }
+}
+
+#[derive(Clone, Default)]
+struct SharedSerial(Arc<Mutex<MockTransport>>);
+
+impl SharedSerial {
+    fn with_mock(mock: MockTransport) -> Self {
+        Self(Arc::new(Mutex::new(mock)))
+    }
+}
+
+impl Transport for SharedSerial {
+    fn clock(&self) -> Option<Arc<dyn DriverClock>> {
+        Transport::clock(&*self.0.lock().unwrap())
+    }
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        self.0.lock().unwrap().read(buf)
+    }
+    fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
+        self.0.lock().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> Result<(), TransportError> {
+        self.0.lock().unwrap().flush()
+    }
+    fn clears_input_buffer(&self) -> bool {
+        self.0.lock().unwrap().clears_input_buffer()
+    }
+}
+
+fn robstride_type2_feedback(
+    motor_id: u8,
+    host_id: u8,
+    pos: f32,
+    temp_c: f32,
+    limits: &RobStrideLimits,
+) -> CanFrame {
+    let p_int = float_to_uint(pos, limits.p_min, limits.p_max, 16);
+    let v_int = float_to_uint(0.0, limits.v_min, limits.v_max, 16);
+    let kp_int = 0u16;
+    let kd_int = 0u16;
+    let temp_raw = (temp_c * 10.0).round() as u16;
+    let _ = (kp_int, kd_int);
+    let t_int = float_to_uint(0.0, limits.t_min, limits.t_max, 16);
+    let mut data = [0u8; 8];
+    data[0..2].copy_from_slice(&p_int.to_be_bytes());
+    data[2..4].copy_from_slice(&v_int.to_be_bytes());
+    data[4..6].copy_from_slice(&t_int.to_be_bytes());
+    data[6..8].copy_from_slice(&temp_raw.to_be_bytes());
+    let ext_id =
+        build_feedback_extended_id_with_mode(RobStrideModeStatus::Reset, 0, motor_id, host_id);
+    CanFrame::new_extended(ext_id, &data).unwrap()
+}
+
+fn damiao_feedback_frame(motor_id: u16, pos: f32, temp_mos: u8, state: u8) -> CanFrame {
+    let lim = damiao::DamiaoLimits::default();
+    let p_int = damiao::float_to_uint(pos, lim.p_min, lim.p_max, 16);
+    let v_int = damiao::float_to_uint(0.0, lim.v_min, lim.v_max, 12);
+    let t_int = damiao::float_to_uint(0.0, lim.t_min, lim.t_max, 12);
+    let mut data = [0u8; 8];
+    data[0] = ((state & 0x0F) << 4) | ((motor_id as u8) & 0x0F);
+    data[1] = (p_int >> 8) as u8;
+    data[2] = (p_int & 0xFF) as u8;
+    data[3] = (v_int >> 4) as u8;
+    data[4] = (((v_int & 0x0F) << 4) | (t_int >> 8)) as u8;
+    data[5] = (t_int & 0xFF) as u8;
+    data[6] = temp_mos;
+    data[7] = temp_mos;
+    CanFrame::new_standard(0x10 + motor_id, &data).unwrap()
+}
+
+fn damiao_register_reply_frame(motor_id: u16, rid: u8, val: u32) -> CanFrame {
+    let [id_l, id_h] = motor_id.to_le_bytes();
+    let [d0, d1, d2, d3] = val.to_le_bytes();
+    CanFrame::new_standard(
+        0x10 + motor_id,
+        &[id_l, id_h, damiao::REG_READ, rid, d0, d1, d2, d3],
+    )
+    .unwrap()
+}
+
+fn feetech_read_u8_response(id: u8, val: u8) -> Vec<u8> {
+    let len = 3u8; // err + 1 param + checksum
+    let err = 0u8;
+    let sum = feetech::calculate_checksum(id, len, err, &[val]);
+    vec![0xFF, 0xFF, id, len, err, val, sum]
+}
+
+fn build_robstride_test_driver(
+    respond_mask: u8,
+) -> (RobStrideArmDriver<SharedCan>, SharedCan, MockClock) {
+    let clock = MockClock::new();
+    let mut mock = MockCanTransport::new().with_clock(clock.clone());
+    let host_id = 0xFD;
+    let models = [
+        RobStrideModel::Rs04,
+        RobStrideModel::Rs04,
+        RobStrideModel::Rs04,
+        RobStrideModel::Rs03,
+        RobStrideModel::Rs01,
+        RobStrideModel::Rs00,
+    ];
+    let mut joints_cfg = Vec::new();
+    for (idx, &model) in models.iter().enumerate() {
+        let motor_id = (idx + 1) as u8;
+        joints_cfg.push(RobStrideJointConfig {
+            motor_id,
+            model,
+            control_mode: armd::motor_mode::ControlMode::Impedance,
+            limits: None,
+            supports_voltage: Some(true),
+            voltage_param_index: Some(PARAM_VBUS),
+            measure_note: None,
+        });
+        if (respond_mask & (1 << idx)) != 0 {
+            let uid = [
+                motor_id, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            ];
+            mock.respond_to_transmit(
+                build_get_device_id_frame(motor_id, host_id),
+                build_get_device_id_reply_frame(motor_id, robstride::BROADCAST_CAN_ID, uid),
+            );
+            mock.respond_to_transmit(
+                build_param_read_frame(motor_id, host_id, PARAM_VBUS),
+                build_param_read_reply_frame(
+                    motor_id,
+                    host_id,
+                    0,
+                    PARAM_VBUS,
+                    RobStrideParamValue::F32(24.1),
+                ),
+            );
+        }
+        let limits = model.documented_limits().unwrap();
+        mock.provide_rx_frame(robstride_type2_feedback(
+            motor_id,
+            host_id,
+            0.05 * ((idx + 1) as f32),
+            29.5,
+            &limits,
+        ));
+    }
+
+    let can = SharedCan::with_mock(mock);
+    let mut drv = RobStrideArmDriver::from_config(
+        can.clone(),
+        RobStrideDriverConfig {
+            host_id,
+            default_kp: 40.0,
+            default_kd: 1.0,
+            joints: joints_cfg,
+            watchdog: None,
+        },
+    )
+    .unwrap();
+    // Seed cached telemetry once cleanly before attaching.
+    let _ = drv.read_joint_states().unwrap();
+    can.0.lock().unwrap().clear();
+    clock.advance(Duration::from_millis(14));
+    (drv, can, clock)
+}
+
+async fn get_motor_scan(router: &axum::Router, token: Option<&str>) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/commissioning/motor_scan");
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let resp = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!("invalid JSON ({e}) for status {status}: {}", String::from_utf8_lossy(&bytes))
+    });
+    (status, json)
+}
+
+#[tokio::test]
+async fn robstride_type0_scan_over_mock_can_and_partial_no_reply() {
+    let cfg = load_profile("profiles/rebot_b601_rs.json");
+    // Joint 3 (index 2, bit 0b000100) silent; all others respond.
+    let (drv, can, _clock) = build_robstride_test_driver(0b111011);
+    let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
+    let router = create_router(sup, OperatorAuth::disabled());
+
+    let (status, body) = get_motor_scan(&router, None).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+
+    assert_eq!(body["vendor"], "robstride");
+    assert_eq!(body["scan_kind"], "robstride_type0");
+    assert_eq!(body["profile_id"], "rebot_b601_rs");
+    assert_eq!(body["read_only"], true);
+    assert_eq!(body["torque_enabled"], false);
+    assert_eq!(body["doc_based_unqualified"], true);
+    assert_eq!(
+        body["startup_notice"],
+        "Motor adapter not tested on hardware; torque state cannot be confirmed"
+    );
+    assert_eq!(body["software_zero"]["supported"], false);
+    assert!(body["software_zero"]["reason"].is_string());
+    assert_eq!(body["hardware_zero"]["supported"], false);
+    assert!(body["hardware_zero"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("RobStride"));
+    assert_eq!(body["watchdog_restore"]["supported"], false);
+    assert!(body["watchdog_restore"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("doc_based_unqualified"));
+
+    let joints = body["joints"].as_array().unwrap();
+    assert_eq!(joints.len(), 6);
+
+    // Joint 1 responded with UID, model, voltage, cached position/temp/age.
+    assert_eq!(joints[0]["joint"], 1);
+    assert_eq!(joints[0]["name"], "joint_1");
+    assert_eq!(joints[0]["motor_id"], 1);
+    assert_eq!(joints[0]["responded"], true);
+    assert_eq!(joints[0]["model"], "rs-04");
+    assert!(joints[0]["firmware"].is_null());
+    assert_eq!(joints[0]["uid"], "0102030405060708");
+    assert!((joints[0]["position_rad"].as_f64().unwrap() - 0.05).abs() < 1e-2);
+    assert_eq!(joints[0]["feedback_age_ms"].as_u64().unwrap(), 14);
+    assert!((joints[0]["temperature_c"].as_f64().unwrap() - 29.5).abs() < 0.2);
+    assert!((joints[0]["voltage_v"].as_f64().unwrap() - 24.1).abs() < 1e-3);
+    assert!(joints[0]["error"].is_null());
+
+    // Joint 3 had no Type-0 reply: scan still finished joints 4..=6.
+    assert_eq!(joints[2]["joint"], 3);
+    assert_eq!(joints[2]["motor_id"], 3);
+    assert_eq!(joints[2]["responded"], false);
+    assert!(joints[2]["uid"].is_null());
+    assert!(joints[2]["voltage_v"].is_null());
+    assert_eq!(joints[2]["error"], "no_reply");
+
+    assert_eq!(joints[3]["responded"], true);
+    assert_eq!(joints[3]["model"], "rs-03");
+    assert_eq!(joints[4]["responded"], true);
+    assert_eq!(joints[4]["model"], "rs-01");
+    assert_eq!(joints[5]["responded"], true);
+    assert_eq!(joints[5]["model"], "rs-00");
+    assert_eq!(joints[5]["uid"], "0602030405060708");
+
+    // Audit CAN TX: strictly read-only Type 0 + Type 17 VBUS, ZERO torque/motion/write frames!
+    let tx_frames = can.0.lock().unwrap().take_tx_frames();
+    assert!(!tx_frames.is_empty());
+    for f in &tx_frames {
+        assert!(f.is_extended, "unexpected standard CAN frame: {}", f.id);
+        let comm_type = ((f.id >> 24) & 0x1F) as u8;
+        assert!(
+            comm_type == TYPE_GET_DEVICE_ID || comm_type == TYPE_PARAM_READ,
+            "non-read-only RobStride comm_type {comm_type} transmitted during motor scan!"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fashionstar_returns_501_unsupported_for_driver_and_profile() {
+    // 1. Real FashionStarArmDriver on generic config -> 501 UNSUPPORTED with 0 serial writes.
+    let serial = SharedSerial::with_mock(MockTransport::new());
+    let fs_drv = FashionStarArmDriver::new(serial.clone(), vec![0, 1, 2, 3, 4, 5]);
+    let sup_drv = Arc::new(ArmSupervisor::new(ArmConfig::default()).with_driver(Box::new(fs_drv)));
+    let router_drv = create_router(sup_drv, OperatorAuth::disabled());
+    let (status, body) = get_motor_scan(&router_drv, None).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "body={body}");
+    assert_eq!(body["code"], "UNSUPPORTED");
+    assert!(body["message"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("fashionstar"));
+    assert_eq!(serial.0.lock().unwrap().tx_len(), 0);
+
+    // 2. star_arm102 profile in mock mode -> 501 UNSUPPORTED.
+    let cfg_fs = load_profile("profiles/star_arm102.json");
+    let sup_prof = Arc::new(ArmSupervisor::new(cfg_fs));
+    let router_prof = create_router(sup_prof, OperatorAuth::disabled());
+    let (status_p, body_p) = get_motor_scan(&router_prof, None).await;
+    assert_eq!(status_p, StatusCode::NOT_IMPLEMENTED, "body={body_p}");
+    assert_eq!(body_p["code"], "UNSUPPORTED");
+    assert!(body_p["message"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("fashionstar"));
+}
+
+#[tokio::test]
+async fn damiao_and_feetech_identity_scan_mapping() {
+    // 1. Damiao 7-DOF with ZeroOffsetDriver and partial silent motor (J7 silent).
+    let clock_dm = MockClock::new();
+    let mut mock_dm = MockCanTransport::new().with_clock(clock_dm.clone());
+    for id in 1u16..=6 {
+        mock_dm.respond_to_transmit(
+            damiao::build_read_register_frame(id, damiao::RID_ESC_ID),
+            damiao_register_reply_frame(id, damiao::RID_ESC_ID, u32::from(id)),
+        );
+        mock_dm.respond_to_transmit(
+            damiao::build_read_register_frame(id, damiao::RID_SW_VER),
+            damiao_register_reply_frame(id, damiao::RID_SW_VER, 0x0102_0304),
+        );
+        mock_dm.respond_to_transmit(
+            damiao::build_read_register_frame(id, damiao::RID_TIMEOUT),
+            damiao_register_reply_frame(id, damiao::RID_TIMEOUT, 2000),
+        );
+    }
+    for id in 1u16..=7 {
+        mock_dm.provide_rx_frame(damiao_feedback_frame(id, 0.5, 31, 0));
+    }
+    let can_dm = SharedCan::with_mock(mock_dm);
+    let mut dm_drv =
+        DamiaoArmDriver::new_without_timeout_check(can_dm.clone(), vec![1, 2, 3, 4, 5, 6, 7]);
+    let _ = dm_drv.read_joint_states().unwrap();
+    can_dm.0.lock().unwrap().clear();
+    clock_dm.advance(Duration::from_millis(12));
+
+    let wrapped_dm = ZeroOffsetDriver::new(Box::new(dm_drv), &[0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let sup_dm = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(wrapped_dm)));
+    let router_dm = create_router(sup_dm, OperatorAuth::disabled());
+
+    let (status_dm, body_dm) = get_motor_scan(&router_dm, None).await;
+    assert_eq!(status_dm, StatusCode::OK, "body={body_dm}");
+    assert_eq!(body_dm["vendor"], "damiao");
+    assert_eq!(body_dm["scan_kind"], "damiao_registers");
+    assert_eq!(body_dm["profile_id"], "rebot_b601dm");
+    assert_eq!(body_dm["doc_based_unqualified"], false);
+    assert_eq!(body_dm["software_zero"]["supported"], true);
+    assert_eq!(body_dm["hardware_zero"]["supported"], true);
+    assert_eq!(body_dm["watchdog_restore"]["supported"], true);
+    assert!(body_dm["watchdog_restore"]["reason"].is_null());
+
+    let dm_joints = body_dm["joints"].as_array().unwrap();
+    assert_eq!(dm_joints.len(), 7);
+    assert_eq!(dm_joints[0]["responded"], true);
+    assert_eq!(dm_joints[0]["model"], "Damiao");
+    assert_eq!(dm_joints[0]["firmware"], "0x01020304");
+    assert!(dm_joints[0]["voltage_v"].is_null());
+    // Raw motor pos 0.5 minus ZeroOffsetDriver offset 0.25 => ~0.25.
+    assert!((dm_joints[0]["position_rad"].as_f64().unwrap() - 0.25).abs() < 1e-2);
+    assert!((dm_joints[0]["temperature_c"].as_f64().unwrap() - 31.0).abs() < 1e-3);
+    assert_eq!(dm_joints[6]["responded"], false);
+    assert_eq!(dm_joints[6]["error"], "no_reply");
+
+    // Audit Damiao CAN TX: only 0x7FF register read frames (op == REG_READ), ZERO writes/torque.
+    for f in can_dm.0.lock().unwrap().take_tx_frames() {
+        assert!(!f.is_extended && f.id == 0x7FF && f.data[2] == damiao::REG_READ);
+    }
+
+    // 2. Feetech 2-DOF: servo 1 responds, servo 2 silent.
+    let mut mock_ft = MockTransport::new();
+    let [m_lo, m_hi] = feetech::EXPECTED_MODEL_STS3215.to_le_bytes();
+    mock_ft.respond_to_write(
+        &feetech::build_read_array(1, feetech::REG_MODEL_L, 1),
+        &feetech_read_u8_response(1, m_lo),
+    );
+    mock_ft.respond_to_write(
+        &feetech::build_read_array(1, feetech::REG_MODEL_L + 1, 1),
+        &feetech_read_u8_response(1, m_hi),
+    );
+    mock_ft.respond_to_write(
+        &feetech::build_read_array(1, feetech::REG_PRESENT_VOLTAGE, 1),
+        &feetech_read_u8_response(1, 120),
+    );
+    mock_ft.respond_to_write(
+        &feetech::build_read_array(1, feetech::REG_PRESENT_TEMPERATURE, 1),
+        &feetech_read_u8_response(1, 34),
+    );
+    let serial_ft = SharedSerial::with_mock(mock_ft);
+    let ft_drv = FeetechArmDriver::new(serial_ft, vec![1, 2]);
+    let cfg_ft = default_config_dof(2);
+    let sup_ft = Arc::new(ArmSupervisor::new(cfg_ft).with_driver(Box::new(ft_drv)));
+    let router_ft = create_router(sup_ft, OperatorAuth::disabled());
+
+    let (status_ft, body_ft) = get_motor_scan(&router_ft, None).await;
+    assert_eq!(status_ft, StatusCode::OK, "body={body_ft}");
+    assert_eq!(body_ft["vendor"], "feetech");
+    assert_eq!(body_ft["scan_kind"], "feetech_registers");
+    assert_eq!(body_ft["watchdog_restore"]["supported"], false);
+    assert!(body_ft["watchdog_restore"]["reason"].is_string());
+    let ft_joints = body_ft["joints"].as_array().unwrap();
+    assert_eq!(ft_joints.len(), 2);
+    assert_eq!(ft_joints[0]["responded"], true);
+    assert_eq!(ft_joints[0]["model"], "STS3215");
+    assert!((ft_joints[0]["voltage_v"].as_f64().unwrap() - 12.0).abs() < 1e-3);
+    assert!((ft_joints[0]["temperature_c"].as_f64().unwrap() - 34.0).abs() < 1e-3);
+    assert_eq!(ft_joints[1]["responded"], false);
+    assert_eq!(ft_joints[1]["error"], "no_reply");
+
+    // 2b. Feetech poisoned-line recovery: servo 1 silent (times out & poisons line), servo 2 still succeeds!
+    let mut mock_ft_recover = MockTransport::new();
+    mock_ft_recover.respond_to_write(
+        &feetech::build_read_array(2, feetech::REG_MODEL_L, 1),
+        &feetech_read_u8_response(2, m_lo),
+    );
+    mock_ft_recover.respond_to_write(
+        &feetech::build_read_array(2, feetech::REG_MODEL_L + 1, 1),
+        &feetech_read_u8_response(2, m_hi),
+    );
+    let serial_ft_rec = SharedSerial::with_mock(mock_ft_recover);
+    let ft_rec_drv = FeetechArmDriver::new(serial_ft_rec, vec![1, 2]);
+    let sup_ft_rec = Arc::new(ArmSupervisor::new(default_config_dof(2)).with_driver(Box::new(ft_rec_drv)));
+    let router_ft_rec = create_router(sup_ft_rec, OperatorAuth::disabled());
+    let (status_rec, body_rec) = get_motor_scan(&router_ft_rec, None).await;
+    assert_eq!(status_rec, StatusCode::OK, "body={body_rec}");
+    assert_eq!(body_rec["joints"][0]["responded"], false);
+    assert_eq!(body_rec["joints"][0]["error"], "no_reply");
+    assert_eq!(body_rec["joints"][1]["responded"], true);
+    assert_eq!(body_rec["joints"][1]["model"], "STS3215");
+
+    // 3. Feetech while RT active returns `rt_active_read_unavailable` with 0 TX bytes.
+    let serial_ft_rt = SharedSerial::with_mock(MockTransport::new());
+    let mut ft_rt_drv = FeetechArmDriver::new(serial_ft_rt.clone(), vec![1]);
+    ft_rt_drv.set_rt_mode(true);
+    let cfg_ft_rt = default_config_dof(1);
+    let sup_ft_rt = Arc::new(ArmSupervisor::new(cfg_ft_rt).with_driver(Box::new(ft_rt_drv)));
+    let router_ft_rt = create_router(sup_ft_rt, OperatorAuth::disabled());
+    let (status_rt, body_rt) = get_motor_scan(&router_ft_rt, None).await;
+    assert_eq!(status_rt, StatusCode::OK, "body={body_rt}");
+    assert_eq!(body_rt["joints"][0]["responded"], false);
+    assert_eq!(body_rt["joints"][0]["error"], "rt_active_read_unavailable");
+    assert_eq!(serial_ft_rt.0.lock().unwrap().tx_len(), 0);
+}
+
+#[tokio::test]
+async fn operator_auth_enforced_and_accepts_bearer_token() {
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::default()));
+    let auth = OperatorAuth::enforced("123456", 1800);
+    let (token, _) = auth.unlock("123456").unwrap();
+    let router = create_router(sup, auth);
+
+    let (status_no_tok, body_no_tok) = get_motor_scan(&router, None).await;
+    assert_eq!(status_no_tok, StatusCode::FORBIDDEN);
+    assert_eq!(body_no_tok["code"], "OPERATOR_REQUIRED");
+
+    let (status_bad_tok, body_bad_tok) = get_motor_scan(&router, Some("wrong-token")).await;
+    assert_eq!(status_bad_tok, StatusCode::FORBIDDEN);
+    assert_eq!(body_bad_tok["code"], "OPERATOR_REQUIRED");
+
+    let (status_ok, body_ok) = get_motor_scan(&router, Some(&token)).await;
+    assert_eq!(status_ok, StatusCode::OK, "body={body_ok}");
+    assert_eq!(body_ok["vendor"], "mock");
+}
+
+#[tokio::test]
+async fn safety_refusals_block_scan_before_any_driver_io() {
+    let cfg = load_profile("profiles/rebot_b601_rs.json");
+    let (drv, can, _clock) = build_robstride_test_driver(0b111111);
+    let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
+    let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+    // 1. Torqued -> 409 MOTOR_SCAN_ARMED, 0 CAN TX
+    {
+        let mut inner = sup.inner().write().await;
+        inner.is_torqued = true;
+    }
+    let (s, b) = get_motor_scan(&router, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "body={b}");
+    assert_eq!(b["code"], "MOTOR_SCAN_ARMED");
+    assert_eq!(can.0.lock().unwrap().tx_len(), 0);
+
+    // 2. Disable pending / handover settling -> 409 MOTOR_SCAN_ARMED, 0 CAN TX
+    {
+        let mut inner = sup.inner().write().await;
+        inner.is_torqued = false;
+        inner.disable_pending = true;
+    }
+    let (s, b) = get_motor_scan(&router, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "body={b}");
+    assert_eq!(b["code"], "MOTOR_SCAN_ARMED");
+    assert_eq!(can.0.lock().unwrap().tx_len(), 0);
+
+    {
+        let mut inner = sup.inner().write().await;
+        inner.disable_pending = false;
+        inner.handover_settling_since = Some(Instant::now());
+    }
+    let (s, b) = get_motor_scan(&router, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "body={b}");
+    assert_eq!(b["code"], "MOTOR_SCAN_ARMED");
+    assert_eq!(can.0.lock().unwrap().tx_len(), 0);
+
+    // 3. Moving (`measured_velocities` or `servo_target`) -> 409 MOTION_BUSY, 0 CAN TX
+    {
+        let mut inner = sup.inner().write().await;
+        inner.handover_settling_since = None;
+        inner.measured_velocities = vec![0.12, 0.0, 0.0, 0.0, 0.0, 0.0];
+    }
+    let (s, b) = get_motor_scan(&router, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "body={b}");
+    assert_eq!(b["code"], "MOTION_BUSY");
+    assert_eq!(can.0.lock().unwrap().tx_len(), 0);
+
+    {
+        let mut inner = sup.inner().write().await;
+        inner.measured_velocities = vec![0.0; 6];
+        inner.servo_target = Some(vec![0.0; 6]);
+    }
+    let (s, b) = get_motor_scan(&router, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "body={b}");
+    assert_eq!(b["code"], "MOTION_BUSY");
+    assert_eq!(can.0.lock().unwrap().tx_len(), 0);
+
+    // 4. Calibration busy -> 409 CONFIG_BUSY, 0 CAN TX
+    {
+        let mut inner = sup.inner().write().await;
+        inner.servo_target = None;
+        inner.calibration_busy = true;
+    }
+    let (s, b) = get_motor_scan(&router, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "body={b}");
+    assert_eq!(b["code"], "CONFIG_BUSY");
+    assert_eq!(can.0.lock().unwrap().tx_len(), 0);
+}
+
+#[tokio::test]
+async fn works_in_both_legacy_and_rt_executor_modes_with_zero_rt_allocs() {
+    // 1. Mock follower: Legacy vs RT Executor
+    let mut cfg_mock = default_config_dof(2);
+    cfg_mock.joint_names = vec!["j1".into(), "j2".into()];
+    let sup_mock = Arc::new(ArmSupervisor::new(cfg_mock));
+    let router_mock = create_router(sup_mock.clone(), OperatorAuth::disabled());
+
+    let (st_leg, body_leg) = get_motor_scan(&router_mock, None).await;
+    assert_eq!(st_leg, StatusCode::OK, "body={body_leg}");
+    assert_eq!(body_leg["vendor"], "mock");
+    assert_eq!(body_leg["scan_kind"], "mock");
+    assert_eq!(body_leg["joints"][0]["model"], "mock");
+    assert_eq!(body_leg["joints"][0]["feedback_age_ms"], 0);
+
+    let handle_mock = sup_mock
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .expect("start mock executor");
+    let before_mock = handle_mock.stats().total_allocs();
+    let (st_exec, body_exec) = get_motor_scan(&router_mock, None).await;
+    let delta_mock = handle_mock.stats().total_allocs().delta_since(before_mock);
+    assert_eq!(st_exec, StatusCode::OK, "body={body_exec}");
+    assert_eq!(body_exec, body_leg);
+    assert_eq!(delta_mock, AllocCounts::ZERO, "mock RT scan must do 0 allocs/frees");
+    handle_mock.stop_and_join();
+
+    // 2. RobStride 6-DOF on RT Executor -> 200 OK with 0 RT heap allocs!
+    let cfg_rs = load_profile("profiles/rebot_b601_rs.json");
+    let (drv_rs, can_rs, _clock_rs) = build_robstride_test_driver(0b111111);
+    let sup_rs = Arc::new(ArmSupervisor::new(cfg_rs).with_driver(Box::new(drv_rs)));
+    let handle_rs = sup_rs
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start RobStride RT executor");
+    let router_rs = create_router(sup_rs.clone(), OperatorAuth::disabled());
+    let locks_before = sup_rs.inner().control_thread_attempts();
+    let allocs_before = handle_rs.stats().total_allocs();
+
+    let (st_rs, body_rs) = get_motor_scan(&router_rs, None).await;
+
+    let allocs_delta = handle_rs.stats().total_allocs().delta_since(allocs_before);
+    let locks_delta = sup_rs.inner().control_thread_attempts() - locks_before;
+    assert_eq!(st_rs, StatusCode::OK, "body={body_rs}");
+    assert_eq!(body_rs["vendor"], "robstride");
+    assert_eq!(body_rs["scan_kind"], "robstride_type0");
+    assert_eq!(body_rs["joints"].as_array().unwrap().len(), 6);
+    assert!(body_rs["joints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|j| j["responded"] == true && j["voltage_v"].as_f64().is_some()));
+    assert_eq!(allocs_delta, AllocCounts::ZERO, "RobStride RT scan must do 0 allocs/frees");
+    assert_eq!(locks_delta, 0);
+    for f in can_rs.0.lock().unwrap().take_tx_frames() {
+        let comm_type = ((f.id >> 24) & 0x1F) as u8;
+        assert!(comm_type == TYPE_GET_DEVICE_ID || comm_type == TYPE_PARAM_READ);
+    }
+    handle_rs.stop_and_join();
+
+    // 3. Damiao 7-DOF on RT Executor -> 200 OK with 0 RT heap allocs!
+    let mut mock_dm = MockCanTransport::new();
+    for id in 1u16..=7 {
+        mock_dm.respond_to_transmit(
+            damiao::build_refresh_frame(id),
+            damiao_feedback_frame(id, 0.1, 28, 0),
+        );
+        mock_dm.respond_to_transmit(
+            damiao::build_read_register_frame(id, damiao::RID_ESC_ID),
+            damiao_register_reply_frame(id, damiao::RID_ESC_ID, u32::from(id)),
+        );
+        mock_dm.respond_to_transmit(
+            damiao::build_read_register_frame(id, damiao::RID_SW_VER),
+            damiao_register_reply_frame(id, damiao::RID_SW_VER, 0x0001_0002),
+        );
+        mock_dm.respond_to_transmit(
+            damiao::build_read_register_frame(id, damiao::RID_TIMEOUT),
+            damiao_register_reply_frame(id, damiao::RID_TIMEOUT, 2000),
+        );
+        mock_dm.provide_rx_frame(damiao_feedback_frame(id, 0.1, 28, 0));
+    }
+    let can_dm = SharedCan::with_mock(mock_dm);
+    let mut drv_dm =
+        DamiaoArmDriver::new_without_timeout_check(can_dm.clone(), vec![1, 2, 3, 4, 5, 6, 7]);
+    let _ = drv_dm.read_joint_states().unwrap();
+    can_dm.0.lock().unwrap().clear();
+
+    let sup_dm = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv_dm)));
+    let handle_dm = sup_dm
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start Damiao RT executor");
+    let router_dm = create_router(sup_dm.clone(), OperatorAuth::disabled());
+    let dm_allocs_before = handle_dm.stats().total_allocs();
+    let (st_dm, body_dm) = get_motor_scan(&router_dm, None).await;
+    let dm_allocs_delta = handle_dm.stats().total_allocs().delta_since(dm_allocs_before);
+    assert_eq!(st_dm, StatusCode::OK, "body={body_dm}");
+    assert_eq!(body_dm["vendor"], "damiao");
+    assert_eq!(body_dm["joints"].as_array().unwrap().len(), 7);
+    assert!(body_dm["joints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|j| j["responded"] == true && j["firmware"] == "0x00010002"));
+    assert_eq!(dm_allocs_delta, AllocCounts::ZERO, "Damiao RT scan must do 0 allocs/frees");
+    handle_dm.stop_and_join();
+}
