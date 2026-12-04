@@ -16,6 +16,7 @@ pub(super) struct OutputAccept {
     pub(super) gravity_exiting_or_failed: bool,
     pub(super) gravity_driverless_ok: bool,
     pub(super) gravity_handback_ran: bool,
+    pub(super) output_rejected: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -20,6 +20,7 @@ impl SupervisorInner {
             gravity_exiting_or_failed,
             gravity_driverless_ok,
             gravity_handback_ran,
+            output_rejected,
         } = acc;
         let action_deadline_refused_at = match tick_output {
             TickOutput::ActionDeadlineRefused { drv_now, .. } => Some(drv_now),
@@ -59,6 +60,7 @@ impl SupervisorInner {
                 &tick_output,
                 driverless_accepted && !self.safety.state().is_stopped(),
                 has_pending_motion,
+                output_rejected,
             );
             self.classify_tick_output(tick_output, true, has_pending_motion)
         };
@@ -477,6 +479,7 @@ fn classify_output_telemetry(
     tick_output: &TickOutput,
     driverless_accepted: bool,
     has_pending_motion: bool,
+    output_rejected: bool,
 ) -> (u32, crate::recording::OutputDisposition) {
     use crate::recording::OutputDisposition;
     let n = dof.min(crate::rt_core::mailbox::MAX_DOF);
@@ -502,7 +505,9 @@ fn classify_output_telemetry(
             OutputDisposition::Deferred,
         ),
         TickOutput::None => {
-            if has_pending_motion {
+            if output_rejected {
+                (0, OutputDisposition::Rejected)
+            } else if has_pending_motion {
                 (0, OutputDisposition::Deferred)
             } else {
                 (0, OutputDisposition::None)

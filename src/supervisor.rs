@@ -2158,6 +2158,7 @@ impl SupervisorInner {
         // An E-stop or authorized stop requested during this tick: its output did not reach
         // the bus (or the batch stopped at the next frame, `ArmDriver::set_estop_gate`); apply
         // it now instead of one period later. A batch the gate stopped is not a driver failure.
+        let mut output_rejected = false;
         let mut stop_inhibited_this_tick = matches!(tick_output, TickOutput::EstopInhibited { .. });
         if self.urgent_stop_unapplied() {
             stop_inhibited_this_tick = true;
@@ -2178,11 +2179,13 @@ impl SupervisorInner {
                 TickOutput::EstopInhibited { .. }
                 | TickOutput::LeaseFenced
                 | TickOutput::ActionDeadlineRefused { .. } => {
+                    output_rejected = true;
                     tick_output = TickOutput::None;
                 }
                 TickOutput::Complete { is_hold: false, .. }
                 | TickOutput::Deferred { is_hold: false, .. }
                 | TickOutput::Expired { is_hold: false, .. } => {
+                    output_rejected = true;
                     tick_output = TickOutput::None;
                 }
                 _ => {}
@@ -2205,6 +2208,7 @@ impl SupervisorInner {
                     | TickOutput::Deferred { is_hold: false, .. }
                     | TickOutput::Expired { is_hold: false, .. }
             ) {
+                output_rejected = true;
                 tick_output = TickOutput::None;
             }
         }
@@ -2401,6 +2405,7 @@ impl SupervisorInner {
                 gravity_exiting_or_failed,
                 gravity_driverless_ok,
                 gravity_handback_ran,
+                output_rejected,
             },
             deferred_done,
             now_fn,
