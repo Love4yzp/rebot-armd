@@ -217,6 +217,7 @@ impl SupervisorInner {
             phase_ms: std::collections::BTreeMap::new(), motions: Vec::new(),
             constraint_id: None, geometry_id: None, violation_phase: None, reason: None,
             durability_confirmed: None, durability_warning: None, policy_stats: None, measurement: None,
+            evidence_from: None, multiview_fallback_reason: None,
         });
         if !self.rt_executor_owned && !self.defer_terminal_capture {
             if let Some(a) = self.last_action.as_ref().filter(|a| a.tag.is_some()) {

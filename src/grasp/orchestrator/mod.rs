@@ -1,5 +1,6 @@
 mod adaptive;
 pub mod gate;
+mod multiview;
 mod probes;
 mod tilt;
 mod tracking;
@@ -336,7 +337,8 @@ impl Orchestrator {
         } else {
             span
         };
-        let pass = gate::evaluate_gate_3d(
+        let mv_footprint = planned.multiview.as_ref().map(|mv| mv.footprint_poly.as_slice());
+        let pass = gate::evaluate_gate_3d_with_clip(
             &self.cam,
             views,
             scan_fallback,
@@ -346,6 +348,7 @@ impl Orchestrator {
             hard_error_m,
             open_width_m,
             max_w_cap,
+            mv_footprint,
         )?;
         if let Some(fit) = pass.fit() {
             let evidence = if gripper_uncalibrated {
@@ -385,6 +388,10 @@ impl Orchestrator {
 
     /// Dispatches either Phase B adaptive execution or legacy visual-servo execution.
     async fn run_selected(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
+        self.report_multiview_evidence(planned).await;
+        if let Some(mv) = planned.multiview.as_ref() {
+            let _fresh_id = self.verify_fresh_multiview_target(planned, mv).await?;
+        }
         if let Some(pa) = planned.adaptive.as_ref() {
             self.report_tool_tilt(planned.tool_tilt_deg).await;
             self.run_adaptive(planned, pa).await
@@ -446,7 +453,7 @@ impl Orchestrator {
         let grip_px = self.cam.to_px(s.grip_pixel_norm);
         let (aim_px, aim_name) = if camera_down { ([self.cam.cx, self.cam.cy], "the image centre") } else { (grip_px, "the grip point") };
         let plane = match planned.multiview.as_ref() {
-            Some(mv) => s.table_z_m + s.grasp_height_m.max(mv.height_m),
+            Some(mv) => s.table_z_m + s.grasp_height_m.max(mv.height_above_table_m()),
             None => grasp_plane(s),
         };
         let pose = self.pose().await;
@@ -518,7 +525,8 @@ impl Orchestrator {
         let mut reasons: Vec<String> = Vec::new();
         let mut probe_evidence = probes::ProbeEvidence::default();
         if let Some(mv) = planned.multiview.as_ref() {
-            chain.offer("multiview", Some(mv.height_m), SourceResult::Accept(mv.height_m), false);
+            let h = mv.height_above_table_m();
+            chain.offer("multiview", Some(h), SourceResult::Accept(h), false);
             self.write_estimates(&chain).await;
         }
         for src in &s.height_sources {
@@ -587,7 +595,7 @@ impl Orchestrator {
         let height_span = match &chosen {
             Some((_, source)) if source == "multiview" => {
                 let mv = planned.multiview.as_ref().expect("multiview chosen");
-                HeightSpan::from_multiview(s.table_z_m, mv.height_interval_m, s.approach_height_m, close_h)
+                HeightSpan::from_multiview(mv.table_base_z_m, mv.height_interval_m)
             }
             Some((h, source)) if source == "prior" => {
                 HeightSpan::from_prior(s.table_z_m, *h, s.approach_height_m, close_h)
@@ -654,9 +662,20 @@ impl Orchestrator {
         let mut tilted_target = None;
         if camera_down {
             self.phase("transition", 0.5).await?;
-            // the ray of the last centring box from the pose it was seen at (before the probe)
-            let Some((t, goal)) = transition_pose(&c.pose, self.cam.to_px(box_centre(&last.box_norm)), plane, s, &self.cam) else {
+            // Keep the box-centre 3D point (`t_box`) for `recheck` (comparing pre- vs
+            // post-transition box centres), while anchoring TCP XY on the overhead contour
+            // midline when multiview is active so curved objects and partial-coverage stereo
+            // boxes both centre inside the jaws (Sim (b)).
+            let Some((t_box, box_goal)) = transition_pose(&c.pose, self.cam.to_px(box_centre(&last.box_norm)), plane, s, &self.cam) else {
                 return Err(fail("CENTRING_FAILED", "The target ray does not meet the table plane"));
+            };
+            let (t, goal) = match planned.multiview.as_ref() {
+                Some(mv) => {
+                    let xy = self.multiview_grasp_xy(&c.pose, &last, plane, mv);
+                    let t = [xy[0], xy[1], plane];
+                    (t, approach_pose(&c.pose.r, &t, s))
+                }
+                None => (t_box, box_goal),
             };
             let goal = if tilt_deg == 0.0 {
                 goal
@@ -670,7 +689,7 @@ impl Orchestrator {
                 self.report_tool_tilt(tilt_deg).await;
             }
             // verify the target where the model expects it before descending
-            self.recheck(&planned.request.label, &last, &t, grip_px, done.at, &mut after, planned.multiview.as_ref()).await?;
+            self.recheck(&planned.request.label, &last, &t_box, grip_px, done.at, &mut after, planned.multiview.as_ref()).await?;
         }
 
         // J6 alignment: close the jaws across the object's short side
@@ -794,7 +813,7 @@ impl Orchestrator {
                         (Some("off".to_string()), None)
                     } else if s.pre_open == PreOpen::Auto && !calibrated {
                         (Some("skipped:uncalibrated".to_string()), None)
-                    } else if !matches!(align.as_str(), "turned:angle" | "kept:angle")
+                    } else if !matches!(align.as_str(), "turned:angle" | "kept:angle" | "turned:multiview" | "kept:multiview")
                         && frames_angle(&opening_view.frames, s.align_min_angle_conf).is_some()
                     {
                         // an elongated mask (confident angle): its narrowest cross-section is the

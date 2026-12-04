@@ -36,7 +36,7 @@ impl Orchestrator {
         let Some(p_top) = self.cam.project(&pose, t) else { return Ok(()) };
         if !in_frame(p_top) { return Ok(()); }
         let p = if let Some(mv) = multiview {
-            let mid = [t[0], t[1], self.setup.table_z_m + 0.5 * mv.height_m];
+            let mid = [t[0], t[1], mv.table_base_z_m + 0.5 * mv.height_m];
             self.cam.project(&pose, &mid).filter(|&q| in_frame(q)).unwrap_or(p_top)
         } else {
             p_top
@@ -900,27 +900,28 @@ impl Orchestrator {
             if let Some(spread) = out.angle_spread_deg { a.angle_spread_deg = Some(spread as f32); }
             a.yaw_estimates = out.entries.clone();
         }).await;
-        if out.turn.is_none() && !out.align.starts_with("kept:") {
-            if let Some(mv) = multiview {
-                let axis = mv.yaw_axis();
-                let long = [axis[0], axis[1], 0.0];
-                let t0 = if tilted {
-                    roll_about_tool_across_long_side(&pose.r, long)
+        // When validated multiview OBB evidence is active, prefer its 3D `minAreaRect` face axis
+        // (matching dry-run `resolve_top_down_alignment`) so near-square boxes do not inherit a
+        // noisy 45° 2D PCA / axis-aligned bbox yaw (Sim (b)).
+        if let Some(mv) = multiview {
+            let axis = mv.yaw_axis();
+            let long = [axis[0], axis[1], 0.0];
+            let t0 = if tilted {
+                roll_about_tool_across_long_side(&pose.r, long)
+            } else {
+                roll_across_long_side(kinematics::column(&pose.r, 1), long)
+            };
+            let pi = std::f64::consts::PI;
+            if let Some(t) = [t0, t0 + pi, t0 - pi]
+                .into_iter()
+                .filter(|t| room(*t))
+                .min_by(|x, y| x.abs().total_cmp(&y.abs()))
+            {
+                return if t.abs() >= 1e-3 {
+                    (Some(t), "turned:multiview".into())
                 } else {
-                    roll_across_long_side(kinematics::column(&pose.r, 1), long)
+                    (None, "kept:multiview".into())
                 };
-                let pi = std::f64::consts::PI;
-                if let Some(t) = [t0, t0 + pi, t0 - pi]
-                    .into_iter()
-                    .filter(|t| room(*t))
-                    .min_by(|x, y| x.abs().total_cmp(&y.abs()))
-                {
-                    return if t.abs() >= 1e-3 {
-                        (Some(t), "turned:multiview".into())
-                    } else {
-                        (None, "kept:multiview".into())
-                    };
-                }
             }
         }
         (out.turn, out.align)

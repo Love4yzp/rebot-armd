@@ -3329,18 +3329,15 @@ pub struct ActionStatus {
     pub violation_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Persistence durability status when an action updates persisted state (`gripper_zero_check`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub durability_confirmed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub durability_warning: Option<String>,
-    /// Per-step timing of a `policy` action, while running and in the final result.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_stats: Option<PolicyStats>,
-    /// `measure_multiview`: the measurement (`method`, `objects`, `table_check`, `views`, `why`;
-    /// src/measure_multiview.rs), set when the action ends after its captures.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub measurement: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub durability_confirmed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub durability_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub policy_stats: Option<PolicyStats>,
+    /// `measure_multiview`: the measurement (`method`, `objects`, `table_check`, `views`, `why`).
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub measurement: Option<serde_json::Value>,
+    /// Grasp with `measurement_ref`: `"multiview"` or `"single_view"` (M6).
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub evidence_from: Option<String>,
+    /// Grasp with `measurement_ref`: reason multiview fell back to single-view, if it did (M6).
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub multiview_fallback_reason: Option<String>,
 }
 
 mod action_metadata;
@@ -3431,13 +3428,12 @@ impl ActionStatus {
         self.rt_macro_metadata = src.rt_macro_metadata;
         self.phase_ms.clone_from(&src.phase_ms);
         self.motions.clone_from(&src.motions);
-        self.constraint_id.clone_from(&src.constraint_id);
-        self.geometry_id.clone_from(&src.geometry_id);
-        self.violation_phase.clone_from(&src.violation_phase);
-        self.reason.clone_from(&src.reason);
-        self.durability_confirmed = src.durability_confirmed;
-        self.policy_stats = src.policy_stats;
+        self.constraint_id.clone_from(&src.constraint_id); self.geometry_id.clone_from(&src.geometry_id);
+        self.violation_phase.clone_from(&src.violation_phase); self.reason.clone_from(&src.reason);
+        self.durability_confirmed = src.durability_confirmed; self.policy_stats = src.policy_stats;
         self.measurement.clone_from(&src.measurement);
+        self.evidence_from.clone_from(&src.evidence_from);
+        self.multiview_fallback_reason.clone_from(&src.multiview_fallback_reason);
     }
 }
 
