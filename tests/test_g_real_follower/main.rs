@@ -240,10 +240,20 @@ async fn damiao_fakebus_executor_e2e_enable_j1_motion_and_rest_pose_torque_off()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn damiao_fakebus_executor_keeps_driver_admission_mit_refusal_and_qualification_checks() {
     // 1. Startup gate: the admitted adapters pass; pending adapters are refused.
-    for ready in ["rebot-dm", "mock", "sim", "rebot-rs"] {
-        assert!(validate_startup_owner(RtOwner::Executor, ready).is_ok(), "{ready}");
+    let ready: &[&str] = if cfg!(target_os = "linux") {
+        &["rebot-dm", "mock", "sim", "rebot-rs", "fashionstar", "star-arm102"]
+    } else {
+        &["rebot-dm", "mock", "sim", "rebot-rs"]
+    };
+    let pending: &[&str] = if cfg!(target_os = "linux") {
+        &["so-arm100"]
+    } else {
+        &["so-arm100", "fashionstar", "star-arm102"]
+    };
+    for &follower in ready {
+        assert!(validate_startup_owner(RtOwner::Executor, follower).is_ok(), "{follower}");
     }
-    for other in ["so-arm100", "fashionstar", "star-arm102"] {
+    for &other in pending {
         let err = validate_startup_owner(RtOwner::Executor, other).unwrap_err();
         assert!(err.contains("Nothing was opened or sent to the arm"), "{other}: {err}");
     }

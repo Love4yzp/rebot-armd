@@ -32,11 +32,21 @@
             "title_zh": "机械臂型号",
             "options": [
               "rebot-dm",
+              "rebot-rs",
               "so-arm101",
               "so-arm100",
+              "fashionstar",
+              "star-arm102",
               "mock"
             ],
             "default": "rebot-dm"
+          },
+          {
+            "key": "profile",
+            "type": "text",
+            "title": "Arm Profile Override (optional filename in /userdata/rebot-teleop/profile or /usr/share/rebot-teleop/profile, or absolute .json path; empty = kit default for the selected Arm Model)",
+            "title_zh": "机械臂配置文件覆盖（可选：/userdata/rebot-teleop/profile 或 /usr/share/rebot-teleop/profile 下的文件名，或绝对 .json 路径；留空 = 使用所选型号的默认套件配置）",
+            "default": ""
           },
           {
             "key": "serial_port",

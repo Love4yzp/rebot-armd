@@ -175,6 +175,127 @@
       ]
     ]
   },
+  "robstride": {
+    "host_id": 253,
+    "default_kp": 40.0,
+    "default_kd": 1.0,
+    "joints": [
+      {
+        "motor_id": 1,
+        "model": "custom",
+        "control_mode": "impedance",
+        "limits": {
+          "p_min": -12.566371,
+          "p_max": 12.566371,
+          "v_min": -30.0,
+          "v_max": 30.0,
+          "kp_min": 0.0,
+          "kp_max": 500.0,
+          "kd_min": 0.0,
+          "kd_max": 5.0,
+          "t_min": -18.0,
+          "t_max": 18.0
+        },
+        "measure_note": "measure on hardware — verify motor_id, model, and wire limits before motion"
+      },
+      {
+        "motor_id": 2,
+        "model": "custom",
+        "control_mode": "impedance",
+        "limits": {
+          "p_min": -12.566371,
+          "p_max": 12.566371,
+          "v_min": -30.0,
+          "v_max": 30.0,
+          "kp_min": 0.0,
+          "kp_max": 500.0,
+          "kd_min": 0.0,
+          "kd_max": 5.0,
+          "t_min": -18.0,
+          "t_max": 18.0
+        },
+        "measure_note": "measure on hardware — verify motor_id, model, and wire limits before motion"
+      },
+      {
+        "motor_id": 3,
+        "model": "custom",
+        "control_mode": "impedance",
+        "limits": {
+          "p_min": -12.566371,
+          "p_max": 12.566371,
+          "v_min": -30.0,
+          "v_max": 30.0,
+          "kp_min": 0.0,
+          "kp_max": 500.0,
+          "kd_min": 0.0,
+          "kd_max": 5.0,
+          "t_min": -18.0,
+          "t_max": 18.0
+        },
+        "measure_note": "measure on hardware — verify motor_id, model, and wire limits before motion"
+      },
+      {
+        "motor_id": 4,
+        "model": "custom",
+        "control_mode": "impedance",
+        "limits": {
+          "p_min": -12.566371,
+          "p_max": 12.566371,
+          "v_min": -30.0,
+          "v_max": 30.0,
+          "kp_min": 0.0,
+          "kp_max": 500.0,
+          "kd_min": 0.0,
+          "kd_max": 5.0,
+          "t_min": -18.0,
+          "t_max": 18.0
+        },
+        "measure_note": "measure on hardware — verify motor_id, model, and wire limits before motion"
+      },
+      {
+        "motor_id": 5,
+        "model": "custom",
+        "control_mode": "impedance",
+        "limits": {
+          "p_min": -12.566371,
+          "p_max": 12.566371,
+          "v_min": -30.0,
+          "v_max": 30.0,
+          "kp_min": 0.0,
+          "kp_max": 500.0,
+          "kd_min": 0.0,
+          "kd_max": 5.0,
+          "t_min": -18.0,
+          "t_max": 18.0
+        },
+        "measure_note": "measure on hardware — verify motor_id, model, and wire limits before motion"
+      },
+      {
+        "motor_id": 6,
+        "model": "custom",
+        "control_mode": "impedance",
+        "limits": {
+          "p_min": -12.566371,
+          "p_max": 12.566371,
+          "v_min": -30.0,
+          "v_max": 30.0,
+          "kp_min": 0.0,
+          "kp_max": 500.0,
+          "kd_min": 0.0,
+          "kd_max": 5.0,
+          "t_min": -18.0,
+          "t_max": 18.0
+        },
+        "measure_note": "measure on hardware — verify motor_id, model, and wire limits before motion"
+      }
+    ],
+    "watchdog": {
+      "param_index": null,
+      "expected_raw": null,
+      "restore_enabled": false,
+      "measure_note": "measure on hardware — keep restore_enabled=false until watchdog parameter readback is verified"
+    }
+  },
   "hardware": {
     "physical_estop": false,
     "notes": [

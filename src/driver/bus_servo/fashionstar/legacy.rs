@@ -294,6 +294,14 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         self.rt_probe_disarmed(deadline)
     }
 
+    fn qualify_rt_executor(&self) -> Result<(), &'static str> {
+        if self.rt_available() {
+            Ok(())
+        } else {
+            Err("FashionStar RT requires 1–8 unique servo IDs and Linux half-duplex bounded serial I/O")
+        }
+    }
+
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }

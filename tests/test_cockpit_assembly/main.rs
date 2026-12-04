@@ -159,7 +159,7 @@ fn make_deb_fixture() -> DebFixture {
     // jog WASM build stub: writes the artifact build_deb.sh embeds (ARMD_JOG_WASM)
     write_executable(&repo.join("scripts/build_jog_wasm.sh"), "#!/bin/sh\nmkdir -p \"$(dirname \"$1\")\" && printf '\\0asm' > \"$1\"\n");
     std::fs::create_dir_all(repo.join("profiles")).unwrap();
-    for p in ["profiles/so_arm101.json", "profiles/rebot_b601_rs.json", "assets/so101_new_calib.urdf", "assets/ReBot_Arm_RS.urdf"] {
+    for p in ["profiles/so_arm101.json", "profiles/rebot_b601_rs.json", "profiles/star_arm102.json", "assets/so101_new_calib.urdf", "assets/ReBot_Arm_RS.urdf", "kits/fashionstar/profile/star_arm102.placeholder.urdf"] {
         std::fs::create_dir_all(repo.join(p).parent().unwrap()).unwrap();
         std::fs::copy(manifest.join(p), repo.join(p)).unwrap();
     }
@@ -298,11 +298,11 @@ fn build_deb_packages_armd_without_standalone_index_html() {
         assert!(text.contains("./usr/bin/armd"), "deb missing ./usr/bin/armd:\n{text}");
         assert!(text.contains("./usr/local/bin/armd -> /usr/bin/armd"), "deb missing symlink:\n{text}");
         assert!(!text.contains("index.html"), "deb must not ship standalone index.html:\n{text}");
-        for f in ["profile/rebot-b601dm.json", "profile/so_arm101.json", "profile/rebot_b601_rs.json",
+        for f in ["profile/rebot-b601dm.json", "profile/so_arm101.json", "profile/rebot_b601_rs.json", "profile/star_arm102.json",
             "assets/reBot-DevArm_gripper.urdf", "assets/meshes/manifest.json", "assets/meshes/arm.bin", "assets/meshes/NOTICE.md",
             "assets/so101_new_calib.urdf", "assets/so101_meshes/manifest.json", "assets/so101_meshes/arm.bin", "assets/so101_meshes/NOTICE.md",
             "assets/ReBot_Arm_RS.urdf", "assets/b601rs_meshes/manifest.json", "assets/b601rs_meshes/arm.bin", "assets/b601rs_meshes/NOTICE.md",
-            "assets/b601rs_meshes/LICENSE-CERN-OHL-W-2.0.txt"] {
+            "assets/b601rs_meshes/LICENSE-CERN-OHL-W-2.0.txt", "assets/star_arm102.placeholder.urdf"] {
             assert!(text.contains(&format!("./usr/share/rebot-teleop/{f}\n")), "deb missing {f}:\n{text}");
         }
         let unpacked = tempfile::tempdir().unwrap();

@@ -34,8 +34,8 @@ where
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("armd - Robotic arm daemon\n\nUSAGE: armd [OPTIONS]\n\n\
-                --follower <MODEL>           rebot-rs, rebot-dm, so-arm101 (Linux), sim, mock (default)\n\
-                                             Opt-in: so-arm100 (Linux). Pending: fashionstar, star-arm102\n\
+                --follower <MODEL>           rebot-rs, rebot-dm, so-arm101 (Linux), fashionstar / star-arm102 (Linux, doc_based_unqualified), sim, mock (default)\n\
+                                             Opt-in: so-arm100 (Linux)\n\
                 --follower-port <PORT>       CAN interface, serial device, or udp://HOST:PORT for sim (default udp://127.0.0.1:47600)\n\
                 --owner <OWNER>              auto (default) or executor (precedence: CLI > ARMD_RT_OWNER > arm.armd_owner > auto)\n\
                 --config <JSON>              ArmConfig profile (must match follower joint count)\n\
@@ -340,6 +340,10 @@ fn resolve_follower_config_with_path(
             "Follower 'rebot-rs' requires --config <path> (e.g. profiles/rebot_b601_rs.json); refusing to fall back to unconfigured defaults"
                 .into(),
         );
+    } else if matches!(follower, "fashionstar" | "star-arm102") {
+        return Err(format!(
+            "Follower '{follower}' requires --config <path> (e.g. profiles/star_arm102.json); refusing to fall back to unconfigured defaults"
+        ));
     } else if follower == "so-arm101" || follower == "so-arm100" {
         let name = if follower == "so-arm100" { "so_arm100.json" } else { "so_arm101.json" };
         let candidates = [
@@ -374,6 +378,7 @@ fn resolve_follower_config_with_path(
         armd::driver::validate_damiao_timeout_counts(config.expected_timeout_counts.as_deref(), config.dof)?;
     }
     config.validate_step1_driver_parity(follower)?;
+    config.validate_rsfs_transport_profile(follower)?;
     Ok((config, loaded_profile_path))
 }
 
@@ -413,11 +418,15 @@ fn run_tool_info(path: &str, robot: Option<&str>) -> Result<String, String> {
     serde_json::to_string(&summary).map_err(|e| format!("serialize tool info: {e}"))
 }
 
-fn resolve_hardware_follower_device(follower: &str, requested: Option<&str>) -> Option<String> {
+fn resolve_hardware_follower_device(
+    follower: &str,
+    requested: Option<&str>,
+    config: &ArmConfig,
+) -> Option<String> {
     match follower {
         "rebot-rs" | "rebot-dm" => Some(requested.unwrap_or("can0").to_string()),
         "so-arm101" | "so-arm100" => Some(resolve_serial_port(requested)),
-        "fashionstar" | "star-arm102" => Some(requested.unwrap_or("/dev/ttyUSB0").to_string()),
+        "fashionstar" | "star-arm102" => main_rsfs::resolve_fashionstar_device(config, requested),
         "mock" | "sim" => None,
         _ => None,
     }
