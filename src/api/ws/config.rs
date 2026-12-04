@@ -123,8 +123,7 @@ enum PreparedPayload {
         next_file: crate::sequences::SequenceFile,
     },
     GraspSetup {
-        setup: Box<crate::grasp::GraspSetup>,
-        effective_floor: Option<(f32, &'static str)>,
+        setup: crate::grasp::GraspSetup,
         ws_eval_bufs: Option<crate::chain::EvalBufs>,
     },
     ToolCommissioning {
@@ -881,11 +880,9 @@ async fn prepare_config_write_off_thread(
             }
             let mut patch = obj.clone();
             patch.remove("expected_revision");
-            let mut table_z_from_tcp = false;
             match patch.remove("table_z_from_tcp") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => {}
                 Some(Value::Bool(true)) => {
-                    table_z_from_tcp = true;
                     if pub_cfg.config.kinematics.is_none() {
                         return Err(MotionError::Unsupported("table_z_from_tcp requires kinematics".into()).into());
                     }
@@ -942,14 +939,10 @@ async fn prepare_config_write_off_thread(
                     let contact_world = end_pose.transform_point(&contact_end);
                     let z = contact_world[2];
                     patch.insert("table_z_m".into(), json!((z * 1e4).round() / 1e4));
-                    patch.insert("table_z_source".into(), json!("tcp_touch"));
                 }
                 Some(_) => {
                     return Err(MotionError::InvalidCommand("table_z_from_tcp must be boolean".into()).into());
                 }
-            }
-            if !table_z_from_tcp && patch.contains_key("table_z_m") && !patch.contains_key("table_z_source") {
-                patch.insert("table_z_source".into(), json!("manual"));
             }
             if pub_cfg.camera_calibrated() {
                 crate::grasp::refuse_calibrated_fields(&base, &patch, "")?;
@@ -974,8 +967,16 @@ async fn prepare_config_write_off_thread(
                 ),
                 _ => {}
             }
-            let (effective_floor, ws_eval_bufs) =
-                compute_grasp_setup_floor_and_bufs(&pub_cfg, &setup);
+            let ws_eval_bufs = pub_cfg.workspace_policy().map(|(ws, cam)| {
+                let mut next_cam = cam.clone();
+                next_cam.tilt_deg = setup.camera_tilt_deg as f32;
+                prepare_eval_bufs_off_thread(
+                    &pub_cfg.config.arm_model,
+                    ws,
+                    &next_cam,
+                    pub_cfg.config.active_tool.tcp_offset_m,
+                )
+            });
             let write = setup_path.cloned().map(|p| {
                 PendingWrite::new(
                     p,
@@ -988,11 +989,7 @@ async fn prepare_config_write_off_thread(
                 base_revision: pub_cfg.grasp_setup_revision,
                 workspace_revision: ws_rev,
                 write,
-                payload: PreparedPayload::GraspSetup {
-                    setup: Box::new(setup),
-                    effective_floor,
-                    ws_eval_bufs,
-                },
+                payload: PreparedPayload::GraspSetup { setup, ws_eval_bufs },
             })
         }
         "/api/v1/tool/commissioning/confirm" => {
@@ -1012,51 +1009,6 @@ async fn prepare_config_write_off_thread(
         }
         _ => Err(ArmError::Internal(format!("unknown config path: {}", job.path))),
     }
-}
-
-fn compute_grasp_setup_floor_and_bufs(
-    pub_cfg: &PublishedConfig,
-    setup: &crate::grasp::GraspSetup,
-) -> (Option<(f32, &'static str)>, Option<crate::chain::EvalBufs>) {
-    let effective_floor = pub_cfg.profile_floor_z_m.map(|profile| {
-        let mut next_cam = pub_cfg.config.camera_mount.clone();
-        next_cam.tilt_deg = setup.camera_tilt_deg as f32;
-        let (_, fp) = crate::calibration::file_fingerprints(
-            pub_cfg.calibration.as_ref(),
-            &next_cam,
-            &pub_cfg.joint_zero_offsets,
-            Some(&pub_cfg.config.active_tool.config_digest),
-        );
-        let legacy_fp = crate::calibration::legacy_file_fingerprint(
-            pub_cfg.calibration.as_ref(),
-            &next_cam,
-            &pub_cfg.joint_zero_offsets,
-        );
-        let (eff, src, _) = crate::calibration::effective_floor_for_with_grasp(
-            profile,
-            pub_cfg.calibration.as_ref(),
-            &fp,
-            Some(&legacy_fp),
-            &pub_cfg.config.active_tool,
-            Some(setup),
-        );
-        (eff, src)
-    });
-    let ws_eval_bufs = pub_cfg.workspace_policy().map(|(ws, cam)| {
-        let mut next_ws = ws.clone();
-        if let Some((eff, _)) = effective_floor {
-            next_ws.floor_z_m = eff;
-        }
-        let mut next_cam = cam.clone();
-        next_cam.tilt_deg = setup.camera_tilt_deg as f32;
-        prepare_eval_bufs_off_thread(
-            &pub_cfg.config.arm_model,
-            &next_ws,
-            &next_cam,
-            pub_cfg.config.active_tool.tcp_offset_m,
-        )
-    });
-    (effective_floor, ws_eval_bufs)
 }
 
 /// Runs the unified off-thread two-phase config commit (`run_config_commit`) for a prepared WS write
@@ -1101,7 +1053,6 @@ async fn commit_prepared_config(
     };
 
     // Clone only the lightweight pieces needed for the ACK and PublishedConfig update.
-    #[allow(clippy::large_enum_variant)]
     enum AckMeta {
         Keepout {
             profile_boxes: Vec<KeepoutBox>,
@@ -1131,8 +1082,7 @@ async fn commit_prepared_config(
             next_file: crate::sequences::SequenceFile,
         },
         GraspSetup {
-            setup: Box<crate::grasp::GraspSetup>,
-            effective_floor: Option<(f32, &'static str)>,
+            setup: crate::grasp::GraspSetup,
         },
         ToolCommissioning {
             confirmed_at: String,
@@ -1232,17 +1182,16 @@ async fn commit_prepared_config(
                 AckMeta::Sequences { sequence, next_file },
             )
         }
-        PreparedPayload::GraspSetup { setup, effective_floor, ws_eval_bufs } => (
+        PreparedPayload::GraspSetup { setup, ws_eval_bufs } => (
             ReservePrecheck::GraspSetup {
                 new_camera_tilt_deg: setup.camera_tilt_deg as f32,
                 allow_during_calibration_busy: false,
             },
             ConfigCandidate::GraspSetup {
-                setup: (*setup).clone(),
-                effective_floor,
+                setup: setup.clone(),
                 ws_eval_bufs,
             },
-            AckMeta::GraspSetup { setup, effective_floor },
+            AckMeta::GraspSetup { setup },
         ),
         PreparedPayload::ToolCommissioning {
             tool_id,
@@ -1392,18 +1341,11 @@ async fn commit_prepared_config(
                     }
                     fields
                 }
-                AckMeta::GraspSetup { setup, effective_floor } => {
+                AckMeta::GraspSetup { setup } => {
                     cfg.config.camera_mount.tilt_deg = setup.camera_tilt_deg as f32;
-                    cfg.config.grasp = Some((*setup).clone());
-                    if let Some((eff, src)) = effective_floor {
-                        cfg.floor_source = src;
-                        if let Some(ws) = cfg.config.workspace.as_mut() {
-                            ws.floor_z_m = eff;
-                        }
-                    }
-                    cfg.workspace_revision = act.workspace_revision;
+                    cfg.config.grasp = Some(setup.clone());
                     cfg.grasp_setup_revision = act.revision;
-                    vec![("setup", json!(*setup)), ("revision", json!(act.revision))]
+                    vec![("setup", json!(setup)), ("revision", json!(act.revision))]
                 }
                 AckMeta::ToolCommissioning { confirmed_at } => {
                     cfg.config.active_tool.commissioning_required = false;

@@ -132,7 +132,6 @@ pub enum ConfigCandidate {
     },
     GraspSetup {
         setup: GraspSetup,
-        effective_floor: Option<(f32, &'static str)>,
         ws_eval_bufs: Option<EvalBufs>,
     },
     ToolCommissioning {

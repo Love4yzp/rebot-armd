@@ -327,7 +327,7 @@ pub fn build_safety_describe(pub_cfg: &crate::rt_core::requests::config::Publish
                 "profile_floor_z_m": pub_cfg.profile_floor_z_m,
                 "effective_floor_z_m": ws.floor_z_m,
                 "floor_source": pub_cfg.floor_source,
-                "floor_rule": "effective floor = max(profile floor_z_m, table_z_m - 0.003) using valid camera/hover calibration table_z_m, or explicitly set grasp_setup table_z_m when no valid calibration table exists",
+                "floor_rule": "effective floor = max(profile floor_z_m, table_z_m - 0.003) while a camera calibration is in effect and not stale; with table_z_source hover only while its acceptance is valid",
                 "box_min_m": ws.box_min_m,
                 "box_max_m": ws.box_max_m,
                 "max_reach_m": ws.max_reach_m,

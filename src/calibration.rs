@@ -284,23 +284,38 @@ pub fn acceptance_valid_for_with_legacy(
 /// A table height is valid when the camera calibration is in effect and not stale, and, for
 /// `table_z_source: hover`, its acceptance is valid. Returns (floor, source, table_z used).
 pub fn effective_floor(profile_floor: f32, c: Option<&CalibrationFile>, fp: &str) -> (f32, &'static str, Option<f64>) {
-    effective_floor_inner(profile_floor, c, fp, None, None, None)
+    effective_floor_inner(profile_floor, c, fp, None, None)
 }
 
 /// [`effective_floor`] enforcing active-tool matching on hover acceptance.
-pub fn effective_floor_for(profile_floor: f32, c: Option<&CalibrationFile>, fp: &str, active_tool: &crate::tool::ActiveToolInfo) -> (f32, &'static str, Option<f64>) {
-    effective_floor_inner(profile_floor, c, fp, None, Some(active_tool), None)
+pub fn effective_floor_for(
+    profile_floor: f32,
+    c: Option<&CalibrationFile>,
+    fp: &str,
+    active_tool: &crate::tool::ActiveToolInfo,
+) -> (f32, &'static str, Option<f64>) {
+    effective_floor_inner(profile_floor, c, fp, None, Some(active_tool))
 }
+
 /// [`effective_floor_for`] with optional legacy pre-tool-pack fingerprint for stock upgrade compatibility.
-pub fn effective_floor_for_with_legacy(profile_floor: f32, c: Option<&CalibrationFile>, fp: &str, legacy_fp: Option<&str>, active_tool: &crate::tool::ActiveToolInfo) -> (f32, &'static str, Option<f64>) {
-    effective_floor_inner(profile_floor, c, fp, legacy_fp, Some(active_tool), None)
+pub fn effective_floor_for_with_legacy(
+    profile_floor: f32,
+    c: Option<&CalibrationFile>,
+    fp: &str,
+    legacy_fp: Option<&str>,
+    active_tool: &crate::tool::ActiveToolInfo,
+) -> (f32, &'static str, Option<f64>) {
+    effective_floor_inner(profile_floor, c, fp, legacy_fp, Some(active_tool))
 }
-/// [`effective_floor_for_with_legacy`] with grasp-setup `table_z_m` fallback when explicitly set (`table_z_source` present).
-pub fn effective_floor_for_with_grasp(profile_floor: f32, c: Option<&CalibrationFile>, fp: &str, legacy_fp: Option<&str>, active_tool: &crate::tool::ActiveToolInfo, grasp: Option<&crate::grasp::GraspSetup>) -> (f32, &'static str, Option<f64>) {
-    effective_floor_inner(profile_floor, c, fp, legacy_fp, Some(active_tool), grasp)
-}
-fn effective_floor_inner(profile_floor: f32, c: Option<&CalibrationFile>, fp: &str, legacy_fp: Option<&str>, active_tool: Option<&crate::tool::ActiveToolInfo>, grasp: Option<&crate::grasp::GraspSetup>) -> (f32, &'static str, Option<f64>) {
-    let cal_table = c.filter(|c| c.has_camera() && c.stale.is_none()).and_then(|c| {
+
+fn effective_floor_inner(
+    profile_floor: f32,
+    c: Option<&CalibrationFile>,
+    fp: &str,
+    legacy_fp: Option<&str>,
+    active_tool: Option<&crate::tool::ActiveToolInfo>,
+) -> (f32, &'static str, Option<f64>) {
+    let table = c.filter(|c| c.has_camera() && c.stale.is_none()).and_then(|c| {
         let z = c.table_z_m.filter(|z| z.is_finite())?;
         match c.table_z_source.as_deref() {
             Some("hover") => {
@@ -312,10 +327,6 @@ fn effective_floor_inner(profile_floor: f32, c: Option<&CalibrationFile>, fp: &s
             }
             _ => Some((z, "calibration_camera")),
         }
-    });
-    let table = cal_table.or_else(|| {
-        let g = grasp.filter(|g| g.table_z_source.is_some() && g.table_z_m.is_finite())?;
-        Some((g.table_z_m, "grasp_setup"))
     });
     match table {
         Some((z, src)) if (z - FLOOR_BELOW_TABLE_M) as f32 > profile_floor => ((z - FLOOR_BELOW_TABLE_M) as f32, src, Some(z)),
@@ -1868,7 +1879,7 @@ fn diff_view(vision: &Value, state: &ArmdState, inner: &SupervisorInner) -> Valu
         "x_fingerprint": x_fp, "fingerprint": fp,
         "table_z_m": c.and_then(|c| c.table_z_m), "table_z_source": c.and_then(|c| c.table_z_source.as_deref()),
         "tool": c.and_then(|c| c.tool.as_ref()), "acceptance": c.and_then(|c| c.acceptance.as_ref()).map(|a| json!({"passed": a.passed, "fingerprint": a.fingerprint, "job_id": a.job_id})),
-        "floor": inner.profile_floor_z_m.map(|p| floor_view_for_with_grasp(p, c, &fp, Some(&legacy_fp), &inner.config.active_tool, state.grasp_setup.as_ref().or(inner.config.grasp.as_ref())))});
+        "floor": inner.profile_floor_z_m.map(|p| floor_view_for_with_legacy(p, c, &fp, Some(&legacy_fp), &inner.config.active_tool))});
     if let Some(p) = state.grip_pixel_model { v["grip_pixel_model"] = json!(p); }
     v
 }
@@ -2303,7 +2314,7 @@ fn diff_view_from_published(
         "table_z_source": c.and_then(|c| c.table_z_source.as_deref()),
         "tool": c.and_then(|c| c.tool.as_ref()),
         "acceptance": c.and_then(|c| c.acceptance.as_ref()).map(|a| json!({"passed": a.passed, "fingerprint": a.fingerprint, "job_id": a.job_id})),
-        "floor": pub_cfg.profile_floor_z_m.map(|p| floor_view_for_with_grasp(p, c, &fp, Some(&legacy_fp), &pub_cfg.config.active_tool, state.grasp_setup.as_ref().or(pub_cfg.config.grasp.as_ref())))
+        "floor": pub_cfg.profile_floor_z_m.map(|p| floor_view_for_with_legacy(p, c, &fp, Some(&legacy_fp), &pub_cfg.config.active_tool))
     });
     if let Some(p) = state.grip_pixel_model {
         v["grip_pixel_model"] = json!(p);
@@ -2801,13 +2812,12 @@ async fn run_executor_calibration_txn(
             &after.camera_mount,
             &pub_cfg.joint_zero_offsets,
         );
-        let (eff, src, _) = effective_floor_for_with_grasp(
+        let (eff, src, _) = effective_floor_for_with_legacy(
             profile,
             after.calibration.as_ref(),
             &fp,
             Some(&legacy_fp),
             &pub_cfg.config.active_tool,
-            next_grasp.as_ref().or(pub_cfg.config.grasp.as_ref()),
         );
         (eff, src)
     });
@@ -3565,14 +3575,23 @@ pub fn floor_view(profile: f32, c: Option<&CalibrationFile>, fp: &str) -> Value 
     floor_json(profile, effective_floor(profile, c, fp))
 }
 
-pub fn floor_view_for(profile: f32, c: Option<&CalibrationFile>, fp: &str, active_tool: &crate::tool::ActiveToolInfo) -> Value {
-    floor_view_for_with_grasp(profile, c, fp, None, active_tool, None)
+pub fn floor_view_for(
+    profile: f32,
+    c: Option<&CalibrationFile>,
+    fp: &str,
+    active_tool: &crate::tool::ActiveToolInfo,
+) -> Value {
+    floor_view_for_with_legacy(profile, c, fp, None, active_tool)
 }
-pub fn floor_view_for_with_legacy(profile: f32, c: Option<&CalibrationFile>, fp: &str, legacy_fp: Option<&str>, active_tool: &crate::tool::ActiveToolInfo) -> Value {
-    floor_view_for_with_grasp(profile, c, fp, legacy_fp, active_tool, None)
-}
-pub fn floor_view_for_with_grasp(profile: f32, c: Option<&CalibrationFile>, fp: &str, legacy_fp: Option<&str>, active_tool: &crate::tool::ActiveToolInfo, grasp: Option<&crate::grasp::GraspSetup>) -> Value {
-    floor_json(profile, effective_floor_for_with_grasp(profile, c, fp, legacy_fp, active_tool, grasp))
+
+pub fn floor_view_for_with_legacy(
+    profile: f32,
+    c: Option<&CalibrationFile>,
+    fp: &str,
+    legacy_fp: Option<&str>,
+    active_tool: &crate::tool::ActiveToolInfo,
+) -> Value {
+    floor_json(profile, effective_floor_for_with_legacy(profile, c, fp, legacy_fp, active_tool))
 }
 
 /// `{x_fingerprint, fingerprint, tool_valid, acceptance_valid, tip_end_m?}` of the calibration in effect.
@@ -3692,7 +3711,7 @@ pub async fn status_result(sup: &ArmSupervisor, deps: &CalibrationDeps) -> Resul
         "calibration_tool": pub_cfg.config.calibration_tool,
         "active_tool": pub_cfg.config.active_tool,
         "verification": verification_view_from_published(&pub_cfg),
-        "floor": pub_cfg.profile_floor_z_m.map(|p| floor_view_for_with_grasp(p, pub_cfg.calibration.as_ref(), &fp, Some(&legacy_fp), &pub_cfg.config.active_tool, pub_cfg.config.grasp.as_ref())),
+        "floor": pub_cfg.profile_floor_z_m.map(|p| floor_view_for_with_legacy(p, pub_cfg.calibration.as_ref(), &fp, Some(&legacy_fp), &pub_cfg.config.active_tool)),
         "grasp": pub_cfg.grasp_setup().map(|s| grasp_fields(&s)),
         "grasp_revision": pub_cfg.grasp_setup_revision,
         "backups": list_backups(deps)

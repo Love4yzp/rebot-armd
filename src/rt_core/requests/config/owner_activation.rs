@@ -632,28 +632,17 @@ fn swap_config_candidate_in_place(
             retired.reserved_sequence_pins = core.sequences.reserved_pins.take();
             core.sequences.revision += 1;
         }
-        ConfigCandidate::GraspSetup { setup, effective_floor, ws_eval_bufs } => {
+        ConfigCandidate::GraspSetup { setup, ws_eval_bufs } => {
             let tilt = setup.camera_tilt_deg as f32;
-            let mut ws_changed = core.config.camera_mount.tilt_deg != tilt;
+            if core.config.camera_mount.tilt_deg != tilt {
+                core.workspace_revision += 1;
+                core.retire_servo_ws_min_depths();
+            }
             core.config.camera_mount.tilt_deg = tilt;
             retired.grasp_setup = core.config.grasp.replace(setup);
-            if let Some((eff_floor, floor_src)) = effective_floor {
-                core.floor_source = floor_src;
-                if let Some(ws) = core.config.workspace.as_mut() {
-                    if ws.floor_z_m != eff_floor {
-                        ws.floor_z_m = eff_floor;
-                        ws_changed = true;
-                    }
-                }
-            }
             if let Some(bufs) = ws_eval_bufs {
                 retired.eval_bufs = Some(std::mem::replace(&mut core.ws_eval_bufs, bufs));
                 core.tracking.install_ws_depth_spares_from_eval_bufs(&mut core.ws_eval_bufs, retired.eval_bufs.as_mut());
-            }
-            if ws_changed {
-                core.workspace_revision += 1;
-                core.bump_motion_config_revision();
-                core.retire_servo_ws_min_depths();
             }
             core.grasp_setup_revision += 1;
         }

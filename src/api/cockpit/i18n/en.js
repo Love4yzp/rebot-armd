@@ -516,7 +516,7 @@ Object.assign(I18N.en, {
   'cw.g.hov_points': 'Corners measured', 'cw.g.hov_spread': 'Height spread (max − min)', 'cw.g.hov_xy': 'Horizontal error (max)', 'cw.g.hov_clearance': 'Lowest height above the paper', 'cw.g.hov_tool': 'Tool',
   'cw.g.hov_tool.unknown': 'unknown', 'cw.g.hov_tool.lim': 'known sticker edge',
   'cw.app.readback': 'The calibration read back differs from what was applied: restore the backup below.', 'cw.app.floor': 'Floor limit: {f} mm ({s})',
-  'cw.app.floor.profile': 'profile', 'cw.app.floor.calibration_camera': 'camera-solved table − 3 mm', 'cw.app.floor.calibration_hover': 'hover-measured table − 3 mm', 'cw.app.floor.grasp_setup': 'grasp setup table − 3 mm',
+  'cw.app.floor.profile': 'profile', 'cw.app.floor.calibration_camera': 'camera-solved table − 3 mm', 'cw.app.floor.calibration_hover': 'hover-measured table − 3 mm',
   'cw.mode.camera': 'Camera calibration', 'cw.mode.fine': 'Fine calibration (camera + arm geometry)',
   'cw.mode.camera.hint': 'One board placement, about 20 poses: camera intrinsics, camera mount and table height.',
   'cw.mode.fine.hint': 'Two board placements, about 35 poses each (about 8 s per pose, about 12 minutes in total). Solves the camera and a geometric correction of J2–J5 (zero offset, angle scale, joint axis tilt, origin shift). Fitted on one placement and checked on the other: Apply needs a held-out error ≤ 3 mm both ways, a mean reduction ≥ 30 % against the uncorrected model, and every parameter inside the range armd accepts.',

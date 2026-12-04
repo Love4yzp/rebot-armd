@@ -1279,7 +1279,6 @@ impl Rig {
                     },
                     candidate: ConfigCandidate::GraspSetup {
                         setup: new_setup.clone(),
-                        effective_floor: None,
                         ws_eval_bufs: None,
                     },
                     write: ConfigWriteOp::Volatile,

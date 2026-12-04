@@ -1,10 +1,7 @@
-//! Unit tests for Task A3: `grasp_setup` third floor source, `jog_floor_margin_m`,
-//! downward clamp with lateral sliding, lowest gripper corner check, and upward escape.
+//! Unit tests for Task A3: `jog_floor_margin_m`, downward clamp with lateral sliding,
+//! lowest gripper corner check, capsule floor backstop, and upward escape.
 
-use crate::calibration::{
-    effective_floor_for_with_grasp, CalibrationFile, CalibrationStale, FLOOR_BELOW_TABLE_M,
-};
-use crate::grasp::{prepare_setup_update, GraspSetup, TableZSource};
+use crate::calibration::FLOOR_BELOW_TABLE_M;
 use crate::jog::snapshot::{
     resolve_jog_floor_margin_m, served_period_s, JogModel, KinSnapshot, DEFAULT_JOG_FLOOR_MARGIN_M,
     FEETECH_JOG_FLOOR_MARGIN_M,
@@ -12,9 +9,7 @@ use crate::jog::snapshot::{
 use crate::jog::step::{limited, status, FRAME_BASE, FRAME_CAMERA, MODE_CARTESIAN, MODE_JOINT_RATE};
 use crate::jog::{JogInput, JogState};
 use crate::kinematics as k;
-use crate::model::{ArmConfig, CameraMount};
-use crate::supervisor::SupervisorInner;
-use serde_json::json;
+use crate::model::ArmConfig;
 
 fn dm_cfg() -> ArmConfig {
     ArmConfig::rebot_dm()
@@ -32,62 +27,6 @@ fn model_of(cfg: &ArmConfig) -> JogModel {
 
 fn min_cp_z(m: &JogModel, q: &[f64; 8]) -> f64 {
     m.min_floor_z(q)
-}
-
-#[test]
-fn grasp_setup_third_floor_source_priority_and_refresh() {
-    let tool = crate::tool::ActiveToolInfo::default();
-    let profile_floor = 0.0f32;
-
-    // 1. Default GraspSetup (table_z_source = None) never raises the floor, even if table_z_m > 0.
-    let unset = GraspSetup { table_z_m: 0.05, table_z_source: None, ..Default::default() };
-    let (eff, src, z) = effective_floor_for_with_grasp(profile_floor, None, "fp", None, &tool, Some(&unset));
-    assert_eq!(eff, profile_floor);
-    assert_eq!(src, "profile");
-    assert_eq!(z, None);
-
-    // 2. Explicit manual or tcp_touch GraspSetup acts as third source when no valid calibration exists.
-    for tag in [TableZSource::Manual, TableZSource::TcpTouch] {
-        let gs = GraspSetup { table_z_m: 0.050, table_z_source: Some(tag), ..Default::default() };
-        let (eff, src, z) = effective_floor_for_with_grasp(profile_floor, None, "fp", None, &tool, Some(&gs));
-        assert_eq!(src, "grasp_setup");
-        assert!((f64::from(eff) - (0.050 - FLOOR_BELOW_TABLE_M)).abs() < 1e-6, "eff={eff}");
-        assert_eq!(z, Some(0.050));
-    }
-
-    // 3. Stale camera calibration falls back to explicit grasp_setup.
-    let mut cal = CalibrationFile {
-        camera_mount: CameraMount {
-            q_end_cam: Some([1.0, 0.0, 0.0, 0.0]),
-            offset_m: Some([0.0, 0.0, 0.03]),
-            ..Default::default()
-        },
-        intrinsics: Some(json!({"fx": 600.0, "fy": 600.0, "cx": 320.0, "cy": 180.0})),
-        table_z_m: Some(0.020),
-        table_z_source: Some("camera".into()),
-        stale: Some(CalibrationStale { reason: "zero".into(), at: "2026-12-04T00:00:00Z".into() }),
-        ..Default::default()
-    };
-    let gs = GraspSetup { table_z_m: 0.060, table_z_source: Some(TableZSource::TcpTouch), ..Default::default() };
-    let (eff, src, _) = effective_floor_for_with_grasp(profile_floor, Some(&cal), "fp", None, &tool, Some(&gs));
-    assert_eq!(src, "grasp_setup");
-    assert!((f64::from(eff) - 0.057).abs() < 1e-6);
-
-    // 4. Valid camera calibration takes precedence over grasp_setup.
-    cal.stale = None;
-    let (eff, src, z) = effective_floor_for_with_grasp(profile_floor, Some(&cal), "fp", None, &tool, Some(&gs));
-    assert_eq!(src, "calibration_camera");
-    assert!((f64::from(eff) - 0.017).abs() < 1e-6);
-    assert_eq!(z, Some(0.020));
-
-    // 5. prepare_setup_update stamps "manual" on manual table_z_m patch; set_grasp_setup refreshes floor.
-    let mut inner = SupervisorInner::new(dm_cfg());
-    let prep = prepare_setup_update(&inner, &json!({"table_z_m": 0.040}), None, false).unwrap();
-    assert_eq!(prep.setup.table_z_source, Some(TableZSource::Manual));
-    inner.set_grasp_setup(prep.setup);
-    assert_eq!(inner.floor_source, "grasp_setup");
-    let ws_floor = inner.config.workspace.as_ref().unwrap().floor_z_m;
-    assert!((f64::from(ws_floor) - 0.037).abs() < 1e-6, "ws_floor={ws_floor}");
 }
 
 #[test]

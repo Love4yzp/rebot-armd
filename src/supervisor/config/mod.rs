@@ -238,13 +238,12 @@ impl SupervisorInner {
             &self.config.camera_mount,
             &self.joint_zero_offsets,
         );
-        let (floor, source, _) = crate::calibration::effective_floor_for_with_grasp(
+        let (floor, source, _) = crate::calibration::effective_floor_for_with_legacy(
             profile,
             self.calibration.as_ref(),
             &fp,
             Some(&legacy_fp),
             &self.config.active_tool,
-            self.config.grasp.as_ref(),
         );
         self.floor_source = source;
         let Some(ws) = self.config.workspace.as_mut() else { return; };
@@ -309,7 +308,6 @@ impl SupervisorInner {
             self.clear_servo_ws_min_depths_rt();
         }
         self.config.grasp = Some(setup);
-        self.refresh_effective_floor();
     }
 
     /// Apply gripper calibration: offset shifts closed_rad, open_rad and jaw points.

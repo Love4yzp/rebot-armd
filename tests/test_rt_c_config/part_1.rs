@@ -916,7 +916,6 @@ async fn run_all_domains_test(owner: RtOwner) {
             },
             candidate: ConfigCandidate::GraspSetup {
                 setup: setup.clone(),
-                effective_floor: None,
                 ws_eval_bufs: None,
             },
             write: ConfigWriteOp::from(Some(PendingWrite::new(

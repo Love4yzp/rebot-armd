@@ -523,7 +523,7 @@ Object.assign(I18N.zh, {
   'cw.g.hov_points': '测到的角点', 'cw.g.hov_spread': '高度差（最大 − 最小）', 'cw.g.hov_xy': '水平偏差（最大）', 'cw.g.hov_clearance': '离纸面最低高度', 'cw.g.hov_tool': '工具',
   'cw.g.hov_tool.unknown': '未知', 'cw.g.hov_tool.lim': '已知贴纸边高度',
   'cw.app.readback': '读回的标定和应用的不一致：在下面恢复备份。', 'cw.app.floor': '地板限位：{f} mm（{s}）',
-  'cw.app.floor.profile': '配置文件', 'cw.app.floor.calibration_camera': '相机求解的桌面 − 3 mm', 'cw.app.floor.calibration_hover': '悬停测得的桌面 − 3 mm', 'cw.app.floor.grasp_setup': '抓取设置的桌面 − 3 mm',
+  'cw.app.floor.profile': '配置文件', 'cw.app.floor.calibration_camera': '相机求解的桌面 − 3 mm', 'cw.app.floor.calibration_hover': '悬停测得的桌面 − 3 mm',
   'cw.mode.camera': '相机标定', 'cw.mode.fine': '精校（相机 + 机械臂几何）',
   'cw.mode.camera.hint': '一个标定板位置，约 20 个位姿：求解相机内参、相机安装和桌面高度。',
   'cw.mode.fine.hint': '标定板先后放两个位置，各约 35 个位姿（每个约 8 s，合计约 12 分钟），同时求解相机参数和 J2–J5 的几何修正（零位、角度比例、关节轴倾斜、原点偏移）。在一个位置拟合、用另一个位置检验：两个方向的留出误差都 ≤ 3 mm、平均比未修正降低 ≥ 30 %、所有参数在 armd 允许范围内，才能应用。',
