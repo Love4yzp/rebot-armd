@@ -291,6 +291,27 @@ impl<'a> Prism<'a> {
     }
 }
 
+/// Union of one or more inflated prisms (M3): a point is inside the union iff it lies inside
+/// any constituent prism (exact union of single-view projection and measured rectangle + error).
+pub struct CollisionPrism<'a> {
+    parts: Vec<Prism<'a>>,
+}
+
+impl<'a> CollisionPrism<'a> {
+    pub fn union(polys: &'a [Vec<V2>], z0: f64, z1: f64, inflate: f64) -> Self {
+        let parts = polys
+            .iter()
+            .filter(|p| p.len() >= 3)
+            .map(|p| Prism::new(p, z0, z1, inflate))
+            .collect();
+        Self { parts }
+    }
+
+    pub fn contains(&self, p: &Vec3) -> bool {
+        self.parts.iter().any(|pr| pr.contains(p))
+    }
+}
+
 /// First sample of the straight move of the gripper volumes at opening `w` from `from` to `to`
 /// (TCP poses, same orientation) that meets the prism: (s, point in base) or None.
 pub fn sweep_hits(tool: &ToolVolumes, w: f64, from: &Pose, to: &Pose, prism: &Prism, tests: &mut usize) -> Option<(f64, Vec3)> {
@@ -309,16 +330,40 @@ pub fn sweep_hits(tool: &ToolVolumes, w: f64, from: &Pose, to: &Pose, prism: &Pr
     None
 }
 
-/// Object footprint vertices (at three heights) inside the finger boxes beyond the pads at
-/// contact width `w`: contact off the pads during closure. Returns the deepest such vertex's
-/// jaw-frame x (m) or None.
+/// [`sweep_hits`] over a [`CollisionPrism`] union (M3).
+pub fn sweep_hits_union(
+    tool: &ToolVolumes,
+    w: f64,
+    from: &Pose,
+    to: &Pose,
+    prism: &CollisionPrism<'_>,
+    tests: &mut usize,
+) -> Option<(f64, Vec3)> {
+    let lattice = gripper_lattice(tool, w);
+    let d = kinematics::sub(&to.p, &from.p);
+    let n = (kinematics::norm(&d) / SWEEP_STEP_M).ceil().max(1.0) as usize;
+    for k in 0..=n {
+        let s = k as f64 / n as f64;
+        let pose = Pose::new(from.r, kinematics::add(&from.p, &d.map(|v| v * s)));
+        for l in &lattice {
+            *tests += 1;
+            let p = pose.transform_point(l);
+            if prism.contains(&p) { return Some((s, p)); }
+        }
+    }
+    None
+}
+
+/// Object footprint vertices (union of single-view and measured footprints, at three heights)
+/// inside the finger boxes beyond the pads at contact width `w`: contact off the pads during
+/// closure. Returns the deepest such vertex's jaw-frame x (m) or None.
 pub fn off_pad_contact(tool: &ToolVolumes, t: &Target, pose: &Pose, w: f64) -> Option<f64> {
     let rt = kinematics::transpose(&pose.r);
     let top = t.table_z + t.height[0];
     let half = w / 2.0;
     let mut hit: Option<f64> = None;
     for z in [t.table_z + 0.002, (t.table_z + top) / 2.0, top] {
-        for v in &t.poly {
+        for v in t.collision_polys.iter().flatten() {
             let q = kinematics::mat_vec(&rt, &kinematics::sub(&[v[0], v[1], z], &pose.p));
             let in_finger_x = q[0] >= -tool.finger_length_m && q[0] < -tool.pad_length_m;
             let in_z = q[2].abs() <= tool.finger_width_m / 2.0;
@@ -371,7 +416,7 @@ pub fn hypotheses(s: &Snapshot, t: &Target, chords: &[Chord], stats: &mut CheapS
 pub fn make(s: &Snapshot, t: &Target, ch: &Chord, ci: usize, dir: (DirClass, f64, V2), half_turn: bool, deep: bool, index: usize, stats: &mut CheapStats) -> Result<Hypothesis, Box<(Hypothesis, Rejection)>> {
     stats.generated += 1;
     let (class, tilt, h) = dir;
-    let prism = Prism::new(&t.poly, t.table_z - 1.0, t.table_z + t.height[1] + TOP_MARGIN_M, t.hard_error_m);
+    let prism = CollisionPrism::union(&t.collision_polys, t.table_z - 1.0, t.table_z + t.height[1] + TOP_MARGIN_M, t.hard_error_m);
     let u = [ch.dir[0], ch.dir[1], 0.0];
     let y_in = if half_turn { u.map(|v| -v) } else { u };
     let base = Hypothesis {
@@ -382,7 +427,7 @@ pub fn make(s: &Snapshot, t: &Target, ch: &Chord, ci: usize, dir: (DirClass, f64
     build(s, t, ch, base.clone(), y_in, &prism, stats).map_err(|r| Box::new((base, r)))
 }
 
-fn build(s: &Snapshot, t: &Target, ch: &Chord, mut hy: Hypothesis, y_in: Vec3, prism: &Prism, stats: &mut CheapStats) -> Result<Hypothesis, Rejection> {
+fn build(s: &Snapshot, t: &Target, ch: &Chord, mut hy: Hypothesis, y_in: Vec3, prism: &CollisionPrism<'_>, stats: &mut CheapStats) -> Result<Hypothesis, Rejection> {
     let tool = &s.tool;
     let table = t.table_z;
     if let Some(m) = s.prefs.hard_max_tilt_deg.filter(|m| hy.tilt_deg > *m + 1e-9) {
@@ -457,7 +502,7 @@ fn build(s: &Snapshot, t: &Target, ch: &Chord, mut hy: Hypothesis, y_in: Vec3, p
     };
     hy.insertion_m = d;
     let pre = hy.pregrasp_pose();
-    if let Some((sv, p)) = sweep_hits(tool, tool.open_width_m, &pre, &grasp, prism, &mut stats.lattice_tests) {
+    if let Some((sv, p)) = sweep_hits_union(tool, tool.open_width_m, &pre, &grasp, prism, &mut stats.lattice_tests) {
         return Err(Rejection::new("insertion", "FINGER_COLLISION", format!("an open finger or the palm meets the error-shifted object at s={sv:.2} ({:.3}, {:.3}, {:.3})", p[0], p[1], p[2])).with(sv, 1.0));
     }
     // closure: the nominal object between the fingers touches the pads only
@@ -492,6 +537,7 @@ mod tests {
         let c = g::centroid(&poly);
         let (axis, aspect) = g::principal_axis(&poly);
         Target {
+            collision_polys: vec![poly.clone()],
             poly_lo: poly.clone(), poly_hi: poly.clone(), poly, source: FootprintSource::Contour, fallback_reason: None, table_z: 0.0, height: [0.03, 0.04], height_source: "evidence",
             centroid: c, axis, aspect, axis_ambiguous: aspect < 1.2, axis_from_multiview: false, evidence_from: "single_view", multiview_fallback_reason: None, projection_spread_m: 0.0, hard_error_m: 0.005, scale_error_m: 0.005,
             hand_eye_error_m: 0.002, contour_error_m: 0.001, view_distance_m: 0.25,

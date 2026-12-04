@@ -468,6 +468,10 @@ impl FootprintSource {
 pub struct Target {
     /// Counter-clockwise base-frame footprint, projected at the mid-height plane.
     pub poly: Vec<V2>,
+    /// Union of footprints for collision, pregrasp clearance, insertion sweep, and off-pad
+    /// contact (M3): single-view projection(s) plus measured rectangle inflated by measured XY
+    /// error. Narrowing (`poly`) is reserved for width cap / opening / chord estimates.
+    pub collision_polys: Vec<Vec<V2>>,
     /// Base-frame footprint projected onto the table plane (`table_z`).
     pub poly_lo: Vec<V2>,
     /// Base-frame footprint projected onto the object top plane (`table_z + height[1]`).
@@ -534,10 +538,12 @@ pub fn target(s: &Snapshot) -> Result<Target, String> {
 fn target_with_multiview(s: &Snapshot, mv: &super::multiview::MultiviewEvidence) -> Result<Target, String> {
     let st = &s.setup;
     let pose_end = s.input.arm.fk(&s.input.q0);
-    let height = mv.height_interval_m;
+    // M4: measured top = (fitted plane at object) + height, expressed above configured `table_z_m`.
+    let height = mv.height_interval_above_table_m();
+    let top_z = mv.top_z_interval_m();
     let height_source = "multiview";
     let table = st.table_z_m;
-    let z_mid = table + 0.5 * (height[0] + height[1]) / 2.0;
+    let z_mid = mv.table_base_z_m + 0.5 * (mv.height_interval_m[0] + mv.height_interval_m[1]) / 2.0;
     let project = |px: &[V2], z: f64| -> Option<Vec<V2>> {
         px.iter().map(|p| s.cam.plane_point(&pose_end, *p, z).map(|q| [q[0], q[1]])).collect()
     };
@@ -567,8 +573,11 @@ fn target_with_multiview(s: &Snapshot, mv: &super::multiview::MultiviewEvidence)
     g::ensure_ccw(&mut raw_poly);
     if g::signed_area(&raw_poly) < 1e-8 { return Err("the projected footprint has no area".into()); }
     let poly = super::multiview::narrow_footprint(&raw_poly, mv)?;
-    let raw_lo = project(&px, table + height[0]).unwrap_or_else(|| mv.footprint_poly.clone());
-    let raw_hi = project(&px, table + height[1]).unwrap_or_else(|| mv.footprint_poly.clone());
+    // M3: collision/sweep checks use the exact union of the un-narrowed single-view projection
+    // and the measured rectangle inflated by measured XY error.
+    let collision_polys = vec![raw_poly, mv.collision_rect_ccw()];
+    let raw_lo = project(&px, top_z[0]).unwrap_or_else(|| mv.footprint_poly.clone());
+    let raw_hi = project(&px, top_z[1]).unwrap_or_else(|| mv.footprint_poly.clone());
     let lo = super::multiview::clip_or_fallback_poly(&raw_lo, &mv.footprint_poly);
     let hi = super::multiview::clip_or_fallback_poly(&raw_hi, &mv.footprint_poly);
     // Ray-height spread is now bounded by the multiview height interval `[height[0], height[1]]`.
@@ -588,7 +597,7 @@ fn target_with_multiview(s: &Snapshot, mv: &super::multiview::MultiviewEvidence)
     let cam_tan = (cam_o[0] - c[0]).hypot(cam_o[1] - c[1]) / (cam_o[2] - z_mid).abs().max(1e-3);
     let margin = super::margin::margin(&s.calib, scale_e.max(he_e) + contour_e, contour_e, dist, cam_tan);
     Ok(Target {
-        poly, poly_lo: lo, poly_hi: hi, source,
+        poly, collision_polys, poly_lo: lo, poly_hi: hi, source,
         fallback_reason: if source == FootprintSource::Contour { None } else { fallback },
         table_z: table, height, height_source, centroid: c, axis, aspect,
         axis_ambiguous: source == FootprintSource::Box || aspect < 1.2,
@@ -657,8 +666,9 @@ fn target_single_view(s: &Snapshot, multiview_fallback_reason: Option<String>) -
     let contour_e = CONTOUR_ERROR_PX * dist / s.cam.fx.min(s.cam.fy);
     let cam_tan = (cam_o[0] - c[0]).hypot(cam_o[1] - c[1]) / (cam_o[2] - z_mid).abs().max(1e-3);
     let margin = super::margin::margin(&s.calib, scale_e.max(he_e) + contour_e, contour_e, dist, cam_tan);
+    let collision_polys = vec![poly.clone()];
     Ok(Target {
-        poly, poly_lo: lo, poly_hi: hi, source, fallback_reason: if source == FootprintSource::Contour { None } else { fallback }, table_z: table, height, height_source,
+        poly, collision_polys, poly_lo: lo, poly_hi: hi, source, fallback_reason: if source == FootprintSource::Contour { None } else { fallback }, table_z: table, height, height_source,
         centroid: c, axis, aspect, axis_ambiguous: source == FootprintSource::Box || aspect < 1.2,
         axis_from_multiview: false,
         evidence_from: "single_view",
