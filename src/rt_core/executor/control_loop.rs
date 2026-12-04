@@ -694,59 +694,67 @@ pub(super) fn run(
         // ---- Single release-completion point (full wall time from wake through all release work) ----
         #[cfg(test)]
         let before_tail = engine.last_release_budget();
-        let tail_alloc_start = crate::diagnostics::alloc::snapshot_counts();
-        let step_res = if core.core.adapter_release.is_some() {
-            let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _guard = ReleaseGuard::enter();
-                let deferred_shutdown_can_read = state.deferred_shutdown_can_read(core);
-                let result = driver_release::end_executor_release(
-                    core, &mut engine, step_res.is_ok(), stopped_this_release || progress.tripped(),
-                    deferred_shutdown_can_read, &control_stop, &mut || now_inst(),
-                );
-                if matches!(result, Ok(Ok(true))) && step_sample.is_some() && !progress.tripped() {
-                    state.complete_deferred_commit_in_tail(core, &engine, now_inst());
+        let step_res = {
+            // Declared FIRST -> drops LAST: covers BOTH `end_executor_release` and the single
+            // normal-release shadow sort & flush inside the release allocation guard.
+            let _alloc_scope = WholeReleaseAllocGuard::enter(&stats, false);
+            let step_res = if core.core.adapter_release.is_some() {
+                let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = ReleaseGuard::enter();
+                    let deferred_shutdown_can_read = state.deferred_shutdown_can_read(core);
+                    let result = driver_release::end_executor_release(
+                        core, &mut engine, step_res.is_ok(), stopped_this_release || progress.tripped(),
+                        deferred_shutdown_can_read, &control_stop, &mut || now_inst(),
+                    );
+                    if matches!(result, Ok(Ok(true))) && step_sample.is_some() && !progress.tripped() {
+                        state.complete_deferred_commit_in_tail(core, &engine, now_inst());
+                    }
+                    result
+                }));
+                match end_res.and_then(|result| result) {
+                    Ok(Ok(_)) => step_res,
+                    Ok(Err(err)) => {
+                        tracing::error!(error = %err, "RT driver post-output service failed");
+                        use super::safe_hold::SafeHoldReason;
+                        post_output_failure = Some(match err {
+                            crate::driver::ArmDriverError::FeetechGoalMismatch(_) => SafeHoldReason::FeetechGoalMismatch,
+                            _ => SafeHoldReason::TeardownWhileEnergized,
+                        });
+                        step_res
+                    }
+                    Err(err) => step_res.and(Err(err)),
                 }
-                result
-            }));
-            match end_res.and_then(|result| result) {
-                Ok(Ok(_)) => step_res,
-                Ok(Err(err)) => {
-                    tracing::error!(error = %err, "RT driver post-output service failed");
-                    use super::safe_hold::SafeHoldReason;
-                    post_output_failure = Some(match err {
-                        crate::driver::ArmDriverError::FeetechGoalMismatch(_) => SafeHoldReason::FeetechGoalMismatch,
-                        _ => SafeHoldReason::TeardownWhileEnergized,
-                    });
-                    step_res
+            } else {
+                step_res
+            };
+            // Single shadow sort & flush point per release cycle (normal releases only, shared
+            // <= 64 input and time-margin budget; zero flush on stop / E-stop / safe-hold / urgent
+            // cycles), strictly inside BOTH `WholeReleaseAllocGuard` and `ReleaseGuard`.
+            if step_res.is_ok()
+                && post_output_failure.is_none()
+                && !stopped_this_release
+                && !wake_shadow_urgent
+                && step_release_flags == 0
+                && !control_stop.load(Ordering::Acquire)
+                && !progress.tripped()
+                && !core.sessions.is_safe_hold_requested()
+                && !core.estop_state.is_latched()
+            {
+                if let Some((release_deadline, optional_margin)) = step_shadow_window {
+                    let _shadow_guard = ReleaseGuard::enter();
+                    let shadow_t0_ns = now_ns_fn();
+                    let _ = core.flush_torque_shadow_if_budget_with_clock(
+                        false,
+                        now_inst,
+                        release_deadline,
+                        optional_margin,
+                    );
+                    step_shadow_flush_ns = now_ns_fn().saturating_sub(shadow_t0_ns);
                 }
-                Err(err) => step_res.and(Err(err)),
             }
-        } else {
             step_res
         };
-        // Single shadow flush point per release cycle (normal releases only, shared <= 64 input
-        // and time-margin budget; zero flush on stop / E-stop / safe-hold / urgent cycles).
-        if step_res.is_ok()
-            && post_output_failure.is_none()
-            && !stopped_this_release
-            && !wake_shadow_urgent
-            && step_release_flags == 0
-            && !control_stop.load(Ordering::Acquire)
-            && !progress.tripped()
-            && !core.sessions.is_safe_hold_requested()
-            && !core.estop_state.is_latched()
-        {
-            if let Some((release_deadline, optional_margin)) = step_shadow_window {
-                let shadow_t0_ns = now_ns_fn();
-                let _ = core.flush_torque_shadow_if_budget_with_clock(
-                    false,
-                    now_inst,
-                    release_deadline,
-                    optional_margin,
-                );
-                step_shadow_flush_ns = now_ns_fn().saturating_sub(shadow_t0_ns);
-            }
-        }
+        let tail_alloc_start = crate::diagnostics::alloc::snapshot_counts();
         #[cfg(test)]
         if let (Some(probe), Some(before), Some(after)) = (
             &state.hooks.after_release_ledger,
@@ -1043,7 +1051,7 @@ pub(super) fn run(
         }
         state.drain_estop_and_retired_stopped(core, now_inst());
         state.flush_pending_hold_error_for_shutdown(core);
-        core.flush_torque_shadow();
+        // Do NOT drain the shadow backlog on the control thread during stopped teardown.
     }));
     if let Err(err) = drain_res {
         panicked = true;
@@ -1234,10 +1242,8 @@ pub(super) fn run(
                 core_ref.torque_shadow.drain_from_driver(drv);
                 drv.set_rt_mode(false);
             }
-            core_ref.flush_torque_shadow();
-            // Re-validate fresh, mode-verified J1–J6 hold coverage strictly AFTER `drain_from_driver`,
-            // `set_rt_mode(false)`, and `flush_torque_shadow` immediately before `try_commit_handback`
-            // so a mode-switch stall/clock advance cannot commit handback with stale feedback.
+            // Off-control receiver (`handback.rs`) flushes the shadow backlog after ownership
+            // transfer; do not drain an unbounded shadow backlog on the control thread here.
             if !core_is_confirmed_disarmed(core_ref)
                 && (!has_live_receiver || !core_ref.quiesce_motion_and_refresh_hold_for_handback())
             {
