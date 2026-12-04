@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::episode::RecordFrame;
-use super::parquet_writer::{read_frames_from_parquet, read_metadata_from_parquet, read_parquet_kv, write_episode_parquet, EpisodeMetadata, ParquetRecordingError};
+use super::parquet_writer::{read_frames_from_parquet, read_metadata_from_parquet, read_parquet_kv, write_episode_parquet_with_telemetry, EpisodeMetadata, ParquetRecordingError};
 
 /// Default episode directory (used when `/userdata` exists).
 pub const DEFAULT_EPISODES_DIR: &str = "/userdata/rebot-teleop/episodes";
@@ -1397,15 +1397,12 @@ impl EpisodeStore {
     /// Same as [`Self::publish_complete_episode`], atomically consuming `reserved_slot` into the
     /// `in_progress_tokens` claim under the same catalog lock so 1 episode occupies strictly 1
     /// capacity slot across reservation -> publication -> file rename.
-    pub fn publish_complete_episode_with_slot(
-        &self,
-        sidecar: &EpisodeSidecar,
-        frames: &[RecordFrame],
-        writer: Option<Box<dyn FnOnce(&Path, &[RecordFrame]) -> Result<(), ParquetRecordingError> + Send>>,
-        commit_token: Option<u64>,
-        enforce_capacity: bool,
-        reserved_slot: Option<&mut CapacitySlotGuard>,
-    ) -> Result<PathBuf, StoreError> {
+    pub fn publish_complete_episode_with_slot(&self, sidecar: &EpisodeSidecar, frames: &[RecordFrame], writer: Option<Box<dyn FnOnce(&Path, &[RecordFrame]) -> Result<(), ParquetRecordingError> + Send>>, commit_token: Option<u64>, enforce_capacity: bool, reserved_slot: Option<&mut CapacitySlotGuard>) -> Result<PathBuf, StoreError> {
+        self.publish_complete_episode_with_telemetry(sidecar, frames, None, writer, commit_token, enforce_capacity, reserved_slot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_complete_episode_with_telemetry(&self, sidecar: &EpisodeSidecar, frames: &[RecordFrame], telemetry: Option<&[super::telemetry::FrameTelemetry]>, writer: Option<Box<dyn FnOnce(&Path, &[RecordFrame]) -> Result<(), ParquetRecordingError> + Send>>, commit_token: Option<u64>, enforce_capacity: bool, reserved_slot: Option<&mut CapacitySlotGuard>) -> Result<PathBuf, StoreError> {
         if frames.is_empty() {
             return Err(StoreError::Parquet(ParquetRecordingError::EmptyFrames));
         }
@@ -1504,9 +1501,10 @@ impl EpisodeStore {
             None => {
                 let embedded =
                     serde_json::to_string(sidecar).map_err(|e| StoreError::Invalid(e.to_string()))?;
-                write_episode_parquet(
+                write_episode_parquet_with_telemetry(
                     &path,
                     frames,
+                    telemetry,
                     Some(&sidecar.metadata()),
                     &[(PARQUET_SIDECAR_KEY, embedded)],
                 )

@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::recording::RecordFrame;
+use crate::recording::{FrameTelemetry, RecordFrame, RecorderSampleTelemetry};
 
 use super::mailbox::MAX_DOF;
 use super::session::SessionId;
@@ -45,6 +45,8 @@ pub struct RecorderSample {
     pub observation_state: [f32; MAX_DOF],
     /// Commanded joint positions (`action`, `[..dof]`).
     pub action: [f32; MAX_DOF],
+    /// Fixed-size per-release timing & bus-submission telemetry (0 alloc, `Copy`).
+    pub telemetry: RecorderSampleTelemetry,
 }
 
 /// RT acknowledgement returned when `SessionSlot::Recorder` is admitted.
@@ -277,6 +279,25 @@ impl RtRecorder {
         measured: &[f32],
         commanded: &[f32],
     ) -> bool {
+        self.try_push_sample_with_telemetry(
+            release_seq,
+            timestamp,
+            measured,
+            commanded,
+            RecorderSampleTelemetry::default(),
+        )
+    }
+
+    /// Pushes one sample with fixed-size timing telemetry from the control release (0 alloc, 0 lock).
+    #[inline]
+    pub fn try_push_sample_with_telemetry(
+        &mut self,
+        release_seq: u64,
+        timestamp: f64,
+        measured: &[f32],
+        commanded: &[f32],
+        telemetry: RecorderSampleTelemetry,
+    ) -> bool {
         if self.active_session == 0 || self.pushed >= self.max_frames {
             return false;
         }
@@ -295,6 +316,7 @@ impl RtRecorder {
             dof: dof as u8,
             observation_state: obs,
             action: act,
+            telemetry,
         };
         match tx.try_push(sample) {
             Ok(seq) => {
@@ -365,6 +387,7 @@ impl RtRecorder {
 #[derive(Debug, Default)]
 pub struct CollectedSession {
     pub frames: Vec<RecordFrame>,
+    pub telemetry: Vec<FrameTelemetry>,
     pub dropped: u64,
     pub first_release_seq: Option<u64>,
     pub last_release_seq: Option<u64>,
@@ -373,6 +396,7 @@ pub struct CollectedSession {
 struct SessionBucket {
     session_id: u64,
     frames: Vec<RecordFrame>,
+    telemetry: Vec<FrameTelemetry>,
     first_release_seq: Option<u64>,
     last_release_seq: Option<u64>,
 }
@@ -404,6 +428,8 @@ impl AssemblyInner {
                     observation_state: p.observation_state[..dof].to_vec(),
                     action: p.action[..dof].to_vec(),
                 });
+                b.telemetry
+                    .push(FrameTelemetry::from_rt_sample(p.release_seq, dof, &p.telemetry));
                 b.first_release_seq.get_or_insert(p.release_seq);
                 b.last_release_seq = Some(p.release_seq);
                 return;
@@ -419,6 +445,7 @@ impl AssemblyInner {
             self.sessions.push_back(SessionBucket {
                 session_id: p.session_id,
                 frames: Vec::new(),
+                telemetry: Vec::new(),
                 first_release_seq: None,
                 last_release_seq: None,
             });
@@ -430,6 +457,8 @@ impl AssemblyInner {
             observation_state: p.observation_state[..dof].to_vec(),
             action: p.action[..dof].to_vec(),
         });
+        b.telemetry
+            .push(FrameTelemetry::from_rt_sample(p.release_seq, dof, &p.telemetry));
         b.first_release_seq.get_or_insert(p.release_seq);
         b.last_release_seq = Some(p.release_seq);
     }
@@ -537,6 +566,7 @@ impl RecorderAssembly {
             }
             return CollectedSession {
                 frames: Vec::new(),
+                telemetry: Vec::new(),
                 dropped: fence.dropped,
                 first_release_seq: None,
                 last_release_seq: None,
@@ -550,6 +580,7 @@ impl RecorderAssembly {
         );
         let mut out = CollectedSession {
             frames: Vec::new(),
+            telemetry: Vec::new(),
             dropped: fence.dropped,
             first_release_seq: None,
             last_release_seq: None,
@@ -558,6 +589,7 @@ impl RecorderAssembly {
             let bucket = g.sessions.remove(pos).expect("position in range");
             let missing = fence.pushed.saturating_sub(bucket.frames.len()) as u64;
             out.frames = bucket.frames;
+            out.telemetry = bucket.telemetry;
             out.first_release_seq = bucket.first_release_seq;
             out.last_release_seq = bucket.last_release_seq;
             out.dropped = out.dropped.saturating_add(missing);

@@ -1116,8 +1116,7 @@ async fn run_stop_recording_executor(
         return Ok(Stopped::Discarded);
     }
 
-    let frames = collected.frames;
-    let dropped = collected.dropped;
+    let (frames, telemetry, dropped) = (collected.frames, collected.telemetry, collected.dropped);
     if frames.is_empty() {
         let mut st = ctx.recorder.lock_state();
         st.phase = EpisodeState::Discarded;
@@ -1211,20 +1210,13 @@ async fn run_stop_recording_executor(
     let commit_token = Some(rec.op_id);
     let mut cap_slot = capacity_slot;
     let write_res = tokio::task::spawn_blocking(move || {
-        match store.publish_complete_episode_with_slot(
-            &sc,
-            &frames,
-            writer,
-            commit_token,
-            enforce_capacity,
-            cap_slot.as_mut(),
-        ) {
+        match store.publish_complete_episode_with_telemetry(&sc, &frames, Some(&telemetry), writer, commit_token, enforce_capacity, cap_slot.as_mut()) {
             Ok(p) => Ok(p),
             Err(first_err) => {
                 // If parquet rename already succeeded and sidecar/dir-sync failed transiently,
                 // retry once with the same `commit_token` to complete post-rename recovery.
                 if store.path_of(&sc.id).is_ok_and(|p| p.is_file()) {
-                    store.publish_complete_episode(&sc, &frames, None, commit_token, false)
+                    store.publish_complete_episode_with_telemetry(&sc, &frames, Some(&telemetry), None, commit_token, false, None)
                 } else {
                     Err(first_err)
                 }
@@ -2228,9 +2220,9 @@ async fn stop_recording(
         (r, path, direct, base, fence)
     };
     // the ring's frames of this session (a recorder without a session kept them itself)
-    let (frames, dropped) = match fence {
+    let (frames, telemetry, dropped) = match fence {
         Some(f) => match collect_fence(Some(f)).await {
-            Ok(done) => (done.frames, done.dropped),
+            Ok(done) => (done.frames, done.telemetry, done.dropped),
             Err(e) => {
                 // the recorder is finalizing: end it as failed so a new recording can start
                 let err_for_recorder =
@@ -2242,7 +2234,7 @@ async fn stop_recording(
                 return Err(e);
             }
         },
-        None => (direct_frames, 0),
+        None => (direct_frames, Vec::new(), 0),
     };
     if dropped > 0 {
         tracing::warn!(
@@ -2297,18 +2289,12 @@ async fn stop_recording(
     let legacy_token = Some(NEXT_LEGACY_COMMIT_TOKEN.fetch_add(1, Ordering::Relaxed));
     let mut cap_slot = _capacity_slot;
     let (frame_count, result) = tokio::task::spawn_blocking(move || {
-        let result = match st.publish_complete_episode_with_slot(
-            &sc,
-            &frames,
-            writer,
-            legacy_token,
-            enforce_capacity,
-            cap_slot.as_mut(),
-        ) {
+        let tele_opt = (!telemetry.is_empty()).then_some(telemetry.as_slice());
+        let result = match st.publish_complete_episode_with_telemetry(&sc, &frames, tele_opt, writer, legacy_token, enforce_capacity, cap_slot.as_mut()) {
             Ok(p) => Ok(p),
             Err(first_err) => {
                 if st.path_of(&sc.id).is_ok_and(|p| p.is_file()) {
-                    st.publish_complete_episode(&sc, &frames, None, legacy_token, false)
+                    st.publish_complete_episode_with_telemetry(&sc, &frames, tele_opt, None, legacy_token, false, None)
                 } else {
                     Err(first_err)
                 }
@@ -2317,7 +2303,7 @@ async fn stop_recording(
         let frame_count = frames.len();
         // Drop the frame buffer on the blocking thread so the write lock never frees
         // thousands of `RecordFrame` allocations on the next start/discard.
-        drop(frames);
+        drop((frames, telemetry));
         (frame_count, result)
     })
     .await

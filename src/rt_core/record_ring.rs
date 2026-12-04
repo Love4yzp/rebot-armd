@@ -16,22 +16,26 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::recording::RecordFrame;
+use crate::recording::{FrameTelemetry, RecordFrame, RecorderSampleTelemetry};
 
 pub const RECORD_RING_CAPACITY: usize = 256;
 
 struct RecSlot {
     session: u64,
     tick_seq: u64,
+    release_seq: u64,
     timestamp: f64,
     state: Vec<f32>,
     action: Vec<f32>,
+    has_telemetry: bool,
+    telemetry: RecorderSampleTelemetry,
 }
 
 /// Frames of one session, assembled by the consumer.
 struct SessionFrames {
     session: u64,
     frames: Vec<RecordFrame>,
+    telemetry: Vec<FrameTelemetry>,
     first_tick: Option<u64>,
     last_tick: Option<u64>,
 }
@@ -73,7 +77,16 @@ unsafe impl Send for RecordRing {}
 impl RecordRing {
     pub(crate) fn new(dof: usize) -> Self {
         let slots = (0..RECORD_RING_CAPACITY)
-            .map(|_| UnsafeCell::new(RecSlot { session: 0, tick_seq: 0, timestamp: 0.0, state: Vec::with_capacity(dof), action: Vec::with_capacity(dof) }))
+            .map(|_| UnsafeCell::new(RecSlot {
+                session: 0,
+                tick_seq: 0,
+                release_seq: 0,
+                timestamp: 0.0,
+                state: Vec::with_capacity(dof),
+                action: Vec::with_capacity(dof),
+                has_telemetry: false,
+                telemetry: RecorderSampleTelemetry::default(),
+            }))
             .collect();
         Self {
             slots,
@@ -118,10 +131,22 @@ impl RecordRing {
                         if asm.evicted.len() >= MAX_PENDING_SESSIONS { asm.evicted.pop_front(); }
                         asm.evicted.push_back((old.session, old.frames.len() as u64));
                     }
-                    asm.sessions.push_back(SessionFrames { session: slot.session, frames: Vec::new(), first_tick: None, last_tick: None });
+                    asm.sessions.push_back(SessionFrames {
+                        session: slot.session,
+                        frames: Vec::new(),
+                        telemetry: Vec::new(),
+                        first_tick: None,
+                        last_tick: None,
+                    });
                 }
                 let s = asm.sessions.back_mut().expect("pushed above");
                 s.frames.push(RecordFrame { timestamp: slot.timestamp, observation_state: slot.state.clone(), action: slot.action.clone() });
+                let tele = if slot.has_telemetry {
+                    FrameTelemetry::from_rt_sample(slot.release_seq, slot.state.len(), &slot.telemetry)
+                } else {
+                    FrameTelemetry::default()
+                };
+                s.telemetry.push(tele);
                 s.first_tick.get_or_insert(slot.tick_seq);
                 s.last_tick = Some(slot.tick_seq);
             }
@@ -136,6 +161,7 @@ impl RecordRing {
 #[derive(Debug, Default)]
 pub struct Finished {
     pub frames: Vec<RecordFrame>,
+    pub telemetry: Vec<FrameTelemetry>,
     /// Samples the tick dropped on a full ring: > 0 means the session is incomplete.
     pub dropped: u64,
     /// Publication sequence (`SampleMeta::seq`) of the first and last included tick.
@@ -200,6 +226,31 @@ impl RecordProducer {
     /// (counted in [`dropped`](Self::dropped)). No allocation while `state` and `action` fit
     /// the profile's dof; never waits.
     pub fn push(&mut self, tick_seq: u64, timestamp: f64, state: &[f32], action: &[f32]) -> bool {
+        self.push_inner(tick_seq, 0, timestamp, state, action, None)
+    }
+
+    /// Same as [`Self::push`], additionally recording fixed-size per-release timing telemetry.
+    pub fn push_with_telemetry(
+        &mut self,
+        tick_seq: u64,
+        release_seq: u64,
+        timestamp: f64,
+        state: &[f32],
+        action: &[f32],
+        telemetry: RecorderSampleTelemetry,
+    ) -> bool {
+        self.push_inner(tick_seq, release_seq, timestamp, state, action, Some(telemetry))
+    }
+
+    fn push_inner(
+        &mut self,
+        tick_seq: u64,
+        release_seq: u64,
+        timestamp: f64,
+        state: &[f32],
+        action: &[f32],
+        telemetry: Option<RecorderSampleTelemetry>,
+    ) -> bool {
         let (Some(ring), true) = (self.ring.as_ref(), self.session != 0) else { return false; };
         let tail = ring.tail.load(Ordering::Acquire);
         if self.head - tail >= RECORD_RING_CAPACITY as u64 {
@@ -210,11 +261,22 @@ impl RecordProducer {
         let slot = unsafe { &mut *ring.slots[(self.head % RECORD_RING_CAPACITY as u64) as usize].get() };
         slot.session = self.session;
         slot.tick_seq = tick_seq;
+        slot.release_seq = release_seq;
         slot.timestamp = timestamp;
         slot.state.clear();
         slot.state.extend_from_slice(state);
         slot.action.clear();
         slot.action.extend_from_slice(action);
+        match telemetry {
+            Some(t) => {
+                slot.has_telemetry = true;
+                slot.telemetry = t;
+            }
+            None => {
+                slot.has_telemetry = false;
+                slot.telemetry = RecorderSampleTelemetry::default();
+            }
+        }
         self.head += 1;
         ring.head.store(self.head, Ordering::Release);
         self.pushed += 1;
@@ -259,6 +321,7 @@ impl Fence {
         if let Some(i) = asm.sessions.iter().position(|s| s.session == self.session) {
             let s = asm.sessions.remove(i).expect("position is in range");
             done.frames = s.frames;
+            done.telemetry = s.telemetry;
             done.first_tick = s.first_tick;
             done.last_tick = s.last_tick;
         } else if let Some(i) = asm.evicted.iter().position(|e| e.0 == self.session) {
