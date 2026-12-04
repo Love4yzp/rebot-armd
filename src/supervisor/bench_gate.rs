@@ -19,32 +19,48 @@ pub const BENCH_ONLY_MAX_SPEED_SCALE: f64 = 0.1;
 /// Maximum permitted per-step joint delta (rad) for single-joint joint-space jog in bench-only mode.
 pub const BENCH_ONLY_MAX_STEP_RAD: f32 = 0.1;
 
+/// Default still-velocity tolerance (rad/s) for bench-only overlap checks when a profile
+/// does not declare `resting_pose.max_velocity` / `resting_pose.joint_max_velocities`.
+pub const BENCH_ONLY_DEFAULT_STILL_VEL_RAD_S: f32 = 0.01;
+
 const SPEED_SCALE_EPS: f64 = 1e-6;
 const STEP_RAD_EPS: f32 = 1e-5;
 const AXIS_MOVED_EPS: f32 = 1e-5;
-const VEL_MOVING_EPS: f32 = 1e-4;
 
 /// Operator-facing English refusal message explaining bench-only limits and what evidence lifts them.
 pub const ADAPTER_UNQUALIFIED_MESSAGE: &str = "Motor adapter is doc_based_unqualified (bench-only mode: only enable/disable, stop/E-stop, motor_scan, and single-joint joint-space jog at speed_scale <= 0.1 with step <= 0.1 rad, one axis at a time, are allowed). Complete hardware bench and assembled-arm qualification evidence (causal torque feedback, fault/status verification, and bring-up checklist Stage 6) to lift this restriction.";
 
+/// Still-velocity tolerance (rad/s) for `axis`: uses profile `resting_pose` velocity
+/// tolerance when positive and finite, otherwise [`BENCH_ONLY_DEFAULT_STILL_VEL_RAD_S`] (`0.01`).
+#[inline]
+pub fn bench_still_velocity_tol(cfg: &crate::model::ArmConfig, axis: usize) -> f32 {
+    cfg.resting_pose
+        .as_ref()
+        .and_then(|rp| {
+            let v = rp
+                .joint_max_velocities
+                .get(axis)
+                .copied()
+                .unwrap_or(rp.max_velocity);
+            (v.is_finite() && v > 0.0).then_some(v)
+        })
+        .unwrap_or(BENCH_ONLY_DEFAULT_STILL_VEL_RAD_S)
+}
+
 /// Zero-allocation check for whether a joint-space jog target satisfies bench-only bounds:
-/// explicit `speed_scale <= 0.1`, no active trajectory, no axis with nonzero commanded velocity,
-/// at most one axis moved from `commanded`, and `|delta| <= 0.1 rad`.
+/// explicit `speed_scale <= 0.1`, no active trajectory, no other axis exceeding still-velocity
+/// tolerance (`measured_velocities` / `commanded_velocities`), at most one axis moved from
+/// `commanded`, and `|delta| <= 0.1 rad`.
 pub fn check_bench_only_joint_jog(
+    arm_cfg: &crate::model::ArmConfig,
     commanded: &[f32],
     commanded_velocities: &[f32],
+    measured_velocities: &[f32],
     has_active_trajectory: bool,
     target: &[f32],
     speed_scale: Option<f64>,
 ) -> Result<(), &'static str> {
     if has_active_trajectory {
-        return Err(ADAPTER_UNQUALIFIED_CODE);
-    }
-    if commanded_velocities.len() != commanded.len()
-        || commanded_velocities
-            .iter()
-            .any(|&v| !v.is_finite() || v.abs() > VEL_MOVING_EPS)
-    {
         return Err(ADAPTER_UNQUALIFIED_CODE);
     }
     let Some(scale) = speed_scale else {
@@ -53,20 +69,34 @@ pub fn check_bench_only_joint_jog(
     if !scale.is_finite() || scale <= 0.0 || scale > BENCH_ONLY_MAX_SPEED_SCALE + SPEED_SCALE_EPS {
         return Err(ADAPTER_UNQUALIFIED_CODE);
     }
-    if commanded.len() != target.len() {
+    if commanded.len() != target.len()
+        || commanded_velocities.len() != commanded.len()
+        || measured_velocities.len() != commanded.len()
+    {
         return Err(ADAPTER_UNQUALIFIED_CODE);
     }
-    let mut changed_axes = 0usize;
-    for (&c, &t) in commanded.iter().zip(target.iter()) {
+    let mut moved_axis: Option<usize> = None;
+    for (i, (&c, &t)) in commanded.iter().zip(target.iter()).enumerate() {
         if !c.is_finite() || !t.is_finite() {
             return Err(ADAPTER_UNQUALIFIED_CODE);
         }
         let delta = (t - c).abs();
         if delta > AXIS_MOVED_EPS {
-            changed_axes += 1;
-            if changed_axes > 1 || delta > BENCH_ONLY_MAX_STEP_RAD + STEP_RAD_EPS {
+            if moved_axis.is_some() || delta > BENCH_ONLY_MAX_STEP_RAD + STEP_RAD_EPS {
                 return Err(ADAPTER_UNQUALIFIED_CODE);
             }
+            moved_axis = Some(i);
+        }
+    }
+    for i in 0..commanded.len() {
+        if moved_axis == Some(i) {
+            continue;
+        }
+        let tol = bench_still_velocity_tol(arm_cfg, i);
+        let mv = measured_velocities[i];
+        let cv = commanded_velocities[i];
+        if !mv.is_finite() || mv.abs() > tol || !cv.is_finite() || cv.abs() > tol {
+            return Err(ADAPTER_UNQUALIFIED_CODE);
         }
     }
     Ok(())

@@ -180,6 +180,7 @@ pub struct MotionPlanSnapshot {
     pub commanded_positions: Vec<f32>,
     pub commanded_velocities: Vec<f32>,
     pub measured_positions: Vec<f32>,
+    pub measured_velocities: Vec<f32>,
     pub torque_hold: Option<TorqueHold>,
     pub power_hold: Option<PowerHold>,
     pub static_restricted: bool,
@@ -232,6 +233,7 @@ impl MotionPlanSnapshot {
             commanded_positions: inner.commanded_positions.clone(),
             commanded_velocities: inner.commanded_velocities.clone(),
             measured_positions: inner.measured_positions.clone(),
+            measured_velocities: inner.measured_velocities.clone(),
             torque_hold: inner.torque_guard.hold,
             power_hold: inner.power.gov.hold,
             static_restricted: inner.power.is_static_restricted(),
@@ -264,6 +266,7 @@ impl MotionPlanSnapshot {
             || snap.obs.commanded_positions.len() != dof
             || snap.rt.commanded_velocities.len() != dof
             || snap.obs.positions.len() != dof
+            || snap.rt.velocities.len() != dof
         {
             return None;
         }
@@ -273,6 +276,7 @@ impl MotionPlanSnapshot {
             commanded_positions: snap.obs.commanded_positions.clone(),
             commanded_velocities: snap.rt.commanded_velocities.clone(),
             measured_positions: snap.obs.positions.clone(),
+            measured_velocities: snap.rt.velocities.clone(),
             torque_hold: snap.rt.owner.torque_hold,
             power_hold: snap.rt.owner.power_hold,
             static_restricted: snap.rt.owner.static_restricted,
@@ -473,11 +477,13 @@ fn map_admission_err(e: SafetyError) -> MotionInstallError {
 /// `speed_scale <= 0.1`, `|delta| <= 0.1 rad`.
 fn check_bench_only_motion(
     unqualified: bool,
+    arm_cfg: &ArmConfig,
     kind: MotionKind,
     speed_scale: Option<f64>,
     target: &[f32],
     commanded: &[f32],
     commanded_velocities: &[f32],
+    measured_velocities: &[f32],
     has_active_trajectory: bool,
 ) -> Result<(), MotionInstallError> {
     if !unqualified {
@@ -486,8 +492,10 @@ fn check_bench_only_motion(
     match kind {
         MotionKind::Home | MotionKind::Park => Err(MotionInstallError::AdapterUnqualified),
         MotionKind::Jog => crate::supervisor::bench_gate::check_bench_only_joint_jog(
+            arm_cfg,
             commanded,
             commanded_velocities,
+            measured_velocities,
             has_active_trajectory,
             target,
             speed_scale,
@@ -540,11 +548,13 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
     };
     if let Err(MotionInstallError::AdapterUnqualified) = check_bench_only_motion(
         cfg.doc_based_unqualified,
+        arm_cfg,
         req.kind,
         req.speed_scale,
         raw_target,
         &snap.commanded_positions,
         &snap.commanded_velocities,
+        &snap.measured_velocities,
         snap.has_active_trajectory,
     ) {
         return Err(crate::supervisor::bench_gate::adapter_unqualified_arm_error(req.action_kind));
@@ -824,11 +834,13 @@ fn check_common_blockers(inner: &SupervisorInner) -> Result<(), MotionInstallErr
 pub fn verify_motion_authority(inner: &SupervisorInner, kind: MotionKind, speed_scale: Option<f64>, target: &[f32], expected_epoch: Option<u64>, require_fresh_feedback: bool) -> Result<(), MotionInstallError> {
     check_bench_only_motion(
         inner.is_doc_based_unqualified(),
+        &inner.config,
         kind,
         speed_scale,
         target,
         &inner.commanded_positions,
         &inner.commanded_velocities,
+        &inner.measured_velocities,
         inner.active_trajectory.is_some(),
     )?;
     check_commissioning(&inner.config, inner.driver.is_some(), inner.driver_caps, kind, speed_scale, target, &inner.commanded_positions)?;

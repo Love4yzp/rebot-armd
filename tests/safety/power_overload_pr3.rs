@@ -397,6 +397,7 @@ fn dual_owner_static_overload_trip_alarm_independent_of_torque_limit_and_restric
                 commanded_positions: mid_q.to_vec(),
                 commanded_velocities: vec![0.0; 7],
                 measured_positions: mid_q.to_vec(),
+                measured_velocities: vec![0.0; 7],
                 torque_hold: None,
                 power_hold: None,
                 static_restricted: false,

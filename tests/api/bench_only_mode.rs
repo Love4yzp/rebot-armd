@@ -431,6 +431,7 @@ async fn robstride_bench_only_and_damiao_feetech_unchanged() {
             commanded_positions: vec![0.0; 6],
             commanded_velocities: vec![0.0; 6],
             measured_positions: vec![0.0; 6],
+            measured_velocities: vec![0.0; 6],
             torque_hold: None,
             power_hold: None,
             static_restricted: false,
@@ -531,6 +532,7 @@ async fn robstride_bench_only_and_damiao_feetech_unchanged() {
             commanded_positions: vec![0.0; 7],
             commanded_velocities: vec![0.0; 7],
             measured_positions: vec![0.0; 7],
+            measured_velocities: vec![0.0; 7],
             torque_hold: None,
             power_hold: None,
             static_restricted: false,
@@ -579,6 +581,7 @@ async fn robstride_bench_only_and_damiao_feetech_unchanged() {
             commanded_positions: vec![0.0; 6],
             commanded_velocities: vec![0.0; 6],
             measured_positions: vec![0.0; 6],
+            measured_velocities: vec![0.0; 6],
             torque_hold: None,
             power_hold: None,
             static_restricted: false,
@@ -684,11 +687,63 @@ async fn bench_only_jog_refuses_overlapping_j1_j2_active_trajectory_and_nonzero_
     .unwrap_err();
     assert_eq!(err_auth_vel, MotionInstallError::AdapterUnqualified);
 
-    // 5. Once J1 finishes (no active trajectory AND commanded_velocities == 0), J2 succeeds!
+    // 5. Measured velocity sensor noise (0.00005 rad/s) on another axis MUST be ALLOWED
+    //    (below 0.01 rad/s default still-velocity tolerance), while 0.05 rad/s MUST be REFUSED!
     inner.commanded_velocities.fill(0.0);
-    let clean_snap = MotionPlanSnapshot::from_supervisor(&inner);
-    let plan_j2_clean = prepare_motion(&clean_snap, &j2_req).expect("J2 prepares once J1 stops");
+    inner.measured_velocities.fill(0.0);
+    inner.measured_velocities[0] = 0.05;
+    let meas_moving_snap = MotionPlanSnapshot::from_supervisor(&inner);
+    let err_prep_meas = prepare_motion(&meas_moving_snap, &j2_req).unwrap_err();
+    assert_eq!(
+        armd::api::rest::ApiError::from(err_prep_meas).code.as_deref(),
+        Some("ADAPTER_UNQUALIFIED")
+    );
+    let err_auth_meas = verify_motion_authority(
+        &inner,
+        MotionKind::Jog,
+        Some(0.1),
+        &j2_target,
+        Some(epoch),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_auth_meas, MotionInstallError::AdapterUnqualified);
+
+    // 6. Small sensor velocity noise (0.00005 rad/s) on J1 (other axis) MUST NOT block J2!
+    inner.measured_velocities[0] = 0.00005;
+    let noise_snap = MotionPlanSnapshot::from_supervisor(&inner);
+    let plan_j2_noise = prepare_motion(&noise_snap, &j2_req)
+        .expect("0.00005 rad/s sensor noise on J1 must not block J2 bench jog");
+    assert!(
+        verify_motion_authority(&inner, MotionKind::Jog, Some(0.1), &j2_target, Some(epoch), false)
+            .is_ok(),
+        "0.00005 rad/s measured noise must pass verify_motion_authority"
+    );
+
+    // 7. Profile resting_pose.max_velocity overrides default 0.01 rad/s tolerance.
+    let mut custom_rp = armd::model::RestingPosePolicy::rebot_dm();
+    custom_rp.max_velocity = 0.06;
+    custom_rp.joint_max_velocities.clear();
+    inner.config.resting_pose = Some(custom_rp);
+    inner.measured_velocities[0] = 0.05; // < 0.06 profile tolerance -> allowed
+    let rp_ok_snap = MotionPlanSnapshot::from_supervisor(&inner);
+    assert!(
+        prepare_motion(&rp_ok_snap, &j2_req).is_ok(),
+        "measured 0.05 rad/s below profile still-velocity tolerance 0.06 must be allowed"
+    );
+    inner.measured_velocities[0] = 0.07; // > 0.06 profile tolerance -> refused
+    let rp_refuse_snap = MotionPlanSnapshot::from_supervisor(&inner);
+    assert_eq!(
+        armd::api::rest::ApiError::from(prepare_motion(&rp_refuse_snap, &j2_req).unwrap_err())
+            .code
+            .as_deref(),
+        Some("ADAPTER_UNQUALIFIED")
+    );
+    inner.config.resting_pose = None;
+
+    // 8. Once J1 is within default still-velocity tolerance (0.00005 rad/s), J2 installs cleanly!
+    inner.measured_velocities[0] = 0.00005;
     let stamp3 = inner.current_admission_stamp();
-    install_jog(&mut inner, stamp3, &plan_j2_clean.slot, plan_j2_clean.heap_traj, Some(epoch), false)
-        .expect("J2 installs once J1 is stationary");
+    install_jog(&mut inner, stamp3, &plan_j2_noise.slot, plan_j2_noise.heap_traj, Some(epoch), false)
+        .expect("J2 installs when J1 only has 0.00005 rad/s noise");
 }
