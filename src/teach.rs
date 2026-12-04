@@ -1210,15 +1210,7 @@ async fn run_stop_recording_executor(
     let commit_token = Some(rec.op_id);
     let mut cap_slot = capacity_slot;
     let write_res = tokio::task::spawn_blocking(move || {
-        match store.publish_complete_episode_with_telemetry(
-            &sc,
-            &frames,
-            Some(&telemetry),
-            writer,
-            commit_token,
-            enforce_capacity,
-            cap_slot.as_mut(),
-        ) {
+        match store.publish_complete_episode_with_telemetry(&sc, &frames, Some(&telemetry), writer, commit_token, enforce_capacity, cap_slot.as_mut()) {
             Ok(p) => Ok(p),
             Err(first_err) => {
                 // If parquet rename already succeeded and sidecar/dir-sync failed transiently,
@@ -2297,15 +2289,7 @@ async fn stop_recording(
     let legacy_token = Some(NEXT_LEGACY_COMMIT_TOKEN.fetch_add(1, Ordering::Relaxed));
     let mut cap_slot = _capacity_slot;
     let (frame_count, result) = tokio::task::spawn_blocking(move || {
-        let result = match st.publish_complete_episode_with_telemetry(
-            &sc,
-            &frames,
-            Some(&telemetry),
-            writer,
-            legacy_token,
-            enforce_capacity,
-            cap_slot.as_mut(),
-        ) {
+        let result = match st.publish_complete_episode_with_telemetry(&sc, &frames, Some(&telemetry), writer, legacy_token, enforce_capacity, cap_slot.as_mut()) {
             Ok(p) => Ok(p),
             Err(first_err) => {
                 if st.path_of(&sc.id).is_ok_and(|p| p.is_file()) {
@@ -2318,8 +2302,7 @@ async fn stop_recording(
         let frame_count = frames.len();
         // Drop the frame buffer on the blocking thread so the write lock never frees
         // thousands of `RecordFrame` allocations on the next start/discard.
-        drop(frames);
-        drop(telemetry);
+        drop((frames, telemetry));
         (frame_count, result)
     })
     .await

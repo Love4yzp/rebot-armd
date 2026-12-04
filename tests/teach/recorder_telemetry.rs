@@ -231,6 +231,7 @@ enum WriteMode {
     Complete(u64),
     Deferred { sent_mask: u64 },
     LeaseFenced,
+    Expired,
 }
 
 struct TelemetryTestDriver {
@@ -395,6 +396,10 @@ impl ArmDriver for TelemetryTestDriver {
                 self.last_sent_mask = 0;
                 Err(ArmDriverError::LeaseFenced)
             }
+            WriteMode::Expired => {
+                self.last_sent_mask = 0b0011;
+                Ok(TxBatchOutcome::Expired { dropped: 1, pending: 0 })
+            }
         }
     }
 
@@ -457,14 +462,22 @@ async fn driver_recording_captures_fb_rx_t_fb_seq_and_dispositions() {
     }
     sup.tick(DT).await;
 
+    // Tick 3: Rejected (Expired) => partial non-hold mask is not in TickOutput => out_submitted_mask is null.
+    {
+        let mut c = ctrl.lock().unwrap();
+        c.write_mode = WriteMode::Expired;
+        c.provide_seqs = true;
+    }
+    sup.tick(DT).await;
+
     let sidecar = save_legacy(&sup).await;
     let pq_path = sup.episode_store().await.path_of(&sidecar.id).unwrap();
     assert_exact_telemetry_schema(&pq_path);
 
     let frames = read_frames_from_parquet(&pq_path).unwrap();
     let tele = read_frame_telemetry_from_parquet(&pq_path).unwrap();
-    assert_eq!(frames.len(), 3);
-    assert_eq!(tele.len(), 3);
+    assert_eq!(frames.len(), 4);
+    assert_eq!(tele.len(), 4);
 
     // Row 0: Submitted (0), mask 0b1111, real fb_rx_t (same clock as timestamp), real fb_seq.
     assert_eq!(tele[0].out_disposition, Some(OutputDisposition::Submitted.as_u8()));
@@ -498,9 +511,14 @@ async fn driver_recording_captures_fb_rx_t_fb_seq_and_dispositions() {
     assert!(tele[2].fb_rx_t.is_some());
     assert!(tele[2].fb_seq.is_none(), "fb_seq must be null when driver exposes none");
 
+    // Row 3: Expired => Rejected (2), out_submitted_mask is null (not falsely 0).
+    assert_eq!(tele[3].out_disposition, Some(OutputDisposition::Rejected.as_u8()));
+    assert_eq!(tele[3].out_submitted_mask, None);
+
     // Strictly increasing release_seq.
-    assert!(tele[0].release_seq.unwrap() < tele[1].release_seq.unwrap());
-    assert!(tele[1].release_seq.unwrap() < tele[2].release_seq.unwrap());
+    for w in tele.windows(2) {
+        assert!(w[0].release_seq.unwrap() < w[1].release_seq.unwrap());
+    }
 }
 
 #[test]
@@ -680,6 +698,8 @@ fn telemetry_parquet_error_paths_fail_closed() {
 
     let err = read_frame_telemetry_from_parquet(&bad_type_path).unwrap_err();
     assert!(matches!(err, ParquetRecordingError::Corrupted(_)), "{err:?}");
+    // Base-column reader ignores extra columns even when an unrelated column has another type.
+    assert_eq!(read_frames_from_parquet(&bad_type_path).unwrap().len(), 1);
     // Verify Arrow column types directly on a valid file using UInt64/UInt32/UInt8 downcasts.
     let ok_path = dir.path().join("ok_types.parquet");
     write_frames_to_parquet(&ok_path, &frames).unwrap();

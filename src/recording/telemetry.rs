@@ -52,7 +52,10 @@ pub struct RecorderSampleTelemetry {
     /// Bitmask (`bit j` = axis `j`) of valid [`Self::fb_seq`] entries (`0` => Parquet row null).
     pub fb_seq_valid_mask: u8,
     /// Bitmask (`bit j` = axis `j`) of axes whose target was submitted to the bus on this release.
+    /// Valid iff [`Self::out_submitted_mask_valid`] is `true` (`false` => Parquet row `null`).
     pub out_submitted_mask: u32,
+    /// True iff [`Self::out_submitted_mask`] was established unambiguously at the capture boundary.
+    pub out_submitted_mask_valid: bool,
     /// Output disposition of this release (`0` submitted, `1` deferred, `2` rejected, `3` none).
     pub out_disposition: OutputDisposition,
 }
@@ -65,6 +68,7 @@ impl Default for RecorderSampleTelemetry {
             fb_seq: [0; MAX_DOF],
             fb_seq_valid_mask: 0,
             out_submitted_mask: 0,
+            out_submitted_mask_valid: false,
             out_disposition: OutputDisposition::None,
         }
     }
@@ -104,7 +108,7 @@ impl FrameTelemetry {
             release_seq: Some(release_seq),
             fb_rx_t,
             fb_seq,
-            out_submitted_mask: Some(rt.out_submitted_mask),
+            out_submitted_mask: rt.out_submitted_mask_valid.then_some(rt.out_submitted_mask),
             out_disposition: Some(rt.out_disposition.as_u8()),
         }
     }

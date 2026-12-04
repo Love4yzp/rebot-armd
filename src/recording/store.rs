@@ -20,7 +20,6 @@ use thiserror::Error;
 
 use super::episode::RecordFrame;
 use super::parquet_writer::{read_frames_from_parquet, read_metadata_from_parquet, read_parquet_kv, write_episode_parquet_with_telemetry, EpisodeMetadata, ParquetRecordingError};
-use super::telemetry::FrameTelemetry;
 
 /// Default episode directory (used when `/userdata` exists).
 pub const DEFAULT_EPISODES_DIR: &str = "/userdata/rebot-teleop/episodes";
@@ -1403,16 +1402,7 @@ impl EpisodeStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn publish_complete_episode_with_telemetry(
-        &self,
-        sidecar: &EpisodeSidecar,
-        frames: &[RecordFrame],
-        telemetry: Option<&[FrameTelemetry]>,
-        writer: Option<Box<dyn FnOnce(&Path, &[RecordFrame]) -> Result<(), ParquetRecordingError> + Send>>,
-        commit_token: Option<u64>,
-        enforce_capacity: bool,
-        reserved_slot: Option<&mut CapacitySlotGuard>,
-    ) -> Result<PathBuf, StoreError> {
+    pub fn publish_complete_episode_with_telemetry(&self, sidecar: &EpisodeSidecar, frames: &[RecordFrame], telemetry: Option<&[super::telemetry::FrameTelemetry]>, writer: Option<Box<dyn FnOnce(&Path, &[RecordFrame]) -> Result<(), ParquetRecordingError> + Send>>, commit_token: Option<u64>, enforce_capacity: bool, reserved_slot: Option<&mut CapacitySlotGuard>) -> Result<PathBuf, StoreError> {
         if frames.is_empty() {
             return Err(StoreError::Parquet(ParquetRecordingError::EmptyFrames));
         }

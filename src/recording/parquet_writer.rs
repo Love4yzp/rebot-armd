@@ -445,37 +445,20 @@ pub fn read_frames_from_bytes(bytes: axum::body::Bytes) -> Result<Vec<RecordFram
 /// Read optional timing telemetry rows from a Parquet file (returns all-`None` rows when the
 /// optional columns are absent, as in older 3-column episodes).
 pub fn read_frame_telemetry_from_parquet(path: &Path) -> Result<Vec<FrameTelemetry>, ParquetRecordingError> {
-    read_frames_and_telemetry_from(File::open(path)?).map(|(_, t)| t)
+    read_frame_telemetry_from(File::open(path)?)
 }
 
 /// Read optional timing telemetry rows from an in-memory Parquet payload.
 pub fn read_frame_telemetry_from_bytes(bytes: axum::body::Bytes) -> Result<Vec<FrameTelemetry>, ParquetRecordingError> {
-    read_frames_and_telemetry_from(bytes).map(|(_, t)| t)
-}
-
-/// Read both frames and optional timing telemetry (returning `None` telemetry when no row carries
-/// any timing telemetry values) from an in-memory Parquet payload.
-pub fn read_frames_and_telemetry_from_bytes(
-    bytes: axum::body::Bytes,
-) -> Result<(Vec<RecordFrame>, Option<Vec<FrameTelemetry>>), ParquetRecordingError> {
-    let (frames, telemetry) = read_frames_and_telemetry_from(bytes)?;
-    let any = telemetry.iter().any(FrameTelemetry::has_any);
-    Ok((frames, any.then_some(telemetry)))
+    read_frame_telemetry_from(bytes)
 }
 
 /// Columns `timestamp` (float64), `observation.state` and `action` (list<float32>), by name
-/// (else positions 0, 1, 2). Any other type is [`ParquetRecordingError::Corrupted`].
+/// (else positions 0, 1, 2). Extra columns are ignored. Any other type is [`ParquetRecordingError::Corrupted`].
 fn read_frames_from<R: parquet::file::reader::ChunkReader + 'static>(input: R) -> Result<Vec<RecordFrame>, ParquetRecordingError> {
-    read_frames_and_telemetry_from(input).map(|(f, _)| f)
-}
-
-fn read_frames_and_telemetry_from<R: parquet::file::reader::ChunkReader + 'static>(
-    input: R,
-) -> Result<(Vec<RecordFrame>, Vec<FrameTelemetry>), ParquetRecordingError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(input)?;
     let reader = builder.build()?;
     let mut frames = Vec::new();
-    let mut telemetry = Vec::new();
     for batch_res in reader {
         let batch = batch_res?;
         let schema = batch.schema();
@@ -496,6 +479,29 @@ fn read_frames_and_telemetry_from<R: parquet::file::reader::ChunkReader + 'stati
         };
         let obs_col = list("observation.state", 1)?;
         let act_col = list("action", 2)?;
+        for i in 0..batch.num_rows() {
+            if ts_col.is_null(i) || obs_col.is_null(i) || act_col.is_null(i) {
+                return Err(ParquetRecordingError::Corrupted(format!("row {i} has a null value")));
+            }
+            frames.push(RecordFrame {
+                timestamp: ts_col.value(i),
+                observation_state: obs_col.value(i).as_primitive::<arrow::datatypes::Float32Type>().values().to_vec(),
+                action: act_col.value(i).as_primitive::<arrow::datatypes::Float32Type>().values().to_vec(),
+            });
+        }
+    }
+    Ok(frames)
+}
+
+fn read_frame_telemetry_from<R: parquet::file::reader::ChunkReader + 'static>(
+    input: R,
+) -> Result<Vec<FrameTelemetry>, ParquetRecordingError> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(input)?;
+    let reader = builder.build()?;
+    let mut telemetry = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res?;
+        let schema = batch.schema();
 
         let rel_seq_col = match schema.index_of("release_seq") {
             Ok(i) => Some(
@@ -548,14 +554,6 @@ fn read_frames_and_telemetry_from<R: parquet::file::reader::ChunkReader + 'stati
         };
 
         for i in 0..batch.num_rows() {
-            if ts_col.is_null(i) || obs_col.is_null(i) || act_col.is_null(i) {
-                return Err(ParquetRecordingError::Corrupted(format!("row {i} has a null value")));
-            }
-            frames.push(RecordFrame {
-                timestamp: ts_col.value(i),
-                observation_state: obs_col.value(i).as_primitive::<arrow::datatypes::Float32Type>().values().to_vec(),
-                action: act_col.value(i).as_primitive::<arrow::datatypes::Float32Type>().values().to_vec(),
-            });
             let fb_rx_t = fb_rx_col.and_then(|c| {
                 (!c.is_null(i)).then(|| {
                     let v = c.value(i);
@@ -583,5 +581,5 @@ fn read_frames_and_telemetry_from<R: parquet::file::reader::ChunkReader + 'stati
             });
         }
     }
-    Ok((frames, telemetry))
+    Ok(telemetry)
 }
