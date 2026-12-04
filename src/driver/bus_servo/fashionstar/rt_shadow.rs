@@ -13,17 +13,17 @@ impl<T: Transport> FashionStarArmDriver<T> {
         kind: WriteKind,
         target_mask: ChannelMask,
         outcomes: [MotorWriteOutcome; MAX_CHANNELS],
-        write_done: Instant,
+        write_done: Option<Instant>,
     ) {
         if !self.shadow_staging.is_enabled() || target_mask.is_empty() {
             return;
         }
-        let now = self.now();
+        let now = write_done.unwrap_or_else(|| self.now());
         self.shadow_staging
             .push(crate::torque::shadow::ShadowDriverObs::WriteResult {
                 device: 0,
                 kind,
-                write_done,
+                write_done: now,
                 now,
                 target_mask,
                 outcomes,
@@ -38,7 +38,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         sent_mask: u64,
         deferred_mask: u64,
         failed_mask: u64,
-        write_done: Instant,
+        write_done: Option<Instant>,
     ) {
         if !self.shadow_staging.is_enabled() {
             return;
@@ -64,8 +64,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
         if target_mask.is_empty() {
             return;
         }
+        let now = write_done.unwrap_or_else(|| self.now());
         if sent_mask == 0 && failed_mask == 0 {
-            let now = self.now();
             self.shadow_staging.push_dedup_refusal(
                 kind,
                 target_mask,
@@ -73,7 +73,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 crate::torque::shadow::ShadowDriverObs::WriteResult {
                     device: 0,
                     kind,
-                    write_done,
+                    write_done: now,
                     now,
                     target_mask,
                     outcomes,
@@ -81,7 +81,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 },
             );
         } else {
-            self.stage_rt_write_batch(kind, target_mask, outcomes, write_done);
+            self.stage_rt_write_batch(kind, target_mask, outcomes, Some(now));
         }
     }
 
@@ -137,7 +137,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         if !self.shadow_staging.is_enabled() || axis >= MAX_CHANNELS {
             return;
         }
-        let decode_now = self.now();
+        let decode_now = at;
         let sample_id = self.shadow_staging.next_sample_id();
         let stamp = if at > decode_now {
             crate::torque::shadow::RxStampKind::Future

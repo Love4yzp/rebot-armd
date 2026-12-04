@@ -13,17 +13,17 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         kind: WriteKind,
         target_mask: ChannelMask,
         outcomes: [MotorWriteOutcome; MAX_CHANNELS],
-        write_done: Instant,
+        write_done: Option<Instant>,
     ) {
         if !self.shadow_staging.is_enabled() || target_mask.is_empty() {
             return;
         }
-        let now = self.now();
+        let now = write_done.unwrap_or_else(|| self.now());
         self.shadow_staging
             .push(crate::torque::shadow::ShadowDriverObs::WriteResult {
                 device: 0,
                 kind,
-                write_done,
+                write_done: now,
                 now,
                 target_mask,
                 outcomes,
@@ -38,7 +38,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         sent_mask: u64,
         deferred_mask: u64,
         failed_mask: u64,
-        write_done: Instant,
+        write_done: Option<Instant>,
     ) {
         if !self.shadow_staging.is_enabled() {
             return;
@@ -64,8 +64,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         if target_mask.is_empty() {
             return;
         }
+        let now = write_done.unwrap_or_else(|| self.now());
         if sent_mask == 0 && failed_mask == 0 {
-            let now = self.now();
             self.shadow_staging.push_dedup_refusal(
                 kind,
                 target_mask,
@@ -73,7 +73,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 crate::torque::shadow::ShadowDriverObs::WriteResult {
                     device: 0,
                     kind,
-                    write_done,
+                    write_done: now,
                     now,
                     target_mask,
                     outcomes,
@@ -81,7 +81,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 },
             );
         } else {
-            self.stage_rt_write_batch(kind, target_mask, outcomes, write_done);
+            self.stage_rt_write_batch(kind, target_mask, outcomes, Some(now));
         }
     }
 

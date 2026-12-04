@@ -340,7 +340,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         for (axis, target) in targets.iter().enumerate().skip(self.rt.next_motion_axis) {
             if self.disable_dispatched_mask & (1 << axis) != 0 {
                 #[cfg(not(target_arch = "wasm32"))]
-                if sent_mask != 0 { self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 1u64 << axis, self.now()); }
+                if sent_mask != 0 { self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 1u64 << axis, None); }
                 return Err(ArmDriverError::ProtocolStatic(
                     "motion targets a disabled axis",
                 ));
@@ -350,13 +350,13 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 Ok(v) => v,
                 Err(err) => {
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 1u64 << axis, self.now());
+                    self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 1u64 << axis, None);
                     return Err(err);
                 }
             };
             if !submitted {
                 #[cfg(not(target_arch = "wasm32"))]
-                self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, self.axis_mask() & !((1u64 << axis).wrapping_sub(1)), 0, self.now());
+                self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, self.axis_mask() & !((1u64 << axis).wrapping_sub(1)), 0, None);
                 return Ok(TxBatchOutcome::Deferred {
                     pending: targets.len() - axis,
                 });
@@ -366,9 +366,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
             self.rt.hold_pose[axis] = None;
             self.rt_record_motion(axis);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 0, self.now());
         self.rt.next_motion_axis = 0;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 0, None);
         Ok(TxBatchOutcome::Complete)
     }
 
@@ -457,9 +457,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             };
         }
         let unsent_mask = self.hold_debt();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.stage_rt_mask_split(crate::torque::WriteKind::Hold, sent_this_pass, unsent_mask, 0, self.now());
-        if unsent_mask == 0 {
+        let res = if unsent_mask == 0 {
             Ok((
                 StopOutput::Sent {
                     mask: self.rt.held_this_release & mask,
@@ -471,7 +469,10 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 pending: unsent_mask.count_ones() as usize,
             };
             Ok((StopOutput::Deferred { unsent_mask }, report))
-        }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stage_rt_mask_split(crate::torque::WriteKind::Hold, sent_this_pass, unsent_mask, 0, None);
+        res
     }
 
     fn rt_sync_hold_stamp(&mut self, stamp: (u64, u64)) {
@@ -531,7 +532,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             let frame = self.rt_torque_frame(axis, true);
             if let Err(err) = self.strict_stop_check(Some(stamp)) {
                 #[cfg(not(target_arch = "wasm32"))]
-                if sent_mask != 0 { self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 0, self.now()); }
+                if sent_mask != 0 { self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 0, None); }
                 else { self.stage_rt_uniform_refusal(crate::torque::WriteKind::Enable, self.axis_mask() & !((1u64 << first).wrapping_sub(1)), crate::torque::MotorWriteOutcome::RejectedStale); }
                 return Err(err);
             }
@@ -543,16 +544,17 @@ impl<T: Transport> FashionStarArmDriver<T> {
                     Ok(v) => v,
                     Err(err) => {
                         #[cfg(not(target_arch = "wasm32"))]
-                        self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 1u64 << axis, self.now());
+                        self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 1u64 << axis, None);
                         return Err(err);
                     }
                 }
             };
             if !submitted {
-                #[cfg(not(target_arch = "wasm32"))]
-                self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, self.axis_mask() & !((1u64 << axis).wrapping_sub(1)), 0, self.now());
                 self.rt.enable = Some((stamp, axis));
-                return Ok(TorqueProgress::Pending { wake: self.now() });
+                let wake = self.now();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, self.axis_mask() & !((1u64 << axis).wrapping_sub(1)), 0, Some(wake));
+                return Ok(TorqueProgress::Pending { wake });
             }
             sent_mask |= 1u64 << axis;
             self.disable_dispatched_mask &= !(1 << axis);
@@ -560,7 +562,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             self.rt_record_motion(axis);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 0, self.now());
+        self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 0, None);
         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
     }
 
@@ -614,12 +616,12 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 Ok(true) => {}
                 Ok(false) => {
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.stage_rt_mask_split(crate::torque::WriteKind::DisableRequested, sent_mask, initial_pending & !sent_mask, 0, self.now());
+                    self.stage_rt_mask_split(crate::torque::WriteKind::DisableRequested, sent_mask, initial_pending & !sent_mask, 0, None);
                     return Err(TransportError::WouldBlock.into());
                 }
                 Err(err) => {
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.stage_rt_mask_split(crate::torque::WriteKind::DisableRequested, sent_mask, (initial_pending & !sent_mask) & !bit, bit, self.now());
+                    self.stage_rt_mask_split(crate::torque::WriteKind::DisableRequested, sent_mask, (initial_pending & !sent_mask) & !bit, bit, None);
                     return Err(err);
                 }
             }
@@ -631,10 +633,13 @@ impl<T: Transport> FashionStarArmDriver<T> {
             self.rt.hold_pose[axis] = None;
             self.rt.hold_pose_needed &= !bit;
         }
+        let auth_res = self.rt_authorize(output);
+        if auth_res.is_ok() {
+            self.rt.protective_mask = 0;
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        self.stage_rt_mask_split(crate::torque::WriteKind::DisableRequested, sent_mask, 0, 0, self.now());
-        self.rt_authorize(output)?;
-        self.rt.protective_mask = 0;
+        self.stage_rt_mask_split(crate::torque::WriteKind::DisableRequested, sent_mask, 0, 0, None);
+        auth_res?;
         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
     }
 
@@ -668,13 +673,15 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 }
             }
         }
+        let res = if let Some(err) = failure {
+            Err(err)
+        } else {
+            self.rt.protective_mask = 0;
+            Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        self.stage_rt_mask_split(crate::torque::WriteKind::DisableProtective, sent_mask, deferred_mask, failed_mask, self.now());
-        if let Some(err) = failure {
-            return Err(err);
-        }
-        self.rt.protective_mask = 0;
-        Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+        self.stage_rt_mask_split(crate::torque::WriteKind::DisableProtective, sent_mask, deferred_mask, failed_mask, None);
+        res
     }
 
     pub(super) fn rt_poll_torque(

@@ -275,7 +275,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             if self.disable_dispatched_mask & (1 << axis) != 0 {
                 #[cfg(not(target_arch = "wasm32"))]
                 if sent_mask != 0 {
-                    self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 1u64 << axis, self.now());
+                    self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 1u64 << axis, None);
                 }
                 return Err(ArmDriverError::ProtocolStatic(
                     "motion targets a disabled axis",
@@ -286,7 +286,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 Ok(v) => v,
                 Err(err) => {
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 1u64 << axis, self.now());
+                    self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 1u64 << axis, None);
                     return Err(err);
                 }
             };
@@ -297,7 +297,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                     sent_mask,
                     self.axis_mask() & !sent_mask,
                     0,
-                    self.now(),
+                    None,
                 );
                 return Ok(TxBatchOutcome::Deferred {
                     pending: targets.len() - axis,
@@ -307,7 +307,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             self.rt_record_motion(axis);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 0, self.now());
+        self.stage_rt_mask_split(crate::torque::WriteKind::Motion, sent_mask, 0, 0, None);
         Ok(TxBatchOutcome::Complete)
     }
 
@@ -397,16 +397,17 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             };
         }
         let unsent_mask = self.hold_debt();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.stage_rt_mask_split(crate::torque::WriteKind::Hold, sent, unsent_mask, 0, self.now());
-        if unsent_mask == 0 {
+        let res = if unsent_mask == 0 {
             Ok((StopOutput::Sent { mask: sent }, report))
         } else {
             report.outcome = TxBatchOutcome::Deferred {
                 pending: unsent_mask.count_ones() as usize,
             };
             Ok((StopOutput::Deferred { unsent_mask }, report))
-        }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stage_rt_mask_split(crate::torque::WriteKind::Hold, sent, unsent_mask, 0, None);
+        res
     }
 
     pub(super) fn rt_begin_torque(
@@ -446,7 +447,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             if let Err(err) = self.strict_stop_check(Some(stamp)) {
                 #[cfg(not(target_arch = "wasm32"))]
                 if sent_mask != 0 {
-                    self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 0, self.now());
+                    self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 0, None);
                 } else {
                     self.stage_rt_uniform_refusal(
                         crate::torque::WriteKind::Enable,
@@ -463,24 +464,25 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                     Ok(v) => v,
                     Err(err) => {
                         #[cfg(not(target_arch = "wasm32"))]
-                        self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 1u64 << axis, self.now());
+                        self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 1u64 << axis, None);
                         return Err(err);
                     }
                 }
             };
             if !submitted {
+                self.rt.enable = Some((stamp, axis));
+                let wake = self.now();
                 let deferred = self.axis_mask() & !((1u64 << axis).wrapping_sub(1));
                 #[cfg(not(target_arch = "wasm32"))]
-                self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, deferred, 0, self.now());
-                self.rt.enable = Some((stamp, axis));
-                return Ok(TorqueProgress::Pending { wake: self.now() });
+                self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, deferred, 0, Some(wake));
+                return Ok(TorqueProgress::Pending { wake });
             }
             sent_mask |= 1u64 << axis;
             self.disable_dispatched_mask &= !(1 << axis);
             self.rt_record_motion(axis);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 0, self.now());
+        self.stage_rt_mask_split(crate::torque::WriteKind::Enable, sent_mask, 0, 0, None);
         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
     }
 
@@ -548,7 +550,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                         sent_mask,
                         initial_pending & !sent_mask,
                         0,
-                        self.now(),
+                        None,
                     );
                     return Err(TransportError::WouldBlock.into());
                 }
@@ -559,7 +561,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                         sent_mask,
                         (initial_pending & !sent_mask) & !bit,
                         bit,
-                        self.now(),
+                        None,
                     );
                     return Err(err);
                 }
@@ -570,18 +572,23 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             self.disable_dispatched_mask |= bit;
             self.rt.debt[axis] = None;
         }
+        let auth_res = if release.is_none() {
+            self.rt_authorize(output)
+        } else {
+            Ok(())
+        };
+        if auth_res.is_ok() {
+            self.rt.protective_mask = 0;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.stage_rt_mask_split(
             crate::torque::WriteKind::DisableRequested,
             sent_mask,
             0,
             0,
-            self.now(),
+            None,
         );
-        if release.is_none() {
-            self.rt_authorize(output)?;
-        }
-        self.rt.protective_mask = 0;
+        auth_res?;
         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
     }
 
@@ -613,19 +620,21 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 }
             }
         }
+        let res = if let Some(err) = first_error {
+            Err(err)
+        } else {
+            self.rt.protective_mask = 0;
+            Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+        };
         #[cfg(not(target_arch = "wasm32"))]
         self.stage_rt_mask_split(
             crate::torque::WriteKind::DisableProtective,
             sent_mask,
             deferred_mask,
             failed_mask,
-            self.now(),
+            None,
         );
-        if let Some(err) = first_error {
-            return Err(err);
-        }
-        self.rt.protective_mask = 0;
-        Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+        res
     }
 
     pub(super) fn rt_poll_torque(
