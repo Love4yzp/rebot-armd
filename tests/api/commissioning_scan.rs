@@ -369,7 +369,7 @@ async fn robstride_type0_scan_over_mock_can_and_partial_no_reply() {
     assert!(joints[0]["firmware"].is_null());
     assert_eq!(joints[0]["uid"], "0102030405060708");
     assert!((joints[0]["position_rad"].as_f64().unwrap() - 0.05).abs() < 1e-2);
-    assert_eq!(joints[0]["feedback_age_ms"].as_u64().unwrap(), 14);
+    assert_eq!(joints[0]["feedback_age_ms"].as_u64().unwrap(), 15); // 14 ms seeded + 1 ms post-match quiet drain
     assert!((joints[0]["temperature_c"].as_f64().unwrap() - 29.5).abs() < 0.2);
     assert!((joints[0]["voltage_v"].as_f64().unwrap() - 24.1).abs() < 1e-3);
     assert!(joints[0]["error"].is_null());

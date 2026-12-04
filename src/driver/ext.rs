@@ -497,8 +497,10 @@ pub enum UnqualifiedScanStatus {
     NotScanned,
     /// The most recent `motor_scan` was complete and clean.
     Clean,
-    /// The most recent `motor_scan` aborted on a hard bus RX or transport error.
+    /// The most recent `motor_scan` aborted on a hard bus RX error.
     RxError,
+    /// The most recent `motor_scan` aborted on a hard bus TX or flush error.
+    TxError,
     /// The most recent `motor_scan` observed a stale, late, or duplicate/ambiguous reply.
     StaleOrDuplicateReply,
     /// The most recent `motor_scan` observed a model mismatch or invalid model-check config.
@@ -523,6 +525,7 @@ impl UnqualifiedScanStatus {
             Self::Clean => None,
             Self::NotScanned => Some("SCAN_REQUIRED"),
             Self::RxError => Some("SCAN_RX_ERROR"),
+            Self::TxError => Some("SCAN_TX_ERROR"),
             Self::StaleOrDuplicateReply => Some("SCAN_STALE_OR_DUPLICATE"),
             Self::ModelMismatch => Some("SCAN_MODEL_MISMATCH"),
             Self::IncompleteBudget => Some("SCAN_BUDGET_EXHAUSTED"),
@@ -536,7 +539,8 @@ impl UnqualifiedScanStatus {
         match self {
             Self::Clean => "motor identity scan is complete and clean",
             Self::NotScanned => "unqualified adapter requires a complete, clean motor_scan before enabling torque",
-            Self::RxError => "last motor_scan aborted on a hard bus RX/transport error; resolve bus fault and run a clean motor_scan",
+            Self::RxError => "last motor_scan aborted on a hard bus RX error; resolve bus fault and run a clean motor_scan",
+            Self::TxError => "last motor_scan aborted on a hard bus TX/flush error; resolve bus fault and run a clean motor_scan",
             Self::StaleOrDuplicateReply => "last motor_scan observed a stale, late, or duplicate reply; run a clean motor_scan before enabling torque",
             Self::ModelMismatch => "last motor_scan failed model_check (mismatch or invalid config); verify hardware/config and run a clean motor_scan",
             Self::IncompleteBudget => "last motor_scan did not finish within deadline/budget or was stop-inhibited; run a complete clean motor_scan",
@@ -550,6 +554,7 @@ impl UnqualifiedScanStatus {
         const CODES: &[&str] = &[
             "SCAN_REQUIRED",
             "SCAN_RX_ERROR",
+            "SCAN_TX_ERROR",
             "SCAN_STALE_OR_DUPLICATE",
             "SCAN_MODEL_MISMATCH",
             "SCAN_BUDGET_EXHAUSTED",
@@ -573,6 +578,7 @@ pub struct MotorScanSnapshot {
     pub watchdog_restore_reason_code: Option<&'static str>,
     pub watchdog_restore_reason: Option<&'static str>,
     pub aborted_on_rx_error: bool,
+    pub aborted_on_tx_error: bool,
     pub late_or_ambiguous_reply: bool,
     pub motion_admission_blocked: bool,
     pub admission_block_reason: Option<&'static str>,
@@ -601,6 +607,7 @@ impl MotorScanSnapshot {
             watchdog_restore_reason_code,
             watchdog_restore_reason,
             aborted_on_rx_error: false,
+            aborted_on_tx_error: false,
             late_or_ambiguous_reply: false,
             motion_admission_blocked: false,
             admission_block_reason: None,
@@ -612,6 +619,9 @@ impl MotorScanSnapshot {
     /// admission (0 alloc): every configured axis replied within its window, no RX error, no
     /// stale/duplicate reply, and model check passed if configured.
     pub fn unqualified_scan_status(&self) -> UnqualifiedScanStatus {
+        if self.aborted_on_tx_error {
+            return UnqualifiedScanStatus::TxError;
+        }
         if self.aborted_on_rx_error {
             return UnqualifiedScanStatus::RxError;
         }
@@ -631,6 +641,9 @@ impl MotorScanSnapshot {
             matches!(j.error, Some("ambiguous_reply" | "late_reply"))
         }) {
             return UnqualifiedScanStatus::StaleOrDuplicateReply;
+        }
+        if joints.iter().any(|j| matches!(j.error, Some("tx_error"))) {
+            return UnqualifiedScanStatus::TxError;
         }
         if joints.iter().any(|j| matches!(j.error, Some("transport_error"))) {
             return UnqualifiedScanStatus::RxError;

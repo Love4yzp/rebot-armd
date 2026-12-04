@@ -327,7 +327,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         }
         match self.probe_device_id_scan(axis, deadline, max_rx)? {
             ScanProbeOutcome::Replied(id) => Ok(Some(id)),
-            ScanProbeOutcome::NoReply | ScanProbeOutcome::TxBudgetOrDeadline => Ok(None),
+            ScanProbeOutcome::NoReply
+            | ScanProbeOutcome::TxBudgetOrDeadline
+            | ScanProbeOutcome::DuplicateReply => Ok(None),
         }
     }
 
@@ -347,6 +349,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             return Ok(ScanProbeOutcome::TxBudgetOrDeadline);
         }
         self.last_device_identity[axis] = None;
+        let prior_count = self.rt.type0_rx_counts.get(axis).copied().unwrap_or(0);
         let frame = robstride::build_get_device_id_frame(motor_id, self.master_id);
         let tx_at = self.now();
         if !self.scan_transmit(&frame, deadline)? {
@@ -358,10 +361,59 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 (identity.motor_id == motor_id && rx_at >= tx_at).then_some(identity)
             })
         })?;
-        Ok(match found {
-            Some(id) => ScanProbeOutcome::Replied(id),
-            None => ScanProbeOutcome::NoReply,
-        })
+        if let Some(id) = found {
+            if self.rt.type0_rx_counts.get(axis).copied().unwrap_or(0)
+                > prior_count.saturating_add(1)
+            {
+                return Ok(ScanProbeOutcome::DuplicateReply);
+            }
+            // Brief post-match quiet drain to catch delayed or second-frame duplicate Type-0 replies.
+            let left = deadline.saturating_duration_since(self.now());
+            let quiet = left.min(Duration::from_millis(1));
+            if !quiet.is_zero() {
+                if let Some(clock) = &self.clock {
+                    clock.sleep(quiet);
+                } else {
+                    std::thread::sleep(quiet);
+                }
+            }
+            let rx_cap = match self.rt.io {
+                Some(io) => usize::from(io.rx_remaining.saturating_sub(self.rt.used.rx)).min(8),
+                None => 8,
+            };
+            if rx_cap > 0 && self.now() < deadline {
+                let span = deadline
+                    .saturating_duration_since(self.now())
+                    .min(Duration::from_millis(1))
+                    .max(Duration::from_micros(1));
+                #[cfg(target_os = "linux")]
+                let (processed, drained, hit_err) = if self.rt.io.is_some() {
+                    crate::transport::socketcan::with_bounded_receive(|| {
+                        self.drain_rx_bounded(rx_cap, Some(deadline), span)
+                    })
+                } else {
+                    self.drain_rx_bounded(rx_cap, Some(deadline), span)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let (processed, drained, hit_err) =
+                    self.drain_rx_bounded(rx_cap, Some(deadline), span);
+                if self.rt.io.is_some() {
+                    self.rt.used.rx = self.rt.used.rx.saturating_add(processed);
+                    self.rt.used.rx_drained = drained;
+                }
+                if hit_err {
+                    return Err(ArmDriverError::ProtocolStatic("CAN_RX_ERROR"));
+                }
+            }
+            if self.rt.type0_rx_counts.get(axis).copied().unwrap_or(0)
+                > prior_count.saturating_add(1)
+            {
+                return Ok(ScanProbeOutcome::DuplicateReply);
+            }
+            Ok(ScanProbeOutcome::Replied(id))
+        } else {
+            Ok(ScanProbeOutcome::NoReply)
+        }
     }
 
     fn scan_transmit(&mut self, frame: &CanFrame, deadline: Instant) -> Result<bool, ArmDriverError> {
@@ -375,20 +427,26 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             match self.can.transmit(frame) {
                 Ok(()) => {
                     if !self.can.flush_is_noop() && self.now() < deadline.min(io.tx_cutoff) {
-                        self.can.flush()?;
+                        self.can
+                            .flush()
+                            .map_err(|_| ArmDriverError::ProtocolStatic("CAN_TX_ERROR"))?;
                     }
                     Ok(true)
                 }
                 Err(TransportError::WouldBlock | TransportError::NoBufferSpace) => Ok(false),
-                Err(err) => Err(err.into()),
+                Err(_) => Err(ArmDriverError::ProtocolStatic("CAN_TX_ERROR")),
             }
         } else {
             if self.now() >= deadline {
                 return Ok(false);
             }
-            self.can.transmit(frame)?;
+            self.can
+                .transmit(frame)
+                .map_err(|_| ArmDriverError::ProtocolStatic("CAN_TX_ERROR"))?;
             if !self.can.flush_is_noop() {
-                self.can.flush()?;
+                self.can
+                    .flush()
+                    .map_err(|_| ArmDriverError::ProtocolStatic("CAN_TX_ERROR"))?;
             }
             Ok(true)
         }
@@ -457,6 +515,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanProbeOutcome {
     Replied(RobStrideDeviceIdentity),
+    DuplicateReply,
     NoReply,
     TxBudgetOrDeadline,
 }
@@ -484,19 +543,25 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
         const MAX_AXIS_PROBE: Duration = Duration::from_millis(25);
         const MAX_AXIS_VBUS: Duration = Duration::from_millis(15);
 
-        let abort_scan_rx = |motor_ids: &[u8],
+        let abort_scan_io = |motor_ids: &[u8],
                              models: &[robstride::RobStrideModel],
                              snapshot: &mut MotorScanSnapshot,
                              start_axis: usize,
-                             dof: usize| {
-            snapshot.aborted_on_rx_error = true;
+                             dof: usize,
+                             is_tx: bool| {
+            if is_tx {
+                snapshot.aborted_on_tx_error = true;
+            } else {
+                snapshot.aborted_on_rx_error = true;
+            }
+            let err_tag = if is_tx { "tx_error" } else { "transport_error" };
             for rem in start_axis..dof {
                 let rem_slot = &mut snapshot.joints[rem];
                 rem_slot.motor_id = Some(u16::from(motor_ids[rem]));
                 rem_slot.model_name = Some(models[rem].name());
                 rem_slot.torque_state = MotorScanTorqueState::Unknown;
                 rem_slot.responded = false;
-                rem_slot.error = Some("transport_error");
+                rem_slot.error = Some(err_tag);
             }
         };
 
@@ -505,27 +570,32 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
             Some(io) => usize::from(io.rx_remaining.saturating_sub(self.rt.used.rx)).min(16),
             None => 16,
         };
-        if pre_rx_cap > 0 {
+        if pre_rx_cap > 0 && self.now() < effective_deadline {
+            let pre_span = effective_deadline
+                .saturating_duration_since(self.now())
+                .min(Duration::from_millis(2))
+                .max(Duration::from_micros(1));
             #[cfg(target_os = "linux")]
             let (processed, drained, hit_err) = if self.rt.io.is_some() {
                 crate::transport::socketcan::with_bounded_receive(|| {
-                    self.drain_rx_bounded(pre_rx_cap, Some(effective_deadline), Duration::ZERO)
+                    self.drain_rx_bounded(pre_rx_cap, Some(effective_deadline), pre_span)
                 })
             } else {
-                self.drain_rx_bounded(pre_rx_cap, Some(effective_deadline), Duration::ZERO)
+                self.drain_rx_bounded(pre_rx_cap, Some(effective_deadline), pre_span)
             };
             #[cfg(not(target_os = "linux"))]
             let (processed, drained, hit_err) =
-                self.drain_rx_bounded(pre_rx_cap, Some(effective_deadline), Duration::ZERO);
+                self.drain_rx_bounded(pre_rx_cap, Some(effective_deadline), pre_span);
             if self.rt.io.is_some() {
                 self.rt.used.rx = self.rt.used.rx.saturating_add(processed);
                 self.rt.used.rx_drained = drained;
             }
             if hit_err {
-                abort_scan_rx(&self.motor_ids, &self.models, &mut snapshot, 0, dof);
+                abort_scan_io(&self.motor_ids, &self.models, &mut snapshot, 0, dof, false);
                 return Ok(snapshot);
             }
         }
+        self.rt.type0_rx_counts = [0; crate::rt_core::mailbox::MAX_DOF];
 
         for axis in 0..dof {
             let slot = &mut snapshot.joints[axis];
@@ -548,6 +618,11 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
                         slot.responded = true;
                         slot.mcu_uid = Some(identity.mcu_uid);
                     }
+                    Ok(ScanProbeOutcome::DuplicateReply) => {
+                        snapshot.late_or_ambiguous_reply = true;
+                        slot.responded = false;
+                        slot.error = Some("ambiguous_reply");
+                    }
                     Ok(ScanProbeOutcome::NoReply) => {
                         slot.responded = false;
                         slot.error = Some("no_reply");
@@ -560,8 +635,9 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
                             "deadline_exceeded"
                         });
                     }
-                    Err(_) => {
-                        abort_scan_rx(&self.motor_ids, &self.models, &mut snapshot, axis, dof);
+                    Err(err) => {
+                        let is_tx = matches!(err, ArmDriverError::ProtocolStatic("CAN_TX_ERROR"));
+                        abort_scan_io(&self.motor_ids, &self.models, &mut snapshot, axis, dof, is_tx);
                         break;
                     }
                 }
@@ -580,8 +656,9 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
                                 snapshot.joints[axis].voltage_v = v.is_finite().then_some(v);
                             }
                             Ok(None) => {}
-                            Err(_) => {
-                                abort_scan_rx(&self.motor_ids, &self.models, &mut snapshot, axis, dof);
+                            Err(err) => {
+                                let is_tx = matches!(err, ArmDriverError::ProtocolStatic("CAN_TX_ERROR"));
+                                abort_scan_io(&self.motor_ids, &self.models, &mut snapshot, axis, dof, is_tx);
                                 break;
                             }
                         }
@@ -601,6 +678,23 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
                     .as_millis()
                     .min(u128::from(u64::MAX)) as u64;
                 slot.feedback_age_ms = Some(age_ms);
+            }
+        }
+
+        if !snapshot.aborted_on_rx_error && !snapshot.aborted_on_tx_error {
+            for ax in 0..dof {
+                let count = self.rt.type0_rx_counts.get(ax).copied().unwrap_or(0);
+                if count > 1 {
+                    snapshot.late_or_ambiguous_reply = true;
+                    snapshot.joints[ax].responded = false;
+                    snapshot.joints[ax].error = Some("ambiguous_reply");
+                } else if count == 1
+                    && !snapshot.joints[ax].responded
+                    && snapshot.joints[ax].error == Some("no_reply")
+                {
+                    snapshot.late_or_ambiguous_reply = true;
+                    snapshot.joints[ax].error = Some("late_reply");
+                }
             }
         }
 
@@ -712,6 +806,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 else {
                     return;
                 };
+                if idx < self.rt.type0_rx_counts.len() {
+                    self.rt.type0_rx_counts[idx] = self.rt.type0_rx_counts[idx].saturating_add(1);
+                }
                 self.last_device_identity[idx] = Some((identity, rx_at));
             }
             _ => {}

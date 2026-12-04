@@ -642,3 +642,182 @@ async fn fashionstar_stale_before_first_request_split_duplicate_and_batch_0x20()
         assert!(body["joints"][0]["error"].is_null());
     }
 }
+
+#[tokio::test]
+async fn robstride_scan_preflight_rx_error_tx_error_and_duplicate_type0() {
+    #[derive(Clone)]
+    struct ScriptedCan {
+        tx: Arc<Mutex<Vec<CanFrame>>>,
+        rx_actions: Arc<Mutex<VecDeque<Result<CanFrame, TransportError>>>>,
+        on_tx: Arc<Mutex<Vec<(CanFrame, Vec<Result<CanFrame, TransportError>>)>>>,
+        fail_tx: bool,
+        fail_flush: bool,
+    }
+    impl CanTransport for ScriptedCan {
+        fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
+            self.tx.lock().unwrap().push(*frame);
+            if self.fail_tx {
+                return Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                    libc::EIO,
+                )));
+            }
+            let rules = self.on_tx.lock().unwrap();
+            for (pat, replies) in rules.iter() {
+                if pat.id == frame.id && pat.data == frame.data {
+                    let mut q = self.rx_actions.lock().unwrap();
+                    for r in replies {
+                        q.push_back(match r {
+                            Ok(f) => Ok(*f),
+                            Err(TransportError::WouldBlock) => Err(TransportError::WouldBlock),
+                            Err(_) => Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                                libc::EIO,
+                            ))),
+                        });
+                    }
+                    break;
+                }
+            }
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<CanFrame, TransportError> {
+            self.rx_actions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Err(TransportError::WouldBlock))
+        }
+        fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
+            self.receive()
+                .map(|f| (f, Some(CanRxTime::Monotonic(Instant::now()))))
+        }
+        fn flush(&mut self) -> Result<(), TransportError> {
+            if self.fail_flush {
+                Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                    libc::EIO,
+                )))
+            } else {
+                Ok(())
+            }
+        }
+        fn flush_is_noop(&self) -> bool {
+            !self.fail_flush
+        }
+    }
+
+    let make_cfg = || RobStrideDriverConfig {
+        host_id: 0xFD,
+        default_kp: 40.0,
+        default_kd: 1.0,
+        joints: vec![RobStrideJointConfig {
+            motor_id: 1,
+            model: RobStrideModel::Rs04,
+            control_mode: armd::motor_mode::ControlMode::Impedance,
+            limits: None,
+            supports_voltage: Some(false),
+            voltage_param_index: None,
+            measure_note: None,
+        }],
+        watchdog: None,
+    };
+
+    // 1. Preflight queued RX error aborts BEFORE any TX with SCAN_RX_ERROR.
+    {
+        let tx = Arc::new(Mutex::new(Vec::new()));
+        let mut q = VecDeque::new();
+        q.push_back(Err(TransportError::Io(std::io::Error::from_raw_os_error(
+            libc::EIO,
+        ))));
+        let can = ScriptedCan {
+            tx: tx.clone(),
+            rx_actions: Arc::new(Mutex::new(q)),
+            on_tx: Arc::new(Mutex::new(Vec::new())),
+            fail_tx: false,
+            fail_flush: false,
+        };
+        let drv = RobStrideArmDriver::from_config(can, make_cfg()).unwrap();
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(
+            tx.lock().unwrap().len(),
+            0,
+            "preflight queued RX error must abort before any TX"
+        );
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_RX_ERROR");
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_RX_ERROR".to_string()))
+        );
+    }
+
+    // 2a. Hard TX error reports SCAN_TX_ERROR (distinct from SCAN_RX_ERROR).
+    for (fail_tx, fail_flush) in [(true, false), (false, true)] {
+        let tx = Arc::new(Mutex::new(Vec::new()));
+        let can = ScriptedCan {
+            tx: tx.clone(),
+            rx_actions: Arc::new(Mutex::new(VecDeque::new())),
+            on_tx: Arc::new(Mutex::new(Vec::new())),
+            fail_tx,
+            fail_flush,
+        };
+        let drv = RobStrideArmDriver::from_config(can, make_cfg()).unwrap();
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_TX_ERROR");
+        assert_eq!(body["joints"][0]["error"], "tx_error");
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_TX_ERROR".to_string()))
+        );
+    }
+
+    // 3a & 3b. Two Type-0 replies for one ID (both immediate burst and delayed after WouldBlock)
+    //          MUST mark scan unclean with SCAN_STALE_OR_DUPLICATE, never silently overwrite.
+    for delayed in [false, true] {
+        let tx = Arc::new(Mutex::new(Vec::new()));
+        let mut replies = vec![Ok(build_get_device_id_reply_frame(
+            1,
+            robstride::BROADCAST_CAN_ID,
+            [1, 2, 3, 4, 5, 6, 7, 8],
+        ))];
+        if delayed {
+            replies.push(Err(TransportError::WouldBlock));
+        }
+        replies.push(Ok(build_get_device_id_reply_frame(
+            1,
+            robstride::BROADCAST_CAN_ID,
+            [9, 9, 9, 9, 9, 9, 9, 9],
+        )));
+        let can = ScriptedCan {
+            tx,
+            rx_actions: Arc::new(Mutex::new(VecDeque::new())),
+            on_tx: Arc::new(Mutex::new(vec![(
+                build_get_device_id_frame(1, 0xFD),
+                replies,
+            )])),
+            fail_tx: false,
+            fail_flush: false,
+        };
+        let drv = RobStrideArmDriver::from_config(can, make_cfg()).unwrap();
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "delayed={delayed} body={body}");
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_STALE_OR_DUPLICATE");
+        assert_eq!(body["joints"][0]["responded"], false);
+        assert_eq!(body["joints"][0]["error"], "ambiguous_reply");
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_STALE_OR_DUPLICATE".to_string()))
+        );
+    }
+}

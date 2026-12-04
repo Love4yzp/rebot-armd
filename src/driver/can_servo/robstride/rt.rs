@@ -41,6 +41,7 @@ pub(super) struct ReleaseState {
     pub(super) enable: Option<((u64, u64), usize)>,
     torque_tx_seq: u64,
     evidence: Vec<TorqueEvidence>,
+    pub(super) type0_rx_counts: [u16; crate::rt_core::mailbox::MAX_DOF],
 }
 
 impl ReleaseState {
@@ -62,6 +63,7 @@ impl ReleaseState {
             enable: None,
             torque_tx_seq: 0,
             evidence: vec![TorqueEvidence::UNKNOWN; dof],
+            type0_rx_counts: [0; crate::rt_core::mailbox::MAX_DOF],
         }
     }
 }
