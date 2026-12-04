@@ -1255,3 +1255,78 @@ async fn fashionstar_model_mismatch_and_ambiguous_reply_latch_interlock_until_cl
     assert_eq!(body_s["joints"][0]["responded"], false);
     assert_eq!(body_s["joints"][0]["error"], "no_reply");
 }
+
+#[tokio::test]
+async fn single_actuator_bench_profiles_startup_classification_and_scan_reachable() {
+    use armd::rt_core::executor::{resolve_startup_owner, RtOwner};
+
+    // 1. RobStride 1-axis bench profile
+    let rs_cfg = load_profile("profiles/rebot_b601_rs_bench1.json");
+    assert_eq!(rs_cfg.dof, 1);
+    let rs_owner = resolve_startup_owner(None, None, None, "rebot-rs", &rs_cfg).unwrap();
+    assert_eq!(rs_owner.effective, RtOwner::Executor);
+
+    let clock = MockClock::new();
+    let mut mock_can = MockCanTransport::new().with_clock(clock);
+    let host_id = 0xFD;
+    mock_can.respond_to_transmit(
+        build_get_device_id_frame(1, host_id),
+        build_get_device_id_reply_frame(1, robstride::BROADCAST_CAN_ID, [1, 2, 3, 4, 5, 6, 7, 8]),
+    );
+    let can = SharedCan::with_mock(mock_can);
+    let rs_drv = RobStrideArmDriver::from_config(can, rs_cfg.robstride.clone().unwrap()).unwrap();
+    let sup_rs = Arc::new(ArmSupervisor::new(rs_cfg).with_driver(Box::new(rs_drv)));
+    let handle_rs = sup_rs
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start 1-axis RobStride bench executor");
+    let router_rs = create_router(sup_rs.clone(), OperatorAuth::disabled());
+    let (st_rs, body_rs) = get_motor_scan(&router_rs, None).await;
+    assert_eq!(st_rs, StatusCode::OK, "body={body_rs}");
+    assert_eq!(body_rs["profile_id"], "rebot_b601_rs_bench1");
+    assert_eq!(body_rs["joints"].as_array().unwrap().len(), 1);
+    assert_eq!(body_rs["joints"][0]["responded"], true);
+    assert_eq!(body_rs["joints"][0]["torque_state"], "unknown");
+    handle_rs.stop_and_join();
+
+    // 2. FashionStar 1-axis bench profile
+    let fs_cfg = load_profile("profiles/star_arm102_bench1.json");
+    assert_eq!(fs_cfg.dof, 1);
+    let fs_owner = resolve_startup_owner(None, None, None, "star-arm102", &fs_cfg).unwrap();
+    assert_eq!(fs_owner.effective, RtOwner::Executor);
+
+    let mut mock_fs = MockTransport::new().with_clock(MockClock::new());
+    mock_fs.respond_to_write(
+        &fashionstar::build_packet(1, CMD_QUERY_STATUS, &[]),
+        &fashionstar_response(1, CMD_QUERY_STATUS, &fashionstar_status_content(12_000, 30, 100, 0)),
+    );
+    mock_fs.respond_to_write(
+        &fashionstar::build_ping(1),
+        &fashionstar_response(1, CMD_PING, &[]),
+    );
+    let serial_fs = SharedSerial::with_mock(mock_fs);
+    let fs_drv = FashionStarArmDriver::from_config(serial_fs, fs_cfg.fashionstar.clone().unwrap())
+        .unwrap()
+        .with_bounded_serial_io(
+            shared_serial_bounded_read,
+            shared_serial_bounded_write,
+            shared_serial_bounded_recover,
+        );
+    let sup_fs = Arc::new(ArmSupervisor::new(fs_cfg).with_driver(Box::new(fs_drv)));
+    let handle_fs = sup_fs
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start 1-axis FashionStar bench executor");
+    let router_fs = create_router(sup_fs.clone(), OperatorAuth::disabled());
+    let (st_fs, body_fs) = get_motor_scan(&router_fs, None).await;
+    assert_eq!(st_fs, StatusCode::OK, "body={body_fs}");
+    assert_eq!(body_fs["profile_id"], "star_arm102_bench1");
+    assert_eq!(body_fs["joints"].as_array().unwrap().len(), 1);
+    assert_eq!(body_fs["joints"][0]["responded"], true);
+    assert_eq!(body_fs["joints"][0]["torque_state"], "unknown");
+    handle_fs.stop_and_join();
+
+    // 3. Six-axis profiles keep their 6-axis fence.
+    assert_eq!(load_profile("profiles/rebot_b601_rs.json").dof, 6);
+    assert_eq!(load_profile("profiles/star_arm102.json").dof, 6);
+}

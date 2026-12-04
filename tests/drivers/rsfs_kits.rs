@@ -156,3 +156,43 @@ fn vendor_kit_readmes_and_bringup_docs_keep_unqualified_and_checklist_sections()
         }
     }
 }
+
+#[test]
+fn single_actuator_bench_profiles_validate_and_match_transport_fields() {
+    // 1. RobStride 1-axis bench profile
+    let rs_bench_path = repo_root().join("profiles/rebot_b601_rs_bench1.json");
+    let mut rs_bench = ArmConfig::from_profile_file(&rs_bench_path).unwrap();
+    rs_bench.validate().unwrap();
+    assert_eq!(rs_bench.profile_id.as_deref(), Some("rebot_b601_rs_bench1"));
+    assert_eq!(rs_bench.dof, 1);
+    assert_eq!(rs_bench.infer_vendor_binding(), Some(VendorBinding::RobStride));
+    rs_bench.validate_step1_driver_parity("rebot-rs").unwrap();
+    assert!(rs_bench.resting_pose.is_none());
+    let rs6 = ArmConfig::from_profile_file(repo_root().join("profiles/rebot_b601_rs.json")).unwrap();
+    assert_eq!(rs6.dof, 6);
+    assert_eq!(rs_bench.robstride.as_ref().unwrap().host_id, rs6.robstride.as_ref().unwrap().host_id);
+    assert_eq!(rs_bench.robstride.as_ref().unwrap().joints.len(), 1);
+    assert_eq!(rs_bench.robstride.as_ref().unwrap().joints[0].motor_id, 1);
+
+    // 2. FashionStar 1-axis bench profile
+    let fs_bench_path = repo_root().join("profiles/star_arm102_bench1.json");
+    let mut fs_bench = ArmConfig::from_profile_file(&fs_bench_path).unwrap();
+    fs_bench.validate().unwrap();
+    assert_eq!(fs_bench.profile_id.as_deref(), Some("star_arm102_bench1"));
+    assert_eq!(fs_bench.dof, 1);
+    assert_eq!(fs_bench.infer_vendor_binding(), Some(VendorBinding::FashionStar));
+    fs_bench.validate_step1_driver_parity("fashionstar").unwrap();
+    fs_bench.validate_step1_driver_parity("star-arm102").unwrap();
+    assert!(fs_bench.resting_pose.is_none());
+    let fs6 = ArmConfig::from_profile_file(repo_root().join("profiles/star_arm102.json")).unwrap();
+    assert_eq!(fs6.dof, 6);
+    let fs_b_cfg = fs_bench.fashionstar.as_ref().unwrap();
+    let fs_6_cfg = fs6.fashionstar.as_ref().unwrap();
+    assert_eq!(fs_b_cfg.port, fs_6_cfg.port);
+    assert_eq!(fs_b_cfg.baud_rate, fs_6_cfg.baud_rate);
+    assert_eq!(fs_b_cfg.half_duplex, fs_6_cfg.half_duplex);
+    assert_eq!(fs_b_cfg.status_poll, fs_6_cfg.status_poll);
+    assert!(fs_b_cfg.model_check.is_none());
+    assert_eq!(fs_b_cfg.joints.len(), 1);
+    assert_eq!(fs_b_cfg.joints[0].servo_id, 1);
+}
