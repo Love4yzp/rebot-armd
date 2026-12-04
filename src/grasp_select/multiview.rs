@@ -291,8 +291,10 @@ pub fn evidence_json(s: &super::snapshot::Snapshot, t: Option<&super::snapshot::
         "payload_bound_kg": s.evidence.payload_kg.unwrap_or(super::feasibility::ASSUMED_PAYLOAD_KG),
         "payload_bound_source": if s.evidence.payload_kg.is_some() { "evidence" } else { "assumed" },
         "contour_error": s.evidence.contour_error,
-        "evidence_from": evidence_from,
     });
+    if s.multiview.is_some() || mv_fallback.is_some() {
+        v["evidence_from"] = json!(evidence_from);
+    }
     if let Some(reason) = mv_fallback {
         v["multiview_fallback_reason"] = json!(reason);
     }

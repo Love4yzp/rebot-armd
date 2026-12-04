@@ -469,9 +469,23 @@ pub struct Target {
     /// Counter-clockwise base-frame footprint, projected at the mid-height plane.
     pub poly: Vec<V2>,
     /// Union of footprints for collision, pregrasp clearance, insertion sweep, and off-pad
-    /// contact (M3): single-view projection(s) plus measured rectangle inflated by measured XY
-    /// error. Narrowing (`poly`) is reserved for width cap / opening / chord estimates.
+    /// contact: single-view projection(s) plus measured rectangle inflated by measured XY error.
+    /// Narrowing (`poly`) is reserved for width cap / opening / chord estimates.
     pub collision_polys: Vec<Vec<V2>>,
+    /// Union of lower-plane footprints (at `table_z`) for the carried-object bounding box.
+    pub carried_lo: Vec<Vec<V2>>,
+    /// Union of upper-plane footprints (at `table_z + collision_height_hi_m`) for the carried-object
+    /// bounding box.
+    pub carried_hi: Vec<Vec<V2>>,
+    /// Single-view OBB orientation preserved for the carried-object box so multiview never rotates
+    /// or shrinks `ObjectBox` relative to single-view.
+    pub carried_axis: V2,
+    /// Conservative upper height bound (m) for all collision/clearance volumes:
+    /// `max(measured upper bound, single-view upper bound)`.
+    pub collision_height_hi_m: f64,
+    /// Conservative hard position error (m) for all collision/clearance volumes:
+    /// `max(measured-centroid hard error, single-view hard error)`.
+    pub collision_hard_error_m: f64,
     /// Base-frame footprint projected onto the table plane (`table_z`).
     pub poly_lo: Vec<V2>,
     /// Base-frame footprint projected onto the object top plane (`table_z + height[1]`).
@@ -535,77 +549,95 @@ pub fn target(s: &Snapshot) -> Result<Target, String> {
     target_single_view(s, s.multiview_fallback_reason.clone())
 }
 
+fn pick_footprint_px(
+    s: &Snapshot,
+    pose_end: &Pose,
+    z_mid: f64,
+) -> (Vec<V2>, FootprintSource, Option<String>) {
+    let to_px = |n: &[V2]| -> Vec<V2> { n.iter().map(|p| s.cam.to_px(*p)).collect() };
+    let b = s.box_norm;
+    let box_px = to_px(&[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]);
+    let mut fallback: Option<String> = s.evidence.contour_error.clone().map(|e| format!("contour: {e}"));
+    if let Some(c) = &s.evidence.contour_norm {
+        let c_px = to_px(c);
+        let ok: Option<Vec<V2>> = c_px
+            .iter()
+            .map(|p| s.cam.plane_point(pose_end, *p, z_mid).map(|q| [q[0], q[1]]))
+            .collect();
+        match ok {
+            Some(p) if p.len() >= 3 => return (c_px, FootprintSource::Contour, None),
+            Some(_) => {}
+            None => fallback = Some("contour: a vertex ray misses the plane".into()),
+        }
+    }
+    if let Some(o) = &s.evidence.obb_corners_norm {
+        return (to_px(o), FootprintSource::Obb, fallback);
+    }
+    if let (Some(a), Some(conf)) = (s.evidence.angle_deg, s.evidence.angle_conf) {
+        if conf >= s.setup.align_min_angle_conf {
+            if let Some(r) = oriented_rect_px(&box_px, a) {
+                return (r, FootprintSource::Angle, fallback);
+            }
+        }
+    }
+    (box_px, FootprintSource::Box, fallback)
+}
+
 fn target_with_multiview(s: &Snapshot, mv: &super::multiview::MultiviewEvidence) -> Result<Target, String> {
+    let sv = target_single_view(s, None)?;
     let st = &s.setup;
     let pose_end = s.input.arm.fk(&s.input.q0);
     // M4: measured top = (fitted plane at object) + height, expressed above configured `table_z_m`.
     let height = mv.height_interval_above_table_m();
     let top_z = mv.top_z_interval_m();
-    let height_source = "multiview";
     let table = st.table_z_m;
     let z_mid = mv.table_base_z_m + 0.5 * (mv.height_interval_m[0] + mv.height_interval_m[1]) / 2.0;
     let project = |px: &[V2], z: f64| -> Option<Vec<V2>> {
         px.iter().map(|p| s.cam.plane_point(&pose_end, *p, z).map(|q| [q[0], q[1]])).collect()
     };
-    let to_px = |n: &[V2]| -> Vec<V2> { n.iter().map(|p| s.cam.to_px(*p)).collect() };
-    let b = s.box_norm;
-    let box_px = to_px(&[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]);
-    let mut fallback: Option<String> = s.evidence.contour_error.clone().map(|e| format!("contour: {e}"));
-    let mut pick: Option<(Vec<V2>, FootprintSource)> = None;
-    if let Some(c) = &s.evidence.contour_norm {
-        match project(&to_px(c), z_mid) {
-            Some(p) => pick = (p.len() >= 3).then(|| (to_px(c), FootprintSource::Contour)),
-            None => fallback = Some("contour: a vertex ray misses the plane".into()),
-        }
-    }
-    if pick.is_none() {
-        if let Some(o) = &s.evidence.obb_corners_norm { pick = Some((to_px(o), FootprintSource::Obb)); }
-    }
-    if pick.is_none() {
-        if let (Some(a), Some(conf)) = (s.evidence.angle_deg, s.evidence.angle_conf) {
-            if conf >= st.align_min_angle_conf {
-                pick = oriented_rect_px(&box_px, a).map(|r| (r, FootprintSource::Angle));
-            }
-        }
-    }
-    let (px, source) = pick.unwrap_or((box_px, FootprintSource::Box));
+    let (px, source, fallback) = pick_footprint_px(s, &pose_end, z_mid);
     let mut raw_poly = project(&px, z_mid).ok_or("the box rays do not meet the table plane in front of the camera")?;
     g::ensure_ccw(&mut raw_poly);
     if g::signed_area(&raw_poly) < 1e-8 { return Err("the projected footprint has no area".into()); }
     let poly = super::multiview::narrow_footprint(&raw_poly, mv)?;
-    // M3: collision/sweep checks use the exact union of the un-narrowed single-view projection
-    // and the measured rectangle inflated by measured XY error.
-    let collision_polys = vec![raw_poly, mv.collision_rect_ccw()];
+    // Rule 2: collision/clearance volumes NEVER shrink below single-view.
+    let collision_height_hi_m = height[1].max(sv.height[1]);
+    let mv_col = mv.collision_rect_ccw();
+    let collision_polys = vec![sv.poly, raw_poly, mv_col.clone()];
+    let carried_lo = vec![sv.poly_lo, mv_col.clone()];
+    let mut carried_hi = vec![sv.poly_hi, mv_col];
+    if let Some(hi_col) = project(&px, table + collision_height_hi_m) {
+        carried_hi.push(hi_col);
+    }
     let raw_lo = project(&px, top_z[0]).unwrap_or_else(|| mv.footprint_poly.clone());
     let raw_hi = project(&px, top_z[1]).unwrap_or_else(|| mv.footprint_poly.clone());
     let lo = super::multiview::clip_or_fallback_poly(&raw_lo, &mv.footprint_poly);
     let hi = super::multiview::clip_or_fallback_poly(&raw_hi, &mv.footprint_poly);
-    // Ray-height spread is now bounded by the multiview height interval `[height[0], height[1]]`.
     let spread = raw_lo.iter().zip(&raw_hi).map(|(a, b)| g::norm2(g::sub2(*a, *b))).fold(0.0, f64::max) / 2.0;
     let c = g::centroid(&poly);
     let (pca_axis, aspect) = g::principal_axis(&poly);
-    let (axis, axis_from_multiview) = if aspect < 1.2 {
-        (mv.yaw_axis(), true)
-    } else {
-        (pca_axis, false)
-    };
+    let (axis, axis_from_multiview) = if aspect < 1.2 { (mv.yaw_axis(), true) } else { (pca_axis, false) };
     let cam_o = s.cam.origin(&pose_end);
     let dist = kinematics::norm(&kinematics::sub(&cam_o, &[c[0], c[1], z_mid]));
     let scale_e = SCALE_ERROR * c[0].hypot(c[1]);
     let he_e = HAND_EYE_ERROR_DEG.to_radians().tan() * dist;
     let contour_e = CONTOUR_ERROR_PX * dist / s.cam.fx.min(s.cam.fy);
     let cam_tan = (cam_o[0] - c[0]).hypot(cam_o[1] - c[1]) / (cam_o[2] - z_mid).abs().max(1e-3);
-    let margin = super::margin::margin(&s.calib, scale_e.max(he_e) + contour_e, contour_e, dist, cam_tan);
+    let hard_error_m = scale_e.max(he_e) + contour_e;
+    let collision_hard_error_m = hard_error_m.max(sv.hard_error_m);
+    let margin = super::margin::margin(&s.calib, hard_error_m, contour_e, dist, cam_tan);
     Ok(Target {
-        poly, collision_polys, poly_lo: lo, poly_hi: hi, source,
+        poly, collision_polys, carried_lo, carried_hi, carried_axis: sv.axis,
+        collision_height_hi_m, collision_hard_error_m,
+        poly_lo: lo, poly_hi: hi, source,
         fallback_reason: if source == FootprintSource::Contour { None } else { fallback },
-        table_z: table, height, height_source, centroid: c, axis, aspect,
+        table_z: table, height, height_source: "multiview", centroid: c, axis, aspect,
         axis_ambiguous: source == FootprintSource::Box || aspect < 1.2,
         axis_from_multiview,
         evidence_from: "multiview",
         multiview_fallback_reason: None,
         projection_spread_m: spread,
-        hard_error_m: scale_e.max(he_e) + contour_e,
+        hard_error_m,
         scale_error_m: scale_e, hand_eye_error_m: he_e, contour_error_m: contour_e,
         view_distance_m: dist, margin,
     })
@@ -629,28 +661,7 @@ fn target_single_view(s: &Snapshot, multiview_fallback_reason: Option<String>) -
     let project = |px: &[V2], z: f64| -> Option<Vec<V2>> {
         px.iter().map(|p| s.cam.plane_point(&pose_end, *p, z).map(|q| [q[0], q[1]])).collect()
     };
-    let to_px = |n: &[V2]| -> Vec<V2> { n.iter().map(|p| s.cam.to_px(*p)).collect() };
-    let b = s.box_norm;
-    let box_px = to_px(&[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]);
-    let mut fallback: Option<String> = s.evidence.contour_error.clone().map(|e| format!("contour: {e}"));
-    let mut pick: Option<(Vec<V2>, FootprintSource)> = None;
-    if let Some(c) = &s.evidence.contour_norm {
-        match project(&to_px(c), z_mid) {
-            Some(p) => pick = (p.len() >= 3).then(|| (to_px(c), FootprintSource::Contour)),
-            None => fallback = Some("contour: a vertex ray misses the plane".into()),
-        }
-    }
-    if pick.is_none() {
-        if let Some(o) = &s.evidence.obb_corners_norm { pick = Some((to_px(o), FootprintSource::Obb)); }
-    }
-    if pick.is_none() {
-        if let (Some(a), Some(conf)) = (s.evidence.angle_deg, s.evidence.angle_conf) {
-            if conf >= st.align_min_angle_conf {
-                pick = oriented_rect_px(&box_px, a).map(|r| (r, FootprintSource::Angle));
-            }
-        }
-    }
-    let (px, source) = pick.unwrap_or((box_px, FootprintSource::Box));
+    let (px, source, fallback) = pick_footprint_px(s, &pose_end, z_mid);
     let mut poly = project(&px, z_mid).ok_or("the box rays do not meet the table plane in front of the camera")?;
     g::ensure_ccw(&mut poly);
     if g::signed_area(&poly) < 1e-8 { return Err("the projected footprint has no area".into()); }
@@ -665,15 +676,20 @@ fn target_single_view(s: &Snapshot, multiview_fallback_reason: Option<String>) -
     let he_e = HAND_EYE_ERROR_DEG.to_radians().tan() * dist;
     let contour_e = CONTOUR_ERROR_PX * dist / s.cam.fx.min(s.cam.fy);
     let cam_tan = (cam_o[0] - c[0]).hypot(cam_o[1] - c[1]) / (cam_o[2] - z_mid).abs().max(1e-3);
-    let margin = super::margin::margin(&s.calib, scale_e.max(he_e) + contour_e, contour_e, dist, cam_tan);
+    let hard_error_m = scale_e.max(he_e) + contour_e;
+    let margin = super::margin::margin(&s.calib, hard_error_m, contour_e, dist, cam_tan);
     let collision_polys = vec![poly.clone()];
+    let carried_lo = vec![lo.clone()];
+    let carried_hi = vec![hi.clone()];
     Ok(Target {
-        poly, collision_polys, poly_lo: lo, poly_hi: hi, source, fallback_reason: if source == FootprintSource::Contour { None } else { fallback }, table_z: table, height, height_source,
+        poly, collision_polys, carried_lo, carried_hi, carried_axis: axis,
+        collision_height_hi_m: height[1], collision_hard_error_m: hard_error_m,
+        poly_lo: lo, poly_hi: hi, source, fallback_reason: if source == FootprintSource::Contour { None } else { fallback }, table_z: table, height, height_source,
         centroid: c, axis, aspect, axis_ambiguous: source == FootprintSource::Box || aspect < 1.2,
         axis_from_multiview: false,
         evidence_from: "single_view",
         multiview_fallback_reason,
-        projection_spread_m: spread, hard_error_m: scale_e.max(he_e) + contour_e, scale_error_m: scale_e, hand_eye_error_m: he_e,
+        projection_spread_m: spread, hard_error_m, scale_error_m: scale_e, hand_eye_error_m: he_e,
         contour_error_m: contour_e, view_distance_m: dist, margin,
     })
 }

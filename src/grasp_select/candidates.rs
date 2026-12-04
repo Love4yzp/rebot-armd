@@ -416,7 +416,12 @@ pub fn hypotheses(s: &Snapshot, t: &Target, chords: &[Chord], stats: &mut CheapS
 pub fn make(s: &Snapshot, t: &Target, ch: &Chord, ci: usize, dir: (DirClass, f64, V2), half_turn: bool, deep: bool, index: usize, stats: &mut CheapStats) -> Result<Hypothesis, Box<(Hypothesis, Rejection)>> {
     stats.generated += 1;
     let (class, tilt, h) = dir;
-    let prism = CollisionPrism::union(&t.collision_polys, t.table_z - 1.0, t.table_z + t.height[1] + TOP_MARGIN_M, t.hard_error_m);
+    let prism = CollisionPrism::union(
+        &t.collision_polys,
+        t.table_z - 1.0,
+        t.table_z + t.collision_height_hi_m + TOP_MARGIN_M,
+        t.collision_hard_error_m,
+    );
     let u = [ch.dir[0], ch.dir[1], 0.0];
     let y_in = if half_turn { u.map(|v| -v) } else { u };
     let base = Hypothesis {
@@ -538,6 +543,11 @@ mod tests {
         let (axis, aspect) = g::principal_axis(&poly);
         Target {
             collision_polys: vec![poly.clone()],
+            carried_lo: vec![poly.clone()],
+            carried_hi: vec![poly.clone()],
+            carried_axis: axis,
+            collision_height_hi_m: 0.04,
+            collision_hard_error_m: 0.005,
             poly_lo: poly.clone(), poly_hi: poly.clone(), poly, source: FootprintSource::Contour, fallback_reason: None, table_z: 0.0, height: [0.03, 0.04], height_source: "evidence",
             centroid: c, axis, aspect, axis_ambiguous: aspect < 1.2, axis_from_multiview: false, evidence_from: "single_view", multiview_fallback_reason: None, projection_spread_m: 0.0, hard_error_m: 0.005, scale_error_m: 0.005,
             hand_eye_error_m: 0.002, contour_error_m: 0.001, view_distance_m: 0.25,

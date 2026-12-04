@@ -432,10 +432,18 @@ pub fn check(s: &Snapshot, t: &Target, acq: &Acquisition, hy: &Hypothesis, work:
         let q = q6(&p.last());
         (Some(p), q)
     } else { (None, q_sep) };
-    // the carried object stays clear of keep-out boxes during the lift
+    // the carried object stays clear of keep-out boxes during the lift (union collision volume)
     let rt = kinematics::transpose(&hy.r);
-    let obj_tcp: Vec<Vec3> = t.poly.iter().flat_map(|v| [t.table_z + 0.002, t.table_z + t.height[1]].map(|z|
-        kinematics::mat_vec(&rt, &kinematics::sub(&[v[0], v[1], z], &hy.g)))).collect();
+    let obj_tcp: Vec<Vec3> = t
+        .collision_polys
+        .iter()
+        .flatten()
+        .flat_map(|v| {
+            [t.table_z + 0.002, t.table_z + t.collision_height_hi_m].map(|z| {
+                kinematics::mat_vec(&rt, &kinematics::sub(&[v[0], v[1], z], &hy.g))
+            })
+        })
+        .collect();
     if let (Some(ws), Some(lp)) = (s.input.ws.as_ref(), lift_path.as_ref()) {
         for q in &lp.q {
             let tcp = motion::end_to_tcp(&s.input.arm.fk(&q6(q)), &s.input.tcp_offset);
@@ -521,7 +529,7 @@ impl CarriedObjectBox {
     /// `table_z + height[1] + TABLE_ERROR_M`, and `poly` at both planes), horizontally inflated
     /// by `hard_error_m`. Does NOT exclude the bottom 2 mm at the table.
     pub fn from_target_grasp(t: &Target, grasp_pose: &Pose) -> Self {
-        let u2 = g::unit2(t.axis);
+        let u2 = g::unit2(t.carried_axis);
         let u = if g::norm2(u2) > 1e-6 { [u2[0], u2[1], 0.0] } else { [1.0, 0.0, 0.0] };
         let v = [-u[1], u[0], 0.0];
         let z_ax = [0.0, 0.0, 1.0];
@@ -532,8 +540,8 @@ impl CarriedObjectBox {
             [u[2], v[2], z_ax[2]],
         ];
         let z0 = t.table_z;
-        let z1 = t.table_z + t.height[1] + super::snapshot::TABLE_ERROR_M;
-        let e = t.hard_error_m.max(0.0);
+        let z1 = t.table_z + t.collision_height_hi_m + super::snapshot::TABLE_ERROR_M;
+        let e = t.collision_hard_error_m.max(0.0);
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         let mut include = |pt: [f64; 2], z: f64| {
@@ -546,13 +554,13 @@ impl CarriedObjectBox {
             lo[2] = lo[2].min(z);
             hi[2] = hi[2].max(z);
         };
-        for &pt in &t.poly_lo {
+        for &pt in t.carried_lo.iter().flatten() {
             include(pt, z0);
         }
-        for &pt in &t.poly_hi {
+        for &pt in t.carried_hi.iter().flatten() {
             include(pt, z1);
         }
-        for &pt in &t.poly {
+        for &pt in t.collision_polys.iter().flatten() {
             include(pt, z0);
             include(pt, z1);
         }
