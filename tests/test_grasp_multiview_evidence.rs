@@ -1024,3 +1024,392 @@ fn item_m5_and_sim_a_b_untruncated_height_and_curved_banana_footprint_hit() {
     );
     assert!(err.is_err(), "genuinely moved banana must be rejected");
 }
+
+#[tokio::test]
+async fn fix3_item1_strict_capture_time_refuses_cached_reply_50ms_before_settle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (c, s) = mounted();
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.30]);
+    let sc = make_scene(q).await;
+    let poly = rect_poly([0.27, 0.0], 0.050, 0.050, 0.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &poly, 0.040);
+    let mref = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.040, 0.0, box_norm, |_| {}).await;
+
+    // Spin up a loopback continuous HTTP detector (`per_request_pipelines: false`) that simulates a
+    // cached reply captured 50 ms BEFORE the settle boundary (`t0`), delayed by 150 ms RTT:
+    // - age_ms is measured at request arrival (`elapsed_since_t0 + 50 ms`), then delayed 150 ms;
+    // - optimistic `received - age_ms` is `t0 + 100 ms` (falsely appears post-settle if wait_ms
+    //   is credited against RTT);
+    // - strict `policy_captured_at = received - (age_ms + RTT) = t0 - 50 ms` (< settle).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(port >= 19000, "ephemeral loopback port {port} should be >= 19000");
+    let t0 = Instant::now();
+    let det_box = box_norm;
+    let srv = tokio::spawn(async move {
+        let mut next_fid: u64 = 10;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let body = if first_line.contains("/api/mode") {
+                json!({
+                    "api_version": 2,
+                    "per_request_pipelines": false,
+                    "instance_id": "prov-1",
+                    "models": {"generation": 0, "swap": {"state": "idle", "generation": 0}, "resident": {"detector": "seg", "depth": null}}
+                })
+                .to_string()
+            } else {
+                let age_at_arrival_ms = t0.elapsed().as_millis() as f64 + 50.0;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                next_fid += 1;
+                json!({
+                    "frame_id": next_fid,
+                    "age_ms": age_at_arrival_ms,
+                    "width": 640,
+                    "height": 360,
+                    "instance_id": "prov-1",
+                    "model_generation": 0,
+                    "detections": [{"name": "box", "score": 0.95, "box_norm": det_box}]
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let http_src = Arc::new(grasp::HttpDetectionSource {
+        upstream: armd::api::proxy::DetectorUpstream::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+        image_size_px: [640.0, 360.0],
+    });
+    let live_body = json!({
+        "label": "box",
+        "box_norm": box_norm,
+        "frame_id": 7,
+        "strategy": "legacy",
+        "measurement_ref": mref,
+        "evidence": {"contour": contour, "height_m": [0.035, 0.045]}
+    });
+    let stamp = sc.sup.inner().read().await.current_admission_stamp();
+    let err = grasp::start(&sc.sup, stamp, http_src.clone(), &live_body).await.unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("MEASUREMENT_REF_TARGET_MOVED"));
+    assert!(
+        sc.sup.inner().read().await.last_action.is_none(),
+        "cached continuous reply 50 ms before settle must be refused before any command"
+    );
+
+    let dry_res = grasp::dry_run_task(
+        &sc.sup,
+        http_src.as_ref(),
+        &json!({
+            "label": "box", "box_norm": box_norm, "frame_id": 7, "dry_run": true,
+            "strategy": "legacy", "measurement_ref": mref,
+            "evidence": {"contour": contour, "height_m": [0.035, 0.045]}
+        }),
+    )
+    .await
+    .fields();
+    assert_eq!(dry_res["reachable"], json!(false));
+    assert_eq!(dry_res["code"], json!("MEASUREMENT_REF_TARGET_MOVED"));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn fix3_item2_geometric_uniqueness_allows_far_same_label_and_refuses_near_or_overlapping() {
+    let (c, s) = mounted();
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.34]);
+    let sc = make_scene(q).await;
+    let cam = &sc.cam;
+    let pose = &sc.start;
+
+    // Measured 50x50 mm box at (0.27, 0.0), height 40 mm.
+    let poly = rect_poly([0.27, 0.0], 0.050, 0.050, 0.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &poly, 0.040);
+    let mref = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.040, 0.0, box_norm, |_| {}).await;
+    let body = json!({
+        "label": "box", "box_norm": box_norm, "dry_run": true, "strategy": "adaptive",
+        "measurement_ref": mref, "evidence": {"contour": contour, "height_m": [0.035, 0.045]}
+    });
+
+    // Helper: project a small non-overlapping box centred at a 3D point on mid-height plane.
+    let z_mid = sc.setup.table_z_m + 0.020;
+    let project_small_box = |xy: [f64; 2], half_n: f64| -> [f64; 4] {
+        let p = cam.to_norm(cam.project(&pose, &[xy[0], xy[1], z_mid]).unwrap());
+        [
+            (p[0] - half_n).clamp(0.0, 1.0),
+            (p[1] - half_n).clamp(0.0, 1.0),
+            (p[0] + half_n).clamp(0.0, 1.0),
+            (p[1] + half_n).clamp(0.0, 1.0),
+        ]
+    };
+
+    // Case 1: Far-away same-label object (55 mm away from centre = 30 mm outside footprint edge,
+    // well outside 2× measured error ~16 mm, no box overlap, even though image centre distance is
+    // < 0.25 norm!) -> ALLOWED.
+    let far_box = project_small_box([0.325, 0.0], 0.01);
+    let c_main = grasp::box_centre(&box_norm);
+    let c_far = grasp::box_centre(&far_box);
+    let norm_dist = (c_far[0] - c_main[0]).hypot(c_far[1] - c_main[1]);
+    assert!(norm_dist < 0.25, "test verifies far object works even inside old 0.25 norm radius (dist={norm_dist:.3})");
+    assert_eq!(grasp::iou(&box_norm, &far_box), 0.0, "far box must not overlap matched box");
+    let far_src = ScriptedSource {
+        instance_id: Some("prov-1".into()),
+        detections: json!([
+            {"name": "box", "score": 0.95, "box_norm": box_norm},
+            {"name": "box", "score": 0.90, "box_norm": far_box},
+        ]),
+        frame_id: 40,
+    };
+    let r_far = grasp::dry_run_task(&sc.sup, &far_src, &body).await.fields();
+    assert_eq!(r_far["reachable"], json!(true), "far-away same-label object must be allowed: {r_far:?}");
+
+    // Case 2: Another same-label detection whose box OVERLAPS the matched box -> REFUSED.
+    let overlap_box = [
+        box_norm[2] - 0.01,
+        box_norm[1],
+        (box_norm[2] + 0.08).min(1.0),
+        box_norm[3],
+    ];
+    assert!(grasp::iou(&box_norm, &overlap_box) > 0.0);
+    let overlap_src = ScriptedSource {
+        instance_id: Some("prov-1".into()),
+        detections: json!([
+            {"name": "box", "score": 0.95, "box_norm": box_norm},
+            {"name": "box", "score": 0.85, "box_norm": overlap_box},
+        ]),
+        frame_id: 41,
+    };
+    let r_ov = grasp::dry_run_task(&sc.sup, &overlap_src, &body).await.fields();
+    assert_eq!(r_ov["reachable"], json!(false));
+    assert_eq!(r_ov["code"], json!("MEASUREMENT_REF_TARGET_MOVED"));
+
+    // Case 3: Non-overlapping same-label detection whose mid-height box-centre ray hits within 2×
+    // measured error (~0.008 m -> 2× = 0.016 m; edge at y=0.025, centre at y=0.033 -> 8 mm outside
+    // footprint edge, non-overlapping small box) -> REFUSED.
+    let near_box = project_small_box([0.27, 0.034], 0.002);
+    assert_eq!(grasp::iou(&box_norm, &near_box), 0.0, "near box must be non-overlapping to isolate ray hit");
+    let near_src = ScriptedSource {
+        instance_id: Some("prov-1".into()),
+        detections: json!([
+            {"name": "box", "score": 0.95, "box_norm": box_norm},
+            {"name": "box", "score": 0.85, "box_norm": near_box},
+        ]),
+        frame_id: 42,
+    };
+    let r_near = grasp::dry_run_task(&sc.sup, &near_src, &body).await.fields();
+    assert_eq!(r_near["reachable"], json!(false), "ray within 2x measured error must refuse: {r_near:?}");
+    assert_eq!(r_near["code"], json!("MEASUREMENT_REF_TARGET_MOVED"));
+}
+
+#[tokio::test]
+async fn fix3_item3_target_union_height_range_sv_60mm_measured_30mm_catches_off_pad_contact() {
+    use armd::grasp_select::candidates::off_pad_contact;
+    use armd::grasp_select::snapshot::{self, ToolVolumes};
+
+    let (c, s) = mounted();
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.34]);
+    let sc = make_scene(q).await;
+    let poly = rect_poly([0.27, 0.0], 0.050, 0.040, 0.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &poly, 0.035);
+    let mref = insert_record(&sc, "box", [0.27, 0.0], 0.040, 0.050, 0.036, 0.0, box_norm, |rec| {
+        rec.height_interval_m = [0.030, 0.042];
+    }).await;
+
+    let stamp = sc.sup.inner().read().await.current_admission_stamp();
+    let mv_body = json!({
+        "label": "box", "box_norm": box_norm, "strategy": "adaptive",
+        "measurement_ref": mref,
+        "evidence": {"contour": contour, "height_m": [0.060, 0.080]}
+    });
+    let mv_t = {
+        let inner = sc.sup.inner().read().await;
+        let p = grasp::prepare_with_evidence(&inner, sc.sup.multiview_evidence(), &mv_body, stamp.estop_epoch).unwrap();
+        snapshot::target(&p.adaptive.unwrap().snapshot).unwrap()
+    };
+    assert_eq!(mv_t.evidence_from, "multiview");
+    assert!((mv_t.collision_height_lo_m - 0.030).abs() < 1e-6, "lo={}", mv_t.collision_height_lo_m);
+    assert!((mv_t.collision_height_hi_m - 0.080).abs() < 1e-6, "hi={}", mv_t.collision_height_hi_m);
+
+    // Finger shank placed horizontally at z = table_z + 0.050 m (above measured [30, 42] mm, below
+    // SV lower 60 mm) and at z = table_z + 0.065 m (inside SV [60, 80] mm): both caught!
+    let tool = ToolVolumes::b601dm_assumed(0.09, 0.075);
+    let max_x = mv_t.collision_polys.iter().flatten().map(|v| v[0]).fold(f64::NEG_INFINITY, f64::max);
+    let max_y = mv_t.collision_polys.iter().flatten().map(|v| v[1].abs()).fold(0.0_f64, f64::max);
+    let w = (2.0 * max_y - 0.008).max(0.010);
+    for z_off in [0.030, 0.050, 0.065] {
+        let pose = Pose::new(kinematics::IDENTITY, [max_x + 0.035, 0.0, mv_t.table_z + z_off]);
+        assert!(
+            off_pad_contact(&tool, &mv_t, &pose, w).is_some(),
+            "off_pad_contact must catch vertex in union height range at z_off={z_off:.3} m"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fix3_item4_dry_run_and_live_with_ref_refuse_model_switch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SwitchCheckSource {
+        resident_detector: &'static str,
+        box_norm: [f64; 4],
+        set_models_calls: AtomicUsize,
+    }
+    impl DetectionSource for SwitchCheckSource {
+        fn inference_enabled(&self) -> BoxFuture<'_, Result<bool, String>> { Box::pin(async { Ok(true) }) }
+        fn set_inference(&self, _: bool) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+        fn next_frame(&self, _: Option<u64>, _: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+            let dets = grasp::parse_detections(
+                &json!([{"name": "box", "score": 0.95, "box_norm": self.box_norm}]),
+                [640.0, 360.0],
+            );
+            Box::pin(async move {
+                let now = Instant::now();
+                Ok(Some(DetectionFrame {
+                    frame_id: 50,
+                    captured_at: now,
+                    policy_captured_at: Some(now),
+                    image_size_px: [640.0, 360.0],
+                    detections: dets,
+                    depth: None,
+                    model_generation: Some(0),
+                    instance_id: Some("prov-1".into()),
+                }))
+            })
+        }
+        fn trigger_with_focus(
+            &self,
+            _: &'static [&'static str],
+            _: u64,
+            _: Option<&grasp::MaskFocus>,
+        ) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+            self.next_frame(None, 0)
+        }
+        fn set_models(&self, _: &Value) -> BoxFuture<'_, Result<(u16, Value), String>> {
+            self.set_models_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok((200, json!({"generation": 1}))) })
+        }
+        fn mode_info(&self) -> BoxFuture<'_, Result<ModeInfo, String>> {
+            let det = self.resident_detector;
+            Box::pin(async move {
+                let v = json!({
+                    "api_version": 2,
+                    "per_request_pipelines": true,
+                    "instance_id": "prov-1",
+                    "models": {
+                        "generation": 0,
+                        "swap": {"state": "idle", "generation": 0},
+                        "resident": {"detector": det, "depth": null},
+                        "catalogue": [
+                            {"name": "detect", "kind": "detect", "slot": "detector"},
+                            {"name": "seg", "kind": "segment", "slot": "detector"}
+                        ]
+                    }
+                });
+                Ok(ModeInfo::parse(Some(&v)))
+            })
+        }
+    }
+
+    let (c, mut s) = mounted();
+    s.tasks.insert(
+        "pick_seg".into(),
+        grasp::GraspTask {
+            description: None,
+            planner: Some(grasp::Planner::Adaptive),
+            requires: grasp::TaskRequires::default(),
+            models: Some(grasp::TaskModels {
+                detector: Some(Some("seg".into())),
+                depth: None,
+            }),
+            overrides: serde_json::Map::new(),
+        },
+    );
+    s.tasks.insert(
+        "pick_top_seg".into(),
+        grasp::GraspTask {
+            description: None,
+            planner: Some(grasp::Planner::TopDown),
+            requires: grasp::TaskRequires::default(),
+            models: Some(grasp::TaskModels {
+                detector: Some(Some("seg".into())),
+                depth: None,
+            }),
+            overrides: serde_json::Map::new(),
+        },
+    );
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.30]);
+    let mut sc = make_scene(q).await;
+    sc.sup.inner().write().await.set_grasp_setup(s.clone());
+    sc.setup = s;
+    let poly = rect_poly([0.27, 0.0], 0.050, 0.050, 0.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &poly, 0.040);
+    let mref = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.040, 0.0, box_norm, |_| {}).await;
+
+    // Provider currently runs "detect", task wants "seg" -> model switch needed -> refused!
+    let src_need_switch = Arc::new(SwitchCheckSource {
+        resident_detector: "detect",
+        box_norm,
+        set_models_calls: AtomicUsize::new(0),
+    });
+    for (task_name, strat_desc) in [("pick_seg", "adaptive"), ("pick_top_seg", "top_down")] {
+        let dry_res = grasp::dry_run_task(
+            &sc.sup,
+            src_need_switch.as_ref(),
+            &json!({
+                "label": "box", "box_norm": box_norm, "dry_run": true,
+                "task": task_name, "measurement_ref": mref,
+                "evidence": {"contour": contour, "height_m": [0.035, 0.045]}
+            }),
+        )
+        .await
+        .fields();
+        assert_eq!(dry_res["reachable"], json!(false), "{strat_desc} dry-run must be not reachable: {dry_res:?}");
+        assert_eq!(dry_res["code"], json!("MEASUREMENT_REF_MODEL_SWITCH"), "{strat_desc}: {dry_res:?}");
+        assert_eq!(dry_res["needs_model_switch"], json!(true));
+    }
+
+    // Live start must also refuse with MEASUREMENT_REF_MODEL_SWITCH without calling set_models.
+    let stamp = sc.sup.inner().read().await.current_admission_stamp();
+    let err = grasp::start(
+        &sc.sup,
+        stamp,
+        src_need_switch.clone(),
+        &json!({
+            "label": "box", "box_norm": box_norm, "task": "pick_seg", "measurement_ref": mref,
+            "evidence": {"contour": contour, "height_m": [0.035, 0.045]}
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("MEASUREMENT_REF_MODEL_SWITCH"));
+    assert_eq!(src_need_switch.set_models_calls.load(Ordering::SeqCst), 0, "must not switch models before refusing");
+    assert!(sc.sup.inner().read().await.last_action.is_none());
+
+    // Control: when "seg" is ALREADY resident, no model switch is needed -> reachable!
+    let src_already_seg = SwitchCheckSource {
+        resident_detector: "seg",
+        box_norm,
+        set_models_calls: AtomicUsize::new(0),
+    };
+    let dry_ok = grasp::dry_run_task(
+        &sc.sup,
+        &src_already_seg,
+        &json!({
+            "label": "box", "box_norm": box_norm, "dry_run": true,
+            "task": "pick_seg", "measurement_ref": mref,
+            "evidence": {"contour": contour, "height_m": [0.035, 0.045]}
+        }),
+    )
+    .await
+    .fields();
+    assert_eq!(dry_ok["reachable"], json!(true), "already-loaded model must stay reachable: {dry_ok:?}");
+    assert!(dry_ok.get("needs_model_switch").is_none());
+}
