@@ -1435,8 +1435,8 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         let _ = self.drain_rx_bounded(64, None, Duration::from_micros(2000));
         Ok(self.cached_states.clone())
     }
-    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { Some(self) }
-    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { Some(self) }
+    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.rt_active().then_some(self) }
+    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { self.rt_active().then_some(self) }
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
     #[cfg(not(target_arch = "wasm32"))]
