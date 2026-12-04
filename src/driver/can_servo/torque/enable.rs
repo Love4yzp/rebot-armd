@@ -1521,7 +1521,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     pub(in crate::driver::can_servo) fn enable_confirm_snapshot(&self, unsent_mask: u32) -> (u32, bool, Option<usize>) {
-        const FRESHNESS_LIMIT: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as FRESHNESS_LIMIT;
         let n = self.motor_ids.len().min(handshake::MAX_MASK_JOINTS);
         let mut confirmed_mask = 0u32;
         let mut all_post_fb = !self.motor_ids.is_empty() && !self.awaiting_rx_boundary && unsent_mask == 0;

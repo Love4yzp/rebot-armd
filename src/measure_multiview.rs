@@ -146,7 +146,7 @@ pub const BRACKET_RAD: f32 = 0.002;
 pub const BRACKET_REFINED_RAD: f32 = 0.005;
 pub const SNAPSHOT_TRIES: usize = 3;
 pub const SNAPSHOT_GAP_RETRY: Duration = Duration::from_millis(500);
-pub const FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
+pub use crate::driver::common::feedback::FEEDBACK_MAX_AGE;
 /// Maximum time to wait after a gray frame fetch for every arm joint to receive fresh hardware
 /// feedback (`ts >= fetch_completed`) before failing with `STALE_TELEMETRY`.
 pub const FEEDBACK_WAIT_MAX: Duration = Duration::from_millis(500);

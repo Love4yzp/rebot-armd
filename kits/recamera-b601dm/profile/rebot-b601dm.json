@@ -1,5 +1,6 @@
 {
   "profile_id": "rebot_b601dm",
+  "vendor": "damiao",
   "profile_version": 1,
   "dof": 7,
   "joint_names": [

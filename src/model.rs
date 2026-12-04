@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 mod motion_limit;
 mod servo_limits;
+mod vendor;
 pub use motion_limit::{MotionLimit, MotionLimitReason};
 
 pub(crate) mod motor_settings;
@@ -1555,6 +1556,9 @@ pub struct ArmConfig {
     /// Optional profile identifier (e.g. "rebot_b601dm", "rebot_b601rs", "so_arm101").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
+    /// Explicit motor vendor binding (`"damiao"`, `"feetech"`, `"robstride"`, `"fashionstar"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<VendorBinding>,
     /// Arm profile contract version; missing in older profiles, which are version 1.
     #[serde(default = "default_profile_version")]
     pub profile_version: u32,
@@ -1801,6 +1805,7 @@ impl Default for ArmConfig {
 
         Self {
             profile_id: None,
+            vendor: None,
             profile_version: ARM_PROFILE_VERSION,
             dof,
             joint_names,
@@ -2714,6 +2719,7 @@ impl ArmConfig {
                 return Err("non-stock active_tool identity must have schema_version=1, valid tool id, 'v1:' config_digest, and matching tcp_offset_m".into());
             }
         }
+        self.validate_explicit_vendor()?;
         self.validate_control_mode()?;
         Ok(())
     }
@@ -2794,52 +2800,6 @@ impl ArmConfig {
             }
             _ => None,
         }
-    }
-
-    /// Infer the hardware vendor binding from profile sections when no CLI `--follower` binding
-    /// is supplied (e.g. `--follower mock` / `--follower sim` or standalone profile inspection).
-    pub fn infer_vendor_binding(&self) -> Option<VendorBinding> {
-        if let Some(entries) = &self.control_mode {
-            if let Some(v) = entries.iter().flatten().find_map(|e| e.vendor) {
-                return Some(v);
-            }
-        }
-        if self.has_feetech_config()
-            || self
-                .profile_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("so_arm"))
-        {
-            return Some(VendorBinding::Feetech);
-        }
-        if self.damiao_ranges.is_some()
-            || self.damiao_gripper.is_some()
-            || self.kinematics == Some(KinematicsModel::RebotDevArm)
-            || self.gravity_model == Some(GravityModel::RebotDevArm)
-            || self.profile_id.as_deref() == Some("rebot_b601dm")
-        {
-            return Some(VendorBinding::Damiao);
-        }
-        if self.profile_id.as_deref() == Some("rebot_b601_rs") {
-            return Some(VendorBinding::RobStride);
-        }
-        None
-    }
-
-    fn validate_vendor_profile_sections(&self, vendor: VendorBinding) -> Result<(), String> {
-        if vendor != VendorBinding::Damiao
-            && (self.damiao_ranges.is_some() || self.damiao_gripper.is_some())
-        {
-            return Err(format!(
-                "vendor '{vendor}' conflicts with damiao_ranges / damiao_gripper in profile"
-            ));
-        }
-        if vendor != VendorBinding::Feetech && self.has_feetech_config() {
-            return Err(format!(
-                "vendor '{vendor}' conflicts with feetech section in profile"
-            ));
-        }
-        Ok(())
     }
 
     fn active_impedance_wire_range(
@@ -3666,6 +3626,7 @@ impl ArmConfig {
 
         Self {
             profile_id: Some("rebot_b601dm".to_string()),
+            vendor: Some(VendorBinding::Damiao),
             profile_version: ARM_PROFILE_VERSION,
             dof,
             joint_names,

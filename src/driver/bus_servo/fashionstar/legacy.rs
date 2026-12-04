@@ -437,7 +437,7 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         if self.last_feedback_instant.is_empty() {
             return false;
         }
-        const FRESHNESS_LIMIT: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as FRESHNESS_LIMIT;
         self.last_feedback_instant
             .iter()
             .all(|opt| opt.is_some_and(|instant| self.since(instant) <= FRESHNESS_LIMIT))

@@ -288,7 +288,7 @@ impl SupervisorInner {
         // fresh and finite. In `DriverSlot::Exclusive`, borrows directly with zero lock; in
         // `DriverSlot::Legacy` / external test mutex, uses non-blocking `try_lock`.
         self.measured_hold.clear();
-        const ESTOP_FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as ESTOP_FEEDBACK_MAX_AGE;
         let dof = self.config.dof;
         let feedback_numeric_valid = self.feedback_numeric_valid;
         let has_driver = ext_driver.is_some() || self.driver.is_some();
