@@ -685,7 +685,13 @@ impl SupervisorInner {
                     &mut bounds_buf,
                 );
                 #[cfg(not(target_arch = "wasm32"))]
-                shadow_rt.drain_from_driver(drv);
+                shadow_rt.tap_driver_torque_progress_post_call(
+                    drv,
+                    crate::torque::WriteKind::Enable,
+                    0,
+                    &started,
+                    dof,
+                );
                 let timeout_readbacks = drv.take_enable_timeout_readbacks();
                 (started, enable_fb, drv_now, snap, timeout_readbacks)
             };

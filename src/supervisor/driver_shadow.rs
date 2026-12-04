@@ -670,12 +670,24 @@ impl SupervisorInner {
         }
     }
 
+    /// Current lease generation used strictly for `(cause, lease_gen)` Stop/LeaseLoss dedupe.
+    #[inline]
+    pub(crate) fn shadow_current_lease_gen(&self) -> u64 {
+        self.active_lease
+            .as_ref()
+            .map(|a| a.generation)
+            .unwrap_or(self.fenced_lease_generation)
+    }
+
     #[inline]
     pub(crate) fn shadow_record_user_stop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let gen = self.current_stop_gen();
-            self.shadow_record_user_stop_for(crate::torque::shadow::ShadowStopCause::UserStop, gen);
+            let lease_gen = self.shadow_current_lease_gen();
+            self.shadow_record_user_stop_for(
+                crate::torque::shadow::ShadowStopCause::UserStop,
+                lease_gen,
+            );
         }
     }
 
@@ -684,11 +696,15 @@ impl SupervisorInner {
     pub(crate) fn shadow_record_user_stop_for(
         &mut self,
         cause: crate::torque::shadow::ShadowStopCause,
-        gen: u64,
+        lease_gen: u64,
     ) {
         if self.torque_shadow.is_enabled() {
             self.sync_shadow_fault_latches();
-            if !self.torque_shadow.tap_tracker_mut().should_emit_stop(cause, gen) {
+            if !self
+                .torque_shadow
+                .tap_tracker_mut()
+                .should_emit_stop(cause, lease_gen)
+            {
                 return;
             }
             self.torque_shadow.tap_tracker_mut().clear_grasp_dedup();
@@ -749,14 +765,14 @@ impl SupervisorInner {
     pub(crate) fn shadow_record_lease_loss_for(
         &mut self,
         cause: crate::torque::shadow::ShadowLeaseLossCause,
-        gen: u64,
+        lease_gen: u64,
     ) {
         if self.torque_shadow.is_enabled() {
             self.sync_shadow_fault_latches();
             if !self
                 .torque_shadow
                 .tap_tracker_mut()
-                .should_emit_lease_loss(cause, gen)
+                .should_emit_lease_loss(cause, lease_gen)
             {
                 return;
             }
@@ -768,16 +784,6 @@ impl SupervisorInner {
                     live_is_torqued: self.is_torqued,
                     live_stopped: !matches!(self.safety.state(), SafetyState::Moving),
                 });
-        }
-    }
-
-    #[inline]
-    pub(crate) fn shadow_clear_disconnect_hold_dedup(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.torque_shadow.is_enabled() {
-            self.torque_shadow
-                .tap_tracker_mut()
-                .clear_disconnect_hold_dedup();
         }
     }
 
@@ -854,8 +860,59 @@ impl SupervisorInner {
         let _ = live_refusal;
     }
 
+    /// Post-call executor tap for arm motion / isolated-hold outputs returned by `tick_arm_output`
+    /// (for non-Damiao drivers with zero in-driver RT staging).
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn shadow_record_grasp_intent(&mut self, intent: crate::driver::PosForceIntent) {
+    pub(crate) fn shadow_tap_tick_output(&mut self, tick_output: &TickOutput) {
+        if !self.torque_shadow.is_enabled() {
+            return;
+        }
+        let (kind, sent_mask, unsent, now) = match *tick_output {
+            TickOutput::Complete { is_hold: false, now, sent_mask, .. } => (
+                crate::torque::WriteKind::Motion,
+                sent_mask,
+                crate::torque::MotorWriteOutcome::Sent,
+                now,
+            ),
+            TickOutput::Deferred { is_hold: false, now, sent_mask, .. } => (
+                crate::torque::WriteKind::Motion,
+                sent_mask,
+                crate::torque::MotorWriteOutcome::Deferred,
+                now,
+            ),
+            TickOutput::Expired { is_hold: false, now, sent_mask, .. } => (
+                crate::torque::WriteKind::Motion,
+                sent_mask,
+                crate::torque::MotorWriteOutcome::Deferred,
+                now,
+            ),
+            TickOutput::Error { is_hold: false, now, sent_mask, .. } => (
+                crate::torque::WriteKind::Motion,
+                sent_mask,
+                crate::torque::MotorWriteOutcome::Failed,
+                now,
+            ),
+            _ => return,
+        };
+        let dof = self.config.dof.min(crate::torque::MAX_CHANNELS);
+        let full_mask = if dof >= 64 { u64::MAX } else { (1u64 << dof) - 1 };
+        let shadow_rt = &mut self.torque_shadow;
+        if let Some(d) = self.driver.as_mut() {
+            let _ = d.try_with_mut(|drv| {
+                if drv.shadow().uses_post_call_executor_tap() {
+                    shadow_rt.tap_driver_write_post_call(drv, kind, full_mask, sent_mask, unsent, now);
+                }
+            });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shadow_record_grasp_outcome(
+        &mut self,
+        intent: crate::driver::PosForceIntent,
+        live_sent_accepted: bool,
+    ) {
         #[cfg(not(target_arch = "wasm32"))]
         if self.torque_shadow.is_enabled() {
             let Some(g_idx) = self.config.gripper_index() else {
@@ -893,18 +950,20 @@ impl SupervisorInner {
                 g_idx as u8,
                 setpoint_rad,
                 force_limit_raw,
+                live_sent_accepted,
             ) {
                 self.torque_shadow.enqueue(
                     crate::torque::shadow::ShadowInputKind::GraspStateUpdate {
                         channel: g_idx as u8,
                         setpoint_rad,
                         force_limit_raw,
+                        live_sent_accepted,
                     },
                 );
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = intent;
+        let _ = (intent, live_sent_accepted);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1005,7 +1064,17 @@ impl SupervisorInner {
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
     pub fn test_record_grasp_intent(&mut self, intent: crate::driver::PosForceIntent) {
-        self.shadow_record_grasp_intent(intent);
+        self.shadow_record_grasp_outcome(intent, true);
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_record_grasp_outcome(
+        &mut self,
+        intent: crate::driver::PosForceIntent,
+        live_sent_accepted: bool,
+    ) {
+        self.shadow_record_grasp_outcome(intent, live_sent_accepted);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

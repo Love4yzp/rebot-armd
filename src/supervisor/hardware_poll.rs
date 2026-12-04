@@ -755,7 +755,8 @@ impl SupervisorInner {
                     driver,
                 );
                 #[cfg(not(target_arch = "wasm32"))]
-                self.torque_shadow.drain_from_driver(driver);
+                self.torque_shadow
+                    .tap_driver_read_post_call(driver, &sc.states, self.config.dof);
             };
             let poll_res = if use_try {
                 d.try_with_mut(run_poll)

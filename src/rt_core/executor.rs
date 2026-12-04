@@ -30,7 +30,7 @@ use super::ids::ArmId;
 use super::mailbox::TargetWriter;
 use super::ops::{
     CoreOps, PlanSlot, PlanningSnapshot, ReleaseEngine, SubReleaseBudget, SubReleaseWakeKind,
-    MAX_SERVICE_WAKES, SUB_RELEASE_SHADOW_MARGIN,
+    MAX_SERVICE_WAKES,
 };
 use super::publish::{Snapshot, StateHub};
 use super::sched::{MemoryLock, RtReadiness, RtSchedConfig};

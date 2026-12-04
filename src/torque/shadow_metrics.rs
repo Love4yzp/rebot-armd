@@ -525,7 +525,7 @@ pub enum ShadowLeaseLossCause {
 pub struct ShadowTapTracker {
     pub observed_fault_kinds: u16,
     pub default_gripper_force_raw: Option<u16>,
-    pub last_grasp_sig: Option<(u8, u32, Option<u16>)>,
+    pub last_grasp_sig: Option<(u8, u32, Option<u16>, bool)>,
     pub last_user_stop_gen: Option<u64>,
     pub last_policy_stop_gen: Option<u64>,
     pub last_collision_guard_gen: Option<u64>,
@@ -566,21 +566,16 @@ impl ShadowTapTracker {
     }
 
     #[inline]
-    pub fn should_emit_lease_loss(&mut self, cause: ShadowLeaseLossCause, gen: u64) -> bool {
+    pub fn should_emit_lease_loss(&mut self, cause: ShadowLeaseLossCause, lease_gen: u64) -> bool {
         let slot = match cause {
             ShadowLeaseLossCause::DisplacedLease => &mut self.last_displaced_lease_gen,
             ShadowLeaseLossCause::DisconnectHold => &mut self.last_disconnect_hold_gen,
         };
-        if *slot == Some(gen) {
+        if *slot == Some(lease_gen) {
             return false;
         }
-        *slot = Some(gen);
+        *slot = Some(lease_gen);
         true
-    }
-
-    #[inline]
-    pub fn clear_disconnect_hold_dedup(&mut self) {
-        self.last_disconnect_hold_gen = None;
     }
 
     #[inline]
@@ -600,11 +595,12 @@ impl ShadowTapTracker {
         channel: u8,
         setpoint_rad: f32,
         force_limit_raw: Option<u16>,
+        live_sent_accepted: bool,
     ) -> bool {
         if !setpoint_rad.is_finite() {
             return false;
         }
-        let sig = (channel, setpoint_rad.to_bits(), force_limit_raw);
+        let sig = (channel, setpoint_rad.to_bits(), force_limit_raw, live_sent_accepted);
         if self.last_grasp_sig == Some(sig) {
             return false;
         }

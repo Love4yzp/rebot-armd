@@ -848,6 +848,7 @@ impl SupervisorInner {
                     };
                     let ctx = mint_spec.mint_at(requested_at);
                     drv.tx_mut().set_disable_authority(None, active_lease_gen);
+                    let prev_dispatched_mask = drv.disable_dispatched_mask();
                     let res = with_requested_disable_context(drv, Some(ctx), |d| {
                         if broker_owned || rt_executor_owned || d.supports_rt_executor().is_ok() {
                             d.begin_disable_torque_budgeted(disable_kind, 0)
@@ -867,7 +868,13 @@ impl SupervisorInner {
                         &mut bounds_buf,
                     );
                     #[cfg(not(target_arch = "wasm32"))]
-                    shadow_rt.drain_from_driver(drv);
+                    shadow_rt.tap_driver_torque_progress_post_call(
+                        drv,
+                        crate::torque::WriteKind::DisableRequested,
+                        prev_dispatched_mask,
+                        &res,
+                        dof,
+                    );
                     (res, requested_at, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask, snap)
                 }) {
                     Ok(v) => Ok(v),

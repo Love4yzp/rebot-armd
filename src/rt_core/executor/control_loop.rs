@@ -140,7 +140,7 @@ pub(super) fn run(
                     Instant,
                     u64,
                     u64,
-                    u64,
+                    (u32, Duration),
                     (super::ops::ReleaseReport, Instant, u64, SubReleaseBudget),
                 )> {
                     let _guard = ReleaseGuard::enter();
@@ -282,7 +282,6 @@ pub(super) fn run(
                         state.flush_pending_maint_reply(core);
                         state.emit_estop_ack_if_advanced(core);
                         state.drain_retired_states(core, now_inst());
-                        core.flush_torque_shadow();
                         if captured_any
                             || session_terms > 0
                             || engine.take_urgent_replies_flushed()
@@ -524,17 +523,6 @@ pub(super) fn run(
                     let release_period_ns = next_release_ns.saturating_sub(scheduled_ns).max(1);
                     let optional_margin = crate::driver::OPTIONAL_WORK_RELEASE_MARGIN
                         .min(Duration::from_nanos(release_period_ns / 2));
-                    let shadow_urgent = release_flags != 0
-                        || report.stopped
-                        || control_stop.load(Ordering::Acquire);
-                    let shadow_t0_ns = now_ns_fn();
-                    let _ = core.flush_torque_shadow_if_budget_with_clock(
-                        shadow_urgent,
-                        now_inst,
-                        release_deadline,
-                        optional_margin,
-                    );
-                    let shadow_flush_ns = now_ns_fn().saturating_sub(shadow_t0_ns);
 
                     let wake_budget = SubReleaseBudget::for_release(
                         release_start,
@@ -548,7 +536,7 @@ pub(super) fn run(
                         post_t0,
                         step_return_ns,
                         post_cpu_start_ns,
-                        shadow_flush_ns,
+                        (release_flags, optional_margin),
                         (report, release_deadline, next_release_ns, wake_budget),
                     ))
                 },
@@ -561,6 +549,9 @@ pub(super) fn run(
         let mut step_return_ns: Option<u64> = None;
         let mut step_post_cpu_start_ns: Option<u64> = None;
         let mut step_shadow_flush_ns: u64 = 0;
+        let mut step_release_flags: u32 = 0;
+        let mut step_shadow_window: Option<(Instant, Duration)> = None;
+        let mut wake_shadow_urgent = false;
         let mut step_wake_sleep_ns: u64 = 0;
         let mut step_wake_poll_ns: u64 = 0;
         let mut stopped_this_release = false;
@@ -572,7 +563,7 @@ pub(super) fn run(
                 post_t0,
                 ret_ns,
                 cpu_ns,
-                shadow_ns,
+                (r_flags, opt_margin),
                 (mut report, release_deadline, next_release_ns, wake_budget),
             ))) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 stopped_this_release = report.stopped;
@@ -580,7 +571,8 @@ pub(super) fn run(
                 step_post_t0 = Some(post_t0);
                 step_return_ns = Some(ret_ns);
                 step_post_cpu_start_ns = Some(cpu_ns);
-                step_shadow_flush_ns = shadow_ns;
+                step_release_flags = r_flags;
+                step_shadow_window = Some((release_deadline, opt_margin));
                 let wake_deadline_ns = next_release_ns.saturating_sub(
                     release_deadline
                         .saturating_duration_since(wake_budget.wake_deadline)
@@ -629,7 +621,7 @@ pub(super) fn run(
                                         let _wake_alloc_scope =
                                             WholeReleaseAllocGuard::enter(&stats, true);
                                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                            || -> u64 {
+                                            || -> bool {
                                                 stats.wakes.fetch_add(1, Ordering::Relaxed);
                                                 let _wake_guard = ReleaseGuard::enter();
                                                 assert!(
@@ -667,31 +659,21 @@ pub(super) fn run(
                                                 }
                                                 state.emit_estop_ack_if_advanced(core);
                                                 state.drain_retired_states(core, now_inst());
-                                                let wake_shadow_urgent = published
+                                                let wake_urgent = published
                                                     || report.stopped
                                                     || control_stop.load(Ordering::Acquire);
-                                                let ws_t0_ns = now_ns_fn();
-                                                let _ = core.flush_torque_shadow_if_budget_with_clock(
-                                                    wake_shadow_urgent,
-                                                    now_inst,
-                                                    wake_budget.wake_deadline,
-                                                    SUB_RELEASE_SHADOW_MARGIN,
-                                                );
-                                                let ws_ns =
-                                                    now_ns_fn().saturating_sub(ws_t0_ns);
                                                 let _wake_tail_local = state.run_tail_alloc_probe(
                                                     &state.hooks.inject_wake_tail_once,
                                                 );
-                                                ws_ns
+                                                wake_urgent
                                             },
                                         ))
                                     };
                                     step_wake_poll_ns = step_wake_poll_ns
                                         .saturating_add(now_ns_fn().saturating_sub(poll_t0_ns));
                                     match wake_res {
-                                        Ok(ws_ns) => {
-                                            step_shadow_flush_ns =
-                                                step_shadow_flush_ns.saturating_add(ws_ns);
+                                        Ok(urgent) => {
+                                            wake_shadow_urgent |= urgent;
                                         }
                                         Err(err) => {
                                             wake_err = Some(err);
@@ -742,6 +724,29 @@ pub(super) fn run(
         } else {
             step_res
         };
+        // Single shadow flush point per release cycle (normal releases only, shared <= 64 input
+        // and time-margin budget; zero flush on stop / E-stop / safe-hold / urgent cycles).
+        if step_res.is_ok()
+            && post_output_failure.is_none()
+            && !stopped_this_release
+            && !wake_shadow_urgent
+            && step_release_flags == 0
+            && !control_stop.load(Ordering::Acquire)
+            && !progress.tripped()
+            && !core.sessions.is_safe_hold_requested()
+            && !core.estop_state.is_latched()
+        {
+            if let Some((release_deadline, optional_margin)) = step_shadow_window {
+                let shadow_t0_ns = now_ns_fn();
+                let _ = core.flush_torque_shadow_if_budget_with_clock(
+                    false,
+                    now_inst,
+                    release_deadline,
+                    optional_margin,
+                );
+                step_shadow_flush_ns = now_ns_fn().saturating_sub(shadow_t0_ns);
+            }
+        }
         #[cfg(test)]
         if let (Some(probe), Some(before), Some(after)) = (
             &state.hooks.after_release_ledger,

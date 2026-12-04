@@ -243,7 +243,13 @@ impl SupervisorInner {
                             &mut scratch_bounds,
                         );
                         #[cfg(not(target_arch = "wasm32"))]
-                        shadow_rt.drain_from_driver(drv);
+                        shadow_rt.tap_driver_torque_progress_post_call(
+                            drv,
+                            crate::torque::WriteKind::Enable,
+                            0,
+                            &r,
+                            dof,
+                        );
                         let timeout_readbacks = drv.take_enable_timeout_readbacks();
                         (r, rx, enable_fb, temp_fb, drv_now, cached_temps_read, snap, expired_defer, timeout_readbacks)
                     };
@@ -656,7 +662,11 @@ impl SupervisorInner {
                             }
                         }
                         #[cfg(not(target_arch = "wasm32"))]
-                        self.torque_shadow.drain_from_driver(driver);
+                        self.torque_shadow.tap_driver_read_post_call(
+                            driver,
+                            &scratch_states,
+                            self.config.dof,
+                        );
                         (Err("post-enable feedback invalid or enable unconfirmed"), temp_fb)
                     } else {
                         driver.feedback_ages_into(&mut scratch_ages);

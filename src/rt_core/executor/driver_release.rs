@@ -321,6 +321,10 @@ pub(crate) fn end_executor_release(
     });
     let known = baseline.unwrap_or_default();
     engine.charge_adapter_release_usage((totals.0.max(known.0), totals.1.max(known.1)), tail);
+    #[cfg(not(target_arch = "wasm32"))]
+    if clean && !stopped_this_release && !control_stop.load(Ordering::Acquire) {
+        core.torque_shadow.tap_driver_quarantines_post_call(drv);
+    }
     before?;
     let hook_result = hook?;
     end?;

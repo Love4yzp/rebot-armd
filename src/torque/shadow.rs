@@ -522,13 +522,6 @@ impl ShadowDriverStaging {
     }
 
     #[inline]
-    pub fn record_dropped(&mut self, count: u64) {
-        if self.enabled {
-            self.dropped = self.dropped.saturating_add(count);
-        }
-    }
-
-    #[inline]
     pub fn push(&mut self, obs: ShadowDriverObs) {
         if !self.enabled {
             return;
@@ -1051,6 +1044,7 @@ pub enum ShadowInputKind {
         channel: u8,
         setpoint_rad: f32,
         force_limit_raw: Option<u16>,
+        live_sent_accepted: bool,
     },
     MitOwnershipChange {
         channels: ChannelMask,
@@ -1143,12 +1137,12 @@ impl<T> ExclusiveProducer<T> {
 /// 2. On RT control-thread teardown or unwind, `ShadowRuntime::drop` retires this box
 ///    lock-free into `ShadowHubCore::retired_head` (0 allocs, 0 frees, 0 locks on RT) so
 ///    off-thread reclamation frees it outside `armd-control`.
-struct ShadowRuntimeInner {
+pub(super) struct ShadowRuntimeInner {
     state: Box<TorqueState>,
     pending_inputs: Box<[Option<ShadowInput>]>,
     driver_scratch: Box<[Option<ShadowDriverObs>]>,
+    pub(super) tap_buf: super::shadow_tap::ReleaseTapBuffer,
     ring_tx: ExclusiveProducer<ShadowRecord>,
-    /// Intrusive lock-free Treiber stack link for off-thread drop reclamation.
     next_retired: *mut ShadowRuntimeInner,
 }
 
@@ -1174,8 +1168,7 @@ pub struct ShadowRuntime {
     park_binding: ParkBinding,
     pending_head: usize,
     pending_len: usize,
-    /// `None` when disabled (0 bytes allocated) or after retiring to off-thread drop.
-    inner: Option<Box<ShadowRuntimeInner>>,
+    pub(super) inner: Option<Box<ShadowRuntimeInner>>,
     overflow: Arc<ShadowOverflowAtomics>,
     /// Retained handle to the paired off-thread hub (used by direct `SupervisorInner` tests and
     /// cloned into `ArmSupervisor` at startup; never locked on RT!).
@@ -1311,6 +1304,7 @@ impl ShadowRuntime {
             state,
             pending_inputs: vec![None; OWNER_PENDING_INPUTS_CAP].into_boxed_slice(),
             driver_scratch: vec![None; DRIVER_SHADOW_STAGING_CAP].into_boxed_slice(),
+            tap_buf: super::shadow_tap::ReleaseTapBuffer::new(),
             ring_tx: ExclusiveProducer::new(tx),
             next_retired: std::ptr::null_mut(),
         });
@@ -1434,12 +1428,14 @@ impl ShadowRuntime {
             for slot in inner.pending_inputs.iter_mut() {
                 *slot = None;
             }
+            inner.tap_buf.reset_driver_cursors();
             inner.ring_tx = ExclusiveProducer::new(tx);
         } else {
             self.inner = Some(Box::new(ShadowRuntimeInner {
                 state: new_state,
                 pending_inputs: vec![None; OWNER_PENDING_INPUTS_CAP].into_boxed_slice(),
                 driver_scratch: vec![None; DRIVER_SHADOW_STAGING_CAP].into_boxed_slice(),
+                tap_buf: super::shadow_tap::ReleaseTapBuffer::new(),
                 ring_tx: ExclusiveProducer::new(tx),
                 next_retired: std::ptr::null_mut(),
             }));
@@ -1605,12 +1601,12 @@ impl ShadowRuntime {
 
     #[inline]
     pub fn pending_len(&self) -> usize {
-        self.pending_len
+        self.pending_len + self.inner.as_ref().map_or(0, |i| i.tap_buf.len())
     }
 
     #[inline]
     pub fn has_pending_steps(&self) -> bool {
-        self.enabled && self.pending_len > 0
+        self.enabled && (self.pending_len > 0 || self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped()))
     }
 
     /// Bounded control-thread flush: processes at most `max_inputs` items and stops once `now_fn() > stop_at`.
@@ -1620,6 +1616,7 @@ impl ShadowRuntime {
         stop_at: Option<Instant>,
         mut now_fn: impl FnMut() -> Instant,
     ) -> usize {
+        self.commit_release_tap_buffer();
         if !self.enabled || self.pending_len == 0 || max_inputs == 0 || self.inner.is_none() {
             return 0;
         }
@@ -1645,6 +1642,7 @@ impl ShadowRuntime {
 
     /// Unbounded outer post-write flush (legacy owner, handback, teardown, tests).
     pub fn flush_deferred_steps(&mut self) {
+        self.commit_release_tap_buffer();
         let n = self.pending_len;
         if n > 0 {
             self.flush_deferred_steps_bounded(n, None, Instant::now);
@@ -2311,15 +2309,15 @@ impl ShadowRuntime {
                 channel,
                 setpoint_rad,
                 force_limit_raw,
+                live_sent_accepted,
             } => {
                 let now_us = self.clock.advance_now_us(input.edge_instant);
-                let event = Event::GraspStateUpdate {
-                    channel,
-                    setpoint_rad,
-                    force_limit_raw,
-                    now_us,
+                let event = Event::GraspStateUpdate { channel, setpoint_rad, force_limit_raw, now_us };
+                let rt_actions = if live_sent_accepted {
+                    self.run_step_summarized(event, false, 0, false, false)
+                } else {
+                    ActionSummary::default()
                 };
-                let rt_actions = self.run_step_summarized(event, false, 0, false, false);
                 self.emit_record(
                     seq,
                     now_us,
@@ -2327,18 +2325,13 @@ impl ShadowRuntime {
                     Some(event),
                     rt_actions,
                     LiveDecisionSummary {
-                        comparable: true,
-                        live_grasp_setpoint_bits: Some(setpoint_rad.to_bits()),
-                        live_grasp_force_limit_raw: force_limit_raw,
+                        comparable: live_sent_accepted,
+                        live_grasp_setpoint_bits: live_sent_accepted.then_some(setpoint_rad.to_bits()),
+                        live_grasp_force_limit_raw: if live_sent_accepted { force_limit_raw } else { None },
                         ..LiveDecisionSummary::default()
                     },
-                    JoinMeta {
-                        recipient_mask: ChannelMask::bit(channel),
-                        ..JoinMeta::default()
-                    },
-                    force_limit_raw
-                        .is_none()
-                        .then_some(CoverageGapKind::GraspForceCeilingMissing),
+                    JoinMeta { recipient_mask: ChannelMask::bit(channel), ..JoinMeta::default() },
+                    (live_sent_accepted && force_limit_raw.is_none()).then_some(CoverageGapKind::GraspForceCeilingMissing),
                     None,
                 );
             }
