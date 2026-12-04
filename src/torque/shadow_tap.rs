@@ -433,12 +433,20 @@ impl ReleaseTapBuffer {
                     },
                 );
             }
+            let (sent_mask, unsent_outcome) = if item.proven {
+                (mask, MotorWriteOutcome::NotTargeted)
+            } else {
+                // `Tx::Unproven` (partial transfer or closed-line write): never report as `Sent`;
+                // map to `MotorWriteOutcome::Ambiguous` so reducer tracks `ambiguous_mask` rather
+                // than `physically_sent_off_mask`.
+                (0, MotorWriteOutcome::Ambiguous)
+            };
             self.tap_write_post_call_with_seq(
                 drv,
                 item.kind,
                 mask,
-                mask,
-                MotorWriteOutcome::NotTargeted,
+                sent_mask,
+                unsent_outcome,
                 item.at,
                 order_seq,
             );

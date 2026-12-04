@@ -682,12 +682,15 @@ impl SafeHoldBuffers {
         );
         let thermal_confirmed = ctrl.thermal_disable_confirmed.load(Ordering::Acquire);
         if let Some(ref mut sh) = shadow {
-            sh.enqueue(crate::torque::shadow::ShadowInputKind::Release {
-                release_seq,
-                live_intent: crate::torque::TorqueIntent::On,
-                live_is_torqued: !thermal_confirmed,
-                live_stopped: true,
-            });
+            sh.enqueue_at(
+                drv_now,
+                crate::torque::shadow::ShadowInputKind::Release {
+                    release_seq,
+                    live_intent: crate::torque::TorqueIntent::On,
+                    live_is_torqued: !thermal_confirmed,
+                    live_stopped: true,
+                },
+            );
         }
 
         // 2. Zero-alloc live RX intake across all supported drivers (Damiao, RobStride, Feetech).

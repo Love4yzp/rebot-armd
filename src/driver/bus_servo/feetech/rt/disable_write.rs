@@ -102,9 +102,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         &mut self,
         ctx: RequestedDisableContext,
         at: Instant,
+        proven: bool,
     ) {
         if let Some(job) = self.rt_scheduled_disable_job(ctx) {
-            self.rt_record_disable_dispatch(job, job.mask, at);
+            self.rt_record_disable_dispatch(job, job.mask, at, proven);
         }
     }
 
@@ -215,15 +216,25 @@ impl<T: Transport> FeetechArmDriver<T> {
             })?
         };
         match tx {
-            Tx::Proven { at } | Tx::Unproven { at } => {
-                self.rt_record_disable_dispatch(job, mask, at);
+            Tx::Proven { at } => {
+                self.rt_record_disable_dispatch(job, mask, at, true);
+                Ok(())
+            }
+            Tx::Unproven { at } => {
+                self.rt_record_disable_dispatch(job, mask, at, false);
                 Ok(())
             }
             Tx::NotSent(reason) => ignore_deferral(reason),
         }
     }
 
-    pub(super) fn rt_record_disable_dispatch(&mut self, job: Transition, mask: u64, at: Instant) {
+    pub(super) fn rt_record_disable_dispatch(
+        &mut self,
+        job: Transition,
+        mask: u64,
+        at: Instant,
+        proven: bool,
+    ) {
         // Repeated protective writes keep the first Off read while the second is awaited.
         let kept = if job.protective() { self.disable_dispatched_mask & mask } else { 0 };
         self.rt.sequence.invalidate(mask & !kept);
@@ -249,6 +260,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 mask,
                 at,
                 seq,
+                proven,
             });
         }
         self.rt.transition = Some(Transition {

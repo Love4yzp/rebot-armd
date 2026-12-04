@@ -107,14 +107,15 @@ impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
 
     fn shadow_rest_envelope_verdict(&self) -> Option<crate::torque::RestEnvelopeVerdict> {
         self.scheduled_rest_envelope?;
-        match self.evaluate_rest_pose_gate() {
-            crate::driver::RestPoseGateStatus::Confirmed => Some(crate::torque::RestEnvelopeVerdict::AtRest),
-            crate::driver::RestPoseGateStatus::RefusedNonRest => {
-                Some(crate::torque::RestEnvelopeVerdict::NotAtRest)
-            }
-            crate::driver::RestPoseGateStatus::PendingDrainOrWindow
-            | crate::driver::RestPoseGateStatus::StaleOrMissing => None,
-        }
+        self.rest_evidence.last_verdict
+    }
+
+    fn shadow_enable_window(&self) -> Option<std::time::Duration> {
+        Some(if self.feetech_qualification {
+            std::time::Duration::from_millis(750)
+        } else {
+            std::time::Duration::from_millis(500)
+        })
     }
 }
 

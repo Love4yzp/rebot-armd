@@ -818,6 +818,9 @@ pub struct ShadowDisableDispatch {
     pub mask: u64,
     pub at: Instant,
     pub seq: u64,
+    /// `true` for `Tx::Proven` (complete host transfer), `false` for `Tx::Unproven`
+    /// (partial transfer or closed-line write; maps to `MotorWriteOutcome::Ambiguous`).
+    pub proven: bool,
 }
 
 /// Kind of RX timestamp/clock rejection observed by a CAN/serial driver.
@@ -924,9 +927,15 @@ pub trait ShadowExt {
         0
     }
 
-    /// Pure read-only shared `RestPoseEnvelope` verdict when evaluated by the driver
-    /// (`None` if driver has no envelope or has not evaluated it).
+    /// Pure read-only cached `RestPoseEnvelope` verdict already computed by live feedback intake
+    /// (MUST NOT call the clock or re-evaluate the envelope).
     fn shadow_rest_envelope_verdict(&self) -> Option<crate::torque::RestEnvelopeVerdict> {
+        None
+    }
+
+    /// Pure read-only effective enable handshake window for the next/active enable attempt
+    /// (e.g. Feetech 750 ms qualification vs 500 ms non-qualification; 0 clock reads).
+    fn shadow_enable_window(&self) -> Option<Duration> {
         None
     }
 }

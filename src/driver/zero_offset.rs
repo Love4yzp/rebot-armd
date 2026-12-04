@@ -702,6 +702,9 @@ impl ShadowExt for ZeroOffsetDriver {
     fn shadow_rest_envelope_verdict(&self) -> Option<crate::torque::RestEnvelopeVerdict> {
         self.inner.shadow().shadow_rest_envelope_verdict()
     }
+    fn shadow_enable_window(&self) -> Option<Duration> {
+        self.inner.shadow().shadow_enable_window()
+    }
 }
 
 impl JointZeroExt for ZeroOffsetDriver {

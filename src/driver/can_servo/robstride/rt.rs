@@ -902,13 +902,7 @@ impl<C: CanTransport> ShadowExt for RobStrideArmDriver<C> {
 
     fn shadow_rest_envelope_verdict(&self) -> Option<crate::torque::RestEnvelopeVerdict> {
         self.rest_envelope?;
-        match self.evaluate_rest_pose_gate() {
-            crate::driver::RestPoseGateStatus::Confirmed => Some(crate::torque::RestEnvelopeVerdict::AtRest),
-            crate::driver::RestPoseGateStatus::RefusedNonRest => {
-                Some(crate::torque::RestEnvelopeVerdict::NotAtRest)
-            }
-            _ => None,
-        }
+        self.whole_arm_rest_window.last_verdict()
     }
 }
 
