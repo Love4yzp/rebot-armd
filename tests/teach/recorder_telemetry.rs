@@ -44,7 +44,7 @@ fn test_config_6dof() -> ArmConfig {
         dof: 6,
         joint_names: (1..=6).map(|i| format!("joint_{i}")).collect(),
         limits: (1..=6)
-            .map(|i| armd::JointLimit::new(&format!("joint_{i}"), -2.0, 2.0, 2.0, 5.0))
+            .map(|i| armd::JointLimit::new(format!("joint_{i}"), -2.0, 2.0, 2.0, 5.0))
             .collect(),
         home_positions: vec![0.0; 6],
         lease_timeout_ms: 600_000,
@@ -103,7 +103,7 @@ fn rt_recorder_sample_types_are_copy_and_bounded() {
     assert_copy::<OutputDisposition>();
     assert_copy::<RecorderSampleTelemetry>();
     assert_copy::<RecorderSample>();
-    assert!(MAX_DOF <= 8);
+    const { assert!(MAX_DOF <= 8) };
     assert!(std::mem::size_of::<RecorderSampleTelemetry>() <= 256);
     assert!(std::mem::size_of::<RecorderSample>() <= 512);
 }
@@ -424,7 +424,7 @@ async fn driver_recording_captures_fb_rx_t_fb_seq_and_dispositions() {
         dof: 4,
         joint_names: (1..=4).map(|i| format!("joint_{i}")).collect(),
         limits: (1..=4)
-            .map(|i| armd::JointLimit::new(&format!("joint_{i}"), -2.0, 2.0, 2.0, 5.0))
+            .map(|i| armd::JointLimit::new(format!("joint_{i}"), -2.0, 2.0, 2.0, 5.0))
             .collect(),
         home_positions: vec![0.0; 4],
         lease_timeout_ms: 600_000,
