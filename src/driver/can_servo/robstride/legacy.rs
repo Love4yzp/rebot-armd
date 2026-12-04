@@ -758,7 +758,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         }
     }
     fn motor_zero_support(&self) -> MotorZeroSupport {
-        MotorZeroSupport::unsupported("RobStride: src/protocol/robstride.rs has TYPE_SET_ZERO (communication type 6) but no \
+        MotorZeroSupport::unsupported_with_code("HW_ZERO_UNVERIFIED", "RobStride: src/protocol/robstride.rs has TYPE_SET_ZERO (communication type 6) but no \
             verified zero sequence: motorbridge, the SDK of the official reBotArm_control_py, lists RobStride zero calibration \
             as unresolved (device-side zero_sta / mechPos verification can fail), and whether type 6 persists without \
             type 22 (save parameters) is not checked")

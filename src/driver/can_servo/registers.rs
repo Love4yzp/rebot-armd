@@ -1207,6 +1207,7 @@ impl<C: CanTransport> CommissioningExt for DamiaoArmDriver<C> {
             false,
             true,
             None,
+            None,
         );
 
         let start_stamp = self.current_stop_stamp();

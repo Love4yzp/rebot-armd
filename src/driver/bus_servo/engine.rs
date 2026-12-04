@@ -541,8 +541,11 @@ impl<T: Transport> FeetechArmDriver<T> {
 }
 impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn motor_zero_support(&self) -> MotorZeroSupport {
-        MotorZeroSupport::unsupported("Feetech: the zero is the profile's feetech.joints calibration (zero_step, \
-            homing_offset_steps), written by the SO-ARM calibration, not a motor command in armd")
+        MotorZeroSupport::unsupported_with_code(
+            "HW_ZERO_PROFILE_CALIBRATED",
+            "Feetech: the zero is the profile's feetech.joints calibration (zero_step, \
+            homing_offset_steps), written by the SO-ARM calibration, not a motor command in armd",
+        )
     }
 
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {

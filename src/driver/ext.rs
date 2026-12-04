@@ -473,6 +473,7 @@ pub struct MotorScanSnapshot {
     pub read_only: bool,
     pub doc_based_unqualified: bool,
     pub watchdog_restore_supported: bool,
+    pub watchdog_restore_reason_code: Option<&'static str>,
     pub watchdog_restore_reason: Option<&'static str>,
     pub joints: [MotorScanJointSlot; crate::rt_core::mailbox::MAX_DOF],
 }
@@ -484,6 +485,7 @@ impl MotorScanSnapshot {
         dof: usize,
         doc_based_unqualified: bool,
         watchdog_restore_supported: bool,
+        watchdog_restore_reason_code: Option<&'static str>,
         watchdog_restore_reason: Option<&'static str>,
     ) -> Self {
         Self {
@@ -493,6 +495,7 @@ impl MotorScanSnapshot {
             read_only: true,
             doc_based_unqualified,
             watchdog_restore_supported,
+            watchdog_restore_reason_code,
             watchdog_restore_reason,
             joints: [MotorScanJointSlot::EMPTY; crate::rt_core::mailbox::MAX_DOF],
         }

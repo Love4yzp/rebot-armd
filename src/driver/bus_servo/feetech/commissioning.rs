@@ -609,6 +609,7 @@ impl<T: Transport> CommissioningExt for FeetechArmDriver<T> {
             dof,
             false,
             false,
+            Some("WATCHDOG_RESTORE_UNSUPPORTED"),
             Some("Feetech STS3215 servos do not use a runtime watchdog register restore."),
         );
 

@@ -334,17 +334,23 @@ async fn robstride_type0_scan_over_mock_can_and_partial_no_reply() {
         "Motor adapter not tested on hardware; torque state cannot be confirmed"
     );
     assert_eq!(body["software_zero"]["supported"], false);
+    assert_eq!(body["software_zero"]["reason_code"], "SW_ZERO_NO_REFERENCE");
+    assert!(body["software_zero"]["detail"].is_string());
     assert!(body["software_zero"]["reason"].is_string());
     assert_eq!(body["hardware_zero"]["supported"], false);
-    assert!(body["hardware_zero"]["reason"]
+    assert_eq!(body["hardware_zero"]["reason_code"], "HW_ZERO_UNVERIFIED");
+    assert!(body["hardware_zero"]["detail"]
         .as_str()
         .unwrap()
         .contains("RobStride"));
     assert_eq!(body["watchdog_restore"]["supported"], false);
-    assert!(body["watchdog_restore"]["reason"]
+    assert_eq!(body["watchdog_restore"]["reason_code"], "WATCHDOG_RESTORE_UNVERIFIED");
+    assert!(body["watchdog_restore"]["detail"]
         .as_str()
         .unwrap()
         .contains("doc_based_unqualified"));
+    assert_eq!(body["telemetry"]["supported"], true);
+    assert!(body["telemetry"]["reason_code"].is_null());
 
     let joints = body["joints"].as_array().unwrap();
     assert_eq!(joints.len(), 6);
@@ -448,7 +454,10 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
     assert_eq!(body["torque_enabled"], false);
     assert_eq!(body["doc_based_unqualified"], true);
     assert_eq!(body["hardware_zero"]["supported"], false);
+    assert_eq!(body["hardware_zero"]["reason_code"], "HW_ZERO_UNSUPPORTED");
     assert_eq!(body["watchdog_restore"]["supported"], false);
+    assert_eq!(body["watchdog_restore"]["reason_code"], "WATCHDOG_RESTORE_UNVERIFIED");
+    assert_eq!(body["telemetry"]["supported"], true);
 
     let joints = body["joints"].as_array().unwrap();
     assert_eq!(joints.len(), 6);
@@ -507,6 +516,9 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
     let router_mc = create_router(sup_mc, OperatorAuth::disabled());
     let (status_mc, body_mc) = get_motor_scan(&router_mc, None).await;
     assert_eq!(status_mc, StatusCode::OK, "body={body_mc}");
+    assert_eq!(body_mc["telemetry"]["supported"], false);
+    assert_eq!(body_mc["telemetry"]["reason_code"], "TELEMETRY_UNAVAILABLE");
+    assert!(body_mc["telemetry"]["detail"].is_string());
     let mc_joints = body_mc["joints"].as_array().unwrap();
     assert_eq!(mc_joints[0]["responded"], true);
     assert_eq!(mc_joints[0]["model"], "fashionstar");
@@ -683,7 +695,10 @@ async fn damiao_and_feetech_identity_scan_mapping() {
     assert_eq!(body_ft["vendor"], "feetech");
     assert_eq!(body_ft["scan_kind"], "feetech_registers");
     assert_eq!(body_ft["watchdog_restore"]["supported"], false);
-    assert!(body_ft["watchdog_restore"]["reason"].is_string());
+    assert_eq!(body_ft["watchdog_restore"]["reason_code"], "WATCHDOG_RESTORE_UNSUPPORTED");
+    assert!(body_ft["watchdog_restore"]["detail"].is_string());
+    assert_eq!(body_ft["hardware_zero"]["supported"], false);
+    assert_eq!(body_ft["hardware_zero"]["reason_code"], "HW_ZERO_PROFILE_CALIBRATED");
     let ft_joints = body_ft["joints"].as_array().unwrap();
     assert_eq!(ft_joints.len(), 2);
     assert_eq!(ft_joints[0]["responded"], true);
@@ -925,4 +940,26 @@ async fn works_in_both_legacy_and_rt_executor_modes_with_zero_rt_allocs() {
         .all(|j| j["responded"] == true && j["firmware"] == "0x00010002"));
     assert_eq!(dm_allocs_delta, AllocCounts::ZERO, "Damiao RT scan must do 0 allocs/frees");
     handle_dm.stop_and_join();
+}
+
+#[test]
+fn motor_scan_reason_and_error_codes_have_bilingual_cockpit_coverage() {
+    let en = std::fs::read_to_string(repo_root().join("src/api/cockpit/i18n/en.js")).unwrap();
+    let zh = std::fs::read_to_string(repo_root().join("src/api/cockpit/i18n/zh.js")).unwrap();
+
+    for code in armd::api::commissioning::MOTOR_SCAN_REASON_CODES {
+        let key = format!("'ms.reason.{code}':");
+        assert!(en.contains(&key), "missing {key} in src/api/cockpit/i18n/en.js");
+        assert!(zh.contains(&key), "missing {key} in src/api/cockpit/i18n/zh.js");
+    }
+    for code in armd::api::commissioning::MOTOR_SCAN_ERROR_CODES {
+        let key = format!("'ms.scan.err.{code}':");
+        assert!(en.contains(&key), "missing {key} in src/api/cockpit/i18n/en.js");
+        assert!(zh.contains(&key), "missing {key} in src/api/cockpit/i18n/zh.js");
+    }
+    for code in armd::api::commissioning::MOTOR_SCAN_JOINT_ERROR_CODES {
+        let key = format!("'ms.scan.jerr.{code}':");
+        assert!(en.contains(&key), "missing {key} in src/api/cockpit/i18n/en.js");
+        assert!(zh.contains(&key), "missing {key} in src/api/cockpit/i18n/zh.js");
+    }
 }

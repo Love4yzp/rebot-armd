@@ -474,6 +474,7 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
             dof,
             true,
             false,
+            Some("WATCHDOG_RESTORE_UNVERIFIED"),
             Some("RobStride startup watchdog restore is disabled until hardware verification is complete (doc_based_unqualified)."),
         );
 

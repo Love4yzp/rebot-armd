@@ -971,6 +971,7 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
             dof,
             true,
             false,
+            Some("WATCHDOG_RESTORE_UNVERIFIED"),
             Some("FashionStar startup watchdog restore is disabled until hardware verification is complete (doc_based_unqualified)."),
         );
 

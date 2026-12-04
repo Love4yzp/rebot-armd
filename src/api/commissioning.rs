@@ -9,10 +9,77 @@ use crate::supervisor::ArmSupervisor;
 
 use super::rest::ApiError;
 
+/// Canonical `ScanSupportInfo::reason_code` values returned by `GET /api/v1/commissioning/motor_scan`
+/// (and `calibration_tools.motor_zero.reason_code`). Every code here must have bilingual cockpit i18n
+/// coverage under `ms.reason.<CODE>`.
+pub const MOTOR_SCAN_REASON_CODES: &[&str] = &[
+    "SW_ZERO_NO_REFERENCE",
+    "HW_ZERO_UNVERIFIED",
+    "HW_ZERO_UNSUPPORTED",
+    "HW_ZERO_PROFILE_CALIBRATED",
+    "WATCHDOG_RESTORE_UNVERIFIED",
+    "WATCHDOG_RESTORE_UNSUPPORTED",
+    "WATCHDOG_RESTORE_MOCK_MODE",
+    "TELEMETRY_UNAVAILABLE",
+];
+
+/// Canonical HTTP error `code` values returned when `GET /api/v1/commissioning/motor_scan` is refused
+/// or fails. Every code here must have bilingual cockpit i18n coverage under `ms.scan.err.<CODE>`.
+pub const MOTOR_SCAN_ERROR_CODES: &[&str] = &[
+    "MOTOR_SCAN_ARMED",
+    "MOTION_BUSY",
+    "CONFIG_BUSY",
+    "UNSUPPORTED",
+    "DRIVER_BUSY",
+    "MOTOR_SCAN_FAILED",
+    "OPERATOR_REQUIRED",
+];
+
+/// Canonical per-joint `MotorScanJoint::error` codes emitted by motor identity scan drivers.
+/// Every code here must have bilingual cockpit i18n coverage under `ms.scan.jerr.<CODE>`.
+pub const MOTOR_SCAN_JOINT_ERROR_CODES: &[&str] = &[
+    "no_reply",
+    "deadline_exceeded",
+    "tx_budget_exhausted",
+    "rx_budget_exhausted",
+    "transport_error",
+    "stop_inhibited",
+    "ambiguous_reply",
+    "line_busy",
+    "rt_active_read_unavailable",
+    "model_mismatch",
+    "model_check_no_reply",
+    "invalid_model_check",
+    "invalid_motor_id",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScanSupportInfo {
     pub supported: bool,
+    pub reason_code: Option<String>,
+    pub detail: Option<String>,
     pub reason: Option<String>,
+}
+
+impl ScanSupportInfo {
+    fn supported() -> Self {
+        Self {
+            supported: true,
+            reason_code: None,
+            detail: None,
+            reason: None,
+        }
+    }
+
+    fn unavailable(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        let detail_str = detail.into();
+        Self {
+            supported: false,
+            reason_code: Some(code.into()),
+            detail: Some(detail_str.clone()),
+            reason: Some(detail_str),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -43,6 +110,7 @@ pub struct MotorScanResponse {
     pub software_zero: ScanSupportInfo,
     pub hardware_zero: ScanSupportInfo,
     pub watchdog_restore: ScanSupportInfo,
+    pub telemetry: ScanSupportInfo,
     pub joints: Vec<MotorScanJoint>,
 }
 
@@ -101,22 +169,40 @@ fn build_response(
         })
         .map(str::to_string);
 
-    let software_supported = published.config.zero_reference.is_some();
-    let software_zero = ScanSupportInfo {
-        supported: software_supported,
-        reason: (!software_supported)
-            .then(|| "Profile defines no zero_reference for software zeroing.".to_string()),
+    let software_zero = if published.config.zero_reference.is_some() {
+        ScanSupportInfo::supported()
+    } else {
+        ScanSupportInfo::unavailable(
+            "SW_ZERO_NO_REFERENCE",
+            "Profile defines no zero_reference for software zeroing.",
+        )
     };
 
     let hw_support = &published.driver_motor_zero_support;
-    let hardware_zero = ScanSupportInfo {
-        supported: hw_support.supported,
-        reason: hw_support.reason.clone(),
+    let hardware_zero = if hw_support.supported {
+        ScanSupportInfo::supported()
+    } else {
+        let code = hw_support
+            .reason_code
+            .clone()
+            .unwrap_or_else(|| "HW_ZERO_UNSUPPORTED".to_string());
+        let detail = hw_support
+            .reason
+            .clone()
+            .unwrap_or_else(|| "Hardware motor zero is not supported by this driver.".to_string());
+        ScanSupportInfo::unavailable(code, detail)
     };
 
-    let watchdog_restore = ScanSupportInfo {
-        supported: snapshot.watchdog_restore_supported,
-        reason: snapshot.watchdog_restore_reason.map(str::to_string),
+    let watchdog_restore = if snapshot.watchdog_restore_supported {
+        ScanSupportInfo::supported()
+    } else {
+        let code = snapshot
+            .watchdog_restore_reason_code
+            .unwrap_or("WATCHDOG_RESTORE_UNSUPPORTED");
+        let detail = snapshot
+            .watchdog_restore_reason
+            .unwrap_or("Startup watchdog restore is unavailable for this driver.");
+        ScanSupportInfo::unavailable(code, detail)
     };
 
     let dof = snapshot.dof.min(snapshot.joints.len());
@@ -151,6 +237,18 @@ fn build_response(
         });
     }
 
+    let has_telemetry = joints
+        .iter()
+        .any(|j| j.position_rad.is_some() || j.temperature_c.is_some() || j.voltage_v.is_some());
+    let telemetry = if has_telemetry {
+        ScanSupportInfo::supported()
+    } else {
+        ScanSupportInfo::unavailable(
+            "TELEMETRY_UNAVAILABLE",
+            "No cached or live position, temperature, or voltage telemetry is available from scanned motors.",
+        )
+    };
+
     MotorScanResponse {
         vendor: snapshot.vendor.as_str().to_string(),
         scan_kind: snapshot.scan_kind.as_str().to_string(),
@@ -162,6 +260,7 @@ fn build_response(
         software_zero,
         hardware_zero,
         watchdog_restore,
+        telemetry,
         joints,
     }
 }

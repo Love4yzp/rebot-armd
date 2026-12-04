@@ -4251,6 +4251,8 @@ pub struct MotorZeroSupport {
     /// The persistence above was checked on hardware (power cycle).
     pub persist_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -4259,8 +4261,12 @@ pub struct MotorZeroSupport {
 impl MotorZeroSupport {
     pub fn unsupported(reason: impl Into<String>) -> Self { Self { reason: Some(reason.into()), ..Default::default() } }
 
+    pub fn unsupported_with_code(code: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self { reason_code: Some(code.into()), reason: Some(reason.into()), ..Default::default() }
+    }
+
     pub fn set_current(persist: &str, persist_verified: bool, notes: Vec<String>) -> Self {
-        Self { supported: true, method: Some("set_current".into()), persist: Some(persist.into()), persist_verified, reason: None, notes }
+        Self { supported: true, method: Some("set_current".into()), persist: Some(persist.into()), persist_verified, reason_code: None, reason: None, notes }
     }
 }
 

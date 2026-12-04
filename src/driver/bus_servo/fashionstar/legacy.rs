@@ -335,7 +335,10 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         Some(())
     }
     fn motor_zero_support(&self) -> MotorZeroSupport {
-        MotorZeroSupport::unsupported("FashionStar: armd implements no zero command for these servos")
+        MotorZeroSupport::unsupported_with_code(
+            "HW_ZERO_UNSUPPORTED",
+            "FashionStar: armd implements no zero command for these servos",
+        )
     }
 
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {

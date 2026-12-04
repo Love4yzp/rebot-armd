@@ -2,6 +2,8 @@
 // against the real assembled cockpit source (index.html + i18n zh/en + motor_settings.js + motor_settings.css).
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const { assemble, cockpitScripts } = require('../src/api/cockpit/assembler/assemble.cjs');
@@ -31,6 +33,7 @@ for (const id of [
   'id="ms-sw-zero-btn"', 'data-op="/api/v1/calibration/motor_zero"',
   'id="ms-cap-why"', 'id="ms-hw-zero-status"', 'id="ms-hw-zero-reason"',
   'id="ms-wd-status"', 'id="ms-wd-reason"',
+  'id="ms-telem-item"', 'id="ms-telem-status"', 'id="ms-telem-reason"',
 ]) {
   assert(html.includes(id), `assembled HTML missing ${id}`);
 }
@@ -116,6 +119,7 @@ function makeDomHarness() {
     ['ms-cap-why', 'div'], ['ms-cap-title', 'div'],
     ['ms-hw-zero-lbl', 'span'], ['ms-hw-zero-status', 'span'], ['ms-hw-zero-reason', 'small'],
     ['ms-wd-lbl', 'span'], ['ms-wd-status', 'span'], ['ms-wd-reason', 'small'],
+    ['ms-telem-item', 'div'], ['ms-telem-lbl', 'span'], ['ms-telem-status', 'span'], ['ms-telem-reason', 'small'],
   ]) {
     makeNode(tag, id);
   }
@@ -127,6 +131,7 @@ function makeDomHarness() {
   byId.get('ms-scan-meta').hidden = true;
   byId.get('ms-scan-table-wrap').hidden = true;
   byId.get('ms-scan-table').hidden = true;
+  byId.get('ms-telem-item').hidden = true;
 
   return {
     byId,
@@ -240,13 +245,29 @@ const el = (id) => dom.byId.get(id);
     'ms.scan.th.joint', 'ms.scan.th.id', 'ms.scan.th.model', 'ms.scan.th.fwuid',
     'ms.scan.th.pos', 'ms.scan.th.age', 'ms.scan.th.temp', 'ms.scan.th.volt', 'ms.scan.th.status',
     'ms.scan.status.ok', 'ms.scan.status.no_reply', 'ms.scan.empty',
-    'ms.scan.err.UNSUPPORTED', 'ms.scan.err.MOTOR_SCAN_ARMED', 'ms.scan.err.MOTION_BUSY',
-    'ms.scan.err.OPERATOR_REQUIRED', 'ms.scan.err.network', 'ms.scan.err.generic',
+    'ms.scan.err.network', 'ms.scan.err.generic',
     'ms.sw_zero.btn', 'ms.sw_zero.unavail',
     'ms.cap.title', 'ms.cap.avail', 'ms.cap.unavail',
     'ms.cap.hw_zero.label', 'ms.cap.hw_zero.avail', 'ms.cap.hw_zero.unavail_fallback',
     'ms.cap.wd.label', 'ms.cap.wd.avail', 'ms.cap.wd.unavail_fallback',
+    'ms.cap.telem.label', 'ms.cap.telem.avail',
   ];
+  // Q7-style error-code & reason-code coverage: parse canonical Rust tables in src/api/commissioning.rs
+  const rustCommSrc = fs.readFileSync(path.resolve(__dirname, '../src/api/commissioning.rs'), 'utf8');
+  function extractRustConstList(constName) {
+    const re = new RegExp(`pub const ${constName}: &\\[&str\\] = &\\[([\\s\\S]*?)\\];`);
+    const m = rustCommSrc.match(re);
+    assert(m, `missing Rust const ${constName} in src/api/commissioning.rs`);
+    const items = [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+    assert(items.length > 0, `empty Rust const ${constName}`);
+    return items;
+  }
+  const reasonCodes = extractRustConstList('MOTOR_SCAN_REASON_CODES');
+  const errorCodes = extractRustConstList('MOTOR_SCAN_ERROR_CODES');
+  const jointErrorCodes = extractRustConstList('MOTOR_SCAN_JOINT_ERROR_CODES');
+  for (const c of reasonCodes) newKeys.push('ms.reason.' + c);
+  for (const c of errorCodes) newKeys.push('ms.scan.err.' + c);
+  for (const c of jointErrorCodes) newKeys.push('ms.scan.jerr.' + c);
   for (const k of newKeys) {
     const zh = run(`I18N.zh[${JSON.stringify(k)}]`);
     const en = run(`I18N.en[${JSON.stringify(k)}]`);
@@ -323,12 +344,20 @@ const el = (id) => dom.byId.get(id);
     torque_enabled: false,
     doc_based_unqualified: true,
     startup_notice: 'Motor adapter not tested on hardware; torque state cannot be confirmed',
-    software_zero: { supported: true, reason: null },
-    hardware_zero: { supported: false, reason: 'RobStride: TYPE_SET_ZERO unverified on hardware' },
+    software_zero: { supported: true, reason_code: null, detail: null, reason: null },
+    hardware_zero: {
+      supported: false,
+      reason_code: 'HW_ZERO_UNVERIFIED',
+      detail: 'RobStride: TYPE_SET_ZERO unverified on hardware',
+      reason: 'RobStride: TYPE_SET_ZERO unverified on hardware',
+    },
     watchdog_restore: {
       supported: false,
+      reason_code: 'WATCHDOG_RESTORE_UNVERIFIED',
+      detail: 'RobStride startup watchdog restore is disabled until hardware verification is complete (doc_based_unqualified).',
       reason: 'RobStride startup watchdog restore is disabled until hardware verification is complete (doc_based_unqualified).',
     },
+    telemetry: { supported: true, reason_code: null, detail: null, reason: null },
     joints: [
       {
         joint: 1, name: 'joint1', motor_id: 1, responded: true, model: 'RS04',
@@ -448,31 +477,42 @@ const el = (id) => dom.byId.get(id);
   assert.equal(el('sset').hidden, true);
   assert.deepEqual(mzOpenCalls, [true]);
 
-  run("MS_SCAN.data = { software_zero: { supported: false, reason: 'Software zero disabled in test' } }; renderMotorSettings();");
+  run("MS_SCAN.data = { software_zero: { supported: false, reason_code: 'SW_ZERO_NO_REFERENCE', detail: 'Profile defines no zero_reference for software zeroing.' } }; renderMotorSettings();");
   assert.equal(el('ms-sw-zero-btn').disabled, true);
   assert.equal(el('ms-sw-zero-reason').hidden, false);
-  assert.equal(el('ms-sw-zero-reason').textContent, 'Software zero disabled in test');
+  assert.match(el('ms-sw-zero-reason').textContent, /zero reference/i);
+  assert.equal(el('ms-sw-zero-reason').title, 'Profile defines no zero_reference for software zeroing.');
+  run("setLang('zh')");
+  assert.match(el('ms-sw-zero-reason').textContent, /未定义零位参考/);
+  assert.doesNotMatch(el('ms-sw-zero-reason').textContent, /Profile defines/);
+  run("setLang('en')");
 
   run("MS_SCAN.data = null; S.caps = { calibration_tools: { motor_zero: { supported: true, methods: ['motor'] } } }; renderMotorSettings();");
   assert.equal(el('ms-sw-zero-btn').disabled, true);
   assert.equal(el('ms-sw-zero-reason').hidden, false);
-  console.log('PASS 5: Software Zero workflow sets MZ.method=software, closes #sset, calls mzOpen(true), and disables with reason when unsupported');
+  console.log('PASS 5: Software Zero workflow sets MZ.method=software, closes #sset, calls mzOpen(true), and disables with localized reason_code');
 
-  // 6. Hardware zero & Watchdog restore availability reasons (pre-scan fallback + from scan response)
-  // Pre-scan fallback via notes (armd MotorZeroTool shape) + missing restore_target
-  run("S.caps = { calibration_tools: { motor_zero: { supported: true, methods: ['software'], motor: false, notes: ['motor zero: RobStride: TYPE_SET_ZERO not verified'] } } }; S.obs = { is_torqued: false }; MS_SCAN.data = null; renderMotorSettings();");
+  // 6. Hardware zero, Watchdog restore, and Telemetry availability reasons (reason_code -> en/zh i18n, no English leak in zh)
+  // Pre-scan fallback via reason_code + missing restore_target
+  run("S.caps = { calibration_tools: { motor_zero: { supported: true, methods: ['software'], motor: false, reason_code: 'HW_ZERO_UNVERIFIED', notes: ['motor zero: RobStride: TYPE_SET_ZERO not verified'] } } }; S.obs = { is_torqued: false }; MS_SCAN.data = null; renderMotorSettings();");
   assert.equal(el('ms-hw-zero-status').textContent, 'Unavailable');
-  assert.equal(el('ms-hw-zero-reason').textContent, 'RobStride: TYPE_SET_ZERO not verified');
+  assert.match(el('ms-hw-zero-reason').textContent, /not yet verified on hardware/i);
+  assert.equal(el('ms-hw-zero-reason').title, 'RobStride: TYPE_SET_ZERO not verified');
   assert.equal(el('ms-wd-status').textContent, 'Unavailable');
   assert.match(el('ms-wd-reason').textContent, /watchdog restore is disabled/i);
+  run("setLang('zh')");
+  assert.match(el('ms-hw-zero-reason').textContent, /尚未经过实机验证/);
+  assert.doesNotMatch(el('ms-hw-zero-reason').textContent, /TYPE_SET_ZERO/);
+  run("setLang('en')");
 
-  // Pre-scan fallback via motor.reason object + restore_target present
-  run("S.caps = { calibration_tools: { motor_zero: { supported: true, methods: ['software'], motor: { reason: 'FashionStar: no zero command' } } } }; S.obs = { is_torqued: false, motor_settings: { restore_target: { joints: [1,2,3,4,5,6], timeout_counts: 2000 } } }; renderMotorSettings();");
+  // Pre-scan fallback via motor.reason_code + restore_target present
+  run("S.caps = { calibration_tools: { motor_zero: { supported: true, methods: ['software'], motor: { reason_code: 'HW_ZERO_UNSUPPORTED', detail: 'FashionStar: no zero command' } } } }; S.obs = { is_torqued: false, motor_settings: { restore_target: { joints: [1,2,3,4,5,6], timeout_counts: 2000 } } }; renderMotorSettings();");
   assert.equal(el('ms-hw-zero-status').textContent, 'Unavailable');
-  assert.equal(el('ms-hw-zero-reason').textContent, 'FashionStar: no zero command');
+  assert.match(el('ms-hw-zero-reason').textContent, /does not support a hardware motor zero/i);
+  assert.equal(el('ms-hw-zero-reason').title, 'FashionStar: no zero command');
   assert.equal(el('ms-wd-status').textContent, 'Available');
 
-  // Pre-scan fallback when toolsCaps has no motor reason -> i18n fallback in both en and zh
+  // Pre-scan fallback when toolsCaps has no reason_code -> i18n fallback in both en and zh
   run("S.caps = { calibration_tools: { motor_zero: { supported: true, methods: ['software'] } } }; S.obs = { is_torqued: false }; renderMotorSettings();");
   assert.equal(el('ms-hw-zero-status').textContent, 'Unavailable');
   assert.match(el('ms-hw-zero-reason').textContent, /Software zero calibration/i);
@@ -482,22 +522,37 @@ const el = (id) => dom.byId.get(id);
   assert.equal(el('ms-wd-status').textContent, '不可用');
   assert.match(el('ms-wd-reason').textContent, /启动看门狗恢复/);
 
-  // Scan response overrides pre-scan fallback (both unavailable and available)
+  // Scan response overrides pre-scan fallback and translates reason codes in both en and zh (never leaks English detail into zh)
   run("setLang('en'); MS_SCAN.data = " + JSON.stringify(rsPayload) + '; renderMotorSettings();');
   assert.equal(el('ms-hw-zero-status').textContent, 'Unavailable');
-  assert.equal(el('ms-hw-zero-reason').textContent, rsPayload.hardware_zero.reason);
+  assert.match(el('ms-hw-zero-reason').textContent, /not yet verified on hardware/i);
+  assert.equal(el('ms-hw-zero-reason').title, rsPayload.hardware_zero.detail);
   assert.equal(el('ms-wd-status').textContent, 'Unavailable');
-  assert.equal(el('ms-wd-reason').textContent, rsPayload.watchdog_restore.reason);
+  assert.match(el('ms-wd-reason').textContent, /Startup watchdog restore is disabled/i);
+  assert.equal(el('ms-telem-item').hidden, true);
+  run("setLang('zh')");
+  assert.match(el('ms-hw-zero-reason').textContent, /尚未经过实机验证/);
+  assert.doesNotMatch(el('ms-hw-zero-reason').textContent, /RobStride:/);
+  assert.match(el('ms-wd-reason').textContent, /已禁用启动看门狗恢复/);
+  assert.doesNotMatch(el('ms-wd-reason').textContent, /RobStride startup/);
 
-  run("MS_SCAN.data = { hardware_zero: { supported: true, reason: null }, watchdog_restore: { supported: true, reason: 'Watchdog restore enabled' } }; renderMotorSettings();");
+  // TELEMETRY_UNAVAILABLE renders localized en/zh row in #ms-cap-why
+  run("setLang('en'); MS_SCAN.data = { hardware_zero: { supported: true, reason_code: null }, watchdog_restore: { supported: true, reason_code: null }, telemetry: { supported: false, reason_code: 'TELEMETRY_UNAVAILABLE', detail: 'No telemetry yet' } }; renderMotorSettings();");
   assert.equal(el('ms-hw-zero-status').textContent, 'Available');
   assert.equal(el('ms-wd-status').textContent, 'Available');
-  assert.equal(el('ms-wd-reason').textContent, 'Watchdog restore enabled');
+  assert.equal(el('ms-telem-item').hidden, false);
+  assert.equal(el('ms-telem-status').textContent, 'Unavailable');
+  assert.match(el('ms-telem-reason').textContent, /No cached or live/i);
+  assert.equal(el('ms-telem-reason').title, 'No telemetry yet');
+  run("setLang('zh')");
+  assert.equal(el('ms-telem-status').textContent, '不可用');
+  assert.match(el('ms-telem-reason').textContent, /暂无可用的缓存或实时/);
+  assert.doesNotMatch(el('ms-telem-reason').textContent, /No telemetry/);
 
   run('msResetScope(); renderMotorSettings();');
   assert.equal(run('MS_SCAN.data'), null);
   assert.equal(run('MS_SCAN.err'), null);
-  console.log('PASS 6: Hardware zero & watchdog restore availability reasons verified (pre-scan fallback + scan response)');
+  console.log('PASS 6: Hardware zero, watchdog restore, and telemetry reason_codes verified in en/zh with Q7 coverage');
 })().catch((err) => {
   console.error(err);
   process.exit(1);

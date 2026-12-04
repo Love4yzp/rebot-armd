@@ -69,6 +69,7 @@ impl SupervisorInner {
                 dof,
                 false,
                 false,
+                Some("WATCHDOG_RESTORE_MOCK_MODE"),
                 Some("No hardware motor driver attached (mock mode)."),
             );
             for (i, slot) in snapshot.joints[..dof].iter_mut().enumerate() {

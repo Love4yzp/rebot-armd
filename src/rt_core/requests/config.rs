@@ -496,6 +496,7 @@ impl PublishedConfig {
         if software && !motor {
             support = MotorZeroSupport {
                 supported: true,
+                reason_code: support.reason_code.take(),
                 notes: support
                     .reason
                     .take()
