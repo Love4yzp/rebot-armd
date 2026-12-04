@@ -33,8 +33,8 @@ pub fn step(state: &mut TorqueState, event: Event) -> ActionSet {
         Event::HandshakeResult { group, attempt_id, now_us: _, confirmed_mask, outcome } => {
             handle_handshake_result(state, group, attempt_id, confirmed_mask, outcome, now_us, &mut actions)
         }
-        Event::EnableStart { group, now_us: _, enable_window_us } => {
-            handle_enable_start(state, group, enable_window_us, now_us, &mut actions)
+        Event::EnableStart { group, now_us: _, enable_deadline_us } => {
+            handle_enable_start(state, group, enable_deadline_us, now_us, &mut actions)
         }
         Event::EnableCancelledPreTx { group, attempt_id, now_us: _ } => {
             handle_enable_cancelled_pre_tx(state, group, attempt_id, now_us, &mut actions)
@@ -2116,7 +2116,7 @@ fn handle_disable_write_result(
 fn handle_enable_start(
     state: &mut TorqueState,
     group: u8,
-    enable_window_us: Option<u64>,
+    enable_deadline_us: Option<u64>,
     now_us: u64,
     actions: &mut ActionSet,
 ) {
@@ -2232,8 +2232,8 @@ fn handle_enable_start(
     // `any_write_sent = true` so pre-TX cancellation can never disarm an already-energized arm.
     let was_already_enabled = grp.drive_state == DriveState::OperationEnabled;
     let attempt_id = state.alloc_capability_id();
-    let window_us = enable_window_us.unwrap_or(grp_cfg.enable_deadline_us);
-    let deadline_us = now_us.saturating_add(window_us);
+    let deadline_us =
+        enable_deadline_us.unwrap_or_else(|| now_us.saturating_add(grp_cfg.enable_deadline_us));
     let gen = grp.stop_generation;
     state.groups[gi].torque_intent = TorqueIntent::On;
     state.groups[gi].drive_state = DriveState::ReadyToSwitchOn;

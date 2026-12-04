@@ -879,6 +879,8 @@ pub enum CoverageGapKind {
     /// Live rest-pose gate verdict was not observed (e.g. `None` from safe-hold endpoint or
     /// Feetech's internal dispatch gate).
     RestGateUnobserved,
+    /// Enable start had no stored live expiry (terminal start or backend without stored expiry).
+    EnableDeadlineUnobserved,
 }
 
 /// Explicitly reviewed PR2-only differences (visible in diagnostics, not unexplained mismatches).
@@ -992,7 +994,7 @@ pub enum ShadowInputKind {
     },
     EnableStart {
         live_op_id: u64,
-        enable_window_us: Option<u64>,
+        enable_deadline_at: Option<Instant>,
         live_refusal: Option<LiveRefusalKind>,
         live_intent: TorqueIntent,
         live_is_torqued: bool,
@@ -2054,24 +2056,20 @@ impl ShadowRuntime {
             }
             ShadowInputKind::EnableStart {
                 live_op_id,
-                enable_window_us,
+                enable_deadline_at,
                 live_refusal,
                 live_intent,
                 live_is_torqued,
                 live_stopped,
             } => {
                 let now_us = self.clock.advance_now_us(input.edge_instant);
-                let event = Event::EnableStart {
-                    group: 0,
-                    now_us,
-                    enable_window_us,
-                };
+                let enable_deadline_us = enable_deadline_at.map(|dl| self.clock.instant_to_us(dl));
+                let event = Event::EnableStart { group: 0, now_us, enable_deadline_us };
                 let rt_actions = self.run_step_summarized(event, true, live_op_id, false, true);
-                let reviewed_pr2 = if rt_actions.refusal == Some(RefusalCode::TimeoutMismatch) {
-                    Some(ReviewedPr2Kind::TimeoutReadbackGate)
-                } else {
-                    None
-                };
+                let reviewed_pr2 = (rt_actions.refusal == Some(RefusalCode::TimeoutMismatch))
+                    .then_some(ReviewedPr2Kind::TimeoutReadbackGate);
+                let gap = (enable_deadline_us.is_none() && live_refusal.is_none())
+                    .then_some(CoverageGapKind::EnableDeadlineUnobserved);
                 let gen = self.state_ref().groups[0].stop_generation;
                 self.emit_record(
                     seq,
@@ -2095,7 +2093,7 @@ impl ShadowRuntime {
                         recipient_mask: self.enable_binding.channels,
                         ..JoinMeta::default()
                     },
-                    None,
+                    gap,
                     reviewed_pr2,
                 );
             }
@@ -3380,6 +3378,7 @@ struct TorqueShadowConsumer {
     recent_divergences: std::collections::VecDeque<ShadowDivergenceEntry>,
     pending_disable: Option<PendingDisableExpectation>,
     pending_stop_settle: Option<super::shadow_parity::PendingStopSettle>,
+    enable_deadline_unverified: bool,
     bb_queue: Option<ShadowBbQueue>,
 }
 
@@ -3402,6 +3401,7 @@ impl TorqueShadowConsumer {
             recent_divergences: std::collections::VecDeque::new(),
             pending_disable: None,
             pending_stop_settle: None,
+            enable_deadline_unverified: false,
             bb_queue: None,
         }
     }
@@ -3425,6 +3425,7 @@ impl TorqueShadowConsumer {
             recent_divergences: std::collections::VecDeque::with_capacity(RECENT_DIVERGENCES_CAP),
             pending_disable: None,
             pending_stop_settle: None,
+            enable_deadline_unverified: false,
             bb_queue: None,
         }
     }
@@ -3705,6 +3706,7 @@ impl TorqueShadowConsumer {
                 }
                 self.pending_disable = None;
                 self.pending_stop_settle = None;
+                self.enable_deadline_unverified = false;
                 return;
             }
             ShadowRecordKind::Step => {
@@ -3868,8 +3870,13 @@ impl TorqueShadowConsumer {
         let pred = &rec.rt_actions;
         let live = &rec.live;
 
+        if let Some(Event::EnableStart { enable_deadline_us, .. }) = rec.event {
+            self.enable_deadline_unverified = enable_deadline_us.is_none();
+        }
         // 5a. Unmatched live hardware write (live sent disable/enable with no reducer capability).
         if rec.join.unmatched_live_write {
+            let unverified_en = self.enable_deadline_unverified
+                && matches!(rec.event, Some(Event::WriteResult(wr)) if wr.kind == WriteKind::Enable);
             self.push_divergence(
                 ShadowDivergenceEntry {
                     seq: rec.seq,
@@ -3877,10 +3884,10 @@ impl TorqueShadowConsumer {
                     now_us: rec.now_us,
                     owner: rec.owner,
                     event_kind: Some(ev_kind),
-                    category: DivergenceCategory::MissingAction,
+                    category: if unverified_en { DivergenceCategory::CoverageGap } else { DivergenceCategory::MissingAction },
                     detail: super::shadow_parity::format_unmatched_write_detail(rec),
                     violation: None,
-                    coverage_gap: None,
+                    coverage_gap: unverified_en.then_some(CoverageGapKind::EnableDeadlineUnobserved),
                     reviewed_pr2: None,
                 },
                 atomics,
@@ -4354,25 +4361,19 @@ impl TorqueShadowConsumer {
             }
         }
         if let Some(mismatch) = super::shadow_parity::check_pr3_event_parity(
-            rec,
-            self.state.as_deref(),
-            self.prev_state.as_deref(),
+            rec, self.state.as_deref(), self.prev_state.as_deref(), self.enable_deadline_unverified,
         ) {
             self.push_divergence(
                 ShadowDivergenceEntry {
-                    seq: rec.seq,
-                    release_id: rec.release_id,
-                    now_us: rec.now_us,
-                    owner: rec.owner,
-                    event_kind: Some(ev_kind),
-                    category: mismatch.category,
-                    detail: mismatch.detail,
-                    violation: None,
-                    coverage_gap: None,
-                    reviewed_pr2: None,
+                    seq: rec.seq, release_id: rec.release_id, now_us: rec.now_us, owner: rec.owner,
+                    event_kind: Some(ev_kind), category: mismatch.category, detail: mismatch.detail,
+                    violation: None, coverage_gap: mismatch.coverage_gap, reviewed_pr2: None,
                 },
                 atomics,
             );
+        }
+        if matches!(rec.event, Some(Event::HandshakeResult { outcome: HandshakeOutcome::Confirmed | HandshakeOutcome::Failed | HandshakeOutcome::FaultReported { .. }, .. })) {
+            self.enable_deadline_unverified = false;
         }
     }
 
@@ -4769,6 +4770,7 @@ impl TorqueShadowHub {
         c.expected_seq = next_expected_seq;
         c.pending_disable = None;
         c.pending_stop_settle = None;
+        c.enable_deadline_unverified = false;
         let owner = self.core.active_owner();
         let snap = c.snapshot(
             &self.core.overflow,

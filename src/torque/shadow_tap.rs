@@ -582,6 +582,7 @@ impl ReleaseTapBuffer {
         prev_dispatched_mask: u64,
         res: &Result<TorqueProgress, ArmDriverError>,
         dof: usize,
+        now: Instant,
     ) {
         let mut local_seq = self.next_source_seq;
         self.tap_torque_progress_post_call_with_seq(
@@ -590,11 +591,13 @@ impl ReleaseTapBuffer {
             prev_dispatched_mask,
             res,
             dof,
+            now,
             &mut local_seq,
         );
         self.next_source_seq = local_seq;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tap_torque_progress_post_call_with_seq(
         &mut self,
         drv: &dyn ArmDriver,
@@ -602,11 +605,11 @@ impl ReleaseTapBuffer {
         prev_dispatched_mask: u64,
         res: &Result<TorqueProgress, ArmDriverError>,
         dof: usize,
+        now: Instant,
         order_seq: &mut u64,
     ) {
         let count = dof.min(MAX_CHANNELS);
         let full_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
-        let now = drv.clock_now();
         match kind {
             WriteKind::Enable => {
                 let cur_en = drv.shadow().enable_dispatched_mask() & full_mask;
@@ -896,7 +899,8 @@ impl crate::torque::shadow::ShadowRuntime {
         }
     }
 
-    /// Post-call executor tap after an enable/disable start or poll call returns.
+    /// Post-call executor tap after an enable/disable start or poll call returns (uses caller's
+    /// already-captured `now` — zero incremental clock reads).
     #[inline]
     pub fn tap_driver_torque_progress_post_call(
         &mut self,
@@ -905,6 +909,7 @@ impl crate::torque::shadow::ShadowRuntime {
         prev_dispatched_mask: u64,
         res: &Result<TorqueProgress, ArmDriverError>,
         dof: usize,
+        now: Instant,
     ) {
         if !self.is_enabled() {
             return;
@@ -921,6 +926,7 @@ impl crate::torque::shadow::ShadowRuntime {
                 prev_dispatched_mask,
                 res,
                 dof,
+                now,
                 order_seq,
             );
         }

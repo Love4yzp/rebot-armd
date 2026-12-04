@@ -419,6 +419,13 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.rt_poll_torque(now + UNIT)
     }
 
+    pub(in crate::driver::bus_servo) fn active_enable_expires(&self) -> Option<Instant> {
+        self.rt
+            .transition
+            .filter(|job| job.disable.is_none())
+            .map(|job| job.expires)
+    }
+
     pub(in crate::driver::bus_servo) fn rt_start_torque(
         &mut self,
         disable: Option<DisableKind>,

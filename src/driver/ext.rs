@@ -926,6 +926,12 @@ pub trait ShadowExt {
     fn enable_dispatched_mask(&self) -> u64 {
         0
     }
+
+    /// Copy-only read of the driver's stored absolute expiry for the currently active enable
+    /// transition (`None` when terminal or when the backend does not store a transition expiry).
+    fn active_enable_expires(&self) -> Option<Instant> {
+        None
+    }
 }
 
 /// Joint zero offsets applied at the driver boundary (`ZeroOffsetDriver`).

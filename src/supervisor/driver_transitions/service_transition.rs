@@ -116,6 +116,7 @@ impl SupervisorInner {
                         prev_dispatched_mask,
                         &poll_res,
                         dof,
+                        post_now,
                     );
                     BgPollStep::Polled {
                         poll_res,
@@ -829,6 +830,7 @@ impl SupervisorInner {
                             prev_dispatched_mask,
                             &r,
                             dof,
+                            post_now,
                         );
                         DisablePollOutcome::Ran(
                             drv_now,

@@ -699,6 +699,9 @@ impl ShadowExt for ZeroOffsetDriver {
     fn enable_dispatched_mask(&self) -> u64 {
         self.inner.shadow().enable_dispatched_mask()
     }
+    fn active_enable_expires(&self) -> Option<Instant> {
+        self.inner.shadow().active_enable_expires()
+    }
 }
 
 impl JointZeroExt for ZeroOffsetDriver {

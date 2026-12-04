@@ -249,6 +249,7 @@ impl SupervisorInner {
                             0,
                             &r,
                             dof,
+                            drv_now,
                         );
                         let timeout_readbacks = drv.take_enable_timeout_readbacks();
                         (r, rx, enable_fb, temp_fb, drv_now, cached_temps_read, snap, expired_defer, timeout_readbacks)

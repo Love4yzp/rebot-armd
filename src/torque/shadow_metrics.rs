@@ -404,6 +404,7 @@ pub struct CoverageGapCounts {
     pub ambiguous_write_outcome_unavailable: u64,
     pub mock_synthetic_sample: u64,
     pub rest_gate_unobserved: u64,
+    pub enable_deadline_unobserved: u64,
 }
 
 impl CoverageGapCounts {
@@ -422,6 +423,7 @@ impl CoverageGapCounts {
             }
             CoverageGapKind::MockSyntheticSample => self.mock_synthetic_sample += 1,
             CoverageGapKind::RestGateUnobserved => self.rest_gate_unobserved += 1,
+            CoverageGapKind::EnableDeadlineUnobserved => self.enable_deadline_unobserved += 1,
         }
     }
 }

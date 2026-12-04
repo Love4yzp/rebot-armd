@@ -14,7 +14,7 @@ use super::types::*;
 
 /// Exact Feetech RT qualification enable window matching `QUALIFICATION_ENABLE_WINDOW` (750 ms).
 /// Non-qualification Feetech and all other vendors default to `DEFAULT_ENABLE_DEADLINE_US` (500 ms);
-/// each live attempt carries its exact effective window via `Event::EnableStart::enable_window_us`.
+/// active Feetech enable attempts copy their absolute `transition.expires` via `Event::EnableStart::enable_deadline_us`.
 pub const FEETECH_QUALIFICATION_ENABLE_DEADLINE_US: u64 = 750 * US_PER_MS;
 
 /// Default enable handshake deadline (µs) when an attempt does not supply an explicit window.

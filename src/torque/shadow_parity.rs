@@ -3,7 +3,7 @@
 
 use super::pr3_model::{envelope_blocks_rest_gate, partial_disable_covers_channels};
 use super::reducer::is_rest_gate_participant;
-use super::shadow::{DivergenceCategory, ShadowOwner, ShadowRecord};
+use super::shadow::{CoverageGapKind, DivergenceCategory, ShadowOwner, ShadowRecord};
 use super::shadow_metrics::ShadowEventKind;
 use super::types::*;
 
@@ -98,6 +98,7 @@ pub(crate) fn try_defer_stop_settle(
 pub(crate) struct ParityMismatch {
     pub category: DivergenceCategory,
     pub detail: String,
+    pub coverage_gap: Option<CoverageGapKind>,
 }
 
 /// Format an unmatched live hardware write divergence detail using the actual `WriteKind`
@@ -121,6 +122,7 @@ pub(crate) fn check_pr3_event_parity(
     rec: &ShadowRecord,
     post_state: Option<&TorqueState>,
     prev_state: Option<&TorqueState>,
+    enable_deadline_unverified: bool,
 ) -> Option<ParityMismatch> {
     let st = post_state?;
     match rec.event? {
@@ -135,7 +137,7 @@ pub(crate) fn check_pr3_event_parity(
             group,
             outcome: HandshakeOutcome::Confirmed,
             ..
-        } => check_handshake_confirmed_parity(rec, group, st),
+        } => check_handshake_confirmed_parity(rec, group, st, enable_deadline_unverified),
         _ => None,
     }
 }
@@ -207,6 +209,7 @@ fn check_write_motion_parity(
                 grp.disable_tx.is_some() || grp.pending_disable_dispatch.is_some(),
                 grp.faults,
             ),
+            coverage_gap: None,
         });
     }
 
@@ -222,6 +225,7 @@ fn check_write_motion_parity(
             return Some(ParityMismatch {
                 category: DivergenceCategory::AuthorityRecipientMismatch,
                 detail: format!("live motion write targeted passive sensor channel {c}"),
+                coverage_gap: None,
             });
         }
         let rt = &st.joints[c as usize];
@@ -232,6 +236,7 @@ fn check_write_motion_parity(
                     "write_motion boundary not recorded on ch {c}: expected >= {boundary}, got {:?}",
                     rt.last_motion_write_us
                 ),
+                coverage_gap: None,
             });
         }
         if is_rest_gate_participant(ch_cfg.role)
@@ -244,6 +249,7 @@ fn check_write_motion_parity(
                     "write_motion did not reset rest window for recipient {} (count={})",
                     ch_cfg.recipient, st.rest_windows[ch_cfg.recipient as usize].count
                 ),
+                coverage_gap: None,
             });
         }
     }
@@ -269,6 +275,7 @@ fn check_write_hold_parity(
             return Some(ParityMismatch {
                 category: DivergenceCategory::AuthorityRecipientMismatch,
                 detail: format!("live hold write targeted passive sensor channel {c}"),
+                coverage_gap: None,
             });
         }
     }
@@ -283,6 +290,7 @@ fn check_write_hold_parity(
                 sent.raw(),
                 grp.drive_state
             ),
+            coverage_gap: None,
         });
     }
     if wr.device < st.config.device_count
@@ -295,6 +303,7 @@ fn check_write_hold_parity(
                 "write_hold sent on device {} did not clear contention streak ({})",
                 wr.device, st.devices[wr.device as usize].consecutive_contention_skips
             ),
+            coverage_gap: None,
         });
     }
     None
@@ -318,6 +327,7 @@ fn check_serial_timeout_parity(
                 detail: format!(
                     "serial_timeout device {device} live quarantine duration ({live_q} us) < reducer poison_silence_us ({silence} us)"
                 ),
+                coverage_gap: None,
             });
         }
     }
@@ -330,6 +340,7 @@ fn check_serial_timeout_parity(
                     "serial_timeout device {device} poisoned_until_us={} < expected {}",
                     st.devices[d].poisoned_until_us, min_until
                 ),
+                coverage_gap: None,
             });
         }
     }
@@ -342,6 +353,7 @@ fn check_serial_timeout_parity(
                     detail: format!(
                         "serial_timeout device {device} did not clear rest window on recipient {r}"
                     ),
+                    coverage_gap: None,
                 });
             }
             let gi = rcfg.group as usize;
@@ -357,6 +369,7 @@ fn check_serial_timeout_parity(
                                 "serial_timeout device {device} left unconsumed AuthorizedForRelease on group {}",
                                 rcfg.group
                             ),
+                            coverage_gap: None,
                         });
                     }
                 }
@@ -409,6 +422,7 @@ fn check_causal_sample_parity(
                     sample.now_us,
                     sample.clock_offset_drift_us
                 ),
+                coverage_gap: None,
             });
         }
         if rec_idx < st.config.recipient_count as usize && st.rest_windows[rec_idx].count != 0 {
@@ -418,6 +432,7 @@ fn check_causal_sample_parity(
                     "invalid causal_sample on ch {} failed to reset rest window (count={})",
                     sample.channel, st.rest_windows[rec_idx].count
                 ),
+                coverage_gap: None,
             });
         }
         return None;
@@ -438,6 +453,7 @@ fn check_causal_sample_parity(
                     "valid causal_sample on ch {} not ingested: last_sample_us={:?} expected>={} pos={:?}",
                     sample.channel, rt.last_sample_us, sample.rx_timestamp_us, rt.last_measured_pos_rad
                 ),
+                coverage_gap: None,
             });
         }
     }
@@ -450,6 +466,7 @@ fn check_causal_sample_parity(
                 "reducer authorized requested disable on group {} despite shared RestPoseEnvelope blocking rest",
                 ch_cfg.group
             ),
+            coverage_gap: None,
         });
     }
     None
@@ -459,6 +476,7 @@ fn check_handshake_confirmed_parity(
     rec: &ShadowRecord,
     group: u8,
     st: &TorqueState,
+    enable_deadline_unverified: bool,
 ) -> Option<ParityMismatch> {
     if group >= st.config.group_count {
         return None;
@@ -468,12 +486,20 @@ fn check_handshake_confirmed_parity(
         && rec.live.live_refusal.is_none()
         && matches!(grp.drive_state, DriveState::FailedHold | DriveState::SwitchOnDisabled)
     {
+        if enable_deadline_unverified && grp.drive_state == DriveState::FailedHold {
+            return Some(ParityMismatch {
+                category: DivergenceCategory::CoverageGap,
+                detail: "handshake confirmed on live while reducer default enable deadline expired (enable deadline unobserved)".into(),
+                coverage_gap: Some(CoverageGapKind::EnableDeadlineUnobserved),
+            });
+        }
         return Some(ParityMismatch {
             category: DivergenceCategory::OutcomeRefusalMismatch,
             detail: format!(
                 "handshake confirmed on live (is_torqued=true) while reducer state is {:?}",
                 grp.drive_state
             ),
+            coverage_gap: None,
         });
     }
     None

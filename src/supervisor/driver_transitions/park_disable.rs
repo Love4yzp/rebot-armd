@@ -368,6 +368,7 @@ impl SupervisorInner {
                             prev_dispatched_mask,
                             &res,
                             dof,
+                            requested_at,
                         );
                     }
                     let frames_dispatched = drv.disable_frames_dispatched();

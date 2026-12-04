@@ -604,7 +604,7 @@ impl SupervisorInner {
                     self.torque_shadow
                         .enqueue(crate::torque::shadow::ShadowInputKind::EnableStart {
                             live_op_id,
-                            enable_window_us: None,
+                            enable_deadline_at: None,
                             live_refusal: Some(live_refusal),
                             live_intent: self.shadow_live_intent(),
                             live_is_torqued: self.is_torqued,
@@ -875,6 +875,7 @@ impl SupervisorInner {
                         prev_dispatched_mask,
                         &res,
                         dof,
+                        post_now,
                     );
                     (res, requested_at, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask, snap)
                 }) {

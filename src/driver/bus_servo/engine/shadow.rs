@@ -104,6 +104,10 @@ impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
             0
         }
     }
+
+    fn active_enable_expires(&self) -> Option<Instant> {
+        FeetechArmDriver::active_enable_expires(self)
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]

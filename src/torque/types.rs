@@ -1927,7 +1927,7 @@ pub enum Event {
         group: u8,
         now_us: u64,
         #[serde(default)]
-        enable_window_us: Option<u64>,
+        enable_deadline_us: Option<u64>,
     },
     EnableCancelledPreTx {
         group: u8,
