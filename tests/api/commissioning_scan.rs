@@ -1280,8 +1280,8 @@ async fn single_actuator_bench_profiles_startup_classification_and_scan_reachabl
     let mut mock_can = MockCanTransport::new().with_clock(clock);
     let host_id = 0xFD;
     mock_can.respond_to_transmit(
-        build_get_device_id_frame(1, host_id),
-        build_get_device_id_reply_frame(1, robstride::BROADCAST_CAN_ID, [1, 2, 3, 4, 5, 6, 7, 8]),
+        build_get_device_id_frame(127, host_id),
+        build_get_device_id_reply_frame(127, robstride::BROADCAST_CAN_ID, [1, 2, 3, 4, 5, 6, 7, 8]),
     );
     let can = SharedCan::with_mock(mock_can);
     let rs_drv = RobStrideArmDriver::from_config(can, rs_cfg.robstride.clone().unwrap()).unwrap();

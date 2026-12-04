@@ -6,7 +6,7 @@
     "signs": "measure before motion — verify physical shaft rotation direction on bench",
     "zeros": "measure before motion — record raw angle before zeroing",
     "resting_pose": "measure before motion — omitted (null) on bench profile",
-    "motor_ids_and_host_id": "measure on hardware — defaults to motor_id=1 and host_id=0xFD (253); verify via read-only Type 0 motor_scan before enabling",
+    "motor_ids_and_host_id": "measure on hardware — defaults to RobStride factory motor_id=127 (0x7F) and host_id=0xFD (253); verify via read-only Type 0 motor_scan before enabling (or assign IDs 1..6 with vendor tool before switching to profiles/rebot_b601_rs.json)",
     "wire_limits": "measure on hardware — defaults to RobStrideLimits (±4*pi rad, ±30 rad/s, ±18 N·m, kp 0..500, kd 0..5); verify exact motor model scaling",
     "power_and_termination": "measure on hardware — confirm current-limited bench PSU voltage/current rating, common ground, and 120 ohm CAN termination at both bus ends"
   },
@@ -38,7 +38,7 @@
     "default_kd": 1.0,
     "joints": [
       {
-        "motor_id": 1,
+        "motor_id": 127,
         "model": "custom",
         "control_mode": "impedance",
         "limits": {

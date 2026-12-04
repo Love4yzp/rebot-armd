@@ -70,7 +70,7 @@ share = sys.argv[1]
 rs = json.load(open(os.path.join(share, "profile/rebot_b601_rs.json"), encoding="utf-8"))
 assert "robstride" in rs and rs["robstride"]["host_id"] == 253 and len(rs["robstride"]["joints"]) == 6
 rs_b1 = json.load(open(os.path.join(share, "profile/rebot_b601_rs_bench1.json"), encoding="utf-8"))
-assert rs_b1["dof"] == 1 and rs_b1["robstride"]["host_id"] == 253 and len(rs_b1["robstride"]["joints"]) == 1
+assert rs_b1["dof"] == 1 and rs_b1["robstride"]["host_id"] == 253 and len(rs_b1["robstride"]["joints"]) == 1 and rs_b1["robstride"]["joints"][0]["motor_id"] == 127
 fs = json.load(open(os.path.join(share, "profile/star_arm102.json"), encoding="utf-8"))
 assert "fashionstar" in fs and fs["fashionstar"]["baud_rate"] == 115200 and len(fs["fashionstar"]["joints"]) == 6
 assert "half_duplex" in fs["fashionstar"]

@@ -172,7 +172,7 @@ fn single_actuator_bench_profiles_validate_and_match_transport_fields() {
     assert_eq!(rs6.dof, 6);
     assert_eq!(rs_bench.robstride.as_ref().unwrap().host_id, rs6.robstride.as_ref().unwrap().host_id);
     assert_eq!(rs_bench.robstride.as_ref().unwrap().joints.len(), 1);
-    assert_eq!(rs_bench.robstride.as_ref().unwrap().joints[0].motor_id, 1);
+    assert_eq!(rs_bench.robstride.as_ref().unwrap().joints[0].motor_id, 127);
 
     // 2. FashionStar 1-axis bench profile
     let fs_bench_path = repo_root().join("profiles/star_arm102_bench1.json");
