@@ -212,6 +212,10 @@ pub const TASK_UNSUPPORTED: &str = "TASK_UNSUPPORTED";
 /// How long a preflight waits for the provider's swap (`/api/mode` polled).
 const MODEL_SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Refusal code when a grasp carrying `measurement_ref` names a task that requires switching
+/// vision models (which would bump `model_generation` and invalidate the ref).
+pub const MEASUREMENT_REF_MODEL_SWITCH: &str = "MEASUREMENT_REF_MODEL_SWITCH";
+
 /// Inputs to the shared ordered preflight ([`run_preflight`]).
 #[derive(Debug, Clone)]
 pub(super) struct PreflightSpec {
@@ -219,6 +223,7 @@ pub(super) struct PreflightSpec {
     pub requires: TaskRequires,
     pub models: Option<TaskModels>,
     pub planner: Planner,
+    pub has_measurement_ref: bool,
 }
 
 impl PreflightSpec {
@@ -228,6 +233,7 @@ impl PreflightSpec {
             requires: request.requires,
             models: request.models.clone(),
             planner: request.planner,
+            has_measurement_ref: request.measurement_ref.is_some(),
         }
     }
 }
@@ -553,6 +559,23 @@ async fn preflight_task_reqs(
             refusal: None,
         });
     };
+    if spec.has_measurement_ref {
+        let msg = format!(
+            "task {task} requires a model switch, which would invalidate measurement_ref"
+        );
+        return Ok(PreflightOutcome {
+            mode: Some(Ok(m)),
+            task: Some((false, Some(msg.clone()))),
+            needs_model_switch: true,
+            requirement_unverified,
+            refusal: Some(PreflightRefusal {
+                status: 422,
+                code: MEASUREMENT_REF_MODEL_SWITCH,
+                phase: "evidence",
+                message: msg,
+            }),
+        });
+    }
     if preflight_mode == PreflightMode::DryRun {
         return Ok(PreflightOutcome {
             mode: Some(Ok(m)),
@@ -843,6 +866,7 @@ mod tests {
                 requires: TaskRequires { model_kind: None, depth: Some(DepthReq::Metric) },
                 models: Some(TaskModels { detector: None, depth: Some(None) }),
                 planner: Planner::Adaptive,
+                has_measurement_ref: false,
             },
             // Unloading detector while requiring segment kind
             PreflightSpec {
@@ -850,6 +874,7 @@ mod tests {
                 requires: TaskRequires { model_kind: Some(ModelKind::Segment), depth: None },
                 models: Some(TaskModels { detector: Some(None), depth: None }),
                 planner: Planner::Adaptive,
+                has_measurement_ref: false,
             },
             // Switching detector to detect while requiring segment
             PreflightSpec {
@@ -857,6 +882,7 @@ mod tests {
                 requires: TaskRequires { model_kind: Some(ModelKind::Segment), depth: None },
                 models: Some(TaskModels { detector: Some(Some("det".into())), depth: None }),
                 planner: Planner::Adaptive,
+                has_measurement_ref: false,
             },
         ];
         for spec in cases {

@@ -1055,7 +1055,10 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
                     obj.insert("outcome".into(), serde_json::json!("infeasible"));
                     obj.insert("failing_phase".into(), serde_json::json!(refusal.phase));
                     obj.insert("best_refusal".into(), br.to_json());
-                } else if refusal.code == "DETECTION_UNAVAILABLE" {
+                } else if matches!(
+                    refusal.code,
+                    "DETECTION_UNAVAILABLE" | super::tasks::MEASUREMENT_REF_MODEL_SWITCH
+                ) {
                     reachable = false;
                     code = Some(refusal.code.to_string());
                     message = Some(refusal.message);
