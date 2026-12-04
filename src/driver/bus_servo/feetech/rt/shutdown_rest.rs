@@ -258,9 +258,29 @@ impl<T: Transport> FeetechArmDriver<T> {
                         Some(Tx::Unproven { .. }) => 3,
                         _ => 1,
                     });
-                    if let Some(Tx::Proven { at } | Tx::Unproven { at }) = written {
-                        self.rt_record_disable_dispatch(job, job.mask, at);
-                        return Ok(pending);
+                    match written {
+                        Some(Tx::Proven { at }) => {
+                            self.rt_record_disable_dispatch(job, job.mask, at, true);
+                            return Ok(pending);
+                        }
+                        Some(Tx::Unproven { at }) => {
+                            self.rt_record_disable_dispatch(job, job.mask, at, false);
+                            return Ok(pending);
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        Some(Tx::NotSent(reason)) => {
+                            self.stage_rt_disable_not_sent(
+                                false,
+                                job.mask,
+                                !matches!(reason, TxRefusal::Fence),
+                            );
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        None => {
+                            self.stage_rt_disable_not_sent(false, job.mask, true);
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        _ => {}
                     }
                 }
             }

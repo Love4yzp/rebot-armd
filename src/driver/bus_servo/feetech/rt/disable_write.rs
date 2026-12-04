@@ -102,9 +102,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         &mut self,
         ctx: RequestedDisableContext,
         at: Instant,
+        proven: bool,
     ) {
         if let Some(job) = self.rt_scheduled_disable_job(ctx) {
-            self.rt_record_disable_dispatch(job, job.mask, at);
+            self.rt_record_disable_dispatch(job, job.mask, at, proven);
         }
     }
 
@@ -176,7 +177,11 @@ impl<T: Transport> FeetechArmDriver<T> {
         if !job.protective() {
             match self.rest_gate_result() {
                 (RestPoseGateStatus::Confirmed, _, Some(expiry)) => deadline = deadline.min(expiry),
-                (RestPoseGateStatus::RefusedNonRest, _, _) => return Err(ArmDriverError::TorqueOffWouldDrop),
+                (RestPoseGateStatus::RefusedNonRest, _, _) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.stage_rt_disable_not_sent(false, job.mask, false);
+                    return Err(ArmDriverError::TorqueOffWouldDrop);
+                }
                 _ => return Ok(()),
             }
         }
@@ -215,15 +220,35 @@ impl<T: Transport> FeetechArmDriver<T> {
             })?
         };
         match tx {
-            Tx::Proven { at } | Tx::Unproven { at } => {
-                self.rt_record_disable_dispatch(job, mask, at);
+            Tx::Proven { at } => {
+                self.rt_record_disable_dispatch(job, mask, at, true);
                 Ok(())
             }
-            Tx::NotSent(reason) => ignore_deferral(reason),
+            Tx::Unproven { at } => {
+                self.rt_record_disable_dispatch(job, mask, at, false);
+                Ok(())
+            }
+            Tx::NotSent(reason) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.stage_rt_disable_not_sent(
+                    job.protective(),
+                    job.mask,
+                    !matches!(reason, TxRefusal::Fence),
+                );
+                ignore_deferral(reason)
+            }
         }
     }
 
-    pub(super) fn rt_record_disable_dispatch(&mut self, job: Transition, mask: u64, at: Instant) {
+    pub(super) fn rt_record_disable_dispatch(
+        &mut self,
+        job: Transition,
+        mask: u64,
+        at: Instant,
+        proven: bool,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stage_rt_disable_dispatch(job.protective(), job.mask, mask, at, proven);
         // Repeated protective writes keep the first Off read while the second is awaited.
         let kept = if job.protective() { self.disable_dispatched_mask & mask } else { 0 };
         self.rt.sequence.invalidate(mask & !kept);

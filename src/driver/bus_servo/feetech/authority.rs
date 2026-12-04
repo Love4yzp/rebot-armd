@@ -823,10 +823,24 @@ impl<T: Transport> FeetechArmDriver<T> {
         let proof = result
             .as_ref()
             .and_then(|result| self.rt.authority.observe_write(result));
-        if let Some(result) = &result {
-            if let Tx::Proven { at } | Tx::Unproven { at } = result.tx.tx {
-                self.rt_record_goal_write(class, &positions[..count], mask, at, proof.is_some());
+        match &result {
+            Some(result) => match result.tx.tx {
+                Tx::Proven { at } | Tx::Unproven { at } => {
+                    self.rt_record_goal_write(class, &positions[..count], mask, at, proof.is_some());
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                Tx::NotSent(reason) => {
+                    self.stage_rt_goal_not_sent(class, mask, reason);
+                }
+                #[cfg(target_arch = "wasm32")]
+                Tx::NotSent(_) => {}
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            None => {
+                self.stage_rt_goal_not_sent(class, mask, super::line_types::TxRefusal::NoBudget);
             }
+            #[cfg(target_arch = "wasm32")]
+            None => {}
         }
         if hold {
             let attempted = result.as_ref().is_some_and(|result| {

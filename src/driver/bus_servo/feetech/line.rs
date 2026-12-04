@@ -40,6 +40,7 @@ pub struct Line<T: Transport> {
     pub(super) quarantine_attempt_since: Option<Instant>,
     pub(super) quarantine_quiet_since: Option<Instant>,
     pub(super) quarantine_reason: Option<QuarantineReason>,
+    quarantine_events: u64,
     pub(super) last_tx_started_at: Option<Instant>,
     last_len_start: [Option<Instant>; 11],
     last_full_reply_start: [Option<Instant>; super::table::BROADCAST_ID as usize],
@@ -85,6 +86,7 @@ impl<T: Transport> Line<T> {
             quarantine_attempt_since: None,
             quarantine_quiet_since: None,
             quarantine_reason: None,
+            quarantine_events: 0,
             last_tx_started_at: None,
             last_len_start: [None; 11],
             last_full_reply_start: [None; super::table::BROADCAST_ID as usize],
@@ -218,7 +220,12 @@ impl<T: Transport> Line<T> {
         self.enter_quarantine(start, at, reason);
     }
 
+    pub(in crate::driver::bus_servo) fn quarantine_events(&self) -> u64 {
+        self.quarantine_events
+    }
+
     pub(super) fn enter_quarantine(&mut self, attempt_start: Instant, at: Instant, reason: QuarantineReason) {
+        self.quarantine_events = self.quarantine_events.wrapping_add(1);
         if let Some(ex) = self.exchange.take() { self.record_retired(&ex, at, reason); }
         self.pending_write_close = false;
         self.close_deadline = None;

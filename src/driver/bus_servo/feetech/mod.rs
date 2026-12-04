@@ -8,7 +8,7 @@ mod disable_key;
 pub(super) mod line;
 mod line_rx;
 mod line_shapes;
-mod line_types;
+pub(super) mod line_types;
 mod qualification;
 pub(super) mod rt;
 mod rt_dispatch;

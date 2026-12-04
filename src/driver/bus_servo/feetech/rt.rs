@@ -125,6 +125,7 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     hold_wait_since: Option<Instant>,
     /// Start of the scheduled shutdown the decision record describes.
     pub(super) shutdown_diag_t0: Option<Instant>,
+    pub(in crate::driver::bus_servo) shadow_seen_quarantines: u64,
 }
 
 impl FeetechRt {
@@ -158,6 +159,7 @@ impl FeetechRt {
             motion_wait_since: None,
             hold_wait_since: None,
             shutdown_diag_t0: None,
+            shadow_seen_quarantines: 0,
         }
     }
 
@@ -1040,8 +1042,15 @@ impl<T: Transport> FeetechArmDriver<T> {
             )),
         };
         self.hold_sync_pkt_buf = packet;
-        if let Ok(Tx::Proven { at } | Tx::Unproven { at }) = tx.as_ref() {
-            self.rt_record_goal_write(class, positions, mask, *at, matches!(tx, Ok(Tx::Proven { .. })));
+        match tx.as_ref() {
+            Ok(Tx::Proven { at } | Tx::Unproven { at }) => {
+                self.rt_record_goal_write(class, positions, mask, *at, matches!(tx, Ok(Tx::Proven { .. })));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Tx::NotSent(reason)) => {
+                self.stage_rt_goal_not_sent(class, mask, *reason);
+            }
+            _ => {}
         }
         tx
     }
@@ -1055,6 +1064,8 @@ impl<T: Transport> FeetechArmDriver<T> {
         proven: bool,
     ) {
         self.rt.sequence.invalidate(mask);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stage_rt_goal_write(class, mask, at, proven);
         if !proven && matches!(class, TxClass::Hold | TxClass::Motion)
             && self.rt_enable_monitor_active(at)
         {
