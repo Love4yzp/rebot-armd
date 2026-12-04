@@ -311,7 +311,6 @@ impl SupervisorInner {
             calibration_revision: 0,
             sequences: Default::default(),
             recording: None,
-            last_output_telemetry: (Some(0), crate::recording::OutputDisposition::None),
             max_episode_s: crate::recording::store::MAX_EPISODE_S,
             episodes: crate::recording::EpisodeStore::new(Some(PathBuf::from(crate::recording::store::FALLBACK_EPISODES_DIR))),
             start_time: now,

@@ -16,12 +16,6 @@ pub(super) struct OutputAccept {
     pub(super) gravity_exiting_or_failed: bool,
     pub(super) gravity_driverless_ok: bool,
     pub(super) gravity_handback_ran: bool,
-    /// `Some(mask)` when a mid-tick urgent stop or disconnect fence replaced a non-`None`
-    /// `TickOutput` with `TickOutput::None` (`mask` preserves any axes submitted pre-fence).
-    pub(super) fenced_output_mask: Option<Option<u32>>,
-    /// True when `output_tx_cap_expired` deferred motion targets past cutoff while `tick_output`
-    /// remained `TickOutput::None`.
-    pub(super) deferred_past_cutoff: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

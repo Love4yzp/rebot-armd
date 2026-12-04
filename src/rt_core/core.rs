@@ -45,6 +45,10 @@ impl std::ops::DerefMut for ObservationBuffer {
 /// Written only by [`ArmCore::poll_feedback`] / [`ArmCore::simulate_feedback`].
 pub struct FeedbackState {
     instants: Vec<Option<Instant>>,
+    /// Host receive instants from `ArmDriver::feedback_receive_instants_into` when the driver
+    /// records host RX instants (never reconstructed from ages; empty for Feetech drivers whose
+    /// cache can hold request-start time).
+    rx_instants: [Option<Instant>; super::ids::MAX_DOF],
     seqs: Vec<u64>,
     driver_seqs: bool,
 }
@@ -52,6 +56,8 @@ pub struct FeedbackState {
 impl FeedbackState {
     /// Monotonic hardware receive instant of each joint's latest feedback.
     pub fn instants(&self) -> &[Option<Instant>] { &self.instants }
+    /// Provable per-axis host RX instants (fixed-size `MAX_DOF`, `None` where unavailable).
+    pub fn rx_instants(&self) -> &[Option<Instant>; super::ids::MAX_DOF] { &self.rx_instants }
     /// Per-joint count of distinct feedback samples.
     pub fn seqs(&self) -> &[u64] { &self.seqs }
     /// True iff [`Self::seqs`] came directly from `ArmDriver::feedback_seqs_into` rather than a
@@ -113,7 +119,12 @@ impl ArmCore {
         Self {
             id: ArmId::LOCAL,
             bus: BusId::LOCAL,
-            feedback: FeedbackState { instants: vec![None; dof], seqs: vec![0; dof], driver_seqs: false },
+            feedback: FeedbackState {
+                instants: vec![None; dof],
+                rx_instants: [None; super::ids::MAX_DOF],
+                seqs: vec![0; dof],
+                driver_seqs: false,
+            },
             publisher,
             record: RecordProducer::new(dof),
             buffer_out: false,
@@ -137,10 +148,24 @@ impl ArmCore {
     /// driver (read into `sc`, no allocation), and the driver's receive-queue bounds into
     /// `queue_bounds` (cleared when the driver reports none for every joint).
     pub fn poll_feedback(&mut self, queue_bounds: &mut Vec<Option<Instant>>, dof: usize, driver: &dyn ArmDriver, sc: &mut FeedbackScratch) {
-        let FeedbackState { instants: joint_feedback_instants, seqs: joint_feedback_seqs, driver_seqs } = &mut self.feedback;
+        let FeedbackState { instants: joint_feedback_instants, rx_instants, seqs: joint_feedback_seqs, driver_seqs } = &mut self.feedback;
         driver.feedback_instants_into(&mut sc.instants);
         driver.feedback_seqs_into(&mut sc.seqs);
         driver.feedback_queue_bounds_into(&mut sc.bounds);
+        // Only record host RX instants from drivers whose `feedback_receive_instants_into` is
+        // guaranteed to hold host RX time (default trait impl returns empty, never reconstructed
+        // from ages; Feetech shares `last_feedback_instant` with `req_started_at` on pose2 replies).
+        if driver.rt_ext().is_some_and(|rt| rt.supports_feetech_release_schedule()) {
+            sc.rx_instants.clear();
+        } else {
+            driver.feedback_receive_instants_into(&mut sc.rx_instants);
+        }
+        rx_instants.fill(None);
+        if sc.rx_instants.len() == dof {
+            for (dst, &src) in rx_instants.iter_mut().zip(sc.rx_instants.iter()).take(dof) {
+                *dst = src;
+            }
+        }
         if sc.bounds.len() == dof {
             copy_into(queue_bounds, &sc.bounds);
         } else {
@@ -170,6 +195,7 @@ impl ArmCore {
     /// Driverless simulation: every joint got a fresh sample at `now`.
     pub fn simulate_feedback(&mut self, dof: usize, now: Instant) {
         let f = &mut self.feedback;
+        f.rx_instants.fill(None);
         f.driver_seqs = false;
         f.instants.resize(dof, Some(now));
         f.instants.fill(Some(now));

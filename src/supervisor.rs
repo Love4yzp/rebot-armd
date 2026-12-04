@@ -519,8 +519,6 @@ pub struct SupervisorInner {
     pub sequences: crate::sequences::SequenceStore,
     /// The running recording and its owner (`crate::teach`).
     pub recording: Option<crate::teach::ActiveRecording>,
-    /// Read-only output mask & disposition of the current control release for recorder telemetry.
-    pub(crate) last_output_telemetry: (Option<u32>, crate::recording::OutputDisposition),
     /// Length cap of a recording (s); [`crate::recording::store::MAX_EPISODE_S`] (tests lower it).
     pub max_episode_s: f64,
     /// Episode store (`--episodes-dir`, `src/recording/store.rs`).
@@ -1981,7 +1979,6 @@ impl SupervisorInner {
         let mut gravity_exiting_or_failed = false;
         let mut gravity_driverless_ok = false;
         let mut gravity_handback_ran = false;
-        let mut deferred_past_cutoff = false;
         self.j7_intent = None;
         // An enable transition owns the bus exclusively. A pending disable suppresses ordinary
         // motion, while stationary holds continue until a disable is accepted (`torque_intent == Off`,
@@ -2120,7 +2117,6 @@ impl SupervisorInner {
                 if let Some(mut drv) = self.write_driver_for_tick() {
                     drv.tx_mut().set_output_lease_gen(lease_gen);
                     drv.defer_motion_targets_past_cutoff(&sc.targets);
-                    deferred_past_cutoff = true;
                 }
                 self.scratch = sc;
             }
@@ -2160,7 +2156,6 @@ impl SupervisorInner {
         // An E-stop or authorized stop requested during this tick: its output did not reach
         // the bus (or the batch stopped at the next frame, `ArmDriver::set_estop_gate`); apply
         // it now instead of one period later. A batch the gate stopped is not a driver failure.
-        let mut fenced_output_mask: Option<Option<u32>> = None;
         let mut stop_inhibited_this_tick = matches!(tick_output, TickOutput::EstopInhibited { .. });
         if self.urgent_stop_unapplied() {
             stop_inhibited_this_tick = true;
@@ -2180,11 +2175,12 @@ impl SupervisorInner {
             match &tick_output {
                 TickOutput::EstopInhibited { .. }
                 | TickOutput::LeaseFenced
-                | TickOutput::ActionDeadlineRefused { .. }
-                | TickOutput::Complete { is_hold: false, .. }
+                | TickOutput::ActionDeadlineRefused { .. } => {
+                    tick_output = TickOutput::None;
+                }
+                TickOutput::Complete { is_hold: false, .. }
                 | TickOutput::Deferred { is_hold: false, .. }
                 | TickOutput::Expired { is_hold: false, .. } => {
-                    self.note_mid_tick_fenced_output(&tick_output, &mut fenced_output_mask);
                     tick_output = TickOutput::None;
                 }
                 _ => {}
@@ -2207,7 +2203,6 @@ impl SupervisorInner {
                     | TickOutput::Deferred { is_hold: false, .. }
                     | TickOutput::Expired { is_hold: false, .. }
             ) {
-                self.note_mid_tick_fenced_output(&tick_output, &mut fenced_output_mask);
                 tick_output = TickOutput::None;
             }
         }
@@ -2404,8 +2399,6 @@ impl SupervisorInner {
                 gravity_exiting_or_failed,
                 gravity_driverless_ok,
                 gravity_handback_ran,
-                fenced_output_mask,
-                deferred_past_cutoff,
             },
             deferred_done,
             now_fn,

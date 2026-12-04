@@ -2203,7 +2203,7 @@ async fn stop_recording(
         if inner.recording_frames() == 0 {
             return Err(crate::recording::RecordingError::EmptyEpisode.into());
         }
-        let (path, direct, direct_telemetry) = inner.recorder.begin_finalize_with_telemetry()?;
+        let (path, direct, direct_telemetry) = inner.recorder.begin_finalize_with_raw_telemetry()?;
         // stop fence: the ticks up to here; the frames are collected without the guard
         let fence = inner.core.end_recording();
         r.mark_stopped();
@@ -2234,7 +2234,11 @@ async fn stop_recording(
                 return Err(e);
             }
         },
-        None => (direct_frames, direct_telemetry, 0),
+        None => (
+            direct_frames,
+            direct_telemetry.into_iter().map(crate::recording::RawFrameTelemetry::into_frame_telemetry).collect(),
+            0,
+        ),
     };
     if dropped > 0 {
         tracing::warn!(

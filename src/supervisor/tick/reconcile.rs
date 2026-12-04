@@ -20,8 +20,6 @@ impl SupervisorInner {
             gravity_exiting_or_failed,
             gravity_driverless_ok,
             gravity_handback_ran,
-            fenced_output_mask,
-            deferred_past_cutoff,
         } = acc;
         let action_deadline_refused_at = match tick_output {
             TickOutput::ActionDeadlineRefused { drv_now, .. } => Some(drv_now),
@@ -54,17 +52,7 @@ impl SupervisorInner {
             }
             self.jog_rt.working_tag = None;
         }
-        let batch_completed = {
-            self.last_output_telemetry = classify_output_telemetry(
-                self.driver.is_some(),
-                self.config.dof,
-                &tick_output,
-                driverless_accepted && !self.safety.state().is_stopped(),
-                has_pending_motion || deferred_past_cutoff,
-                fenced_output_mask,
-            );
-            self.classify_tick_output(tick_output, true, has_pending_motion)
-        };
+        let batch_completed = self.classify_tick_output(tick_output, true, has_pending_motion);
 
         if self.servo_stream_active
             && self.servo_target.is_none()
@@ -348,204 +336,36 @@ impl SupervisorInner {
         self.assert_jog_key_synced_with_lease(lease);
     }
 
-    /// Preserves pre-fence submission evidence right before an urgent-stop or disconnect-fence
-    /// block replaces `tick_output` with `TickOutput::None`.
-    pub(in crate::supervisor) fn note_mid_tick_fenced_output(
-        &self,
-        tick_output: &TickOutput,
-        slot: &mut Option<Option<u32>>,
-    ) {
-        let n = self.config.dof.min(crate::rt_core::mailbox::MAX_DOF);
-        let full = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
-        let mask = match *tick_output {
-            TickOutput::Complete { is_hold: false, sent_mask, .. }
-            | TickOutput::Deferred { is_hold: false, sent_mask, .. } => {
-                Some((sent_mask as u32) & full)
-            }
-            TickOutput::EstopInhibited { .. }
-            | TickOutput::LeaseFenced
-            | TickOutput::ActionDeadlineRefused { .. } => Some(0),
-            TickOutput::Expired { .. }
-            | TickOutput::Error { .. }
-            | TickOutput::Complete { is_hold: true, .. }
-            | TickOutput::Deferred { is_hold: true, .. } => None,
-            TickOutput::None => return,
-        };
-        if slot.is_none() {
-            *slot = Some(mask);
-        }
-    }
-
-    /// Captures read-only per-release timing telemetry from values already present on
-    /// `SupervisorInner` (zero alloc, zero driver locks, zero tick-order changes).
-    pub(in crate::supervisor) fn capture_recorder_telemetry(
-        &self,
-    ) -> crate::recording::RecorderSampleTelemetry {
-        use crate::rt_core::mailbox::MAX_DOF;
-        let dof = self.config.dof.min(MAX_DOF);
-        let (out_submitted_mask_opt, out_disposition) = self.last_output_telemetry;
-        let (out_submitted_mask, out_submitted_mask_valid) = match out_submitted_mask_opt {
-            Some(m) => (m, true),
-            None => (0, false),
-        };
-        let mut fb_rx_t = [0.0f64; MAX_DOF];
-        let mut fb_rx_valid_mask = 0u8;
-        let mut fb_seq = [0u64; MAX_DOF];
-        let mut fb_seq_valid_mask = 0u8;
-        if self.driver.is_some() {
-            let fb = self.core.feedback();
-            // Scheduled RT Feetech pose2 replies cache request-start time (`req_started_at`) in
-            // `last_feedback_instant` rather than host RX time (`feetech/rt_dispatch.rs:127`).
-            // Without modifying the Feetech correlator, leave `fb_rx_t` null on scheduled Feetech.
-            if !self.scheduled_feetech() {
-                let instants = fb.instants();
-                for j in 0..dof {
-                    if let Some(inst) = instants.get(j).copied().flatten() {
-                        let t = match inst.checked_duration_since(self.start_time) {
-                            Some(d) => d.as_secs_f64(),
-                            None => -self.start_time.saturating_duration_since(inst).as_secs_f64(),
-                        };
-                        if t.is_finite() {
-                            fb_rx_t[j] = t;
-                            fb_rx_valid_mask |= 1u8 << j;
-                        }
-                    }
-                }
-            }
-            if fb.has_driver_seqs() {
-                let seqs = fb.seqs();
-                for j in 0..dof {
-                    if let Some(&s) = seqs.get(j) {
-                        if s > 0 {
-                            fb_seq[j] = s;
-                            fb_seq_valid_mask |= 1u8 << j;
-                        }
-                    }
-                }
-            }
-        }
-        crate::recording::RecorderSampleTelemetry {
-            fb_rx_t,
-            fb_rx_valid_mask,
-            fb_seq,
-            fb_seq_valid_mask,
-            out_submitted_mask,
-            out_submitted_mask_valid,
-            out_disposition,
-        }
-    }
-
-    /// Pushes one sample (with read-only timing telemetry) to the active recorder path:
-    /// - Executor owner: `Copy` sample over `rt_core/stream` (0 alloc, 0 lock).
-    /// - Legacy owner: `RecordRing` (0 alloc) or direct `EpisodeRecorder`.
+    /// Pushes one sample with read-only fixed-size timing telemetry to the active recorder path.
     pub(in crate::supervisor) fn push_recorder_sample(&mut self, timestamp: f64) {
+        let tele = || {
+            let fb = self.core.feedback();
+            crate::recording::RecorderSampleTelemetry::from_feedback(
+                self.driver.is_some(), self.config.dof, self.start_time,
+                fb.rx_instants(), fb.has_driver_seqs().then_some(fb.seqs()),
+            )
+        };
         if self.rt_executor_owned {
             #[cfg(not(target_arch = "wasm32"))]
-            if self
-                .sessions
-                .slot(crate::rt_core::session::SessionSlot::Recorder)
-                .is_some_and(crate::rt_core::session::ActiveSession::is_live)
-            {
-                let telemetry = self.capture_recorder_telemetry();
-                let _ = self.rt_recorder.try_push_sample_with_telemetry(
-                    self.control_release_seq,
-                    timestamp,
-                    &self.measured_positions,
-                    &self.commanded_positions,
-                    telemetry,
-                );
+            if self.sessions.slot(crate::rt_core::session::SessionSlot::Recorder).is_some_and(crate::rt_core::session::ActiveSession::is_live) {
+                let _ = self.rt_recorder.try_push_sample_with_telemetry(self.control_release_seq, timestamp, &self.measured_positions, &self.commanded_positions, tele());
             }
         } else if self.recording_frame_room() {
-            let telemetry = self.capture_recorder_telemetry();
             if self.core.recording_active() {
                 let seq = self.core.published_seq() + 1;
-                if self.core.record_sample_with_telemetry(
-                    seq,
-                    self.control_release_seq,
-                    timestamp,
-                    &self.measured_positions,
-                    &self.commanded_positions,
-                    telemetry,
-                ) {
+                if self.core.record_sample_with_telemetry(seq, self.control_release_seq, timestamp, &self.measured_positions, &self.commanded_positions, tele()) {
                     let count = self.recording_frames();
-                    if let Some(r) = &self.recording {
-                        r.note_frame_count(count);
-                    }
+                    if let Some(r) = &self.recording { r.note_frame_count(count); }
                 }
             } else {
                 let dof = self.measured_positions.len().min(self.commanded_positions.len());
-                let frame_tele = crate::recording::FrameTelemetry::from_rt_sample(
-                    self.control_release_seq,
-                    dof,
-                    &telemetry,
-                );
-                self.recorder.append_frame_with_telemetry(
-                    RecordFrame {
-                        timestamp,
-                        observation_state: self.measured_positions.clone(),
-                        action: self.commanded_positions.clone(),
-                    },
-                    frame_tele,
+                self.recorder.append_frame_with_rt_telemetry(
+                    RecordFrame { timestamp, observation_state: self.measured_positions.clone(), action: self.commanded_positions.clone() },
+                    self.control_release_seq, dof, tele(),
                 );
                 let count = self.recording_frames();
-                if let Some(r) = &self.recording {
-                    r.note_frame_count(count);
-                }
+                if let Some(r) = &self.recording { r.note_frame_count(count); }
             }
-        }
-    }
-}
-
-fn classify_output_telemetry(
-    has_driver: bool,
-    dof: usize,
-    tick_output: &TickOutput,
-    driverless_accepted: bool,
-    deferred_without_output: bool,
-    fenced_output_mask: Option<Option<u32>>,
-) -> (Option<u32>, crate::recording::OutputDisposition) {
-    use crate::recording::OutputDisposition;
-    let n = dof.min(crate::rt_core::mailbox::MAX_DOF);
-    let full = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
-    if !has_driver {
-        return if driverless_accepted {
-            (Some(full), OutputDisposition::Submitted)
-        } else {
-            (Some(0), OutputDisposition::None)
-        };
-    }
-    match *tick_output {
-        TickOutput::Complete { is_hold: false, sent_mask, .. } => {
-            let mask = (sent_mask as u32) & full;
-            if mask != 0 {
-                (Some(mask), OutputDisposition::Submitted)
-            } else {
-                (Some(0), OutputDisposition::None)
-            }
-        }
-        // Hold `sent_mask` mixes 1-bit/axis (isolated `measured_hold`) and 2-bit/axis (CAN hold
-        // slots), so emit `null` rather than mis-decoding axes.
-        TickOutput::Complete { is_hold: true, .. } => (None, OutputDisposition::Submitted),
-        TickOutput::Deferred { is_hold: false, sent_mask, .. } => {
-            (Some((sent_mask as u32) & full), OutputDisposition::Deferred)
-        }
-        TickOutput::Deferred { is_hold: true, .. } => (None, OutputDisposition::Deferred),
-        TickOutput::None => {
-            if let Some(mask) = fenced_output_mask {
-                (mask, OutputDisposition::Rejected)
-            } else if deferred_without_output {
-                (Some(0), OutputDisposition::Deferred)
-            } else {
-                (Some(0), OutputDisposition::None)
-            }
-        }
-        TickOutput::EstopInhibited { .. }
-        | TickOutput::LeaseFenced
-        | TickOutput::ActionDeadlineRefused { .. } => (Some(0), OutputDisposition::Rejected),
-        // `tick_output_from_driver_write` populates `Expired`/`Error::sent_mask` from
-        // `hold_sent_mask` (0 for non-hold even after partial CAN progress), so emit `null`.
-        TickOutput::Expired { .. } | TickOutput::Error { .. } => {
-            (None, OutputDisposition::Rejected)
         }
     }
 }
