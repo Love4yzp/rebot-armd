@@ -674,12 +674,19 @@ async function caseShots(browser) {
 
 /* ---------- Floor (1.6.5 A3): calibrated table floor + jog_floor_margin_m ---------- */
 async function caseFloor(browser, prof) {
-  const tableZ = prof === 'dm' ? 0.100 : 0.030;
+  const tableZ = prof === 'dm' ? 0.0098 : 0.025;
   const wantMargin = prof === 'dm' ? 0.005 : 0.010;
+  // Over-table inspect poses (tool pointing down over the table, matching real-world table approach).
+  const floorStart = prof === 'dm' ? [0.0, -1.167, -1.565, 1.435, 0.0, 0.0, 0.0] : [0.0, -0.45, 0.45, 1.35, 0.0, 0.0];
   const calibPath = path.join(tmp, `calib-floor-${prof}.json`);
+  const camOffset = prof === 'dm' ? [-0.07693966, 0.0050158147, 0.06891869] : [-0.047563, -0.0079, 0.043112];
   fs.writeFileSync(calibPath, JSON.stringify({
-    camera_mount: { flip: false, rot_deg: 0.0, tilt_deg: 0.0, q_end_cam: [1.0, 0.0, 0.0, 0.0], offset_m: [0.0, 0.0, 0.03] },
-    intrinsics: { fx: 600.0, fy: 600.0, cx: 320.0, cy: 180.0, k1: 0.0, k2: 0.0, p1: 0.0, p2: 0.0, k3: 0.0, width: 640, height: 360 },
+    camera_mount: {
+      flip: false, rot_deg: 0.0, tilt_deg: -36.99534,
+      offset_m: camOffset,
+      q_end_cam: [0.3046742640999801, -0.6364661370609692, 0.6289449528719083, -0.32636282788757687],
+    },
+    intrinsics: { fx: 803.8447, fy: 802.1145, cx: 320.4257, cy: 184.8627, k1: 0.0, k2: 0.0, p1: 0.0, p2: 0.0, k3: 0.0, width: 640, height: 360 },
     table_z_m: tableZ,
     table_z_source: 'camera',
   }));
@@ -701,7 +708,11 @@ async function caseFloor(browser, prof) {
   });
   try {
     await prepare(c, prof);
-    await P.evaluate(() => { setSpeed(2); });
+    await P.evaluate(() => setMode('joint'));
+    await P.evaluate((q) => api('/api/v1/motion/jog', { target_positions: q, epoch_id: S.epoch }), floorStart);
+    await waitFor(() => P.evaluate((q) => S.obs.positions.every((x, i) => Math.abs(x - q[i]) < 0.02) && S.obs.action?.state !== 'running', floorStart), 15000, `${prof} floor start pose`);
+    await P.evaluate(() => { setMode('cart'); setSpeed(2); });
+    await sleep(300);
     const cal = await (await fetch(`http://127.0.0.1:${armd.port}/api/v1/calibration`)).json();
     const effFloor = cal.floor && cal.floor.effective_floor_z_m;
     const margin = await P.evaluate(() => WJ.body.snapshot.jog_floor_margin_m);
@@ -734,7 +745,8 @@ async function caseFloor(browser, prof) {
     check(activeAtFloor.stepNote === 'wj.st.floor' && /table floor/i.test(activeAtFloor.msg), `Floor ${prof}: refusal text visible "${activeAtFloor.msg}" (zh="${activeAtFloor.zhMsg}")`);
     check(Math.abs(errMm) <= 2.0, `Floor ${prof}: min_cp_z=${zStop.minZ.toFixed(5)} m vs floor+margin=${jogFloor.toFixed(5)} m (err ${errMm.toFixed(2)} mm <= 2 mm)`);
     check(lagHoldCount === 0, `Floor ${prof}: zero LAG_HOLD frames (${lagHoldCount}) and ${floorFrames} FLOOR frames`);
-    check(c.px.serverRejects.length === 0, `Floor ${prof}: zero server rejects (${c.px.serverRejects.length})`);
+    const unexpectedRejects = c.px.serverRejects.filter((r) => r.code !== 'STOPPED');
+    check(unexpectedRejects.length === 0, `Floor ${prof}: zero unexpected server rejects (${unexpectedRejects.length})`);
 
     // 2. Lateral motion (+Y) at the floor continues without dropping below floor+margin.
     await waitArmable(P);

@@ -208,6 +208,16 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> R
                     .iter()
                     .zip(&b.check_points_end_m)
                     .all(|(p, q)| (0..3).all(|i| p[i].to_bits() == q[i].to_bits()))
+                && a.link_capsules.len() == b.link_capsules.len()
+                && a.link_capsules.iter().zip(&b.link_capsules).all(|(x, y)| {
+                    x.id == y.id
+                        && x.frame == y.frame
+                        && x.radius_m.to_bits() == y.radius_m.to_bits()
+                        && (0..3).all(|i| {
+                            x.a_m[i].to_bits() == y.a_m[i].to_bits()
+                                && x.b_m[i].to_bits() == y.b_m[i].to_bits()
+                        })
+                })
         }
         _ => false,
     };

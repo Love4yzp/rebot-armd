@@ -22,6 +22,16 @@ pub struct JointGeometry {
     pub offset_rad: f64,
 }
 
+/// Fixed link frame attached to segment `seg` (`0` = base, `1..=dof` = joint `seg - 1`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LinkFrameGeometry {
+    pub name: String,
+    pub seg: usize,
+    pub r: Mat3,
+    pub p: Vec3,
+}
+
 /// FK geometry of a chain.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +46,9 @@ pub struct ChainGeometry {
     /// tip_link -> canonical end frame.
     pub tip_rot: Mat3,
     pub canonical_end_frame: bool,
+    /// Named URDF link frames attached to chain segments (used to resolve `link_capsules` frames).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_frames: Vec<LinkFrameGeometry>,
 }
 
 impl KinematicChain {
@@ -69,6 +82,16 @@ impl KinematicChain {
             tip_p: self.tip.1,
             tip_rot: self.tip_rot,
             canonical_end_frame: self.canonical_end_frame,
+            link_frames: self
+                .link_frames
+                .iter()
+                .map(|(name, seg, (r, p))| LinkFrameGeometry {
+                    name: name.clone(),
+                    seg: *seg,
+                    r: *r,
+                    p: *p,
+                })
+                .collect(),
         }
     }
 
@@ -93,6 +116,16 @@ impl KinematicChain {
         if !mat_ok(&g.tip_r) || !finite(&g.tip_p) || !mat_ok(&g.tip_rot) {
             return Err("chain tip: non-finite transform".into());
         }
+        let mut link_frames = Vec::with_capacity(g.link_frames.len().max(1));
+        for lf in &g.link_frames {
+            if lf.seg > n || !mat_ok(&lf.r) || !finite(&lf.p) {
+                return Err(format!("link frame '{}': invalid segment {} or non-finite transform", lf.name, lf.seg));
+            }
+            link_frames.push((lf.name.clone(), lf.seg, (lf.r, lf.p)));
+        }
+        if link_frames.is_empty() {
+            link_frames.push((g.base_link.clone(), 0, (IDENTITY, [0.0; 3])));
+        }
         Ok(Self {
             #[cfg(not(target_arch = "wasm32"))]
             jog_geometry_digest: (0, 0),
@@ -112,7 +145,7 @@ impl KinematicChain {
             seg_com: vec![[0.0; 3]; n + 1],
             seg_inertia: vec![[[0.0; 3]; 3]; n + 1],
             urdf_limits: vec![None; n],
-            link_frames: vec![(g.base_link.clone(), 0, (IDENTITY, [0.0; 3]))],
+            link_frames,
         }.with_static_geometry_digest())
     }
 }

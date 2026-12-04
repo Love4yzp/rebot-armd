@@ -308,6 +308,17 @@ impl KinSnapshot {
     }
 }
 
+/// Pre-resolved non-base link capsule for alloc-free floor checks in `JogState::step`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FloorCapsule {
+    pub frame: crate::chain::FrameRef,
+    pub a_m: [f64; 3],
+    pub b_m: [f64; 3],
+    pub radius_m: f64,
+    /// True when attached to `End` or the last arm joint (`arm_dof - 1`, i.e., rigid with the tool).
+    pub is_end_rigid: bool,
+}
+
 /// The jog's view of one arm, rebuilt from a [`KinSnapshot`]. Every method is alloc-free.
 #[derive(Debug, Clone)]
 pub struct JogModel {
@@ -329,8 +340,12 @@ pub struct JogModel {
     pub(crate) tuning: JogTuning,
     /// Effective jog floor plane (`workspace.floor_z_m + jog_floor_margin_m`), `None` without a workspace.
     pub(crate) jog_floor_z_m: Option<f64>,
+    /// Underlying workspace hard floor (`workspace.floor_z_m`), `None` without a workspace.
+    pub(crate) hard_floor_z_m: Option<f64>,
     /// End-frame check points checked against `jog_floor_z_m` (always starts with `[0, 0, 0]`).
     pub(crate) floor_check_points: Vec<[f64; 3]>,
+    /// Pre-resolved non-base link capsules checked against `jog_floor_z_m` (matches armd's floor rule).
+    pub(crate) floor_capsules: Vec<FloorCapsule>,
 }
 
 fn finite(v: f64, what: &str) -> Result<f64, String> {
@@ -423,7 +438,7 @@ impl JogModel {
                 s.jog_floor_margin_m
             ));
         }
-        let (jog_floor_z_m, floor_check_points) = match &s.workspace {
+        let (jog_floor_z_m, hard_floor_z_m, floor_check_points, floor_capsules) = match &s.workspace {
             Some(ws) => {
                 let floor_z = finite(f64::from(ws.floor_z_m), "workspace.floor_z_m")?;
                 let mut pts: Vec<[f64; 3]> = Vec::with_capacity(1 + ws.check_points_end_m.len());
@@ -460,11 +475,30 @@ impl JogModel {
                 for p in &s.transient_payload_check_points_end_m {
                     push_unique(p.map(f64::from), "transient_payload_check_points_end_m")?;
                 }
-                (Some(floor_z + s.jog_floor_margin_m), pts)
+                let mut caps_out = Vec::with_capacity(ws.link_capsules.len());
+                for cap in &ws.link_capsules {
+                    let a_m = cap.a_m.map(f64::from);
+                    let b_m = cap.b_m.map(f64::from);
+                    let radius_m = finite(f64::from(cap.radius_m), "workspace.link_capsules.radius_m")?;
+                    if !a_m.iter().chain(&b_m).all(|v| v.is_finite()) || radius_m < 0.0 {
+                        return Err("workspace.link_capsules must have finite endpoints and non-negative radius".into());
+                    }
+                    if let Some(frame) = model.resolve_frame(&cap.frame) {
+                        if !matches!(frame, crate::chain::FrameRef::BaseRel(_, _)) {
+                            if caps_out.len() >= crate::model::MAX_LINK_CAPSULES {
+                                return Err(format!("workspace.link_capsules exceeds limit {}", crate::model::MAX_LINK_CAPSULES));
+                            }
+                            let is_end_rigid = matches!(frame, crate::chain::FrameRef::End)
+                                || matches!(frame, crate::chain::FrameRef::SegRel(j, _, _) if j + 1 == arm_dof);
+                            caps_out.push(FloorCapsule { frame, a_m, b_m, radius_m, is_end_rigid });
+                        }
+                    }
+                }
+                (Some(floor_z + s.jog_floor_margin_m), Some(floor_z), pts, caps_out)
             }
-            None => (None, Vec::new()),
+            None => (None, None, Vec::new(), Vec::new()),
         };
-        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, dead_band, lead, period, caps: c, tuning: t, jog_floor_z_m, floor_check_points })
+        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, dead_band, lead, period, caps: c, tuning: t, jog_floor_z_m, hard_floor_z_m, floor_check_points, floor_capsules })
     }
 
     /// Parse JSON and rebuild.
@@ -484,6 +518,11 @@ impl JogModel {
     pub fn r_end_cam(&self) -> &Mat3 { &self.r_end_cam }
     pub fn jog_floor_z_m(&self) -> Option<f64> { self.jog_floor_z_m }
     pub fn floor_check_points(&self) -> &[[f64; 3]] { &self.floor_check_points }
+    /// Lowest world-Z across end origin, check points, and non-base link capsules at `q` (m).
+    pub fn min_floor_z(&self, q: &[f64]) -> f64 {
+        let f = self.frames(q);
+        super::floor::min_pose_z(self, &f)
+    }
 
     /// World frames of the end link for armd angles `q` (at least `arm_dof` entries).
     pub fn frames(&self, q: &[f64]) -> ChainFrames {

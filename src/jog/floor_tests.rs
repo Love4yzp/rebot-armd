@@ -31,11 +31,7 @@ fn model_of(cfg: &ArmConfig) -> JogModel {
 }
 
 fn min_cp_z(m: &JogModel, q: &[f64; 8]) -> f64 {
-    let end = m.frames(q).end;
-    m.floor_check_points()
-        .iter()
-        .map(|pt| end.p[2] + end.r[2][0] * pt[0] + end.r[2][1] * pt[1] + end.r[2][2] * pt[2])
-        .fold(f64::INFINITY, f64::min)
+    m.min_floor_z(q)
 }
 
 #[test]
@@ -125,12 +121,12 @@ fn jog_floor_margin_defaults_and_validation() {
 
 #[test]
 fn cartesian_jog_down_stops_at_floor_slides_laterally_and_escapes_up_on_dm_and_so() {
-    let dm_start = [0.0, -0.8, -1.2, 0.4, 0.0, 0.0, 0.0, 0.0];
-    let so_start = [0.0, -0.2, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
+    let dm_start = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0, 0.0, 0.0];
+    let so_start = [0.0, -0.45, 0.45, 1.35, 0.0, 0.0, 0.0, 0.0];
 
     for (name, mut cfg, q0, table_z, want_margin) in [
-        ("dm", dm_cfg(), dm_start, 0.080f32, DEFAULT_JOG_FLOOR_MARGIN_M),
-        ("so", so_cfg(), so_start, 0.030f32, FEETECH_JOG_FLOOR_MARGIN_M),
+        ("dm", dm_cfg(), dm_start, 0.0098f32, DEFAULT_JOG_FLOOR_MARGIN_M),
+        ("so", so_cfg(), so_start, 0.025f32, FEETECH_JOG_FLOOR_MARGIN_M),
     ] {
         let eff_floor = table_z - FLOOR_BELOW_TABLE_M as f32;
         cfg.workspace.as_mut().unwrap().floor_z_m = eff_floor;

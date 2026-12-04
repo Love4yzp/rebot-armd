@@ -23,6 +23,14 @@ impl KinematicChain {
             row.map(f64::to_bits).hash(&mut h);
         }
         self.tip.1.map(f64::to_bits).hash(&mut h);
+        h.write_usize(self.link_frames.len());
+        for (_, seg, (r, p)) in &self.link_frames {
+            h.write_usize(*seg);
+            for row in r {
+                row.map(f64::to_bits).hash(&mut h);
+            }
+            p.map(f64::to_bits).hash(&mut h);
+        }
         h.finish()
     }
 
@@ -31,6 +39,7 @@ impl KinematicChain {
             .into_iter()
             .chain(&self.joint_names)
             .map(String::as_str)
+            .chain(self.link_frames.iter().map(|(n, _, _)| n.as_str()))
     }
 
     pub(super) fn digest_geometry_names(&self) -> u64 {

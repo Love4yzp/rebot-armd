@@ -592,7 +592,7 @@ impl JogState {
             if !all_finite(&q_c[..n]) {
                 return self.reject(m, status::BRANCH, lim | bound_lim, inp);
             }
-            if let Some(fl) = super::floor::FloorLimits::compute(m, &m.frames(&q_ref).end) {
+            if let Some(fl) = super::floor::FloorLimits::compute(m, &m.frames(&q_ref)) {
                 let (q_f, t_f, clamped) = fl.bisect_to_floor(m, &q_ref, &q_c);
                 if clamped {
                     q_c = q_f;
@@ -626,7 +626,7 @@ impl JogState {
             FRAME_CAMERA => k::mat_mul(&tcp_ref.r, &m.r_end_cam),
             _ => return self.reject(m, status::INVALID_INPUT, 0, inp),
         };
-        let floor_limits = super::floor::FloorLimits::compute(m, &f_ref.end);
+        let floor_limits = super::floor::FloorLimits::compute(m, &f_ref);
         let mut v_b = k::mat_vec(&rot, &v);
         let mut w_b = k::mat_vec(&rot, &w);
         if n == 5 {
@@ -681,7 +681,7 @@ impl JogState {
         }
         let (mut q_c, mut scale, mut bound_lim) = clamp_joint_step(m, &q_ref, &dq, inp, dt);
         if let Some(fl) = &floor_limits {
-            let intr = fl.intrusion(m, &m.frames(&q_c).end);
+            let intr = fl.intrusion(m, &m.frames(&q_c));
             if intr > super::floor::FLOOR_EPS_M {
                 // Compensate tiny downward FK/scaling bowing on pure lateral motion at the floor.
                 let has_lateral = v_b[0] * v_b[0] + v_b[1] * v_b[1] > 0.0;
@@ -700,7 +700,7 @@ impl JogState {
                         }
                         if ok_c {
                             let (qc2, sc2, bl2) = clamp_joint_step(m, &q_ref, &dq_c, inp, dt);
-                            if all_finite(&qc2[..n]) && fl.intrusion(m, &m.frames(&qc2).end) <= super::floor::FLOOR_EPS_M {
+                            if all_finite(&qc2[..n]) && fl.intrusion(m, &m.frames(&qc2)) <= super::floor::FLOOR_EPS_M {
                                 q_c = qc2;
                                 scale = sc2;
                                 bound_lim = bl2;
