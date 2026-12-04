@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 
 #[cfg(all(target_os = "linux", feature = "testing"))]
 mod mock_startup_driver;
+mod main_rsfs;
 
 include!("main_cli.rs");
 
@@ -532,7 +533,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     // Resolve hardware device path once so cell validation and driver mounting use the exact same device.
-    let resolved_hw_device = resolve_hardware_follower_device(follower, cli.follower_port.as_deref());
+    let resolved_hw_device = resolve_hardware_follower_device(follower, cli.follower_port.as_deref(), &config);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let validated_robstride = if follower == "rebot-rs" {
+        Some(main_rsfs::prepare_robstride_startup(&config)?)
+    } else {
+        None
+    };
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let validated_fashionstar = if matches!(follower, "fashionstar" | "star-arm102") {
+        Some(main_rsfs::prepare_fashionstar_startup(
+            follower,
+            &config,
+            cli.follower_port.as_deref(),
+        )?)
+    } else {
+        None
+    };
     // Validate optional multi-arm cell config before binding ports or mounting hardware.
     let cell_context = resolve_cell_context(
         &cli,
@@ -715,15 +732,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .await
                                     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                             } else {
-                                supervisor.try_mount_startup_driver(Box::new(armd::driver::RobStrideArmDriver::new(
-                                    open()?,
-                                    (1..=6).collect(),
-                                ))).await?;
+                                let rs_cfg = validated_robstride.expect("RobStride config validated before mount");
+                                let driver = main_rsfs::open_robstride_driver(port, rs_cfg)?;
+                                supervisor.try_mount_startup_driver(Box::new(driver)).await?;
                             }
                             info!("Mounted {} on {}", follower, port);
                         }
                         #[cfg(not(target_os = "linux"))]
                         return Err(format!("{follower} requires Linux SocketCAN").into());
+                    }
+                    "fashionstar" | "star-arm102" => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let fs_cfg = validated_fashionstar.expect("FashionStar config validated before mount");
+                            let port = fs_cfg.port.clone();
+                            let baud_rate = fs_cfg.baud_rate;
+                            let driver = main_rsfs::open_fashionstar_driver(follower, fs_cfg)?;
+                            supervisor.try_mount_startup_driver(Box::new(driver)).await?;
+                            info!("Mounted {follower} on {port} ({baud_rate} baud, doc_based_unqualified)");
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        return Err(format!("{follower} requires Linux bounded half-duplex serial transport").into());
                     }
                     #[cfg(target_os = "linux")]
                     "so-arm100" | "so-arm101" => {

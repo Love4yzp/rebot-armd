@@ -127,8 +127,12 @@ fn invalid_sub_release_margin_exits_before_hardware_open() {
 #[test]
 fn pending_followers_refuse_before_transport_open() {
     const MISSING_DEVICE: &str = "/nonexistent/armd-c8-serial";
-    const FASHIONSTAR: &str = "FashionStar arms are not supported by this armd version yet: the real-time serial transport is not qualified. Nothing was opened or sent to the arm. Fix: keep rebot-armd 1.6.2 on this device.";
-    for follower in ["so-arm100", "fashionstar", "star-arm102"] {
+    let followers: &[&str] = if cfg!(target_os = "linux") {
+        &["so-arm100"]
+    } else {
+        &["so-arm100", "fashionstar", "star-arm102"]
+    };
+    for &follower in followers {
         let output = run_armd(&["--follower", follower, "--follower-port", MISSING_DEVICE]);
         let out = text(&output);
         let expected = if follower.starts_with("so-") {
@@ -136,7 +140,7 @@ fn pending_followers_refuse_before_transport_open() {
                 "Follower `{follower}` cannot start: SO-ARM100/101 support is pending hardware qualification. Nothing was opened or sent to the arm."
             )
         } else {
-            FASHIONSTAR.into()
+            format!("Follower `{follower}` requires Linux bounded half-duplex serial I/O. Nothing was opened or sent to the arm.")
         };
         assert_eq!(output.status.code(), Some(2), "{follower}: {out}");
         assert!(out.contains(&expected), "{follower}: {out}");
@@ -173,12 +177,16 @@ fn feetech_default_and_opt_in_pass_admission_before_transport_open() {
 }
 
 #[test]
-fn feetech_qualification_does_not_admit_other_pending_followers() {
+fn feetech_qualification_does_not_activate_feetech_checks_on_fashionstar() {
     let output = run_armd(&["--follower", "fashionstar", "--feetech-qualification"]);
     let out = text(&output);
-    assert_eq!(output.status.code(), Some(2), "{out}");
-    assert!(out.contains("FashionStar arms are not supported"), "{out}");
+    assert!(!output.status.success(), "{out}");
     assert!(!out.contains("Feetech startup checks active"), "{out}");
+    if cfg!(target_os = "linux") {
+        assert!(out.contains("--config"), "{out}");
+    } else {
+        assert_eq!(output.status.code(), Some(2), "{out}");
+    }
 }
 
 #[test]

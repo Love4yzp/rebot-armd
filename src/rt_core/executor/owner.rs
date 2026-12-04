@@ -279,6 +279,7 @@ pub fn resolve_startup_owner_with_feetech_qualification(
     if feetech_qualification && config.feetech.is_none() {
         return Err(format!("{follower} requires feetech configuration in profile"));
     }
+    config.validate_rsfs_transport_profile(follower)?;
     Ok(ResolvedStartupOwner {
         requested,
         source,
@@ -308,8 +309,8 @@ pub const ADAPTER_STATUS: &[(&str, AdapterStatus)] = &[
     ("so-arm100", AdapterStatus::Pending),
     ("so-arm101", if cfg!(target_os = "linux") { AdapterStatus::Ready } else { AdapterStatus::Pending }),
     ("rebot-rs", AdapterStatus::Ready),
-    ("fashionstar", AdapterStatus::Pending),
-    ("star-arm102", AdapterStatus::Pending),
+    ("fashionstar", if cfg!(target_os = "linux") { AdapterStatus::Ready } else { AdapterStatus::Pending }),
+    ("star-arm102", if cfg!(target_os = "linux") { AdapterStatus::Ready } else { AdapterStatus::Pending }),
 ];
 
 #[derive(Debug)]
@@ -350,10 +351,9 @@ pub fn follower_admission_with_feetech_qualification(
         Some(("so-arm100", Pending)) => Err(FollowerRefusal::Pending(
             format!("Follower `{follower}` cannot start: SO-ARM100/101 support is pending hardware qualification. Nothing was opened or sent to the arm. Fix: keep rebot-armd 1.6.2 on this device, or explicitly opt in with --feetech-qualification for a hardware qualification run on Linux."),
         )),
-        Some(("fashionstar" | "star-arm102", Pending)) => Err(FollowerRefusal::Pending(
-            "FashionStar arms are not supported by this armd version yet: the real-time serial transport is not qualified. Nothing was opened or sent to the arm. Fix: keep rebot-armd 1.6.2 on this device."
-                .into(),
-        )),
+        Some(("fashionstar" | "star-arm102", Pending)) => Err(FollowerRefusal::Pending(format!(
+            "Follower `{follower}` requires Linux bounded half-duplex serial I/O. Nothing was opened or sent to the arm."
+        ))),
         Some((_, Pending)) => Err(FollowerRefusal::Pending(format!(
             "Follower `{follower}` cannot start: this armd build has no real-time adapter for its driver, and the legacy control loop is not available in 1.6.3. Nothing was opened or sent to the arm. Fix: install an armd build that supports `{follower}`, or keep rebot-armd 1.6.2 on this device."
         ))),

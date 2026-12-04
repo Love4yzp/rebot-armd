@@ -168,19 +168,30 @@ fn run_armd_expect_fail(args: &[&str], envs: &[(&str, &str)]) -> String {
 #[test]
 fn startup_owner_matrix_cli_env_config_auto_by_follower_and_profile() {
     let dm = ArmConfig::rebot_dm();
+    let rs = ArmConfig::from_profile_file("profiles/rebot_b601_rs.json").unwrap();
+    let fs = ArmConfig::from_profile_file("profiles/star_arm102.json").unwrap();
     let generic = ArmConfig::default();
     let mit_dm = mit_configured_rebot_dm();
     let mut over_dof = ArmConfig::default();
     over_dof.dof = armd::rt_core::mailbox::MAX_DOF + 1;
 
-    let admitted = ["rebot-dm", "mock", "sim", "rebot-rs"];
-    let pending = ["so-arm100", "fashionstar", "star-arm102"];
+    let admitted: &[&str] = if cfg!(target_os = "linux") {
+        &["rebot-dm", "mock", "sim", "rebot-rs", "fashionstar", "star-arm102"]
+    } else {
+        &["rebot-dm", "mock", "sim", "rebot-rs"]
+    };
+    let pending: &[&str] = if cfg!(target_os = "linux") {
+        &["so-arm100"]
+    } else {
+        &["so-arm100", "fashionstar", "star-arm102"]
+    };
 
-    for follower in admitted {
-        let cfg = if follower == "rebot-dm" {
-            &dm
-        } else {
-            &generic
+    for &follower in admitted {
+        let cfg = match follower {
+            "rebot-dm" => &dm,
+            "rebot-rs" => &rs,
+            "fashionstar" | "star-arm102" => &fs,
+            _ => &generic,
         };
         let default = resolve_startup_owner(None, None, None, follower, cfg).unwrap();
         assert_eq!(default.requested, RequestedRtOwner::Auto);
@@ -219,10 +230,12 @@ fn startup_owner_matrix_cli_env_config_auto_by_follower_and_profile() {
             assert_eq!(result.alias_reason, None);
         }
 
-        let mit = resolve_startup_owner(None, None, None, follower, &mit_dm).unwrap();
-        assert_eq!(mit.effective, RtOwner::Executor);
-        assert_eq!(mit.reason, OwnerReason::AutoQualified);
-        assert!(!mit.reason.is_fallback());
+        if matches!(follower, "rebot-dm" | "mock" | "sim") {
+            let mit = resolve_startup_owner(None, None, None, follower, &mit_dm).unwrap();
+            assert_eq!(mit.effective, RtOwner::Executor);
+            assert_eq!(mit.reason, OwnerReason::AutoQualified);
+            assert!(!mit.reason.is_fallback());
+        }
     }
 
     for (cli, env, saved, reason) in [
@@ -240,13 +253,18 @@ fn startup_owner_matrix_cli_env_config_auto_by_follower_and_profile() {
         ),
         (None, None, Some("executor"), OwnerReason::ExplicitConfig),
     ] {
-        for follower in admitted {
-            let result = resolve_startup_owner(cli, env, saved, follower, &mit_dm).unwrap();
+        for &follower in admitted {
+            let cfg = match follower {
+                "rebot-rs" => &rs,
+                "fashionstar" | "star-arm102" => &fs,
+                _ => &mit_dm,
+            };
+            let result = resolve_startup_owner(cli, env, saved, follower, cfg).unwrap();
             assert_eq!(result.effective, RtOwner::Executor);
             assert_eq!(result.reason, reason);
             assert_eq!(result.alias_reason, None);
         }
-        for follower in pending {
+        for &follower in pending {
             let error = resolve_startup_owner(cli, env, saved, follower, &generic).unwrap_err();
             assert!(
                 error.contains("Nothing was opened or sent to the arm"),
@@ -424,9 +442,14 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
         assert_eq!(tick["owner_reason"], "auto_qualified");
     }
 
-    // (f) Pending adapters are refused before serial open under explicit selection too.
+    // (f) Pending adapters (and unconfigured RS/FS followers) are refused before serial open under explicit selection too.
     let absent_serial = tmp.path().join("missing-serial");
-    for follower in ["so-arm100", "fashionstar", "star-arm102"] {
+    let pending_followers: &[&str] = if cfg!(target_os = "linux") {
+        &["so-arm100"]
+    } else {
+        &["so-arm100", "fashionstar", "star-arm102"]
+    };
+    for &follower in pending_followers {
         let args = [
             "--follower",
             follower,
@@ -451,6 +474,22 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
                 "{follower}: {error}"
             );
         }
+    }
+    #[cfg(target_os = "linux")]
+    for follower in ["fashionstar", "star-arm102"] {
+        let error = run_armd_expect_fail(
+            &[
+                "--follower",
+                follower,
+                "--follower-port",
+                absent_serial.to_str().unwrap(),
+                "--owner",
+                "executor",
+            ],
+            &[],
+        );
+        assert!(error.contains("--config"), "{follower}: {error}");
+        assert!(!error.contains(absent_serial.to_str().unwrap()), "{follower}: {error}");
     }
 
     // (f2) Invalid saved arm.armd_owner (e.g. typo "legcay") fails closed before opening hardware

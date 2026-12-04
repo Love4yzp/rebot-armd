@@ -448,4 +448,45 @@ mod tests {
         assert_eq!(uncovered.state, StartState::Contradictory);
         assert_eq!(qualified.hold_mask | documentation.hold_mask | uncovered.hold_mask, 0);
     }
+
+    #[test]
+    fn fashionstar_unqualified_adapter_classifies_uncertain_with_zero_hold_mask() {
+        use crate::driver::rt_contract::RtDriverExt;
+        use crate::driver::FashionStarArmDriver;
+        use crate::transport::{MockTransport, TransportError};
+
+        fn noop_read(_: &mut MockTransport, _: &mut [u8]) -> Result<usize, TransportError> {
+            Ok(0)
+        }
+        fn noop_write(_: &mut MockTransport, buf: &[u8]) -> Result<usize, TransportError> {
+            Ok(buf.len())
+        }
+        fn noop_recover(_: &mut MockTransport) -> Result<bool, TransportError> {
+            Ok(true)
+        }
+
+        let driver = FashionStarArmDriver::new(MockTransport::new(), vec![1, 2, 3, 4, 5, 6])
+            .with_bounded_serial_io(noop_read, noop_write, noop_recover);
+        assert!(driver.doc_based_unqualified());
+        assert_eq!(crate::rt_core::executor::executor_admission(&driver), Ok(()));
+
+        let axis = AxisProbe::Answered {
+            torque: TorqueReg::Unknown,
+            fault: None,
+            mode: None,
+            position_fresh: false,
+            at: Instant::now(),
+        };
+        let queried = ProbeReport {
+            queried: true,
+            ..ProbeReport::PASSIVE
+        };
+        let survey = classify(&[axis; 6], queried, driver.doc_based_unqualified());
+        assert_eq!(survey.state, StartState::UncertainQualified);
+        assert_eq!(survey.hold_mask, 0);
+
+        let silent = classify(&[AxisProbe::Silent; 6], queried, driver.doc_based_unqualified());
+        assert_eq!(silent.state, StartState::Silent);
+        assert_eq!(silent.hold_mask, 0);
+    }
 }
