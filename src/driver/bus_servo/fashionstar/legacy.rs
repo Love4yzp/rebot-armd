@@ -1154,4 +1154,25 @@ impl<T: Transport> ShadowExt for FashionStarArmDriver<T> {
         }
         (copied, cur_seen, dropped)
     }
+
+    fn copy_axis_rx_meta(&self, out: &mut [crate::driver::ShadowAxisRxMeta]) -> usize {
+        let count = self.servo_ids.len().min(out.len());
+        let settle = crate::driver::TORQUE_CAUSAL_SETTLE_WINDOW;
+        for (axis, slot) in out.iter_mut().take(count).enumerate() {
+            let rx_at = self.last_feedback_instant.get(axis).copied().flatten();
+            let last_mw = self.last_motion_write_at.get(axis).copied().flatten();
+            let live_post_settle = match (rx_at, last_mw) {
+                (Some(r), Some(w)) => r > w + settle,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            *slot = crate::driver::ShadowAxisRxMeta {
+                poll_issued: rx_at,
+                last_motion_write_at: last_mw,
+                reported_enabled: None,
+                live_post_settle,
+            };
+        }
+        count
+    }
 }

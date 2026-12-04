@@ -49,7 +49,9 @@ pub use ext::{
     NoExt, PosForceExt,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use ext::ShadowExt;
+pub use ext::{
+    ShadowAxisRxMeta, ShadowDisableDispatch, ShadowExt, ShadowRxReject, ShadowRxRejectKind,
+};
 use handshake::{ConfirmWindow, Deadline, Service, TorqueDirection};
 
 include!("driver/command_types.rs");

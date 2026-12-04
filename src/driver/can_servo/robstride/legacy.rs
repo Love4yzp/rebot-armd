@@ -64,6 +64,10 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     disable_dispatched_mask: u64,
     missing_rx_stamp_history: [(u8, Option<Instant>, u64); ROBSTRIDE_MISSING_RX_HISTORY_CAP],
     missing_rx_stamp_seq: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    rx_reject_history: [Option<crate::driver::ShadowRxReject>; ROBSTRIDE_MISSING_RX_HISTORY_CAP],
+    #[cfg(not(target_arch = "wasm32"))]
+    rx_reject_seq: u64,
     rt: rt::ReleaseState,
     #[cfg(not(target_arch = "wasm32"))]
     shadow_staging: crate::torque::shadow::ShadowDriverStaging,
@@ -105,6 +109,10 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             disable_dispatched_mask: 0,
             missing_rx_stamp_history: [(0, None, 0); ROBSTRIDE_MISSING_RX_HISTORY_CAP],
             missing_rx_stamp_seq: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            rx_reject_history: [None; ROBSTRIDE_MISSING_RX_HISTORY_CAP],
+            #[cfg(not(target_arch = "wasm32"))]
+            rx_reject_seq: 0,
             rt: rt::ReleaseState::new(dof),
             #[cfg(not(target_arch = "wasm32"))]
             shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
@@ -348,6 +356,17 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                         self.whole_arm_rest_window.reset();
                                     }
                                     #[cfg(not(target_arch = "wasm32"))]
+                                    self.record_rx_reject(
+                                        idx,
+                                        match can_rx_reject_to_shadow_stamp(reject) {
+                                            crate::torque::shadow::RxStampKind::Future => {
+                                                crate::driver::ShadowRxRejectKind::Future
+                                            }
+                                            _ => crate::driver::ShadowRxRejectKind::Unmappable,
+                                        },
+                                        decode_now,
+                                    );
+                                    #[cfg(not(target_arch = "wasm32"))]
                                     if !self.rt_active()
                                         && self.shadow_staging.is_enabled()
                                         && idx < crate::torque::MAX_CHANNELS
@@ -405,6 +424,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                     write_done_rx_clock: Some(cur_rx),
                                     write_done_offset_ns: cur_off,
                                 });
+                                #[cfg(not(target_arch = "wasm32"))]
+                                self.record_rx_reject(idx, crate::driver::ShadowRxRejectKind::OffsetDrifted, decode_now);
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if !self.rt_active()
                                     && self.shadow_staging.is_enabled()
@@ -520,6 +541,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                                 ) == WindowRecord::OffsetDrifted
                                                 {
                                                     window_offset_drifted = true;
+                                                    #[cfg(not(target_arch = "wasm32"))]
+                                                    self.record_rx_reject(idx, crate::driver::ShadowRxRejectKind::OffsetDrifted, decode_now);
                                                     let (cur_rx, cur_off) =
                                                         self.capture_rx_clock_sample(decode_now);
                                                     self.rest_pose_boundary[idx] = Some(RestPoseBoundary {

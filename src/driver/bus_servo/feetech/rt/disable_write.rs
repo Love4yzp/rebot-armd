@@ -235,6 +235,22 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
         }
         self.disable_dispatched_mask |= mask;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let seq = self.rt.disable_dispatch_seq.wrapping_add(1).max(1);
+            self.rt.disable_dispatch_seq = seq;
+            let slot = (seq.wrapping_sub(1) as usize) & 7;
+            self.rt.disable_dispatch_history[slot] = Some(crate::driver::ShadowDisableDispatch {
+                kind: if job.protective() {
+                    crate::torque::WriteKind::DisableProtective
+                } else {
+                    crate::torque::WriteKind::DisableRequested
+                },
+                mask,
+                at,
+                seq,
+            });
+        }
         self.rt.transition = Some(Transition {
             phase: if job.shutdown_rest() { Phase::ShutdownVerify } else { Phase::Verify },
             retry_after: (!job.shutdown_rest()).then_some(at + FIRST_PROOF_WINDOW),

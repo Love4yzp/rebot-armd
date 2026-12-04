@@ -54,6 +54,12 @@ pub struct ReleaseTapBuffer {
     feedback_scratch: Vec<Option<Instant>>,
     seen_quarantine_seq: u64,
     seen_missing_rx_seq: u64,
+    seen_disable_dispatch_seq: u64,
+    seen_rx_reject_seq: u64,
+    seen_enable_dispatched_mask: u64,
+    last_inhibit_mask: u64,
+    last_isolated_mask: u64,
+    last_envelope_verdict: Option<crate::torque::RestEnvelopeVerdict>,
 }
 
 impl ReleaseTapBuffer {
@@ -67,6 +73,12 @@ impl ReleaseTapBuffer {
             feedback_scratch: Vec::with_capacity(MAX_CHANNELS),
             seen_quarantine_seq: 0,
             seen_missing_rx_seq: 0,
+            seen_disable_dispatch_seq: 0,
+            seen_rx_reject_seq: 0,
+            seen_enable_dispatched_mask: 0,
+            last_inhibit_mask: 0,
+            last_isolated_mask: 0,
+            last_envelope_verdict: None,
         }
     }
 
@@ -90,6 +102,12 @@ impl ReleaseTapBuffer {
         self.last_axis_feedback_at = [None; MAX_CHANNELS];
         self.seen_quarantine_seq = 0;
         self.seen_missing_rx_seq = 0;
+        self.seen_disable_dispatch_seq = 0;
+        self.seen_rx_reject_seq = 0;
+        self.seen_enable_dispatched_mask = 0;
+        self.last_inhibit_mask = 0;
+        self.last_isolated_mask = 0;
+        self.last_envelope_verdict = None;
         self.len = 0;
         self.dropped = 0;
         self.buf = [None; RELEASE_TAP_BUF_CAP];
@@ -264,6 +282,171 @@ impl ReleaseTapBuffer {
         self.next_source_seq = local_seq;
     }
 
+    fn pull_driver_rx_rejects_with_seq(
+        &mut self,
+        drv: &dyn ArmDriver,
+        states: &[JointState],
+        order_seq: &mut u64,
+    ) {
+        let mut r_buf = [None; 32];
+        let (copied, new_seen, dropped) = drv
+            .shadow()
+            .copy_rx_rejects_since(self.seen_rx_reject_seq, &mut r_buf);
+        self.seen_rx_reject_seq = new_seen;
+        if dropped > 0 {
+            self.record_dropped(dropped);
+        }
+        for item in r_buf.iter().take(copied).flatten() {
+            let axis_idx = usize::from(item.axis);
+            if axis_idx >= MAX_CHANNELS {
+                continue;
+            }
+            self.last_axis_feedback_at[axis_idx] = None;
+            let pos = states
+                .get(axis_idx)
+                .map(|s| s.position)
+                .filter(|p| p.is_finite())
+                .unwrap_or(0.0);
+            let stamp = match item.kind {
+                crate::driver::ShadowRxRejectKind::Missing => {
+                    RxStampKind::Missing { reset_window: true }
+                }
+                crate::driver::ShadowRxRejectKind::Future => RxStampKind::Future,
+                crate::driver::ShadowRxRejectKind::Unmappable => RxStampKind::Unmappable,
+                crate::driver::ShadowRxRejectKind::OffsetDrifted => {
+                    RxStampKind::OffsetDrifted { rebased_settle: true }
+                }
+            };
+            let seq = bump_order_seq(order_seq);
+            self.push(
+                item.at,
+                ORDER_RANK_NORMAL,
+                seq,
+                ShadowInputKind::DriverObs(ShadowDriverObs::CausalSample {
+                    channel: item.axis,
+                    sample_id: seq,
+                    stamp,
+                    decode_now: item.at,
+                    position_rad: pos,
+                    velocity_rad_s: None,
+                    temperature_c: None,
+                    reported_enabled: None,
+                    correlated_after_write_done: None,
+                    poll_issued: None,
+                    provenance: EvidenceProvenance::HardwareCausal,
+                }),
+            );
+        }
+    }
+
+    fn pull_driver_axis_fences_with_seq(
+        &mut self,
+        drv: &dyn ArmDriver,
+        at: Instant,
+        order_seq: &mut u64,
+    ) {
+        let Some(rt) = drv.rt_ext() else {
+            return;
+        };
+        let inhibit = rt.position_inhibit_mask();
+        let isolated = rt.isolated_axis_mask();
+        if inhibit == self.last_inhibit_mask && isolated == self.last_isolated_mask {
+            return;
+        }
+        self.last_inhibit_mask = inhibit;
+        self.last_isolated_mask = isolated;
+        let seq = bump_order_seq(order_seq);
+        self.push(
+            at,
+            ORDER_RANK_NORMAL,
+            seq,
+            ShadowInputKind::AxisFenceUpdate {
+                device: 0,
+                inhibit_mask: ChannelMask::from_raw(inhibit as u32),
+                isolated_mask: ChannelMask::from_raw(isolated as u32),
+            },
+        );
+    }
+
+    fn pull_driver_rest_envelope_with_seq(
+        &mut self,
+        drv: &dyn ArmDriver,
+        at: Instant,
+        order_seq: &mut u64,
+    ) {
+        let verdict = drv.shadow().shadow_rest_envelope_verdict();
+        if verdict == self.last_envelope_verdict {
+            return;
+        }
+        self.last_envelope_verdict = verdict;
+        if let Some(v) = verdict {
+            let seq = bump_order_seq(order_seq);
+            self.push(
+                at,
+                ORDER_RANK_NORMAL,
+                seq,
+                ShadowInputKind::RestEnvelopeUpdate { verdict: v },
+            );
+        }
+    }
+
+    /// Pull any newly recorded wire disable dispatches from pure read-only driver getter
+    /// (captures Feetech post-output and scheduled-shutdown torque-off writes).
+    /// Returns the bitmask of newly dispatched axes emitted.
+    #[allow(clippy::too_many_arguments)]
+    fn pull_driver_disable_dispatches_with_seq(
+        &mut self,
+        drv: &dyn ArmDriver,
+        dof: usize,
+        order_seq: &mut u64,
+        emit_pre_wake: bool,
+        live_intent: crate::torque::TorqueIntent,
+        live_is_torqued: bool,
+        live_stopped: bool,
+    ) -> u64 {
+        let mut d_buf = [None; 8];
+        let (copied, new_seen, dropped) = drv
+            .shadow()
+            .copy_disable_dispatches_since(self.seen_disable_dispatch_seq, &mut d_buf);
+        self.seen_disable_dispatch_seq = new_seen;
+        if dropped > 0 {
+            self.record_dropped(dropped);
+        }
+        let count = dof.min(MAX_CHANNELS);
+        let full_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
+        let mut emitted = 0u64;
+        for item in d_buf.iter().take(copied).flatten() {
+            let mask = item.mask & full_mask;
+            if mask == 0 {
+                continue;
+            }
+            if emit_pre_wake && item.kind == WriteKind::DisableRequested {
+                let wake_seq = bump_order_seq(order_seq);
+                self.push(
+                    item.at,
+                    ORDER_RANK_NORMAL,
+                    wake_seq,
+                    ShadowInputKind::TransitionWake {
+                        live_intent,
+                        live_is_torqued,
+                        live_stopped,
+                    },
+                );
+            }
+            self.tap_write_post_call_with_seq(
+                drv,
+                item.kind,
+                mask,
+                mask,
+                MotorWriteOutcome::NotTargeted,
+                item.at,
+                order_seq,
+            );
+            emitted |= mask;
+        }
+        emitted
+    }
+
     fn tap_read_post_call_with_seq(
         &mut self,
         drv: &dyn ArmDriver,
@@ -272,15 +455,20 @@ impl ReleaseTapBuffer {
         order_seq: &mut u64,
     ) {
         drv.feedback_instants_into(&mut self.feedback_scratch);
+        let mut meta_buf = [crate::driver::ShadowAxisRxMeta::default(); MAX_CHANNELS];
+        let meta_count = drv.shadow().copy_axis_rx_meta(&mut meta_buf);
+        let vendor = drv.shadow().shadow_vendor_kind();
         let count = dof
             .min(MAX_CHANNELS)
             .min(states.len())
             .min(self.feedback_scratch.len());
+        let mut latest_at: Option<Instant> = None;
         for axis in 0..count {
             let Some(rx_at) = self.feedback_scratch[axis] else {
                 self.last_axis_feedback_at[axis] = None;
                 continue;
             };
+            latest_at = Some(latest_at.map_or(rx_at, |p| p.max(rx_at)));
             if self.last_axis_feedback_at[axis] == Some(rx_at) {
                 continue;
             }
@@ -289,6 +477,19 @@ impl ReleaseTapBuffer {
             if !s.position.is_finite() {
                 continue;
             }
+            let meta = if axis < meta_count {
+                meta_buf[axis]
+            } else {
+                crate::driver::ShadowAxisRxMeta::default()
+            };
+            let (poll_issued, correlated_after_write_done) =
+                if matches!(vendor, crate::torque::VendorKind::Feetech) {
+                    let poll = meta.poll_issued.or(Some(rx_at)).map(|p| p.min(rx_at));
+                    let corr = meta.last_motion_write_at.or(poll);
+                    (poll, corr)
+                } else {
+                    (meta.poll_issued, meta.last_motion_write_at)
+                };
             let seq = bump_order_seq(order_seq);
             self.push(
                 rx_at,
@@ -300,20 +501,25 @@ impl ReleaseTapBuffer {
                     stamp: RxStampKind::Valid {
                         rx_at,
                         drift_ns: 0,
-                        live_post_settle: false,
+                        live_post_settle: meta.live_post_settle,
                     },
                     decode_now: rx_at,
                     position_rad: s.position,
                     velocity_rad_s: s.velocity.is_finite().then_some(s.velocity),
                     temperature_c: s.temperature.is_finite().then_some(s.temperature),
-                    reported_enabled: None,
-                    correlated_after_write_done: None,
-                    poll_issued: None,
+                    reported_enabled: meta.reported_enabled,
+                    correlated_after_write_done,
+                    poll_issued,
                     provenance: EvidenceProvenance::HardwareCausal,
                 }),
             );
         }
         self.pull_driver_missing_rx_stamps_with_seq(drv, states, order_seq);
+        self.pull_driver_rx_rejects_with_seq(drv, states, order_seq);
+        if let Some(at) = latest_at {
+            self.pull_driver_axis_fences_with_seq(drv, at, order_seq);
+            self.pull_driver_rest_envelope_with_seq(drv, at, order_seq);
+        }
         self.pull_driver_quarantines_with_seq(drv, order_seq);
     }
 
@@ -421,15 +627,38 @@ impl ReleaseTapBuffer {
         let now = drv.clock_now();
         match kind {
             WriteKind::Enable => {
-                let (sent_mask, unsent_outcome) = match res {
-                    Ok(TorqueProgress::Done(_)) => (full_mask, MotorWriteOutcome::Sent),
-                    Ok(TorqueProgress::Pending { .. }) => (0, MotorWriteOutcome::Deferred),
-                    Err(err) => (0, map_driver_err_to_outcome(err)),
+                let cur_en = drv.shadow().enable_dispatched_mask() & full_mask;
+                let (target_mask, sent_mask, unsent_outcome) = match res {
+                    Ok(TorqueProgress::Done(_)) => {
+                        self.seen_enable_dispatched_mask = 0;
+                        (full_mask, full_mask, MotorWriteOutcome::Sent)
+                    }
+                    Ok(TorqueProgress::Pending { .. }) => {
+                        let new_en = cur_en & !self.seen_enable_dispatched_mask;
+                        self.seen_enable_dispatched_mask |= new_en;
+                        (full_mask, new_en, MotorWriteOutcome::Deferred)
+                    }
+                    Err(err) => {
+                        self.seen_enable_dispatched_mask = 0;
+                        let unsent_axes = full_mask & !cur_en;
+                        let tgt = if unsent_axes != 0 {
+                            // Attribute pre-transport refusal to the exact first unsent axis when
+                            // partial enable progress exists, otherwise the full unsent batch.
+                            if cur_en != 0 {
+                                1u64 << unsent_axes.trailing_zeros()
+                            } else {
+                                unsent_axes
+                            }
+                        } else {
+                            full_mask
+                        };
+                        (tgt, 0, map_driver_err_to_outcome(err))
+                    }
                 };
                 self.tap_write_post_call_with_seq(
                     drv,
                     kind,
-                    full_mask,
+                    target_mask,
                     sent_mask,
                     unsent_outcome,
                     now,
@@ -437,10 +666,23 @@ impl ReleaseTapBuffer {
                 );
             }
             WriteKind::DisableRequested | WriteKind::DisableProtective => {
+                // First pull any wire disable dispatches recorded via pure cursor getter so we
+                // never double-emit with post-output taps.
+                let cursor_emitted = self.pull_driver_disable_dispatches_with_seq(
+                    drv,
+                    dof,
+                    order_seq,
+                    false,
+                    crate::torque::TorqueIntent::On,
+                    true,
+                    false,
+                );
                 // Report `Sent` strictly for axes whose disable frame was actually written during
                 // this call. Cached terminal completion (e.g. Feetech `BeginKeyDecision::Terminal`)
                 // or verify-only completion with `new_sent == 0` MUST NOT emit `Sent`.
-                let new_sent = (drv.disable_dispatched_mask() & !prev_dispatched_mask) & full_mask;
+                let new_sent =
+                    ((drv.disable_dispatched_mask() & !prev_dispatched_mask) & full_mask)
+                        & !cursor_emitted;
                 match res {
                     Ok(TorqueProgress::Done(_)) => {
                         if new_sent != 0 {
@@ -712,6 +954,46 @@ impl crate::torque::shadow::ShadowRuntime {
         if let Some(ref mut inner) = self.inner {
             inner.tap_buf.pull_driver_quarantines_with_seq(drv, order_seq);
         }
+    }
+
+    /// Post-call executor tap after `service_post_output` / `service_scheduled_shutdown`:
+    /// captures any fresh cached RX replies, wire disable dispatches (with pre-wake rest-gate
+    /// recheck), quarantines, and axis fence updates using pure read-only getters (zero alloc).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn tap_driver_post_output_post_call(
+        &mut self,
+        drv: &dyn ArmDriver,
+        scratch_states: &mut Vec<JointState>,
+        dof: usize,
+        live_intent: crate::torque::TorqueIntent,
+        live_is_torqued: bool,
+        live_stopped: bool,
+    ) {
+        if !self.is_enabled() || !drv.shadow().uses_post_call_executor_tap() {
+            return;
+        }
+        let order_seq = &mut self.next_order_seq;
+        let Some(ref mut inner) = self.inner else {
+            return;
+        };
+        if scratch_states.capacity() >= dof
+            && drv.read_cached_joint_states_into(scratch_states).is_some()
+        {
+            inner
+                .tap_buf
+                .tap_read_post_call_with_seq(drv, scratch_states, dof, order_seq);
+        }
+        inner.tap_buf.pull_driver_disable_dispatches_with_seq(
+            drv,
+            dof,
+            order_seq,
+            true,
+            live_intent,
+            live_is_torqued,
+            live_stopped,
+        );
+        inner.tap_buf.pull_driver_quarantines_with_seq(drv, order_seq);
     }
 
     /// Test-only helper: commits the tap buffer and returns a snapshot of the merged `pending_inputs`

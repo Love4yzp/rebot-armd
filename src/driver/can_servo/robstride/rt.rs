@@ -843,4 +843,95 @@ impl<C: CanTransport> ShadowExt for RobStrideArmDriver<C> {
         }
         (copied, cur_seen, dropped)
     }
+
+    fn copy_axis_rx_meta(&self, out: &mut [crate::driver::ShadowAxisRxMeta]) -> usize {
+        let count = self.motor_ids.len().min(out.len());
+        let settle = crate::driver::TORQUE_CAUSAL_SETTLE_WINDOW;
+        for (axis, slot) in out.iter_mut().take(count).enumerate() {
+            let rx_at = self.last_feedback_instant.get(axis).copied().flatten();
+            let last_mw = self
+                .rest_pose_boundary
+                .get(axis)
+                .copied()
+                .flatten()
+                .map(|b| b.write_done);
+            let live_post_settle = match (rx_at, last_mw) {
+                (Some(r), Some(w)) => r > w + settle,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            *slot = crate::driver::ShadowAxisRxMeta {
+                poll_issued: None,
+                last_motion_write_at: last_mw,
+                reported_enabled: None,
+                live_post_settle,
+            };
+        }
+        count
+    }
+
+    fn copy_rx_rejects_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [Option<crate::driver::ShadowRxReject>],
+    ) -> (usize, u64, u64) {
+        let latest = self.rx_reject_seq;
+        if latest <= seen_seq {
+            return (0, seen_seq, 0);
+        }
+        let oldest_kept = latest.saturating_sub(ROBSTRIDE_MISSING_RX_HISTORY_CAP as u64);
+        let dropped = oldest_kept.saturating_sub(seen_seq);
+        let start_seq = seen_seq.max(oldest_kept).saturating_add(1);
+        let mut copied = 0usize;
+        let mut cur_seen = seen_seq.max(oldest_kept);
+        for seq in start_seq..=latest {
+            if copied >= out.len() {
+                break;
+            }
+            let slot = (seq.wrapping_sub(1) as usize) & (ROBSTRIDE_MISSING_RX_HISTORY_CAP - 1);
+            if let Some(item) = self.rx_reject_history[slot] {
+                if item.seq == seq {
+                    out[copied] = Some(item);
+                    copied += 1;
+                    cur_seen = seq;
+                }
+            }
+        }
+        (copied, cur_seen, dropped)
+    }
+
+    fn shadow_rest_envelope_verdict(&self) -> Option<crate::torque::RestEnvelopeVerdict> {
+        self.rest_envelope?;
+        match self.evaluate_rest_pose_gate() {
+            crate::driver::RestPoseGateStatus::Confirmed => Some(crate::torque::RestEnvelopeVerdict::AtRest),
+            crate::driver::RestPoseGateStatus::RefusedNonRest => {
+                Some(crate::torque::RestEnvelopeVerdict::NotAtRest)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<C: CanTransport> RobStrideArmDriver<C> {
+    #[inline]
+    pub(super) fn record_rx_reject(
+        &mut self,
+        axis: usize,
+        kind: crate::driver::ShadowRxRejectKind,
+        at: Instant,
+    ) {
+        if axis >= crate::torque::MAX_CHANNELS {
+            return;
+        }
+        let seq = self.rx_reject_seq.wrapping_add(1).max(1);
+        self.rx_reject_seq = seq;
+        let slot = (seq.wrapping_sub(1) as usize) & (ROBSTRIDE_MISSING_RX_HISTORY_CAP - 1);
+        self.rx_reject_history[slot] = Some(crate::driver::ShadowRxReject {
+            axis: axis as u8,
+            kind,
+            at,
+            seq,
+        });
+    }
 }

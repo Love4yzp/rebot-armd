@@ -322,8 +322,23 @@ pub(crate) fn end_executor_release(
     let known = baseline.unwrap_or_default();
     engine.charge_adapter_release_usage((totals.0.max(known.0), totals.1.max(known.1)), tail);
     #[cfg(not(target_arch = "wasm32"))]
-    if clean && !stopped_this_release && !control_stop.load(Ordering::Acquire) {
-        core.torque_shadow.tap_driver_quarantines_post_call(drv);
+    if clean && !control_stop.load(Ordering::Acquire) {
+        let live_intent = match core.torque_intent {
+            crate::supervisor::TorqueIntent::On => crate::torque::TorqueIntent::On,
+            crate::supervisor::TorqueIntent::Off => crate::torque::TorqueIntent::Off,
+        };
+        let live_is_torqued = core.is_torqued;
+        let live_stopped = core.safety.state().is_stopped();
+        let dof = core.config.dof;
+        let scratch_states = &mut core.scratch.states;
+        core.torque_shadow.tap_driver_post_output_post_call(
+            drv,
+            scratch_states,
+            dof,
+            live_intent,
+            live_is_torqued,
+            live_stopped,
+        );
     }
     before?;
     let hook_result = hook?;
