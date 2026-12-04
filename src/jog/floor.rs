@@ -128,3 +128,7 @@ impl FloorLimits {
         (q_out, lo, true)
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "floor_tests.rs"]
+mod tests;

@@ -15,6 +15,7 @@ const jogWasmLib = require(path.join(ROOT, 'src/api/jog_wasm.js'));
 assert.equal(jogWasmLib.KIN_ABI, 3);
 assert.equal(jogWasmLib.LIMITED.LAG_CAP, 1 << 11);
 assert.equal(jogWasmLib.LIMITED.LAG_HOLD, 1 << 14);
+assert.equal(jogWasmLib.LIMITED.FLOOR, 1 << 15);
 
 function makeHarness(dof = 6, armDof = 5) {
   let nowMs = 1000;
@@ -192,15 +193,25 @@ this.wjEnd = wjEnd;
   assert.equal(h.ctx.WJ.trace[3].limit_bound, 'armd_lead');
   assert.equal(h.ctx.WJ.trace[3].obs_armd_lead, true);
 
-  // 4. Velocity cap vs uncapped.
+  // 4. Table floor (bit 15): sets limitBound='floor' and stepNote='wj.st.floor' without flagging unsafeObs.
   h.ctx.S.obs.motion_limit = null;
+  h.ctx.WJ.g.unsafeObs = false;
+  h.setLimited(jogWasmLib.LIMITED.FLOOR);
+  h.tick();
+  assert.equal(h.ctx.WJ.g.wasmBound, 'floor');
+  assert.equal(h.ctx.WJ.g.limitBound, 'floor');
+  assert.equal(h.ctx.WJ.stepNote, 'wj.st.floor');
+  assert.equal(h.ctx.WJ.g.unsafeObs, false, 'FLOOR must not mark gesture unsafeObs');
+
+  // 5. Velocity cap vs uncapped.
   h.setLimited(jogWasmLib.LIMITED.VELOCITY | 2);
   h.tick();
   assert.equal(h.ctx.WJ.g.limitBound, 'velocity');
+  assert.equal(h.ctx.WJ.stepNote, '');
   assert.equal(h.ctx.WJ.g.armdLead, false);
   h.setLimited(0);
   h.tick();
   assert.equal(h.ctx.WJ.g.limitBound, '');
 }
 
-console.log('PASS test_cockpit_wasm_jog_bounds: raw q_meas passthrough, lag_cap/lag_hold/armd_lead/velocity bound attribution');
+console.log('PASS test_cockpit_wasm_jog_bounds: raw q_meas passthrough, lag_cap/lag_hold/floor/armd_lead/velocity bound attribution');
