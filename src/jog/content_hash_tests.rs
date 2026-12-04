@@ -125,7 +125,7 @@ fn snapshot_field_mutations_change_the_kin_content_hash() {
     });
     m.check("workspace presence", |x| x.cfg.workspace = None);
     m.check("workspace floor", |x| x.ws().floor_z_m += 0.01);
-    m.check("jog floor margin", |x| x.cfg.jog_floor_margin_m = Some(0.015));
+    m.check("jog floor margin", |x| x.cfg.jog.get_or_insert_with(Default::default).floor_margin_m = Some(0.015));
     m.check("workspace minimum", |x| x.ws().box_min_m[0] -= 0.01);
     m.check("workspace maximum", |x| x.ws().box_max_m[0] += 0.01);
     m.check("workspace max reach", |x| x.ws().max_reach_m = None);

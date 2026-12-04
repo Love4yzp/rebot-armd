@@ -60,7 +60,7 @@ pub fn resolve_jog_limit_mode(cfg: &ArmConfig) -> JogLimitMode {
 
 /// Allocation-free resolution of `jog_floor_margin_m` for RT hashing (`kin_content_hash`).
 pub(crate) fn resolve_jog_floor_margin_inline(cfg: &ArmConfig) -> Result<f64, ()> {
-    match cfg.jog_floor_margin_m {
+    match cfg.jog.as_ref().and_then(|j| j.floor_margin_m) {
         Some(m) if m.is_finite() && (0.0..=MAX_JOG_FLOOR_MARGIN_M).contains(&m) => Ok(m),
         Some(_) => Err(()),
         None => {
@@ -77,8 +77,8 @@ pub(crate) fn resolve_jog_floor_margin_inline(cfg: &ArmConfig) -> Result<f64, ()
 pub fn resolve_jog_floor_margin_m(cfg: &ArmConfig) -> Result<f64, String> {
     resolve_jog_floor_margin_inline(cfg).map_err(|()| {
         format!(
-            "jog_floor_margin_m must be finite in [0, {MAX_JOG_FLOOR_MARGIN_M:.2}] m (got {:?})",
-            cfg.jog_floor_margin_m
+            "jog.floor_margin_m must be finite in [0, {MAX_JOG_FLOOR_MARGIN_M:.2}] m (got {:?})",
+            cfg.jog.as_ref().and_then(|j| j.floor_margin_m)
         )
     })
 }
@@ -120,6 +120,9 @@ pub struct JogProfileConfig {
     pub view: JogViewConfig,
     #[serde(default)]
     pub cart: JogCartConfig,
+    /// Jog-only clearance above `workspace.floor_z_m` (m, >= 0); None = 0.010 on Feetech arms, 0.005 otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_margin_m: Option<f64>,
 }
 
 impl JogProfileConfig {

@@ -37,16 +37,16 @@ fn jog_floor_margin_defaults_and_validation() {
     assert_eq!(resolve_jog_floor_margin_m(&so).unwrap(), FEETECH_JOG_FLOOR_MARGIN_M);
 
     let mut custom = dm.clone();
-    custom.jog_floor_margin_m = Some(0.012);
+    custom.jog.get_or_insert_with(Default::default).floor_margin_m = Some(0.012);
     custom.validate().unwrap();
     assert_eq!(resolve_jog_floor_margin_m(&custom).unwrap(), 0.012);
-    custom.jog_floor_margin_m = Some(0.0);
+    custom.jog.get_or_insert_with(Default::default).floor_margin_m = Some(0.0);
     custom.validate().unwrap();
     assert_eq!(resolve_jog_floor_margin_m(&custom).unwrap(), 0.0);
 
     for bad in [-0.001, 0.26, f64::NAN, f64::INFINITY] {
         let mut c = dm.clone();
-        c.jog_floor_margin_m = Some(bad);
+        c.jog.get_or_insert_with(Default::default).floor_margin_m = Some(bad);
         assert!(c.validate().is_err(), "validate must reject jog_floor_margin_m={bad:?}");
         assert!(
             KinSnapshot::from_config(&c, Vec::new(), served_period_s(&c), Vec::new()).is_err(),

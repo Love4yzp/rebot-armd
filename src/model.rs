@@ -1662,10 +1662,6 @@ pub struct ArmConfig {
     /// Optional jog tuning block (`jog.view.wmax` default 0.8 rad/s, `jog.cart.wmax` default 1.5 rad/s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog: Option<crate::jog::JogProfileConfig>,
-    /// Jog-only clearance added above `workspace.floor_z_m` in the WASM jog step (m, >= 0);
-    /// None defaults to 0.010 m on Feetech arms and 0.005 m otherwise (DM).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jog_floor_margin_m: Option<f64>,
     /// Joint-limit behaviour in the WASM jog step ("stop" only for now; None defaults to "stop").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog_limit_mode: Option<crate::jog::JogLimitMode>,
@@ -1842,7 +1838,6 @@ impl Default for ArmConfig {
             jog_speed_scale_max: None,
             jog_lag: None,
             jog: None,
-            jog_floor_margin_m: None,
             jog_limit_mode: None,
             backlash_approach: None,
             collision: None,
@@ -2367,7 +2362,6 @@ impl ArmConfig {
             }
         }
         if let Some(j) = &self.jog { j.validate()?; }
-        crate::jog::snapshot::resolve_jog_floor_margin_m(self)?;
         crate::jog::lag::validate_config(self)?;
         if let Some(b) = &self.backlash_approach { b.validate(&self.joint_names, &self.arm_joint_indices())?; }
         if let Some(c) = &self.collision { c.validate()?; }
@@ -3717,7 +3711,6 @@ impl ArmConfig {
             jog_speed_scale_max: None,
             jog_lag: None,
             jog: Some(crate::jog::JogProfileConfig::default()),
-            jog_floor_margin_m: None,
             jog_limit_mode: None,
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
