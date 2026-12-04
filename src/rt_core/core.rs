@@ -154,7 +154,8 @@ impl ArmCore {
         driver.feedback_queue_bounds_into(&mut sc.bounds);
         // Only record host RX instants from drivers whose `feedback_receive_instants_into` is
         // guaranteed to hold host RX time (default trait impl returns empty, never reconstructed
-        // from ages; Feetech shares `last_feedback_instant` with `req_started_at` on pose2 replies).
+        // from ages; Feetech shares `last_feedback_instant` with `req_started_at` on pose2 replies,
+        // and unscheduled Feetech is left null as-is).
         if driver.rt_ext().is_some_and(|rt| rt.supports_feetech_release_schedule()) {
             rx_instants.clear();
         } else {

@@ -29,8 +29,8 @@ use armd::model::JointState;
 use armd::protocol::damiao::{self, DamiaoLimits};
 use armd::recording::{
     read_frame_telemetry_from_parquet, read_frames_from_parquet, write_frames_to_parquet,
-    write_frames_to_parquet_with_telemetry, EpisodeStore, FrameTelemetry, ParquetRecordingError,
-    RawFrameTelemetry, RecordFrame, RecorderSampleTelemetry,
+    write_frames_to_parquet_with_telemetry, EpisodeRecorder, EpisodeStore, FrameTelemetry,
+    ParquetRecordingError, RecordFrame, RecorderSampleTelemetry,
 };
 use armd::rt_core::executor::{ExecutorConfig, PanicPolicy};
 use armd::rt_core::mailbox::MAX_DOF;
@@ -88,11 +88,28 @@ fn assert_exact_telemetry_schema(path: &std::path::Path) -> Arc<Schema> {
     schema
 }
 
+fn assert_legacy_three_column_schema(path: &std::path::Path) -> Arc<Schema> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap()).unwrap();
+    let schema = builder.schema().clone();
+    let fields: Vec<(&str, &DataType, bool)> = schema
+        .fields()
+        .iter()
+        .map(|f| (f.name().as_str(), f.data_type(), f.is_nullable()))
+        .collect();
+    let f32_list = DataType::List(Arc::new(Field::new("item", DataType::Float32, true)));
+    let expected: Vec<(&str, &DataType, bool)> = vec![
+        ("timestamp", &DataType::Float64, false),
+        ("observation.state", &f32_list, false),
+        ("action", &f32_list, false),
+    ];
+    assert_eq!(fields, expected, "expected 3-column Parquet schema: {schema:#?}");
+    schema
+}
+
 #[test]
 fn rt_recorder_sample_types_are_copy_and_bounded() {
     fn assert_copy<T: Copy>() {}
     assert_copy::<RecorderSampleTelemetry>();
-    assert_copy::<RawFrameTelemetry>();
     assert_copy::<RecorderSample>();
     const { assert!(MAX_DOF <= 8) };
     assert!(std::mem::size_of::<RecorderSampleTelemetry>() <= 256);
@@ -385,8 +402,31 @@ fn old_three_column_episodes_and_older_readers_remain_compatible() {
 
     let bare_path = dir.path().join("bare_ep.parquet");
     write_frames_to_parquet(&bare_path, &read_frames).unwrap();
-    assert_exact_telemetry_schema(&bare_path);
+    assert_legacy_three_column_schema(&bare_path);
     assert_eq!(read_frame_telemetry_from_parquet(&bare_path).unwrap(), vec![FrameTelemetry::default(); 3]);
+
+    // All-null telemetry rows must also write only the original 3 columns (e.g. re-export / legacy path).
+    let all_null_path = dir.path().join("all_null_ep.parquet");
+    write_frames_to_parquet_with_telemetry(
+        &all_null_path,
+        &read_frames,
+        Some(&vec![FrameTelemetry::default(); 3]),
+        None,
+    )
+    .unwrap();
+    assert_legacy_three_column_schema(&all_null_path);
+    assert_eq!(read_frame_telemetry_from_parquet(&all_null_path).unwrap(), vec![FrameTelemetry::default(); 3]);
+
+    // Direct legacy EpisodeRecorder writes no telemetry and preserves the 3-column schema.
+    let direct_path = dir.path().join("direct_legacy.parquet");
+    let mut rec = EpisodeRecorder::new();
+    rec.start(Some("direct_legacy".into()), Some(direct_path.clone())).unwrap();
+    for f in &read_frames {
+        rec.append_frame(f.clone());
+    }
+    rec.save().unwrap();
+    assert_legacy_three_column_schema(&direct_path);
+    assert_eq!(read_frame_telemetry_from_parquet(&direct_path).unwrap(), vec![FrameTelemetry::default(); 3]);
 }
 
 #[test]
@@ -428,7 +468,11 @@ fn telemetry_parquet_error_paths_fail_closed() {
     assert_eq!(read_frames_from_parquet(&bad_type_path).unwrap().len(), 1);
 
     let ok_path = dir.path().join("ok_types.parquet");
-    write_frames_to_parquet(&ok_path, &frames).unwrap();
+    let ok_tele = vec![
+        FrameTelemetry { release_seq: Some(1), ..Default::default() },
+        FrameTelemetry { release_seq: Some(2), ..Default::default() },
+    ];
+    write_frames_to_parquet_with_telemetry(&ok_path, &frames, Some(&ok_tele), None).unwrap();
     let mut rdr = ParquetRecordBatchReaderBuilder::try_new(File::open(&ok_path).unwrap()).unwrap().build().unwrap();
     let b = rdr.next().unwrap().unwrap();
     assert!(b.column_by_name("release_seq").unwrap().as_any().downcast_ref::<UInt64Array>().is_some());

@@ -82,37 +82,40 @@ fn metadata_kv(meta: Option<&EpisodeMetadata>) -> std::collections::HashMap<Stri
 
 /// Create the canonical LeRobot parquet Arrow schema with optional metadata
 pub fn lerobot_arrow_schema_with_meta(meta: Option<&EpisodeMetadata>) -> Arc<Schema> {
-    schema_with_kv(metadata_kv(meta))
+    schema_with_kv(metadata_kv(meta), true)
 }
 
-fn schema_with_kv(metadata: std::collections::HashMap<String, String>) -> Arc<Schema> {
-    Arc::new(Schema::new_with_metadata(
-        vec![
-            Field::new("timestamp", DataType::Float64, false),
-            Field::new(
-                "observation.state",
-                DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
-                false,
-            ),
-            Field::new(
-                "action",
-                DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
-                false,
-            ),
-            Field::new("release_seq", DataType::UInt64, true),
-            Field::new(
-                "fb_rx_t",
-                DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
-                true,
-            ),
-            Field::new(
-                "fb_seq",
-                DataType::List(Arc::new(Field::new("item", DataType::UInt64, true))),
-                true,
-            ),
-        ],
-        metadata,
-    ))
+fn schema_with_kv(
+    metadata: std::collections::HashMap<String, String>,
+    include_telemetry: bool,
+) -> Arc<Schema> {
+    let mut fields = vec![
+        Field::new("timestamp", DataType::Float64, false),
+        Field::new(
+            "observation.state",
+            DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+            false,
+        ),
+        Field::new(
+            "action",
+            DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+            false,
+        ),
+    ];
+    if include_telemetry {
+        fields.push(Field::new("release_seq", DataType::UInt64, true));
+        fields.push(Field::new(
+            "fb_rx_t",
+            DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
+            true,
+        ));
+        fields.push(Field::new(
+            "fb_seq",
+            DataType::List(Arc::new(Field::new("item", DataType::UInt64, true))),
+            true,
+        ));
+    }
+    Arc::new(Schema::new_with_metadata(fields, metadata))
 }
 
 /// Create the canonical LeRobot parquet Arrow schema
@@ -208,7 +211,8 @@ fn write_parquet_kv(
         std::fs::create_dir_all(parent)?;
     }
 
-    let schema = schema_with_kv(kv);
+    let include_telemetry = telemetry.is_some_and(|t| t.iter().any(FrameTelemetry::has_any));
+    let schema = schema_with_kv(kv, include_telemetry);
     let num_rows = frames.len();
 
     // 1. Timestamps
@@ -246,70 +250,67 @@ fn write_parquet_kv(
         None,
     ));
 
-    // 4-6. Optional nullable timing telemetry columns
-    let release_seq_arr: ArrayRef = Arc::new(UInt64Array::from_iter(
-        (0..num_rows).map(|i| telemetry.and_then(|t| t[i].release_seq)),
-    ));
+    let mut columns = vec![timestamps_arr, obs_list_arr, act_list_arr];
+    if let Some(telemetry) = telemetry.filter(|_| include_telemetry) {
+        // 4-6. Optional nullable timing telemetry columns
+        let release_seq_arr: ArrayRef = Arc::new(UInt64Array::from_iter(
+            (0..num_rows).map(|i| telemetry[i].release_seq),
+        ));
 
-    let mut fb_rx_flat: Vec<Option<f64>> = Vec::new();
-    let mut fb_rx_lengths: Vec<usize> = Vec::with_capacity(num_rows);
-    let mut fb_rx_valid: Vec<bool> = Vec::with_capacity(num_rows);
-    for i in 0..num_rows {
-        match telemetry.and_then(|t| t[i].fb_rx_t.as_ref()) {
-            Some(vals) => {
-                fb_rx_valid.push(true);
-                fb_rx_lengths.push(vals.len());
-                fb_rx_flat.extend_from_slice(vals);
-            }
-            None => {
-                fb_rx_valid.push(false);
-                fb_rx_lengths.push(0);
+        let mut fb_rx_flat: Vec<Option<f64>> = Vec::new();
+        let mut fb_rx_lengths: Vec<usize> = Vec::with_capacity(num_rows);
+        let mut fb_rx_valid: Vec<bool> = Vec::with_capacity(num_rows);
+        for row in telemetry {
+            match row.fb_rx_t.as_ref() {
+                Some(vals) => {
+                    fb_rx_valid.push(true);
+                    fb_rx_lengths.push(vals.len());
+                    fb_rx_flat.extend_from_slice(vals);
+                }
+                None => {
+                    fb_rx_valid.push(false);
+                    fb_rx_lengths.push(0);
+                }
             }
         }
-    }
-    let fb_rx_nulls = fb_rx_valid.iter().any(|&v| !v).then(|| NullBuffer::from(fb_rx_valid));
-    let fb_rx_list_arr: ArrayRef = Arc::new(ListArray::new(
-        Arc::new(Field::new("item", DataType::Float64, true)),
-        OffsetBuffer::from_lengths(fb_rx_lengths),
-        Arc::new(Float64Array::from(fb_rx_flat)),
-        fb_rx_nulls,
-    ));
+        let fb_rx_nulls = fb_rx_valid.iter().any(|&v| !v).then(|| NullBuffer::from(fb_rx_valid));
+        let fb_rx_list_arr: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Float64, true)),
+            OffsetBuffer::from_lengths(fb_rx_lengths),
+            Arc::new(Float64Array::from(fb_rx_flat)),
+            fb_rx_nulls,
+        ));
 
-    let mut fb_seq_flat: Vec<Option<u64>> = Vec::new();
-    let mut fb_seq_lengths: Vec<usize> = Vec::with_capacity(num_rows);
-    let mut fb_seq_valid: Vec<bool> = Vec::with_capacity(num_rows);
-    for i in 0..num_rows {
-        match telemetry.and_then(|t| t[i].fb_seq.as_ref()) {
-            Some(vals) => {
-                fb_seq_valid.push(true);
-                fb_seq_lengths.push(vals.len());
-                fb_seq_flat.extend_from_slice(vals);
-            }
-            None => {
-                fb_seq_valid.push(false);
-                fb_seq_lengths.push(0);
+        let mut fb_seq_flat: Vec<Option<u64>> = Vec::new();
+        let mut fb_seq_lengths: Vec<usize> = Vec::with_capacity(num_rows);
+        let mut fb_seq_valid: Vec<bool> = Vec::with_capacity(num_rows);
+        for row in telemetry {
+            match row.fb_seq.as_ref() {
+                Some(vals) => {
+                    fb_seq_valid.push(true);
+                    fb_seq_lengths.push(vals.len());
+                    fb_seq_flat.extend_from_slice(vals);
+                }
+                None => {
+                    fb_seq_valid.push(false);
+                    fb_seq_lengths.push(0);
+                }
             }
         }
-    }
-    let fb_seq_nulls = fb_seq_valid.iter().any(|&v| !v).then(|| NullBuffer::from(fb_seq_valid));
-    let fb_seq_list_arr: ArrayRef = Arc::new(ListArray::new(
-        Arc::new(Field::new("item", DataType::UInt64, true)),
-        OffsetBuffer::from_lengths(fb_seq_lengths),
-        Arc::new(UInt64Array::from(fb_seq_flat)),
-        fb_seq_nulls,
-    ));
+        let fb_seq_nulls = fb_seq_valid.iter().any(|&v| !v).then(|| NullBuffer::from(fb_seq_valid));
+        let fb_seq_list_arr: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::UInt64, true)),
+            OffsetBuffer::from_lengths(fb_seq_lengths),
+            Arc::new(UInt64Array::from(fb_seq_flat)),
+            fb_seq_nulls,
+        ));
 
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            timestamps_arr,
-            obs_list_arr,
-            act_list_arr,
-            release_seq_arr,
-            fb_rx_list_arr,
-            fb_seq_list_arr,
-        ],
-    )?;
+        columns.push(release_seq_arr);
+        columns.push(fb_rx_list_arr);
+        columns.push(fb_seq_list_arr);
+    }
+
+    let batch = RecordBatch::try_new(schema.clone(), columns)?;
 
     let tmp_path = path.with_extension("parquet.tmp");
     let file = File::create(&tmp_path)?;
