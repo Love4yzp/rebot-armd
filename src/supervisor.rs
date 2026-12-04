@@ -1063,12 +1063,15 @@ impl SupervisorInner {
                 self.release_tx_budget_limit(),
             );
             #[cfg(not(target_arch = "wasm32"))]
-            if self.torque_shadow.is_enabled() {
-                self.torque_shadow.enqueue_at(leg_now, crate::torque::shadow::ShadowInputKind::Release {
-                    release_seq: self.control_release_seq, live_intent: self.shadow_live_intent(),
-                    live_is_torqued: self.is_torqued, live_stopped: !matches!(self.safety.state(), SafetyState::Moving),
-                });
-            }
+            self.torque_shadow.enqueue_at(
+                now_fn(),
+                crate::torque::shadow::ShadowInputKind::Release {
+                    release_seq: self.control_release_seq,
+                    live_intent: self.shadow_live_intent(),
+                    live_is_torqued: self.is_torqued,
+                    live_stopped: !matches!(self.safety.state(), SafetyState::Moving),
+                },
+            );
             let rx_out = if rx_tx_cap_expired {
                 // Cutoff already expired: read cached feedback ONLY so unbudgeted RX can never
                 // emit Damiao recovery TX past the release cutoff (DRV-F1 B9).

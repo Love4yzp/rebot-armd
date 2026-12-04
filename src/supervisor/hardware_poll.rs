@@ -115,9 +115,9 @@ impl SupervisorInner {
             });
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.torque_shadow.is_enabled() {
-            self.torque_shadow.enqueue_at(
-                budget.started_at(),
+        self.torque_shadow
+            .enqueue_at(
+                now_fn(),
                 crate::torque::shadow::ShadowInputKind::Release {
                     release_seq: self.control_release_seq,
                     live_intent: self.shadow_live_intent(),
@@ -125,7 +125,6 @@ impl SupervisorInner {
                     live_stopped: !matches!(self.safety.state(), SafetyState::Moving),
                 },
             );
-        }
         let was_thermal_active = self.thermal_protection_active();
         // Install the release publish-margin TX cap BEFORE enable-transition polling, background
         // disable polling, and RX feedback intake so every TX in Step 2 obeys the same cutoff.
