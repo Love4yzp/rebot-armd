@@ -16,6 +16,23 @@ use serde_json::{json, Map, Value};
 
 struct StaticModeSource {
     instance_id: Option<String>,
+    frame_instance_id: Option<String>,
+    model_generation: Option<u64>,
+    detections: Value,
+    frame_id: u64,
+}
+
+impl StaticModeSource {
+    fn matching(instance_id: Option<&str>, label: &str, box_norm: [f64; 4]) -> Self {
+        let inst = instance_id.map(str::to_string);
+        Self {
+            instance_id: inst.clone(),
+            frame_instance_id: inst,
+            model_generation: Some(0),
+            detections: json!([{"name": label, "score": 0.95, "box_norm": box_norm}]),
+            frame_id: 20,
+        }
+    }
 }
 
 impl DetectionSource for StaticModeSource {
@@ -26,7 +43,31 @@ impl DetectionSource for StaticModeSource {
         Box::pin(async { Ok(()) })
     }
     fn next_frame(&self, _after: Option<u64>, _wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
-        Box::pin(async { Ok(None) })
+        let dets = grasp::parse_detections(&self.detections, [640.0, 360.0]);
+        let fid = self.frame_id;
+        let inst = self.frame_instance_id.clone();
+        let gen = self.model_generation;
+        Box::pin(async move {
+            let now = Instant::now();
+            Ok(Some(DetectionFrame {
+                frame_id: fid,
+                captured_at: now,
+                policy_captured_at: Some(now),
+                image_size_px: [640.0, 360.0],
+                detections: dets,
+                depth: None,
+                model_generation: gen,
+                instance_id: inst,
+            }))
+        })
+    }
+    fn trigger_with_focus(
+        &self,
+        _pipelines: &'static [&'static str],
+        _wait_ms: u64,
+        _focus: Option<&grasp::MaskFocus>,
+    ) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+        self.next_frame(None, 0)
     }
     fn mode_info(&self) -> BoxFuture<'_, Result<ModeInfo, String>> {
         let inst = self.instance_id.clone();
@@ -171,6 +212,7 @@ async fn insert_record(
         gripper_calib_revision: inner.gripper_calib_revision,
         power_budget_revision: inner.power_budget_revision,
         provider_instance_id: Some("prov-1".into()),
+        model_generation: Some(0),
         label: label.into(),
         orig_box_norm: Some(ref_box_norm),
         orig_frame_id: Some(7),
@@ -212,7 +254,12 @@ async fn insert_record(
 }
 
 async fn dry(sc: &Scene, body: &Value) -> Map<String, Value> {
-    let src = StaticModeSource { instance_id: Some("prov-1".into()) };
+    let label = body["label"].as_str().unwrap_or("box");
+    let b = body["box_norm"]
+        .as_array()
+        .map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap(), a[3].as_f64().unwrap()])
+        .unwrap_or([0.4, 0.4, 0.6, 0.6]);
+    let src = StaticModeSource::matching(Some("prov-1"), label, b);
     grasp::dry_run_task(&sc.sup, &src, body).await.fields()
 }
 
@@ -355,14 +402,14 @@ async fn binding_refusals_reject_before_motion() {
         grasp::prepare_with_evidence(&inner, sc.sup.multiview_evidence(), &live_body, stamp.estop_epoch).unwrap()
     };
     let mut planned = grasp::plan(pending).unwrap();
-    // Provider instance mismatch caught in preflight before motion!
-    let wrong_prov = StaticModeSource { instance_id: Some("prov-restarted".into()) };
+    // Provider instance mismatch on fresh frame caught in preflight before motion!
+    let wrong_prov = StaticModeSource::matching(Some("prov-restarted"), "box", box_norm);
     let pre_err = grasp::preflight(&wrong_prov, &mut planned).await.unwrap_err();
     assert_eq!(err_code(&pre_err), "MEASUREMENT_REF_STALE");
 
     // Matching provider passes preflight, then workspace_revision bumps before begin_with_stamp.
     planned.mode = None;
-    let ok_prov = Arc::new(StaticModeSource { instance_id: Some("prov-1".into()) });
+    let ok_prov = Arc::new(StaticModeSource::matching(Some("prov-1"), "box", box_norm));
     grasp::preflight(ok_prov.as_ref(), &mut planned).await.unwrap();
     let mut inner = sc.sup.inner().write().await;
     inner.workspace_revision += 1;
@@ -431,15 +478,18 @@ impl DetectionSource for ScriptedSource {
     fn next_frame(&self, _after: Option<u64>, _wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
         let dets = grasp::parse_detections(&self.detections, [640.0, 360.0]);
         let fid = self.frame_id;
+        let inst = self.instance_id.clone();
         Box::pin(async move {
+            let now = Instant::now();
             Ok(Some(DetectionFrame {
                 frame_id: fid,
-                captured_at: Instant::now(),
-                policy_captured_at: Some(Instant::now()),
+                captured_at: now,
+                policy_captured_at: Some(now),
                 image_size_px: [640.0, 360.0],
                 detections: dets,
                 depth: None,
                 model_generation: Some(0),
+                instance_id: inst,
             }))
         })
     }
@@ -447,6 +497,14 @@ impl DetectionSource for ScriptedSource {
         &self,
         _pipelines: &'static [&'static str],
         _wait_ms: u64,
+    ) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+        self.next_frame(None, 0)
+    }
+    fn trigger_with_focus(
+        &self,
+        _pipelines: &'static [&'static str],
+        _wait_ms: u64,
+        _focus: Option<&grasp::MaskFocus>,
     ) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
         self.next_frame(None, 0)
     }
@@ -458,16 +516,19 @@ impl DetectionSource for ScriptedSource {
     ) -> BoxFuture<'_, Result<(Option<DetectionFrame>, Option<f64>), String>> {
         let dets = grasp::parse_detections(&self.detections, [640.0, 360.0]);
         let fid = self.frame_id;
+        let inst = self.instance_id.clone();
         Box::pin(async move {
+            let now = Instant::now();
             Ok((
                 Some(DetectionFrame {
                     frame_id: fid,
-                    captured_at: Instant::now(),
-                    policy_captured_at: Some(Instant::now()),
+                    captured_at: now,
+                    policy_captured_at: Some(now),
                     image_size_px: [640.0, 360.0],
                     detections: dets,
                     depth: None,
                     model_generation: Some(0),
+                    instance_id: inst,
                 }),
                 Some(1.0),
             ))
@@ -487,18 +548,6 @@ impl DetectionSource for ScriptedSource {
     }
 }
 
-async fn wait_action_finished(sup: &Arc<ArmSupervisor>, id: u64) -> armd::motion::ActionStatus {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let cur = sup.inner().read().await.last_action.clone();
-        if let Some(a) = cur.filter(|a| a.id == id && a.state != "running") {
-            return a;
-        }
-        assert!(Instant::now() < deadline, "action {id} did not finish within 5 s");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 #[tokio::test]
 async fn item_b_fresh_start_check_refuses_moved_or_replaced_before_any_motion() {
     let (c, s) = mounted();
@@ -509,6 +558,7 @@ async fn item_b_fresh_start_check_refuses_moved_or_replaced_before_any_motion() 
     let mref = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.120, 0.0, box_norm, |_| {}).await;
 
     // 1) Object moved in fresh start frame (request box_norm is still the stale pre-move box).
+    // Refused directly in `grasp::start` (preflight) AND in `dry_run_task` BEFORE any macro/motion.
     let moved_src = Arc::new(ScriptedSource {
         instance_id: Some("prov-1".into()),
         detections: json!([{"name": "box", "score": 0.95, "box_norm": [0.02, 0.02, 0.12, 0.12]}]),
@@ -522,13 +572,17 @@ async fn item_b_fresh_start_check_refuses_moved_or_replaced_before_any_motion() 
         "measurement_ref": mref,
         "evidence": {"contour": contour}
     });
+    let dry_moved = grasp::dry_run_task(&sc.sup, moved_src.as_ref(), &json!({
+        "label": "box", "box_norm": box_norm, "frame_id": 7, "dry_run": true,
+        "strategy": "legacy", "measurement_ref": mref, "evidence": {"contour": contour}
+    })).await.fields();
+    assert_eq!(dry_moved["reachable"], json!(false));
+    assert_eq!(dry_moved["code"], json!("MEASUREMENT_REF_TARGET_MOVED"));
+
     let stamp = sc.sup.inner().read().await.current_admission_stamp();
-    let (id, _) = grasp::start(&sc.sup, stamp, moved_src, &live_body).await.expect("admits then checks fresh frame");
-    let st = wait_action_finished(&sc.sup, id).await;
-    assert_eq!(st.state, "failed");
-    assert_eq!(st.code.as_deref(), Some("MEASUREMENT_REF_TARGET_MOVED"), "status={st:?}");
-    assert!(st.motions.is_empty(), "must refuse before any gripper open or arm motion: {:?}", st.motions);
-    assert_eq!(st.evidence_from.as_deref(), Some("multiview"));
+    let err = grasp::start(&sc.sup, stamp, moved_src, &live_body).await.unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("MEASUREMENT_REF_TARGET_MOVED"));
+    assert!(sc.sup.inner().read().await.last_action.is_none(), "refused before installing any macro or actuator motion");
 
     // 2) Object replaced by another class (no relabel fallback allowed).
     let replaced_src = Arc::new(ScriptedSource {
@@ -537,11 +591,9 @@ async fn item_b_fresh_start_check_refuses_moved_or_replaced_before_any_motion() 
         frame_id: 21,
     });
     let stamp2 = sc.sup.inner().read().await.current_admission_stamp();
-    let (id2, _) = grasp::start(&sc.sup, stamp2, replaced_src, &live_body).await.expect("admits");
-    let st2 = wait_action_finished(&sc.sup, id2).await;
-    assert_eq!(st2.state, "failed");
-    assert_eq!(st2.code.as_deref(), Some("MEASUREMENT_REF_TARGET_MOVED"), "status={st2:?}");
-    assert!(st2.motions.is_empty(), "must refuse replaced object before any motion");
+    let err2 = grasp::start(&sc.sup, stamp2, replaced_src, &live_body).await.unwrap_err();
+    assert_eq!(err2.code.as_deref(), Some("MEASUREMENT_REF_TARGET_MOVED"));
+    assert!(sc.sup.inner().read().await.last_action.is_none(), "must refuse replaced object before any motion");
 }
 
 #[tokio::test]
@@ -643,17 +695,41 @@ async fn item_m2_provider_identity_uniform_across_views_and_required_at_grasp() 
         "measurement_ref": mref, "evidence": {"contour": contour}
     });
 
-    // Missing instance_id on live provider -> MEASUREMENT_REF_STALE (both dry-run and preflight).
-    let missing_prov = StaticModeSource { instance_id: None };
-    let r = grasp::dry_run_task(&sc.sup, &missing_prov, &body).await.fields();
+    // Missing instance_id on THAT fresh frame (even if mode_info still reports old instance) -> MEASUREMENT_REF_STALE.
+    let missing_frame_inst = StaticModeSource {
+        instance_id: Some("prov-1".into()),
+        frame_instance_id: None,
+        model_generation: Some(0),
+        detections: json!([{"name": "box", "score": 0.95, "box_norm": box_norm}]),
+        frame_id: 25,
+    };
+    let r = grasp::dry_run_task(&sc.sup, &missing_frame_inst, &body).await.fields();
     assert_eq!(r["reachable"], json!(false));
     assert_eq!(r["code"], json!("MEASUREMENT_REF_STALE"));
 
-    // Restarted provider (different instance_id) -> MEASUREMENT_REF_STALE.
-    let restarted_prov = StaticModeSource { instance_id: Some("prov-2".into()) };
-    let r2 = grasp::dry_run_task(&sc.sup, &restarted_prov, &body).await.fields();
+    // Restarted provider reported on THAT fresh frame (even if cached mode_info was stale) -> MEASUREMENT_REF_STALE.
+    let restarted_frame = StaticModeSource {
+        instance_id: Some("prov-1".into()),
+        frame_instance_id: Some("prov-2".into()),
+        model_generation: Some(0),
+        detections: json!([{"name": "box", "score": 0.95, "box_norm": box_norm}]),
+        frame_id: 26,
+    };
+    let r2 = grasp::dry_run_task(&sc.sup, &restarted_frame, &body).await.fields();
     assert_eq!(r2["reachable"], json!(false));
     assert_eq!(r2["code"], json!("MEASUREMENT_REF_STALE"));
+
+    // Changed model_generation reported on THAT fresh frame -> MEASUREMENT_REF_STALE.
+    let changed_gen = StaticModeSource {
+        instance_id: Some("prov-1".into()),
+        frame_instance_id: Some("prov-1".into()),
+        model_generation: Some(9),
+        detections: json!([{"name": "box", "score": 0.95, "box_norm": box_norm}]),
+        frame_id: 27,
+    };
+    let r3 = grasp::dry_run_task(&sc.sup, &changed_gen, &body).await.fields();
+    assert_eq!(r3["reachable"], json!(false));
+    assert_eq!(r3["code"], json!("MEASUREMENT_REF_STALE"));
 }
 
 #[test]
@@ -719,12 +795,18 @@ async fn item_m4_and_m6_table_mismatch_fallback_published_on_dry_run_and_live_ac
     let reason = res["multiview_fallback_reason"].as_str().expect("fallback reason");
     assert!(reason.contains("table_mismatch"), "expected table_mismatch, got: {reason}");
 
-    // Live action publishes `evidence_from` and `multiview_fallback_reason` on ActionStatus (M6).
-    let live_src = Arc::new(ScriptedSource {
+    // Rule 1: Quality fallback NEVER skips or weakens the fresh-target gate!
+    // If the target moved/disappeared on the fallback path, BOTH dry-run and live start MUST refuse
+    // with MEASUREMENT_REF_TARGET_MOVED BEFORE any gripper or arm command.
+    let moved_fallback_src = Arc::new(ScriptedSource {
         instance_id: Some("prov-1".into()),
         detections: json!([]),
-        frame_id: 30,
+        frame_id: 29,
     });
+    let dry_moved = grasp::dry_run_task(&sc.sup, moved_fallback_src.as_ref(), &body).await.fields();
+    assert_eq!(dry_moved["reachable"], json!(false));
+    assert_eq!(dry_moved["code"], json!("MEASUREMENT_REF_TARGET_MOVED"));
+
     let live_body = json!({
         "label": "box",
         "box_norm": box_norm,
@@ -732,8 +814,23 @@ async fn item_m4_and_m6_table_mismatch_fallback_published_on_dry_run_and_live_ac
         "measurement_ref": ref_tm,
         "evidence": {"contour": contour, "height_m": [0.035, 0.045]}
     });
+    let stamp_moved = sc.sup.inner().read().await.current_admission_stamp();
+    let err_moved = grasp::start(&sc.sup, stamp_moved, moved_fallback_src, &live_body).await.unwrap_err();
+    assert_eq!(err_moved.code.as_deref(), Some("MEASUREMENT_REF_TARGET_MOVED"));
+    assert!(
+        sc.sup.inner().read().await.last_action.is_none(),
+        "fallback path with moved object must refuse before any gripper or arm command"
+    );
+
+    // When target IS present at the measured footprint, fallback path passes the gate and
+    // publishes `evidence_from` and `multiview_fallback_reason` on live ActionStatus (M6).
+    let live_src = Arc::new(ScriptedSource {
+        instance_id: Some("prov-1".into()),
+        detections: json!([{"name": "box", "score": 0.95, "box_norm": box_norm}]),
+        frame_id: 30,
+    });
     let stamp = sc.sup.inner().read().await.current_admission_stamp();
-    let (id, _) = grasp::start(&sc.sup, stamp, live_src, &live_body).await.expect("live fallback starts");
+    let (id, _) = grasp::start(&sc.sup, stamp, live_src, &live_body).await.expect("live fallback starts when target is verified");
     tokio::time::sleep(Duration::from_millis(80)).await;
     let status = sc.sup.inner().read().await.last_action.clone().expect("action recorded");
     assert_eq!(status.id, id);
@@ -743,6 +840,124 @@ async fn item_m4_and_m6_table_mismatch_fallback_published_on_dry_run_and_live_ac
         "live ActionStatus must publish multiview_fallback_reason: {:?}",
         status.multiview_fallback_reason
     );
+}
+
+#[tokio::test]
+async fn redesign_rule2_collision_volumes_with_measurement_are_superset_of_single_view() {
+    use armd::grasp_select::candidates::CollisionPrism;
+    use armd::grasp_select::feasibility::CarriedObjectBox;
+    use armd::grasp_select::snapshot;
+    const TOP_MARGIN_M: f64 = 0.003;
+
+    let (c, s) = mounted();
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.34]);
+    let sc = make_scene(q).await;
+    // Low measured object (34 mm banana, BELOW DEFAULT_HEIGHT_M[1] = 60 mm!) with a narrower
+    // measured rectangle than the single-view silhouette.
+    let sv_poly = rect_poly([0.27, 0.0], 0.140, 0.055, 25.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &sv_poly, 0.034);
+    let mref = insert_record(&sc, "banana", [0.27, 0.0], 0.032, 0.100, 0.034, 25.0, box_norm, |_| {}).await;
+
+    let stamp = sc.sup.inner().read().await.current_admission_stamp();
+    let sv_body = json!({
+        "label": "banana", "box_norm": box_norm, "strategy": "adaptive",
+        "evidence": {"contour": contour}
+    });
+    let mv_body = json!({
+        "label": "banana", "box_norm": box_norm, "strategy": "adaptive",
+        "measurement_ref": mref, "evidence": {"contour": contour}
+    });
+    let (sv_t, mv_t) = {
+        let inner = sc.sup.inner().read().await;
+        let p_sv = grasp::prepare(&inner, &sv_body, stamp.estop_epoch).unwrap();
+        let p_mv = grasp::prepare_with_evidence(&inner, sc.sup.multiview_evidence(), &mv_body, stamp.estop_epoch).unwrap();
+        (
+            snapshot::target(&p_sv.adaptive.unwrap().snapshot).unwrap(),
+            snapshot::target(&p_mv.adaptive.unwrap().snapshot).unwrap(),
+        )
+    };
+    assert_eq!(sv_t.evidence_from, "single_view");
+    assert_eq!(mv_t.evidence_from, "multiview");
+    // Measured height is ~34 mm (< default 60 mm), yet collision_height_hi_m >= single-view 60 mm!
+    assert!(mv_t.height[1] < sv_t.height[1], "test requires measured height < single-view height");
+    assert!(
+        mv_t.collision_height_hi_m >= sv_t.height[1] - 1e-12,
+        "collision height must never shrink: mv={} sv={}",
+        mv_t.collision_height_hi_m,
+        sv_t.height[1]
+    );
+    assert!(mv_t.collision_hard_error_m >= sv_t.hard_error_m - 1e-12);
+
+    // 1) CollisionPrism(mv) ⊇ CollisionPrism(sv) over dense 3D grid around the single-view prism.
+    let sv_prism = CollisionPrism::union(
+        &sv_t.collision_polys,
+        sv_t.table_z - 1.0,
+        sv_t.table_z + sv_t.collision_height_hi_m + TOP_MARGIN_M,
+        sv_t.collision_hard_error_m,
+    );
+    let mv_prism = CollisionPrism::union(
+        &mv_t.collision_polys,
+        mv_t.table_z - 1.0,
+        mv_t.table_z + mv_t.collision_height_hi_m + TOP_MARGIN_M,
+        mv_t.collision_hard_error_m,
+    );
+    let mut sv_inside = 0usize;
+    for ix in -12..=12 {
+        for iy in -12..=12 {
+            for iz in 0..=10 {
+                let p = [
+                    0.27 + ix as f64 * 0.010,
+                    iy as f64 * 0.010,
+                    sv_t.table_z + iz as f64 * 0.008,
+                ];
+                if sv_prism.contains(&p) {
+                    sv_inside += 1;
+                    assert!(
+                        mv_prism.contains(&p),
+                        "CollisionPrism(mv) missed point {p:?} inside CollisionPrism(sv)"
+                    );
+                }
+            }
+        }
+    }
+    assert!(sv_inside > 50, "sanity check: sampled {sv_inside} interior points");
+
+    // 2) ObjectBox(mv) ⊇ ObjectBox(sv): every corner of sv_box lies inside mv_box.
+    let grasp_pose = Pose::new(grasp::look_down(&kinematics::IDENTITY), [0.27, 0.0, sv_t.table_z + 0.02]);
+    let sv_box = CarriedObjectBox::from_target_grasp(&sv_t, &grasp_pose);
+    let mv_box = CarriedObjectBox::from_target_grasp(&mv_t, &grasp_pose);
+    assert_eq!(sv_box.axes_tcp, mv_box.axes_tcp, "carried_axis preserved so OBB frames match");
+    for sx in [-1.0, 1.0] {
+        for sy in [-1.0, 1.0] {
+            for sz in [-1.0, 1.0] {
+                let mut corner = sv_box.center_tcp;
+                for i in 0..3 {
+                    corner[i] += sx * sv_box.half[0] * sv_box.axes_tcp[i][0]
+                        + sy * sv_box.half[1] * sv_box.axes_tcp[i][1]
+                        + sz * sv_box.half[2] * sv_box.axes_tcp[i][2];
+                }
+                let d = kinematics::sub(&corner, &mv_box.center_tcp);
+                for j in 0..3 {
+                    let proj = d[0] * mv_box.axes_tcp[0][j]
+                        + d[1] * mv_box.axes_tcp[1][j]
+                        + d[2] * mv_box.axes_tcp[2][j];
+                    assert!(
+                        proj.abs() <= mv_box.half[j] + 1e-9,
+                        "ObjectBox(mv) missed corner of ObjectBox(sv) along axis {j}: |{proj}| > {}",
+                        mv_box.half[j]
+                    );
+                }
+            }
+        }
+    }
+
+    // 3) No-ref dry-run omits multiview-only fields (Rule 3 parity).
+    let no_ref_dry = dry(&sc, &json!({
+        "label": "banana", "box_norm": box_norm, "dry_run": true, "strategy": "adaptive",
+        "evidence": {"contour": contour}
+    })).await;
+    assert!(no_ref_dry.get("evidence_from").is_none(), "no-ref dry-run must not add evidence_from");
+    assert!(no_ref_dry.get("multiview_fallback_reason").is_none());
 }
 
 #[test]
