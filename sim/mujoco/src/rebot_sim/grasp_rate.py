@@ -484,6 +484,7 @@ class SimRig:
         rec = self.client.wait_action(self.client.command("/api/v1/motion/home", {})["action_id"], timeout=30.0)
         if rec["state"] != "done":
             raise RuntimeError(f"initial home failed: {rec}")
+        time.sleep(0.3)
 
     def close(self) -> None:
         if self.client is not None:
@@ -652,6 +653,9 @@ def _probe_shape_topdown_ik_at(
     http_json(rig.sim_base + "/sim/reset", {"seed": 0, "poses": [[x, y, 0.0]]}, timeout=10.0)
     scan_q = rig._scan_solver.solve((x, y, target_z))
     mv = rig.client.send_command("/api/v1/motion/jog", {"target_positions": scan_q, "speed_scale": 1.0})
+    if mv["type"] != "command_ack" and mv.get("code") == "TRAJECTORY_ERROR":
+        time.sleep(0.3)
+        mv = rig.client.send_command("/api/v1/motion/jog", {"target_positions": scan_q, "speed_scale": 0.7})
     if mv["type"] != "command_ack":
         return False, f"JOG_{mv.get('code', 'REJECTED')}"
     rec = rig.client.wait_action(mv["action_id"], timeout=25.0)
@@ -844,6 +848,12 @@ def run_single_trial(
         "/api/v1/motion/jog",
         {"target_positions": scan_q, "speed_scale": 1.0},
     )
+    if mv_reply["type"] != "command_ack" and mv_reply.get("code") == "TRAJECTORY_ERROR":
+        time.sleep(0.3)
+        mv_reply = rig.client.send_command(
+            "/api/v1/motion/jog",
+            {"target_positions": scan_q, "speed_scale": 0.7},
+        )
     if mv_reply["type"] != "command_ack":
         return TrialResult(
             run_type=run_type, shape=shape, scene_kind=scene_kind, seed=seed,
