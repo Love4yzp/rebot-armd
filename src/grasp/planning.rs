@@ -37,6 +37,8 @@ pub struct GraspRequest {
     pub planner_source: PlannerSource,
     /// Request field `approach` for the final descent (src/backlash.rs, `grasp_final`).
     pub approach: crate::backlash::Request,
+    /// Optional server-issued `measurement_ref` from `/api/v1/action/measure_multiview`.
+    pub measurement_ref: Option<String>,
 }
 
 /// Body of `/api/v1/action/grasp`: `{label, box_norm, frame_id?, ts_ms?, task?, overrides?, tag?}`.
@@ -85,6 +87,7 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         _ => return Err(bad("tag must be a string of at most 64 bytes")),
     };
     let approach = crate::backlash::parse_request(body)?;
+    let measurement_ref = super::multiview::parse_measurement_ref(body)?;
     Ok(GraspRequest {
         label,
         box_norm,
@@ -97,6 +100,7 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         planner: resolved.planner,
         planner_source: resolved.source,
         approach,
+        measurement_ref,
     })
 }
 
@@ -165,6 +169,13 @@ pub struct PlannedGrasp {
     pub adaptive: Option<Box<PlannedAdaptive>>,
     /// Legacy: the admitted jaw fit (re-checked on the live measured width).
     pub jaw: Option<crate::grasp_select::admission::JawAdmission>,
+    /// Validated multiview measurement evidence applied to this grasp (None on single-view or
+    /// fallback).
+    pub multiview: Option<crate::grasp_select::MultiviewEvidence>,
+    /// Where the target geometry came from (`"multiview"` or `"single_view"`).
+    pub evidence_from: &'static str,
+    /// Why a supplied `measurement_ref` fell back to single-view evidence, if it did.
+    pub multiview_fallback_reason: Option<String>,
 }
 
 fn adaptive_prep_err(phase: &'static str, err: ArmError) -> ArmError {
@@ -218,9 +229,117 @@ fn adaptive_planner_err(phase: &'static str, source: PlannerSource, err: ArmErro
     wrapped
 }
 
+/// Attach resolved multiview evidence (or fallback reason) to `pending`'s planning snapshot.
+fn attach_multiview_resolution(
+    pending: &mut PendingGrasp,
+    res: crate::grasp_select::MultiviewResolution,
+) {
+    let (mv, reason) = match res {
+        crate::grasp_select::MultiviewResolution::None => return,
+        crate::grasp_select::MultiviewResolution::Applied(ev) => (Some(ev), None),
+        crate::grasp_select::MultiviewResolution::Fallback { reason } => (None, Some(reason)),
+    };
+    if let Some(pa) = pending.adaptive.as_mut() {
+        pa.snapshot.multiview = mv.clone();
+        pa.snapshot.multiview_fallback_reason = reason.clone();
+        pa.snapshot.id = crate::grasp_select::snapshot::snapshot_id(&pa.snapshot);
+    }
+    if let Some(sh) = pending.shared.as_mut() {
+        sh.snapshot.multiview = mv;
+        sh.snapshot.multiview_fallback_reason = reason;
+        sh.snapshot.id = crate::grasp_select::snapshot::snapshot_id(&sh.snapshot);
+    }
+}
+
+fn binding_ctx_from_inner(inner: &SupervisorInner, pending: &PendingGrasp, epoch: u64) -> super::multiview::BindingContext {
+    let cam = CamModel::assumed(&pending.input.arm, &pending.request.setup, &pending.input.cam);
+    let pose_end = pending.input.arm.fk(&pending.input.q0);
+    super::multiview::BindingContext {
+        boot_id: inner.boot_id.0,
+        epoch,
+        lease_generation: inner.active_lease.as_ref().map(|l| l.generation),
+        workspace_revision: inner.workspace_revision,
+        calibration_revision: inner.calibration_revision,
+        grasp_setup_revision: inner.grasp_setup_revision,
+        gripper_calib_revision: inner.gripper_calib_revision,
+        power_budget_revision: inner.power_budget_revision,
+        arm_joints: inner.measured_positions.clone(),
+        arm_dof: inner.config.arm_dof(),
+        pose_end,
+        cam,
+    }
+}
+
+fn binding_ctx_from_env(
+    env: &crate::rt_core::requests::actions::ActionPrepEnv,
+    owner: &crate::rt_core::publish::PublishedOwnerMeta,
+    measured_positions: &[f32],
+    pending: &PendingGrasp,
+    epoch: u64,
+    explicit_lease_gen: Option<u64>,
+) -> super::multiview::BindingContext {
+    let cam = CamModel::assumed(&pending.input.arm, &pending.request.setup, &pending.input.cam);
+    let pose_end = pending.input.arm.fk(&pending.input.q0);
+    let lease_generation = explicit_lease_gen.or_else(|| {
+        (owner.authority.lease_generation != 0).then_some(owner.authority.lease_generation)
+    });
+    super::multiview::BindingContext {
+        boot_id: owner.boot.0,
+        epoch,
+        lease_generation,
+        workspace_revision: env.workspace_revision,
+        calibration_revision: env.calibration_revision,
+        grasp_setup_revision: env.grasp_setup_revision,
+        gripper_calib_revision: env.gripper_calib_revision,
+        power_budget_revision: env.power_budget_revision,
+        arm_joints: measured_positions.to_vec(),
+        arm_dof: env.config.arm_dof(),
+        pose_end,
+        cam,
+    }
+}
+
+fn resolve_pending_multiview(
+    store: Option<&crate::measure_multiview::MultiviewEvidenceStore>,
+    pending: &mut PendingGrasp,
+    ctx: &super::multiview::BindingContext,
+) -> Result<(), ArmError> {
+    let Some(ref_id) = pending.request.measurement_ref.as_deref() else {
+        return Ok(());
+    };
+    let Some(store) = store else {
+        return Err(MotionError::Unsupported(
+            "measurement_ref requires a supervisor multiview evidence store".into(),
+        )
+        .into());
+    };
+    let res = super::multiview::resolve(store, Some(ref_id), &pending.request, ctx)?;
+    attach_multiview_resolution(pending, res);
+    Ok(())
+}
+
 /// Under the lock: parse and check preconditions for both `top_down` (default / `strategy: "legacy"`)
 /// and `adaptive` (task `planner: "adaptive"` or `strategy: "adaptive"`, phase B live execution).
 pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
+    prepare_inner_with_store(inner, None, body, epoch)
+}
+
+/// [`prepare`] resolving an optional `measurement_ref` against `store`.
+pub fn prepare_with_evidence(
+    inner: &SupervisorInner,
+    store: &crate::measure_multiview::MultiviewEvidenceStore,
+    body: &Value,
+    epoch: u64,
+) -> Result<PendingGrasp, ArmError> {
+    prepare_inner_with_store(inner, Some(store), body, epoch)
+}
+
+fn prepare_inner_with_store(
+    inner: &SupervisorInner,
+    store: Option<&crate::measure_multiview::MultiviewEvidenceStore>,
+    body: &Value,
+    epoch: u64,
+) -> Result<PendingGrasp, ArmError> {
     if body.is_object() {
         let _ = parse_explicit_strategy(body)?;
     }
@@ -240,12 +359,21 @@ pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Pend
     } else {
         pending.shared = Some(state?);
     }
+    let ctx = binding_ctx_from_inner(inner, &pending, epoch);
+    if let Err(e) = resolve_pending_multiview(store, &mut pending, &ctx) {
+        return Err(if adaptive { adaptive_planner_err("evidence", source, e) } else { e });
+    }
     Ok(pending)
 }
 
 /// Legacy dry-run preparation preserving 1.6.3 task-free error payloads (no `[request]` /
 /// `[snapshot]` prefix on task-free `strategy: "adaptive"` prep errors).
-fn prepare_dry_run_legacy(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<PendingGrasp, ArmError> {
+fn prepare_dry_run_legacy(
+    inner: &SupervisorInner,
+    store: &crate::measure_multiview::MultiviewEvidenceStore,
+    body: &Value,
+    epoch: u64,
+) -> Result<PendingGrasp, ArmError> {
     let mut pending = prepare_any(inner, body, epoch)?;
     let adaptive = pending.request.planner == Planner::Adaptive;
     let source = pending.request.planner_source;
@@ -259,6 +387,8 @@ fn prepare_dry_run_legacy(inner: &SupervisorInner, body: &Value, epoch: u64) -> 
     } else {
         pending.shared = Some(state?);
     }
+    let ctx = binding_ctx_from_inner(inner, &pending, epoch);
+    resolve_pending_multiview(Some(store), &mut pending, &ctx)?;
     Ok(pending)
 }
 
@@ -418,6 +548,25 @@ pub fn prepare_from_snapshot(
     body: &Value,
     epoch: u64,
 ) -> Result<PendingGrasp, ArmError> {
+    prepare_from_snapshot_inner(snap, None, body, epoch)
+}
+
+/// [`prepare_from_snapshot`] resolving an optional `measurement_ref` against `store`.
+pub fn prepare_from_snapshot_with_evidence(
+    snap: &crate::rt_core::requests::actions::ActionSnapshot,
+    store: &crate::measure_multiview::MultiviewEvidenceStore,
+    body: &Value,
+    epoch: u64,
+) -> Result<PendingGrasp, ArmError> {
+    prepare_from_snapshot_inner(snap, Some(store), body, epoch)
+}
+
+fn prepare_from_snapshot_inner(
+    snap: &crate::rt_core::requests::actions::ActionSnapshot,
+    store: Option<&crate::measure_multiview::MultiviewEvidenceStore>,
+    body: &Value,
+    epoch: u64,
+) -> Result<PendingGrasp, ArmError> {
     if !body.is_object() {
         return Err(MotionError::InvalidCommand("Command body must be an object".into()).into());
     }
@@ -429,26 +578,55 @@ pub fn prepare_from_snapshot(
         }
         .into());
     }
-    prepare_from_env_parts(
+    let mut pending = prepare_from_env_parts(
         &snap.env,
         &snap.commanded_positions,
         || snap.plan_input_in(GoalFrame::EndLink),
         body,
-    )
+    )?;
+    let adaptive = pending.request.planner == Planner::Adaptive;
+    let source = pending.request.planner_source;
+    let ctx = binding_ctx_from_env(
+        &snap.env,
+        &snap.owner,
+        &snap.measured_positions,
+        &pending,
+        epoch,
+        Some(snap.stamp.admission.lease_gen),
+    );
+    if let Err(e) = resolve_pending_multiview(store, &mut pending, &ctx) {
+        return Err(if adaptive { adaptive_planner_err("evidence", source, e) } else { e });
+    }
+    Ok(pending)
 }
 
 /// Lease-free read-only preparation from a [`crate::rt_core::requests::actions::ReadOnlySnapshot`]
 /// (0 `SupervisorLock` on `OWNER_EXECUTOR`, used by `dry_run_plan`).
 fn prepare_from_read_only(
     ro: &crate::rt_core::requests::actions::ReadOnlySnapshot,
+    store: &crate::measure_multiview::MultiviewEvidenceStore,
     body: &Value,
 ) -> Result<PendingGrasp, ArmError> {
-    prepare_from_env_parts(
+    let mut pending = prepare_from_env_parts(
         &ro.env,
         &ro.commanded_positions,
         || ro.plan_input_in(GoalFrame::EndLink),
         body,
-    )
+    )?;
+    let adaptive = pending.request.planner == Planner::Adaptive;
+    let source = pending.request.planner_source;
+    let ctx = binding_ctx_from_env(
+        &ro.env,
+        &ro.owner,
+        &ro.measured_positions,
+        &pending,
+        ro.owner.authority.epoch,
+        None,
+    );
+    if let Err(e) = resolve_pending_multiview(Some(store), &mut pending, &ctx) {
+        return Err(if adaptive { adaptive_planner_err("evidence", source, e) } else { e });
+    }
+    Ok(pending)
 }
 
 /// TCP height of the grasp plane (where box centres are assumed to lie).
@@ -478,6 +656,19 @@ pub fn planned_top_down(
         mode: None,
         adaptive: None,
         jaw: Some(tr.jaw),
+        multiview: None,
+        evidence_from: "single_view",
+        multiview_fallback_reason: None,
+    }
+}
+
+fn snapshot_multiview_outcome(
+    s: &crate::grasp_select::Snapshot,
+) -> (Option<crate::grasp_select::MultiviewEvidence>, &'static str, Option<String>) {
+    match crate::grasp_select::snapshot::target(s) {
+        Ok(t) if t.evidence_from == "multiview" => (s.multiview.clone(), "multiview", None),
+        Ok(t) => (None, "single_view", t.multiview_fallback_reason),
+        Err(_) => (None, "single_view", s.multiview_fallback_reason.clone()),
     }
 }
 
@@ -493,10 +684,33 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
             pa.close_speed_limit,
             pa.has_gravity_model,
         );
+        let (mv_ev, evidence_from, mv_fallback) = {
+            let ef = sel
+                .selection
+                .evidence
+                .get("evidence_from")
+                .and_then(Value::as_str);
+            let fr = sel
+                .selection
+                .evidence
+                .get("multiview_fallback_reason")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| pa.snapshot.multiview_fallback_reason.clone());
+            if ef == Some("multiview") {
+                (pa.snapshot.multiview.clone(), "multiview", None)
+            } else {
+                (None, "single_view", fr)
+            }
+        };
         if sel.selection.outcome == crate::grasp_select::Outcome::Selected {
             match sel.route {
                 Some(crate::grasp_select::SelectedRoute::TopDown(tr)) => {
-                    return Ok(planned_top_down(input, *request, tr));
+                    let mut out = planned_top_down(input, *request, tr);
+                    out.multiview = mv_ev;
+                    out.evidence_from = evidence_from;
+                    out.multiview_fallback_reason = mv_fallback;
+                    return Ok(out);
                 }
                 Some(crate::grasp_select::SelectedRoute::Chord(route)) => {
                     let target = [route.target_centroid[0], route.target_centroid[1], route.plan.grasp.p[2]];
@@ -517,6 +731,9 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
                             expected_generation: None,
                         })),
                         jaw: None,
+                        multiview: mv_ev,
+                        evidence_from,
+                        multiview_fallback_reason: mv_fallback,
                     });
                 }
                 None => {}
@@ -534,6 +751,12 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
         let mut details = serde_json::Map::new();
         details.insert("failing_phase".into(), serde_json::json!(phase));
         details.insert("outcome".into(), serde_json::json!(sel.selection.outcome.name()));
+        if request.measurement_ref.is_some() {
+            details.insert("evidence_from".into(), serde_json::json!(evidence_from));
+            if let Some(ref reason) = mv_fallback {
+                details.insert("multiview_fallback_reason".into(), serde_json::json!(reason));
+            }
+        }
         if let Some(hint) = checked_hint {
             details.insert("hint".into(), serde_json::json!(hint));
         }
@@ -553,9 +776,14 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
     // Single shared top-down route builder + checker (legacy approach, optional camera-down
     // transition, nominal descent, table clearance, and shared jaw predicate).
     let shared = shared.ok_or_else(|| ArmError::from(MotionError::InvalidCommand("grasp admission state missing".into())))?;
+    let (mv_ev, evidence_from, mv_fallback) = snapshot_multiview_outcome(&shared.snapshot);
     let mut work = crate::grasp_select::Work::default();
     let tr = crate::grasp_select::admission::plan_legacy_top_down(&shared.snapshot, None, &mut work).route?;
-    Ok(planned_top_down(input, *request, tr))
+    let mut out = planned_top_down(input, *request, tr);
+    out.multiview = mv_ev;
+    out.evidence_from = evidence_from;
+    out.multiview_fallback_reason = mv_fallback;
+    Ok(out)
 }
 
 /// The top-down (legacy) grasp of a request, shared by the legacy plan, the adaptive
@@ -574,10 +802,17 @@ pub struct TopDown {
 /// [`TopDown`] from the capture pose `input.q0`; `pts` are the end_link envelope points.
 pub fn top_down_pose(input: &PlanInput, setup: &GraspSetup, cam: &CamModel, pts: &[Vec3], box_norm: &[f64; 4]) -> Result<TopDown, ArmError> {
     let pose_end = input.arm.fk(&input.q0);
-    let pose_tcp = motion::end_to_tcp(&pose_end, &input.tcp_offset);
     let centre = cam.to_px(box_centre(box_norm));
     let target = cam.plane_point(&pose_end, centre, grasp_plane(setup)).ok_or_else(|| ArmError::from(MotionError::InvalidCommand(
         "the box centre ray does not meet the table plane in front of the camera".into())))?;
+    top_down_pose_at_target(input, setup, cam, pts, target)
+}
+
+/// [`TopDown`] anchored at an explicit base-frame target `[x, y, z]` (used by both [`top_down_pose`]
+/// and multiview-measured targets where XY and grasp height are known from 3D triangulation).
+pub fn top_down_pose_at_target(input: &PlanInput, setup: &GraspSetup, cam: &CamModel, pts: &[Vec3], target: Vec3) -> Result<TopDown, ArmError> {
+    let pose_end = input.arm.fk(&input.q0);
+    let pose_tcp = motion::end_to_tcp(&pose_end, &input.tcp_offset);
     let camera_down = camera_down_mode(setup, &input.cam).map_err(MotionError::InvalidCommand)?;
     let r_ref_p = if camera_down { &pose_end.p } else { &pose_tcp.p };
     let r_ref = if input.arm.arm_dof() == 5 { motion::apply_auto_yaw(r_ref_p, &target, pose_end.r) } else { pose_end.r };
@@ -588,7 +823,7 @@ pub fn top_down_pose(input: &PlanInput, setup: &GraspSetup, cam: &CamModel, pts:
         let goal = approach_pose(&r_ref, &target, setup);
         (goal, goal)
     };
-    let grasp = Pose::new(tool.r, [target[0], target[1], setup.table_z_m + setup.grasp_height_m]);
+    let grasp = Pose::new(tool.r, [target[0], target[1], target[2]]);
     Ok(TopDown { target, goal, tool, grasp, camera_down })
 }
 
@@ -670,6 +905,10 @@ pub struct DryRun {
     /// Top-down requests: the shared admission evidence merged into the reply (`jaw` on a pass;
     /// `best_refusal`, `failing_phase` and `error_margin` on an admission refusal).
     pub admission: Option<serde_json::Map<String, Value>>,
+    /// Set when `measurement_ref` was supplied (`"multiview"` or `"single_view"` after fallback).
+    pub evidence_from: Option<&'static str>,
+    /// Set when a supplied `measurement_ref` fell back to single-view evidence.
+    pub multiview_fallback_reason: Option<String>,
 }
 
 impl DryRun {
@@ -699,6 +938,12 @@ impl DryRun {
         if self.adaptive.is_none() {
             for (k, v) in self.admission.iter().flatten() { m.insert(k.clone(), v.clone()); }
         }
+        if let Some(ef) = self.evidence_from {
+            m.entry("evidence_from".to_string()).or_insert_with(|| serde_json::json!(ef));
+        }
+        if let Some(ref reason) = self.multiview_fallback_reason {
+            m.entry("multiview_fallback_reason".to_string()).or_insert_with(|| serde_json::json!(reason));
+        }
         m
     }
 }
@@ -727,6 +972,8 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
         preflight_spec,
         mut adaptive,
         admission,
+        evidence_from,
+        multiview_fallback_reason,
     } = dry_run_plan(supervisor, body).await;
 
     if !reachable {
@@ -741,6 +988,8 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
             requirement_unverified: None,
             adaptive,
             admission,
+            evidence_from,
+            multiview_fallback_reason,
         };
     }
 
@@ -786,6 +1035,8 @@ pub async fn dry_run_task(supervisor: &Arc<ArmSupervisor>, source: &dyn Detectio
         requirement_unverified,
         adaptive,
         admission,
+        evidence_from,
+        multiview_fallback_reason,
     }
 }
 
@@ -809,6 +1060,8 @@ struct DryRunPlanResult {
     preflight_spec: Option<PreflightSpec>,
     adaptive: Option<Value>,
     admission: Option<serde_json::Map<String, Value>>,
+    evidence_from: Option<&'static str>,
+    multiview_fallback_reason: Option<String>,
 }
 
 /// The admission evidence of a legacy plan result: `jaw` on a pass, the structured refusal
@@ -851,23 +1104,27 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                 preflight_spec: None,
                 adaptive: None,
                 admission: None,
+                evidence_from: None,
+                multiview_fallback_reason: None,
             };
         }
     }
     // Adaptive requests carry `legacy` directly from `select_adaptive_route`'s single shared
     // `plan_legacy_top_down` call; top_down requests run `plan(pending)` once.
+    let store = supervisor.multiview_evidence();
     let pending_res: Result<PendingGrasp, ArmError> =
         if supervisor.owner_mode() == crate::supervisor::OWNER_EXECUTOR {
             match crate::rt_core::requests::actions::ReadOnlySnapshot::capture(supervisor).await {
-                Ok(ro) => prepare_from_read_only(&ro, body),
+                Ok(ro) => prepare_from_read_only(&ro, store, body),
                 Err(e) => Err(e),
             }
         } else {
             let inner = supervisor.inner().read().await;
-            prepare_dry_run_legacy(&inner, body, inner.safety.epoch_id())
+            prepare_dry_run_legacy(&inner, store, body, inner.safety.epoch_id())
         };
     match pending_res {
         Ok(mut pending) => {
+            let has_mv_ref = pending.request.measurement_ref.is_some();
             let planner = (pending.request.planner_source == PlannerSource::Task).then_some(pending.request.planner);
             let preflight_spec = Some(PreflightSpec::from_request(&pending.request));
             let pa = pending.adaptive.take();
@@ -884,29 +1141,54 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                         (None, Some((pa.snapshot, sel)))
                     }
                     None => {
+                        let legacy_mv = pending
+                            .shared
+                            .as_ref()
+                            .map(|sh| snapshot_multiview_outcome(&sh.snapshot));
                         let legacy = plan(pending);
-                        (Some(legacy), None)
+                        (Some((legacy, legacy_mv)), None)
                     }
                 }
             }).await;
             match joined {
-                Ok((Some(legacy), None)) => {
+                Ok((Some((legacy, legacy_mv)), None)) => {
                     let admission = admission_fields(&legacy);
+                    let (evidence_from, multiview_fallback_reason) = if has_mv_ref {
+                        match legacy_mv {
+                            Some((_, ef, fr)) => (Some(ef), fr),
+                            None => (Some("single_view"), None),
+                        }
+                    } else {
+                        (None, None)
+                    };
                     let (reachable, code, message) = match legacy { Ok(_) => (true, None, None), Err(e) => rejected(e) };
                     DryRunPlanResult {
                         reachable, code, message, planner, selected_chord: false,
                         task_refusal: None, preflight_spec, adaptive: None, admission,
+                        evidence_from, multiview_fallback_reason,
                     }
                 }
                 Ok((None, Some((snap, sel)))) => {
                     let selected_chord = matches!(sel.route, Some(crate::grasp_select::SelectedRoute::Chord(_)));
                     let v = sel.to_json(&snap);
+                    let evidence_from = has_mv_ref.then(|| {
+                        if v.get("evidence_from").and_then(Value::as_str) == Some("multiview") {
+                            "multiview"
+                        } else {
+                            "single_view"
+                        }
+                    });
+                    let multiview_fallback_reason = v
+                        .get("multiview_fallback_reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                     let reachable = sel.reachable();
                     let code = sel.selection.code;
                     let message = sel.selection.message;
                     DryRunPlanResult {
                         reachable, code, message, planner, selected_chord,
                         task_refusal: None, preflight_spec, adaptive: Some(v), admission: None,
+                        evidence_from, multiview_fallback_reason,
                     }
                 }
                 Ok(_) => DryRunPlanResult {
@@ -919,6 +1201,8 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     preflight_spec,
                     adaptive: None,
                     admission: None,
+                    evidence_from: None,
+                    multiview_fallback_reason: None,
                 },
                 Err(e) => DryRunPlanResult {
                     reachable: false,
@@ -930,6 +1214,8 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                     preflight_spec,
                     adaptive: None,
                     admission: None,
+                    evidence_from: None,
+                    multiview_fallback_reason: None,
                 },
             }
         }
@@ -980,6 +1266,8 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                 preflight_spec: None,
                 adaptive,
                 admission: None,
+                evidence_from: None,
+                multiview_fallback_reason: None,
             }
         }
     }

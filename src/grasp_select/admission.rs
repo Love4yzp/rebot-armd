@@ -445,7 +445,7 @@ fn resolve_top_down_alignment(
     mut q_grasp: [f64; 6],
 ) -> (Mat3, g::V2, [f64; 6], [f64; 6]) {
     let mut r = *grasp_r;
-    if let Some(t) = t.filter(|t| s.setup.align_j6 && !t.axis_ambiguous) {
+    if let Some(t) = t.filter(|t| s.setup.align_j6 && (!t.axis_ambiguous || t.axis_from_multiview)) {
         let arm_dof = s.input.arm.arm_dof();
         if arm_dof >= 6 {
             let roll_idx = arm_dof - 1;
@@ -665,7 +665,39 @@ pub fn plan_legacy_top_down(
     let setup = &s.setup;
     let is_5dof = s.input.arm.arm_dof() == 5;
     let pose_end = s.input.arm.fk(&s.input.q0);
-    let mut td = match top_down_pose(&s.input, setup, &s.cam, &s.envelope, &s.box_norm) {
+    // Compute target footprint first when multiview evidence is attached so top-down anchors
+    // on the measured 3D XY centroid (instead of an oblique box-centre ray projected onto the
+    // table plane, which shifts tall objects off their true footprint).
+    let owned_target;
+    let t_res: Result<&Target, String> = match target_res {
+        Some(Ok(t)) => Ok(t),
+        Some(Err(m)) => Err(m.to_string()),
+        None => match snapshot::target(s) {
+            Ok(t) => {
+                owned_target = t;
+                Ok(&owned_target)
+            }
+            Err(m) => Err(m),
+        },
+    };
+    let td_res = if let (Ok(t), Some(mv)) = (&t_res, s.multiview.as_ref()) {
+        if t.evidence_from == "multiview" {
+            let close_h = (mv.height_m * setup.height_grasp_fraction)
+                .clamp(setup.grasp_height_m, setup.max_grasp_height_m);
+            crate::grasp::top_down_pose_at_target(
+                &s.input,
+                setup,
+                &s.cam,
+                &s.envelope,
+                [mv.centroid_m[0], mv.centroid_m[1], setup.table_z_m + close_h],
+            )
+        } else {
+            top_down_pose(&s.input, setup, &s.cam, &s.envelope, &s.box_norm)
+        }
+    } else {
+        top_down_pose(&s.input, setup, &s.cam, &s.envelope, &s.box_norm)
+    };
+    let mut td = match td_res {
         Ok(td) => td,
         Err(e) => {
             let r = arm_error_to_rejection("acquisition", &e);
@@ -725,20 +757,6 @@ pub fn plan_legacy_top_down(
     }
     cur.q0 = q_acq;
     cur.goal_frame = GoalFrame::Tcp;
-    // Target footprint and shared jaw rule on the exact box-centre contact along the actual
-    // closing axis (checking whether `align_j6` fits in J6 planning limits).
-    let owned_target;
-    let t_res: Result<&Target, String> = match target_res {
-        Some(Ok(t)) => Ok(t),
-        Some(Err(m)) => Err(m.to_string()),
-        None => match snapshot::target(s) {
-            Ok(t) => {
-                owned_target = t;
-                Ok(&owned_target)
-            }
-            Err(m) => Err(m),
-        },
-    };
     let mut tool_tilt_deg = 0.0;
     let mut tilted_alignment = None;
     let mut tail = top_down_tail(s, &cur, &td, false, work);

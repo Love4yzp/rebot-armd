@@ -1188,7 +1188,7 @@ pub(super) async fn handle_executor_ws_action(
 
     match path {
         "/api/v1/action/grasp" => {
-            let pending = match crate::grasp::prepare_from_snapshot(&snap, body, epoch) {
+            let pending = match crate::grasp::prepare_from_snapshot_with_evidence(&snap, recv_supervisor.multiview_evidence(), body, epoch) {
                 Ok(p) => p,
                 Err(e) => return immediate(off_lock_action_reject(&request_id_val, epoch, e.into())),
             };

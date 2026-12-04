@@ -6,7 +6,72 @@ use serde_json::Value;
 use crate::api::rest::ApiError;
 use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
 
-use super::{expected_duration, plan, preflight, prepare, run, DetectionSource, PlannedGrasp};
+use super::{
+    expected_duration, plan, preflight, prepare_with_evidence, run, DetectionSource, PlannedGrasp,
+};
+
+fn recheck_multiview_inner(
+    inner: &SupervisorInner,
+    supervisor: &ArmSupervisor,
+    planned: &PlannedGrasp,
+    epoch: u64,
+    lease_generation: Option<u64>,
+) -> Result<(), ArmError> {
+    let Some(ref_id) = planned.request.measurement_ref.as_deref() else {
+        return Ok(());
+    };
+    let cam = super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam);
+    let pose_end = planned.input.arm.fk(&planned.input.q0);
+    let ctx = super::multiview::BindingContext {
+        boot_id: inner.boot_id.0,
+        epoch,
+        lease_generation,
+        workspace_revision: inner.workspace_revision,
+        calibration_revision: inner.calibration_revision,
+        grasp_setup_revision: inner.grasp_setup_revision,
+        gripper_calib_revision: inner.gripper_calib_revision,
+        power_budget_revision: inner.power_budget_revision,
+        arm_joints: inner.measured_positions.clone(),
+        arm_dof: inner.config.arm_dof(),
+        pose_end,
+        cam,
+    };
+    super::multiview::recheck_before_motion(supervisor.multiview_evidence(), Some(ref_id), &ctx)
+}
+
+fn recheck_multiview_executor(
+    supervisor: &ArmSupervisor,
+    planned: &PlannedGrasp,
+    stamp: &crate::supervisor::AdmissionStamp,
+) -> Result<(), ArmError> {
+    let Some(ref_id) = planned.request.measurement_ref.as_deref() else {
+        return Ok(());
+    };
+    let (Some(env), Some(snap)) = (supervisor.hub().prep_env(), supervisor.hub().latest()) else {
+        return Err(ArmError::Rejected {
+            status: 503,
+            code: "EXECUTOR_UNAVAILABLE".into(),
+            message: "RT executor snapshot unavailable to verify measurement_ref".into(),
+        });
+    };
+    let cam = super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam);
+    let pose_end = planned.input.arm.fk(&planned.input.q0);
+    let ctx = super::multiview::BindingContext {
+        boot_id: snap.rt.owner.boot.0,
+        epoch: stamp.estop_epoch,
+        lease_generation: Some(stamp.lease_gen),
+        workspace_revision: env.workspace_revision,
+        calibration_revision: env.calibration_revision,
+        grasp_setup_revision: env.grasp_setup_revision,
+        gripper_calib_revision: env.gripper_calib_revision,
+        power_budget_revision: env.power_budget_revision,
+        arm_joints: snap.rt.positions.to_vec(),
+        arm_dof: env.config.arm_dof(),
+        pose_end,
+        cam,
+    };
+    super::multiview::recheck_before_motion(supervisor.multiview_evidence(), Some(ref_id), &ctx)
+}
 
 /// Build the A7 [`BeginMacroSpec`] for a planned `grasp` macro (shared by Legacy and RT Executor).
 /// For `strategy: "adaptive"`, builds P's [`crate::grasp_select::SelectedGraspMacro`] directly
@@ -79,6 +144,7 @@ pub fn begin_with_stamp(
     use crate::rt_core::requests::actions::{
         install_begin_macro, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
+    recheck_multiview_inner(inner, supervisor, &planned, stamp.estop_epoch, Some(stamp.lease_gen))?;
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
     let spec = begin_macro_spec(
         &planned,
@@ -132,6 +198,8 @@ pub fn begin_with_stamp(
 pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupervisor>, source: Arc<dyn DetectionSource>, planned: PlannedGrasp) -> Result<(u64, f64), ArmError> {
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
     let (inner, proof) = admitted.consume()?;
+    let stamp = proof.stamp();
+    recheck_multiview_inner(inner, supervisor, &planned, stamp.estop_epoch, Some(stamp.lease_gen))?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
         crate::vision_detector::vision_action_in_flight()
     } else {
@@ -140,7 +208,6 @@ pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupe
     if planned.adaptive.is_some() {
         inner.j7_admitted_stamp = None;
     }
-    let stamp = proof.stamp();
     let spec = begin_macro_spec(
         &planned,
         inner.boot_id,
@@ -176,7 +243,7 @@ pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupe
 pub async fn start(supervisor: &Arc<ArmSupervisor>, stamp: crate::supervisor::AdmissionStamp, source: Arc<dyn DetectionSource>, body: &Value) -> Result<(u64, f64), ApiError> {
     let pending = {
         let inner = supervisor.inner().read().await;
-        prepare(&inner, body, stamp.estop_epoch)?
+        prepare_with_evidence(&inner, supervisor.multiview_evidence(), body, stamp.estop_epoch)?
     };
     let mut planned = tokio::task::spawn_blocking(move || plan(pending)).await
         .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))??;
@@ -240,6 +307,7 @@ async fn begin_executor_inner(
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::requests::actions::{ActionStamp, DEFAULT_ACTION_DEADLINE};
+    recheck_multiview_executor(supervisor, &planned, &stamp)?;
     let handle = supervisor.executor_handle().ok_or_else(|| ArmError::Rejected {
         status: 503,
         code: "EXECUTOR_UNAVAILABLE".into(),

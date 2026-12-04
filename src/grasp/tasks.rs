@@ -664,6 +664,45 @@ pub async fn preflight(source: &dyn DetectionSource, planned: &mut PlannedGrasp)
     if let Some(refusal) = outcome.refusal {
         return Err(refusal.into_arm_error(is_adaptive));
     }
+    if let Some(expected_inst) = planned
+        .multiview
+        .as_ref()
+        .and_then(|m| m.provider_instance_id.as_deref())
+    {
+        if planned.mode.is_none() {
+            planned.mode = Some(source.mode_info().await);
+        }
+        let actual_inst = planned
+            .mode
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|m| m.instance_id.as_deref());
+        if let Some(actual) = actual_inst {
+            if actual != expected_inst {
+                let msg = format!(
+                    "vision provider instance changed since multiview measurement (measured '{expected_inst}', current '{actual}')"
+                );
+                let br = crate::grasp_select::BestRefusal {
+                    candidate_id: None,
+                    phase: "evidence".into(),
+                    code: "MEASUREMENT_REF_STALE".into(),
+                    message: msg.clone(),
+                    value: None,
+                    bound: None,
+                };
+                return Err(ArmError::Detailed {
+                    status: 422,
+                    code: "MEASUREMENT_REF_STALE".into(),
+                    message: msg,
+                    details: Box::new(serde_json::json!({
+                        "failing_phase": "evidence",
+                        "outcome": "infeasible",
+                        "best_refusal": br.to_json(),
+                    })),
+                });
+            }
+        }
+    }
     if let Some(pa) = planned.adaptive.as_mut() {
         pa.expected_generation = planned
             .mode

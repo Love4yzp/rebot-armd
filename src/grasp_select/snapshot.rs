@@ -254,6 +254,11 @@ pub struct Snapshot {
     pub calib: super::margin::CalibQuality,
     /// Sim-only chord-only benchmark mode (never enabled on non-sim followers).
     pub chord_only: bool,
+    /// Validated multiview measurement evidence bound to this snapshot (None on single-view or
+    /// after quality-gate fallback).
+    pub multiview: Option<super::multiview::MultiviewEvidence>,
+    /// Why a supplied `measurement_ref` fell back to single-view evidence, if any.
+    pub multiview_fallback_reason: Option<String>,
 }
 
 /// Request fields of the adaptive strategy (besides the legacy grasp fields).
@@ -388,6 +393,8 @@ fn capture_from_parts(
         budget: Budget { wall_ms, cancel: None },
         calib: super::margin::quality_for(calibration, Some(accept_ctx)),
         chord_only: sim_chord_only_enabled(is_sim_follower, strict),
+        multiview: None,
+        multiview_fallback_reason: None,
     };
     snap.id = snapshot_id(&snap);
     Ok(snap)
@@ -433,6 +440,15 @@ pub fn snapshot_id(s: &Snapshot) -> String {
     if s.chord_only {
         eat(1.0);
     }
+    if let Some(mv) = &s.multiview {
+        eat(mv.height_interval_m[0]);
+        eat(mv.height_interval_m[1]);
+        eat(mv.centroid_m[0]);
+        eat(mv.centroid_m[1]);
+        eat(mv.width_m);
+        eat(mv.length_m);
+        eat(mv.yaw_deg);
+    }
     format!("{h:016x}")
 }
 
@@ -469,6 +485,13 @@ pub struct Target {
     pub aspect: f64,
     /// Long axis ambiguous (box only, or nearly round): stations are taken along both axes.
     pub axis_ambiguous: bool,
+    /// True when `axis` was seeded from a multiview OBB yaw (allows top-down face alignment on
+    /// square boxes while keeping `axis_ambiguous` for chord search across both faces).
+    pub axis_from_multiview: bool,
+    /// Where the target geometry came from (`"multiview"` or `"single_view"`).
+    pub evidence_from: &'static str,
+    /// Why multiview evidence fell back to single-view, if it did.
+    pub multiview_fallback_reason: Option<String>,
     /// Distance between the projections at the table and at the top (half), m.
     pub projection_spread_m: f64,
     /// Position error of the whole object used by the hard clearance checks (m): the larger
@@ -495,8 +518,91 @@ pub const TABLE_ERROR_M: f64 = 0.005;
 pub const DEFAULT_HEIGHT_M: [f64; 2] = [0.02, 0.06];
 
 /// The target from the snapshot's evidence: contour, else OBB, else a confident angle with the
-/// box, else the box.
+/// box, else the box. When `s.multiview` is present, applies the bounded height interval and clips
+/// the projected footprint to the measured multiview OBB (preserving concave contour shape and
+/// falling back cleanly to single-view with a reason if the geometry disagrees).
 pub fn target(s: &Snapshot) -> Result<Target, String> {
+    if let Some(mv) = s.multiview.as_ref() {
+        match target_with_multiview(s, mv) {
+            Ok(t) => return Ok(t),
+            Err(reason) => return target_single_view(s, Some(reason)),
+        }
+    }
+    target_single_view(s, s.multiview_fallback_reason.clone())
+}
+
+fn target_with_multiview(s: &Snapshot, mv: &super::multiview::MultiviewEvidence) -> Result<Target, String> {
+    let st = &s.setup;
+    let pose_end = s.input.arm.fk(&s.input.q0);
+    let height = mv.height_interval_m;
+    let height_source = "multiview";
+    let table = st.table_z_m;
+    let z_mid = table + 0.5 * (height[0] + height[1]) / 2.0;
+    let project = |px: &[V2], z: f64| -> Option<Vec<V2>> {
+        px.iter().map(|p| s.cam.plane_point(&pose_end, *p, z).map(|q| [q[0], q[1]])).collect()
+    };
+    let to_px = |n: &[V2]| -> Vec<V2> { n.iter().map(|p| s.cam.to_px(*p)).collect() };
+    let b = s.box_norm;
+    let box_px = to_px(&[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]);
+    let mut fallback: Option<String> = s.evidence.contour_error.clone().map(|e| format!("contour: {e}"));
+    let mut pick: Option<(Vec<V2>, FootprintSource)> = None;
+    if let Some(c) = &s.evidence.contour_norm {
+        match project(&to_px(c), z_mid) {
+            Some(p) => pick = (p.len() >= 3).then(|| (to_px(c), FootprintSource::Contour)),
+            None => fallback = Some("contour: a vertex ray misses the plane".into()),
+        }
+    }
+    if pick.is_none() {
+        if let Some(o) = &s.evidence.obb_corners_norm { pick = Some((to_px(o), FootprintSource::Obb)); }
+    }
+    if pick.is_none() {
+        if let (Some(a), Some(conf)) = (s.evidence.angle_deg, s.evidence.angle_conf) {
+            if conf >= st.align_min_angle_conf {
+                pick = oriented_rect_px(&box_px, a).map(|r| (r, FootprintSource::Angle));
+            }
+        }
+    }
+    let (px, source) = pick.unwrap_or((box_px, FootprintSource::Box));
+    let mut raw_poly = project(&px, z_mid).ok_or("the box rays do not meet the table plane in front of the camera")?;
+    g::ensure_ccw(&mut raw_poly);
+    if g::signed_area(&raw_poly) < 1e-8 { return Err("the projected footprint has no area".into()); }
+    let poly = super::multiview::narrow_footprint(&raw_poly, mv)?;
+    let raw_lo = project(&px, table + height[0]).unwrap_or_else(|| mv.footprint_poly.clone());
+    let raw_hi = project(&px, table + height[1]).unwrap_or_else(|| mv.footprint_poly.clone());
+    let lo = super::multiview::clip_or_fallback_poly(&raw_lo, &mv.footprint_poly);
+    let hi = super::multiview::clip_or_fallback_poly(&raw_hi, &mv.footprint_poly);
+    // Ray-height spread is now bounded by the multiview height interval `[height[0], height[1]]`.
+    let spread = raw_lo.iter().zip(&raw_hi).map(|(a, b)| g::norm2(g::sub2(*a, *b))).fold(0.0, f64::max) / 2.0;
+    let c = g::centroid(&poly);
+    let (pca_axis, aspect) = g::principal_axis(&poly);
+    let (axis, axis_from_multiview) = if aspect < 1.2 {
+        (mv.yaw_axis(), true)
+    } else {
+        (pca_axis, false)
+    };
+    let cam_o = s.cam.origin(&pose_end);
+    let dist = kinematics::norm(&kinematics::sub(&cam_o, &[c[0], c[1], z_mid]));
+    let scale_e = SCALE_ERROR * c[0].hypot(c[1]);
+    let he_e = HAND_EYE_ERROR_DEG.to_radians().tan() * dist;
+    let contour_e = CONTOUR_ERROR_PX * dist / s.cam.fx.min(s.cam.fy);
+    let cam_tan = (cam_o[0] - c[0]).hypot(cam_o[1] - c[1]) / (cam_o[2] - z_mid).abs().max(1e-3);
+    let margin = super::margin::margin(&s.calib, scale_e.max(he_e) + contour_e, contour_e, dist, cam_tan);
+    Ok(Target {
+        poly, poly_lo: lo, poly_hi: hi, source,
+        fallback_reason: if source == FootprintSource::Contour { None } else { fallback },
+        table_z: table, height, height_source, centroid: c, axis, aspect,
+        axis_ambiguous: source == FootprintSource::Box || aspect < 1.2,
+        axis_from_multiview,
+        evidence_from: "multiview",
+        multiview_fallback_reason: None,
+        projection_spread_m: spread,
+        hard_error_m: scale_e.max(he_e) + contour_e,
+        scale_error_m: scale_e, hand_eye_error_m: he_e, contour_error_m: contour_e,
+        view_distance_m: dist, margin,
+    })
+}
+
+fn target_single_view(s: &Snapshot, multiview_fallback_reason: Option<String>) -> Result<Target, String> {
     let st = &s.setup;
     let pose_end = s.input.arm.fk(&s.input.q0);
     let prior = st
@@ -554,6 +660,9 @@ pub fn target(s: &Snapshot) -> Result<Target, String> {
     Ok(Target {
         poly, poly_lo: lo, poly_hi: hi, source, fallback_reason: if source == FootprintSource::Contour { None } else { fallback }, table_z: table, height, height_source,
         centroid: c, axis, aspect, axis_ambiguous: source == FootprintSource::Box || aspect < 1.2,
+        axis_from_multiview: false,
+        evidence_from: "single_view",
+        multiview_fallback_reason,
         projection_spread_m: spread, hard_error_m: scale_e.max(he_e) + contour_e, scale_error_m: scale_e, hand_eye_error_m: he_e,
         contour_error_m: contour_e, view_distance_m: dist, margin,
     })

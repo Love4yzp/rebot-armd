@@ -147,6 +147,19 @@ impl HeightSpan {
         Self { lo_z: table_z_m + lo_h, hi_z: table_z_m + hi_h, source }
     }
 
+    /// Accepted multiview top-height interval `[lo_m, hi_m]` above `table_z_m`.
+    pub fn from_multiview(
+        table_z_m: f64,
+        interval_m: [f64; 2],
+        approach_height_m: f64,
+        close_h: f64,
+    ) -> Self {
+        let max_h = Self::max_top_h(approach_height_m, close_h);
+        let lo_h = interval_m[0].max(0.0).min(max_h);
+        let hi_h = interval_m[1].clamp(lo_h, max_h);
+        Self { lo_z: table_z_m + lo_h, hi_z: table_z_m + hi_h, source: "multiview" }
+    }
+
     /// Accepted `prior` top height `h_m` above `table_z_m` (0.8..1.2 h).
     pub fn from_prior(table_z_m: f64, h_m: f64, approach_height_m: f64, close_h: f64) -> Self {
         let max_h = Self::max_top_h(approach_height_m, close_h);

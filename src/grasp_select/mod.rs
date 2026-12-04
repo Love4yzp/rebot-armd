@@ -19,6 +19,7 @@ pub mod candidates;
 pub mod feasibility;
 pub mod geometry;
 pub mod margin;
+pub mod multiview;
 pub mod score;
 pub mod snapshot;
 
@@ -28,6 +29,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 pub use admission::{BestRefusal, JawCut, JawFit, TopAdvisory};
+pub use multiview::{MultiviewEvidence, MultiviewResolution};
 pub use snapshot::{capture, capture_from_env, Snapshot};
 use candidates::{Chord, DirClass, Hypothesis, Rejection};
 pub use feasibility::{
@@ -259,6 +261,9 @@ pub struct AdaptiveRoute {
     pub loaded_mps: f64,
     pub has_oriented_evidence: bool,
     pub has_contour_evidence: bool,
+    /// Bounded base-frame footprint rectangle from multiview evidence (clips oblique single-view
+    /// parallax during fresh-frame revalidation without weakening displacement checks).
+    pub multiview_footprint_poly: Option<Vec<[f64; 2]>>,
 }
 
 impl AdaptiveRoute {
@@ -418,6 +423,12 @@ impl AdaptiveSelection {
             None => {}
         }
         v["failing_phase"] = json!(self.failing_phase);
+        if let Some(ef) = self.selection.evidence.get("evidence_from") {
+            v["evidence_from"] = ef.clone();
+        }
+        if let Some(fr) = self.selection.evidence.get("multiview_fallback_reason") {
+            v["multiview_fallback_reason"] = fr.clone();
+        }
         if let Some(h) = self.checked_hint.clone() {
             v["hint"] = json!(h);
         }
@@ -717,38 +728,7 @@ impl Search<'_> {
     }
 }
 
-fn evidence_json(s: &Snapshot, t: Option<&snapshot::Target>) -> Value {
-    let mut v = json!({
-        "frame_id": s.frame_id,
-        "box_norm": s.box_norm,
-        "camera_down_acquisition": s.camera_down,
-        "tool_volumes": s.tool.source,
-        "jaw_open_width_m": s.tool.open_width_m,
-        "max_grasp_width_m": s.tool.max_grasp_width_m,
-        "torque_limits": s.torque_limits.as_ref().map(|(_, src)| *src),
-        "payload_bound_kg": s.evidence.payload_kg.unwrap_or(feasibility::ASSUMED_PAYLOAD_KG),
-        "payload_bound_source": if s.evidence.payload_kg.is_some() { "evidence" } else { "assumed" },
-        "contour_error": s.evidence.contour_error,
-    });
-    if let Some(t) = t {
-        v["footprint_source"] = json!(t.source.name());
-        v["footprint_fallback_reason"] = json!(t.fallback_reason);
-        v["footprint_vertices"] = json!(t.poly.len());
-        v["footprint_centroid_m"] = json!(t.centroid);
-        v["long_axis"] = json!(t.axis);
-        v["aspect"] = json!(if t.aspect.is_finite() { Some(t.aspect) } else { None });
-        v["axis_ambiguous"] = json!(t.axis_ambiguous);
-        v["height_m"] = json!(t.height);
-        v["height_source"] = json!(t.height_source);
-        v["uncertainty"] = json!({
-            "hard_error_m": t.hard_error_m, "scale_error_m": t.scale_error_m, "hand_eye_error_m": t.hand_eye_error_m,
-            "contour_error_m": t.contour_error_m, "projection_spread_m": t.projection_spread_m, "table_error_m": snapshot::TABLE_ERROR_M,
-            "view_distance_m": t.view_distance_m,
-            "error_margin": t.margin.to_json(),
-        });
-    }
-    v
-}
+use multiview::evidence_json;
 
 fn prescore(s: &Snapshot, t: &snapshot::Target, ch: &Chord, hy: &Hypothesis, q_g: &[f64; 6]) -> f64 {
     score::contact_quality(s, t, ch, hy) - score::preference_penalty(&s.prefs, hy) + 0.2 * feasibility::joint_margin(&s.input, q_g)
@@ -1918,6 +1898,9 @@ fn preflight_candidate_from_start(
         loaded_mps: st.descend_speed_mps,
         has_oriented_evidence,
         has_contour_evidence: t.source == snapshot::FootprintSource::Contour,
+        multiview_footprint_poly: (t.evidence_from == "multiview")
+            .then(|| s.multiview.as_ref().map(|mv| mv.footprint_poly.clone()))
+            .flatten(),
     };
     Ok((checked, route))
 }
