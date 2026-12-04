@@ -631,8 +631,11 @@ def run_paired_seed(
                 "length_m": ml,
                 "yaw_deg": myaw,
                 "n_points": m0.get("n_points"),
+                "n_top_band_points": m0.get("n_top_band_points"),
                 "reproj_rms_px": m0.get("reproj_rms_px"),
                 "footprint_source": m0.get("footprint_source"),
+                "footprint_method": m0.get("footprint_method"),
+                "height_range_m": meas.get("height_range_m"),
             }
             errors = {
                 "height_err_mm": round(h_err, 2),
@@ -852,9 +855,13 @@ def run_study(
     armd_bin: Path,
     output_path: Path,
     use_mesa: bool = True,
+    config_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     t_wall0 = time.monotonic()
     configs = build_grid()
+    if config_ids:
+        by_id = {c.config_id: c for c in configs}
+        configs = [by_id[cid] for cid in config_ids]
     shapes = [STUDY_OBJECTS[name] for name in object_names]
 
     # Split (shape, seeds) into <= `workers` balanced shards so each worker keeps one live rig per shape.
@@ -925,6 +932,7 @@ def run_study(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Paired sim performance study for measure_multiview")
     parser.add_argument("--objects", default="box,bottle,banana", help="Comma-separated objects from box,bottle,banana")
+    parser.add_argument("--configs", default="", help="Optional comma-separated config IDs from the grid (default: all 12)")
     parser.add_argument("--seeds", type=int, default=10, help="Number of paired seeds per object (1..N)")
     parser.add_argument("--workers", type=int, default=6, help="Parallel (sim + armd) worker rigs")
     parser.add_argument("--armd-bin", type=Path, default=None, help="Path to armd binary")
@@ -938,6 +946,13 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"unknown object {name!r} (expected one of {', '.join(STUDY_OBJECTS)})")
     if args.seeds < 1:
         parser.error("--seeds must be >= 1")
+    config_ids: list[str] | None = None
+    if args.configs.strip():
+        valid_ids = {c.config_id for c in build_grid()}
+        config_ids = [c.strip() for c in args.configs.split(",") if c.strip()]
+        for cid in config_ids:
+            if cid not in valid_ids:
+                parser.error(f"unknown config {cid!r} (expected one of {', '.join(sorted(valid_ids))})")
     seeds = list(range(1, args.seeds + 1))
     armd_bin = resolve_armd_binary(args.armd_bin)
 
@@ -948,6 +963,7 @@ def main(argv: list[str] | None = None) -> int:
         armd_bin=armd_bin,
         output_path=args.output,
         use_mesa=not args.no_mesa,
+        config_ids=config_ids,
     )
     print(doc["summary_table_md"])
     print(f"\nWrote {len(doc['trials'])} trials to {args.output} in {doc['meta']['wall_time_s']} s")
