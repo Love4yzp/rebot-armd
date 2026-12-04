@@ -490,5 +490,79 @@ fn torque_handshake_uses_first_ack_receipt_including_the_deadline() {
     }
 }
 
+#[test]
+fn sim_torque_proof_tolerates_transient_late_sample_and_fails_closed_after_consecutive_misses() {
+    use crate::driver::rt_contract::{TorqueEvidence, TorqueReg};
+
+    let mut peer = Peer::new();
+    let mut drv = peer.connect(1);
+    let enable_seq = std::thread::scope(|scope| {
+        let responder = scope.spawn(|| {
+            let cmd = peer.recv_kind("cmd");
+            assert_eq!(cmd.enable, Some(true));
+            peer.send_state(1, 1, cmd.seq, true, 0.0);
+            cmd.seq
+        });
+        drv.set_torque(true).unwrap();
+        responder.join().unwrap()
+    });
+    assert_eq!(drv.enable_seq, enable_seq);
+    assert_eq!(drv.enable_state(), EnableState::Enabled);
+
+    // Tick 1: single late sample (stale past SIM_FEEDBACK_STALE) -> tolerated even across
+    // repeated `enable_state()` calls in the same control tick.
+    let mut states = Vec::with_capacity(3);
+    drv.read_joint_states_into(&mut states).unwrap();
+    drv.shared.lock().unwrap().received_at = Some(Instant::now() - SIM_FEEDBACK_STALE - Duration::from_millis(20));
+    assert_eq!(drv.enable_state(), EnableState::Enabled);
+    assert_eq!(drv.enable_state(), EnableState::Enabled);
+    assert_eq!(drv.enable_state(), EnableState::Enabled);
+
+    // Tick 2: second consecutive late tick -> still tolerated (< SIM_TORQUE_PROOF_MISS_THRESHOLD).
+    drv.read_joint_states_into(&mut states).unwrap();
+    assert_eq!(drv.enable_state(), EnableState::Enabled);
+
+    // A fresh valid sample resets the consecutive miss counter back to zero.
+    drv.shared.lock().unwrap().received_at = Some(Instant::now());
+    drv.read_joint_states_into(&mut states).unwrap();
+    assert_eq!(drv.enable_state(), EnableState::Enabled);
+
+    // Now simulate SIM_TORQUE_PROOF_MISS_THRESHOLD consecutive late ticks -> fails closed on tick N.
+    drv.shared.lock().unwrap().received_at = Some(Instant::now() - SIM_FEEDBACK_STALE - Duration::from_millis(20));
+    for miss in 1..SIM_TORQUE_PROOF_MISS_THRESHOLD {
+        drv.read_joint_states_into(&mut states).unwrap();
+        assert_eq!(
+            drv.enable_state(),
+            EnableState::Enabled,
+            "miss {miss} of {} must remain tolerated",
+            SIM_TORQUE_PROOF_MISS_THRESHOLD
+        );
+    }
+    drv.read_joint_states_into(&mut states).unwrap();
+    assert_eq!(drv.enable_state(), EnableState::Unknown);
+
+    // Reconfirm with a fresh sample, then switch to RT mode and contend the RX mutex for one tick:
+    // `enable_state()` tolerates the single contended tick, while strict `torque_evidence_into()`
+    // still fails closed immediately.
+    drv.shared.lock().unwrap().received_at = Some(Instant::now());
+    drv.set_rt_mode(true);
+    drv.read_joint_states_into(&mut states).unwrap();
+    assert_eq!(drv.enable_state(), EnableState::Enabled);
+
+    let lock = drv.test_rx_lock_handle();
+    let _held = lock.lock();
+    drv.read_joint_states_into(&mut states).unwrap();
+    assert_eq!(drv.enable_state(), EnableState::Enabled);
+    let mut ev = [TorqueEvidence::UNKNOWN; 3];
+    assert_eq!(drv.rt_ext().unwrap().torque_evidence_into(&mut ev), 3);
+    assert!(ev.iter().all(|e| e.state == TorqueReg::Unknown));
+    drop(_held);
+
+    // A peer restart (session mismatch) fails closed immediately on the first check (zero grace).
+    drv.shared.lock().unwrap().latest.as_mut().unwrap().session = 2;
+    drv.read_joint_states_into(&mut states).unwrap();
+    assert_eq!(drv.enable_state(), EnableState::Unknown);
+}
+
 #[path = "writer_keepalive_tests.rs"]
 mod writer_keepalive_tests;
