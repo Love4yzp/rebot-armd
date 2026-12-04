@@ -791,16 +791,8 @@ impl ActionRefusal {
                     "another motion, session, or torque transition is running".into(),
                 ))
             }
-            "IK_UNREACHABLE" => ArmError::Rejected {
-                status: 422,
-                code: "IK_UNREACHABLE".into(),
-                message: "Trajectory exceeds joint planning limits at commit".into(),
-            },
-            other => ArmError::Rejected {
-                status: 409,
-                code: other.into(),
-                message: format!("Action refused: {other}"),
-            },
+            "IK_UNREACHABLE" => ArmError::Rejected { status: 422, code: "IK_UNREACHABLE".into(), message: "Trajectory exceeds joint planning limits at commit".into() },
+            other => begin_macro::map_measurement_refusal(other).unwrap_or_else(|| ArmError::Rejected { status: 409, code: other.into(), message: format!("Action refused: {other}") }),
         }
     }
 
@@ -4463,6 +4455,7 @@ pub fn install_begin_macro(
     legacy_task: Option<String>,
 ) -> Result<u64, ActionRefusal> {
     check_adaptive_begin_fence(spec)?;
+    begin_macro::check_measurement_ref_fence(inner, stamp, ctx.now, spec)?;
     check_action_authority(inner, stamp, ctx, spec.check_workspace_revision, true)?;
     if spec.kind == MacroKind::GripperCalibrate {
         if !inner.rt_executor_owned {
@@ -4563,15 +4556,15 @@ pub(crate) fn install_begin_macro_with_proof(
         return Err(ActionRefusal::new("INVALID_COMMAND").into_arm_error(this));
     }
     let now = Instant::now();
+    begin_macro::check_measurement_ref_proof(this, expected_workspace_revision, now, spec).map_err(|r| r.into_arm_error(this))?;
     if let Some(ws_rev) = expected_workspace_revision.filter(|_| spec.check_workspace_revision) {
-        if this.workspace_revision != ws_rev {
-            return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(this));
-        }
+        if this.workspace_revision != ws_rev { return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(this)); }
     }
     if let Some(cal_rev) = spec.calibration_revision {
-        if this.calibration_revision != cal_rev {
-            return Err(ActionRefusal::new("CALIBRATION_CHANGED").into_arm_error(this));
-        }
+        if this.calibration_revision != cal_rev { return Err(ActionRefusal::new("CALIBRATION_CHANGED").into_arm_error(this)); }
+    }
+    if let Some(poses_rev) = spec.poses_revision {
+        if this.poses.revision != poses_rev { return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(this)); }
     }
     if let Some(gs_rev) = spec.grasp_setup_revision {
         if this.grasp_setup_revision != gs_rev {

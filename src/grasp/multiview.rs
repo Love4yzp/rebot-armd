@@ -22,6 +22,9 @@ pub const MAX_REPROJ_RMS_PX: f64 = 2.5;
 pub const MAX_TABLE_MAD_MM: f64 = 6.0;
 /// Maximum calibrated table check median residual (mm) when no table plane was fitted.
 pub const MAX_TABLE_CHECK_MEDIAN_MM: f64 = 10.0;
+/// Maximum allowed discrepancy (mm) between the fitted table plane at the object and configured
+/// `table_z_m` before falling back to single-view with `table_mismatch` (M4).
+pub const MAX_TABLE_PLANE_OFFSET_MM: f64 = 5.0;
 /// Minimum triangulated points for multiview evidence to pass the quality gate.
 pub const MIN_MULTIVIEW_POINTS: usize = 6;
 /// Minimum top-band points when `footprint_method == "top_band"`.
@@ -32,9 +35,24 @@ pub const MIN_REPROJ_IOU: f64 = 0.25;
 /// Maximum normalised image-centre shift between request `box_norm` and `ref_box_norm` /
 /// reprojected 3D box centre before refusing with `MEASUREMENT_REF_TARGET_MOVED`.
 pub const MAX_BOX_CENTRE_SHIFT_NORM: f64 = 0.12;
-/// Maximum base-frame XY centre shift (m) between request box ray at mid-height and measured
-/// centroid before refusing with `MEASUREMENT_REF_TARGET_MOVED`.
-pub const MAX_CENTROID_SHIFT_M: f64 = 0.045;
+/// Minimum XY footprint-hit tolerance (m) around the measured footprint rectangle for fresh target
+/// verification (bounds 2D box-centre vs partial-stereo-cluster offset on curved objects).
+pub const MIN_FOOTPRINT_HIT_MARGIN_M: f64 = 0.015;
+/// Maximum XY footprint-hit tolerance (m) around the measured footprint rectangle.
+pub const MAX_FOOTPRINT_HIT_MARGIN_M: f64 = 0.030;
+
+/// Conservative XY measurement error (m) derived from stereo reprojection RMS and table plane MAD.
+pub fn measured_xy_error_m(reproj_rms_px: f64, table_mad_mm: Option<f64>) -> f64 {
+    let rms_m = if reproj_rms_px.is_finite() && reproj_rms_px >= 0.0 {
+        0.002 * reproj_rms_px.min(4.0)
+    } else {
+        0.006
+    };
+    let mad_m = table_mad_mm
+        .filter(|m| m.is_finite() && *m >= 0.0)
+        .map_or(0.003, |m| m / 1000.0);
+    (FOOTPRINT_BOUND_MARGIN_M + rms_m + mad_m).clamp(0.005, 0.015)
+}
 
 /// Parse optional `measurement_ref` from a `/api/v1/action/grasp` request body.
 pub fn parse_measurement_ref(body: &Value) -> Result<Option<String>, MotionError> {
@@ -58,6 +76,7 @@ pub struct BindingContext {
     pub lease_generation: Option<u64>,
     pub workspace_revision: u64,
     pub calibration_revision: u64,
+    pub poses_revision: u64,
     pub grasp_setup_revision: u64,
     pub gripper_calib_revision: u64,
     pub power_budget_revision: u64,
@@ -88,14 +107,23 @@ fn binding_refusal(code: &str, message: String) -> ArmError {
     }
 }
 
-/// Project the 8 corners of the measured 3D bounding box (footprint rectangle × `[table_z,
-/// table_z + height_m]`) into normalised image coordinates `[x0, y0, x1, y1]`.
-pub fn reprojected_box_norm(rec: &MultiviewEvidenceRecord, cam: &CamModel, pose_end: &Pose) -> Option<[f64; 4]> {
-    let rect = oriented_rect_ccw(rec.centroid_m, rec.length_m, rec.width_m, rec.yaw_deg, 0.0);
+/// Project the 8 corners of a measured 3D bounding box (footprint rectangle × `[base_z,
+/// base_z + height_m]`) into normalised image coordinates `[x0, y0, x1, y1]`.
+pub fn reprojected_box_norm_from(
+    centroid_m: [f64; 2],
+    length_m: f64,
+    width_m: f64,
+    yaw_deg: f64,
+    base_z_m: f64,
+    height_m: f64,
+    cam: &CamModel,
+    pose_end: &Pose,
+) -> Option<[f64; 4]> {
+    let rect = oriented_rect_ccw(centroid_m, length_m, width_m, yaw_deg, 0.0);
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     let mut n = 0usize;
-    for z in [rec.table_z_m, rec.table_z_m + rec.height_m] {
+    for z in [base_z_m, base_z_m + height_m] {
         for c in &rect {
             if let Some(px) = cam.project(pose_end, &[c[0], c[1], z]) {
                 let p = cam.to_norm(px);
@@ -117,6 +145,113 @@ pub fn reprojected_box_norm(rec: &MultiviewEvidenceRecord, cam: &CamModel, pose_
         hi[1].clamp(0.0, 1.0),
     ];
     (out[2] > out[0] && out[3] > out[1]).then_some(out)
+}
+
+/// Project the 8 corners of the measured 3D bounding box from `rec`.
+pub fn reprojected_box_norm(rec: &MultiviewEvidenceRecord, cam: &CamModel, pose_end: &Pose) -> Option<[f64; 4]> {
+    let base_z = rec.table_plane_z_at_object_m.unwrap_or(rec.table_z_m);
+    reprojected_box_norm_from(
+        rec.centroid_m,
+        rec.length_m,
+        rec.width_m,
+        rec.yaw_deg,
+        base_z,
+        rec.height_m,
+        cam,
+        pose_end,
+    )
+}
+
+/// Check that a detection box `box_norm` viewed from `pose_end` agrees with the measured 3D
+/// footprint:
+/// 1. 2D agreement against either the reprojected 3D bounding box or `ref_box_norm` (when given);
+/// 2. Box-centre ray at measured mid-height hits the measured footprint rectangle inflated by
+///    measured XY error (avoids false positives on curved objects whose stereo centroid sits off
+///    the full 2D box centre while still catching moved/replaced objects).
+#[allow(clippy::too_many_arguments)]
+pub fn check_box_against_footprint(
+    label: &str,
+    box_norm: &[f64; 4],
+    ref_box_norm: Option<&[f64; 4]>,
+    centroid_m: [f64; 2],
+    length_m: f64,
+    width_m: f64,
+    yaw_deg: f64,
+    base_z_m: f64,
+    height_m: f64,
+    xy_error_m: f64,
+    cam: &CamModel,
+    pose_end: &Pose,
+) -> Result<(), String> {
+    let req_c = grasp::box_centre(box_norm);
+    let reproj_ok = match reprojected_box_norm_from(
+        centroid_m, length_m, width_m, yaw_deg, base_z_m, height_m, cam, pose_end,
+    ) {
+        Some(rb) => {
+            let rc = grasp::box_centre(&rb);
+            let shift = (req_c[0] - rc[0]).hypot(req_c[1] - rc[1]);
+            let iou = grasp::iou(box_norm, &rb);
+            iou >= MIN_REPROJ_IOU && shift <= MAX_BOX_CENTRE_SHIFT_NORM
+        }
+        None => false,
+    };
+    let (ref_ok, ref_iou, ref_shift) = match ref_box_norm {
+        Some(rb) => {
+            let rc = grasp::box_centre(rb);
+            let shift = (req_c[0] - rc[0]).hypot(req_c[1] - rc[1]);
+            let iou = grasp::iou(box_norm, rb);
+            (iou >= MIN_REPROJ_IOU && shift <= MAX_BOX_CENTRE_SHIFT_NORM, iou, shift)
+        }
+        None => (false, 0.0, 0.0),
+    };
+    if !reproj_ok && !ref_ok {
+        return Err(format!(
+            "target '{label}' detection disagrees with measured footprint (ref IoU {ref_iou:.2}, centre shift {ref_shift:.3})"
+        ));
+    }
+    let z_mid = base_z_m + 0.5 * height_m;
+    let Some(pt) = cam.plane_point(pose_end, cam.to_px(req_c), z_mid) else {
+        return Err(format!(
+            "target '{label}' detection ray does not intersect measured mid-height plane"
+        ));
+    };
+    // Footprint-hit test: box-centre ray at mid height must hit the measured footprint inflated by
+    // measured error (distance outside the rectangle boundary <= inflate_m).
+    let rect = oriented_rect_ccw(centroid_m, length_m, width_m, yaw_deg, 0.0);
+    let inflate_m = (xy_error_m + 0.010).clamp(MIN_FOOTPRINT_HIT_MARGIN_M, MAX_FOOTPRINT_HIT_MARGIN_M);
+    let dist_outside = crate::grasp_select::geometry::signed_dist(&rect, [pt[0], pt[1]]);
+    if !dist_outside.is_finite() || dist_outside > inflate_m {
+        return Err(format!(
+            "target '{label}' mid-height ray misses measured footprint by {dist_outside:.3} m (limit {inflate_m:.3} m)"
+        ));
+    }
+    Ok(())
+}
+
+/// Same footprint-hit + reprojected-box consistency predicate using [`MultiviewEvidence`] (used by
+/// the live orchestrator's fresh-frame check before any gripper opening or arm approach).
+pub fn check_fresh_detection_against_evidence(
+    label: &str,
+    box_norm: &[f64; 4],
+    ref_box_norm: Option<&[f64; 4]>,
+    mv: &MultiviewEvidence,
+    cam: &CamModel,
+    pose_end: &Pose,
+) -> Result<(), String> {
+    check_box_against_footprint(
+        label,
+        box_norm,
+        ref_box_norm,
+        mv.centroid_m,
+        mv.length_m,
+        mv.width_m,
+        mv.yaw_deg,
+        mv.table_base_z_m,
+        mv.height_m,
+        mv.measured_xy_error_m,
+        cam,
+        pose_end,
+    )
 }
 
 /// Hard binding verification (refusal before motion on any stale/mismatched/moved/ambiguous ref).
@@ -169,13 +304,14 @@ pub fn verify_binding(
         ));
     }
     if rec.workspace_revision != ctx.workspace_revision
+        || rec.poses_revision != ctx.poses_revision
         || rec.grasp_setup_revision != ctx.grasp_setup_revision
         || rec.gripper_calib_revision != ctx.gripper_calib_revision
         || rec.power_budget_revision != ctx.power_budget_revision
     {
         return Err(binding_refusal(
             "MEASUREMENT_REF_STALE",
-            "workspace, grasp setup, gripper calibration, or power budget changed since multiview measurement".into(),
+            "workspace, poses, grasp setup, gripper calibration, or power budget changed since multiview measurement".into(),
         ));
     }
     if !rec.unique_same_label_all_views {
@@ -209,45 +345,23 @@ pub fn verify_binding(
                 ),
             ));
         }
-        // Fresh detection agreement against both the reprojected 3D footprint and the measurement's
-        // reference view box.
-        let req_c = grasp::box_centre(&req.box_norm);
-        let ref_c = grasp::box_centre(&rec.ref_box_norm);
-        let ref_shift = (req_c[0] - ref_c[0]).hypot(req_c[1] - ref_c[1]);
-        let ref_iou = grasp::iou(&req.box_norm, &rec.ref_box_norm);
-        let reproj_ok = match reprojected_box_norm(rec, &ctx.cam, &ctx.pose_end) {
-            Some(rb) => {
-                let rc = grasp::box_centre(&rb);
-                let shift = (req_c[0] - rc[0]).hypot(req_c[1] - rc[1]);
-                let iou = grasp::iou(&req.box_norm, &rb);
-                iou >= MIN_REPROJ_IOU && shift <= MAX_BOX_CENTRE_SHIFT_NORM
-            }
-            None => false,
-        };
-        let ref_ok = ref_iou >= MIN_REPROJ_IOU && ref_shift <= MAX_BOX_CENTRE_SHIFT_NORM;
-        if !reproj_ok && !ref_ok {
-            return Err(binding_refusal(
-                "MEASUREMENT_REF_TARGET_MOVED",
-                format!(
-                    "target '{}' detection disagrees with measured footprint (ref IoU {:.2}, centre shift {:.3})",
-                    req.label, ref_iou, ref_shift
-                ),
-            ));
-        }
-        // Also check base-frame XY centre at measured mid-height against measured XY centroid.
-        let z_mid = rec.table_z_m + 0.5 * rec.height_m;
-        if let Some(pt) = ctx.cam.plane_point(&ctx.pose_end, ctx.cam.to_px(req_c), z_mid) {
-            let dxy = (pt[0] - rec.centroid_m[0]).hypot(pt[1] - rec.centroid_m[1]);
-            let tol = MAX_CENTROID_SHIFT_M.max(0.5 * rec.length_m);
-            if dxy > tol {
-                return Err(binding_refusal(
-                    "MEASUREMENT_REF_TARGET_MOVED",
-                    format!(
-                        "target '{}' shifted {:.3} m from measured XY centroid (limit {:.3} m)",
-                        req.label, dxy, tol
-                    ),
-                ));
-            }
+        let base_z = rec.table_plane_z_at_object_m.unwrap_or(rec.table_z_m);
+        let xy_err = measured_xy_error_m(rec.reproj_rms_px, rec.table_mad_mm);
+        if let Err(msg) = check_box_against_footprint(
+            &req.label,
+            &req.box_norm,
+            Some(&rec.ref_box_norm),
+            rec.centroid_m,
+            rec.length_m,
+            rec.width_m,
+            rec.yaw_deg,
+            base_z,
+            rec.height_m,
+            xy_err,
+            &ctx.cam,
+            &ctx.pose_end,
+        ) {
+            return Err(binding_refusal("MEASUREMENT_REF_TARGET_MOVED", msg));
         }
     }
     Ok(())
@@ -273,6 +387,20 @@ pub fn check_quality_gates(rec: &MultiviewEvidenceRecord) -> Result<(), String> 
         ));
     }
     if rec.table_plane_fitted {
+        if let Some(plane_z) = rec.table_plane_z_at_object_m {
+            let off_mm = (plane_z - rec.table_z_m) * 1000.0;
+            if !off_mm.is_finite() || off_mm.abs() > MAX_TABLE_PLANE_OFFSET_MM {
+                return Err(format!(
+                    "table_mismatch: fitted table plane at object differs from table_z_m by {off_mm:+.1} mm (limit ±{MAX_TABLE_PLANE_OFFSET_MM:.1} mm)"
+                ));
+            }
+        } else if let Some(off_mm) = rec.table_plane_offset_mm {
+            if !off_mm.is_finite() || off_mm.abs() > MAX_TABLE_PLANE_OFFSET_MM {
+                return Err(format!(
+                    "table_mismatch: fitted table plane differs from table_z_m by {off_mm:+.1} mm (limit ±{MAX_TABLE_PLANE_OFFSET_MM:.1} mm)"
+                ));
+            }
+        }
         if let Some(mad) = rec.table_mad_mm {
             if !mad.is_finite() || mad > MAX_TABLE_MAD_MM {
                 return Err(format!(
@@ -346,6 +474,8 @@ pub fn resolve(
     if let Err(reason) = check_quality_gates(&rec) {
         return Ok(MultiviewResolution::Fallback { reason });
     }
+    let table_base_z_m = rec.table_plane_z_at_object_m.unwrap_or(rec.table_z_m);
+    let xy_err = measured_xy_error_m(rec.reproj_rms_px, rec.table_mad_mm);
     let footprint_poly = oriented_rect_ccw(
         rec.centroid_m,
         rec.length_m,
@@ -363,12 +493,15 @@ pub fn resolve(
         yaw_deg: rec.yaw_deg,
         yaw_determinate: rec.yaw_determinate,
         table_z_m: rec.table_z_m,
+        table_base_z_m,
+        measured_xy_error_m: xy_err,
         footprint_poly,
         reproj_rms_px: rec.reproj_rms_px,
         views_used: rec.views_used,
         footprint_source: rec.footprint_source,
         footprint_method: rec.footprint_method,
         provider_instance_id: rec.provider_instance_id,
+        ref_box_norm: rec.ref_box_norm,
     }))
 }
 

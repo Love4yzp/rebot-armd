@@ -29,6 +29,13 @@ pub struct MultiviewEvidence {
     pub yaw_deg: f64,
     pub yaw_determinate: bool,
     pub table_z_m: f64,
+    /// Height base (m): fitted table plane z at the object centroid when fitted, else `table_z_m`.
+    /// Measured object top is `table_base_z_m + height_m` (M4).
+    pub table_base_z_m: f64,
+    /// Conservative XY measurement uncertainty (m) covering stereo reprojection and table fit
+    /// residuals; used to inflate the measured rectangle for collision union (M3) and fresh
+    /// target consistency checks (B / Sim (a)).
+    pub measured_xy_error_m: f64,
     /// Counter-clockwise 4-corner oriented bounding rectangle in base XY (with
     /// [`FOOTPRINT_BOUND_MARGIN_M`] padding).
     pub footprint_poly: Vec<V2>,
@@ -37,6 +44,8 @@ pub struct MultiviewEvidence {
     pub footprint_source: String,
     pub footprint_method: String,
     pub provider_instance_id: Option<String>,
+    /// Server-captured reference-view box from `measure_multiview` (used by live fresh-frame check).
+    pub ref_box_norm: [f64; 4],
 }
 
 impl MultiviewEvidence {
@@ -46,11 +55,45 @@ impl MultiviewEvidence {
         [r.cos(), r.sin()]
     }
 
+    /// Measured top-z interval `[lo_z, hi_z]` in base frame (`table_base_z_m + height_interval_m`).
+    pub fn top_z_interval_m(&self) -> [f64; 2] {
+        [
+            self.table_base_z_m + self.height_interval_m[0],
+            self.table_base_z_m + self.height_interval_m[1],
+        ]
+    }
+
+    /// Measured top height above the configured `table_z_m` (`top_z_interval_m - table_z_m`).
+    pub fn height_interval_above_table_m(&self) -> [f64; 2] {
+        let lo = (self.table_base_z_m + self.height_interval_m[0] - self.table_z_m).max(0.005);
+        let hi = (self.table_base_z_m + self.height_interval_m[1] - self.table_z_m).max(lo);
+        [lo, hi]
+    }
+
+    /// Measured nominal top height above `table_z_m` (`table_base_z_m + height_m - table_z_m`).
+    pub fn height_above_table_m(&self) -> f64 {
+        (self.table_base_z_m + self.height_m - self.table_z_m).max(0.005)
+    }
+
+    /// Measured footprint rectangle inflated by `measured_xy_error_m` on every side (for union
+    /// collision/sweep checks and footprint-hit consistency tests).
+    pub fn collision_rect_ccw(&self) -> Vec<V2> {
+        oriented_rect_ccw(
+            self.centroid_m,
+            self.length_m,
+            self.width_m,
+            self.yaw_deg,
+            self.measured_xy_error_m.max(FOOTPRINT_BOUND_MARGIN_M),
+        )
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "measurement_ref": self.measurement_ref,
             "height_m": self.height_m,
             "height_interval_m": self.height_interval_m,
+            "table_base_z_m": self.table_base_z_m,
+            "measured_xy_error_m": self.measured_xy_error_m,
             "centroid_m": self.centroid_m,
             "width_m": self.width_m,
             "length_m": self.length_m,

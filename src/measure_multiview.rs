@@ -598,16 +598,12 @@ pub struct Plan {
     pub epoch: u64,
     pub workspace_revision: u64,
     pub calibration_revision: u64,
+    pub poses_revision: u64,
     pub grasp_setup_revision: u64,
     pub gripper_calib_revision: u64,
     pub power_budget_revision: u64,
-    pub setup: GraspSetup,
-    pub cam: CamModel,
-    pub tcp_offset: [f64; 3],
-    /// Commanded joints at the start (all joints).
-    pub start: Vec<f32>,
-    pub arm_dof: usize,
-    pub deadline_s: f64,
+    pub setup: GraspSetup, pub cam: CamModel, pub tcp_offset: [f64; 3],
+    pub start: Vec<f32>, pub arm_dof: usize, pub deadline_s: f64,
 }
 
 /// Check the run under the lock.
@@ -644,11 +640,8 @@ pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Plan
         boot_id: inner.boot_id.0,
         lease_generation: inner.active_lease.as_ref().map_or(0, |l| l.generation),
         epoch,
-        workspace_revision: inner.workspace_revision,
-        calibration_revision: inner.calibration_revision,
-        grasp_setup_revision: inner.grasp_setup_revision,
-        gripper_calib_revision: inner.gripper_calib_revision,
-        power_budget_revision: inner.power_budget_revision,
+        workspace_revision: inner.workspace_revision, calibration_revision: inner.calibration_revision, poses_revision: inner.poses.revision,
+        grasp_setup_revision: inner.grasp_setup_revision, gripper_calib_revision: inner.gripper_calib_revision, power_budget_revision: inner.power_budget_revision,
         setup, cam, tcp_offset: inner.config.tcp_offset, start: inner.commanded_positions.clone(), arm_dof: inner.config.arm_dof(), deadline_s,
     })
 }
@@ -713,11 +706,8 @@ pub fn prepare_from_snapshot(
         boot_id: snap.owner.boot.0,
         lease_generation: snap.owner.authority.lease_generation,
         epoch,
-        workspace_revision: snap.env.workspace_revision,
-        calibration_revision: snap.env.calibration_revision,
-        grasp_setup_revision: snap.env.grasp_setup_revision,
-        gripper_calib_revision: snap.env.gripper_calib_revision,
-        power_budget_revision: snap.env.power_budget_revision,
+        workspace_revision: snap.env.workspace_revision, calibration_revision: snap.env.calibration_revision, poses_revision: snap.env.poses_revision,
+        grasp_setup_revision: snap.env.grasp_setup_revision, gripper_calib_revision: snap.env.gripper_calib_revision, power_budget_revision: snap.env.power_budget_revision,
         setup,
         cam,
         tcp_offset: snap.env.config.tcp_offset,
@@ -1485,6 +1475,7 @@ async fn capture_snapshot(
         return Err(fail("MOVED", format!("the arm moved during {SNAPSHOT_TRIES} snapshots (largest joint change across each trigger and snapshot: {} mrad, limit {:.1})", mrad.join(", "), bracket_limit * 1000.0)));
     };
     recheck(ctx, plan).await?;
+    let instance_id = src.mode_info().await.ok().and_then(|m| m.instance_id);
     let pose = fk_pose_ctx(ctx, &joints)
         .await
         .ok_or_else(|| fail("INTERNAL", "no FK pose for the measured joints"))?;
@@ -1514,7 +1505,7 @@ async fn capture_snapshot(
         retry_reasons: retry_reasons.clone(),
     };
     Ok(Capture {
-        offset, pose, img, frame_source: FrameSource::Snapshot, instance_id: None,
+        offset, pose, img, frame_source: FrameSource::Snapshot, instance_id,
         frame_id: frame.frame_id, detections: frame.detections, decode_ms, frame_fetch_ms: 0.0,
         gray_convert_ms: None, parse_ms: 0.0, shift_px, margin_px, joints,
         bracket: [bracket_a, bracket_b], snapshot_tries: tries.iter().map(|t| t.0).collect(),
@@ -2372,19 +2363,13 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let unique_same_label = caps.iter().all(|cap| {
         evidence_store::view_association_is_unique(&cap.detections, cap.selected, &ref_det.label, plan.request.min_score)
     });
-    let provider_instance_id = caps.iter().find_map(|cap| cap.instance_id.clone());
+    let provider_instance_id = evidence_store::uniform_provider_instance_id(caps.iter().map(|c| c.instance_id.as_deref()));
     let (measurement_ref, measurement_ref_reason) = evidence_store::maybe_publish(
         ctx.sup.multiview_evidence(),
         evidence_store::PublishInput {
-            action_id: ctx.id,
-            boot_id: plan.boot_id,
-            lease_generation: plan.lease_generation,
-            epoch: plan.epoch,
-            workspace_revision: plan.workspace_revision,
-            calibration_revision: plan.calibration_revision,
-            grasp_setup_revision: plan.grasp_setup_revision,
-            gripper_calib_revision: plan.gripper_calib_revision,
-            power_budget_revision: plan.power_budget_revision,
+            action_id: ctx.id, boot_id: plan.boot_id, lease_generation: plan.lease_generation, epoch: plan.epoch,
+            workspace_revision: plan.workspace_revision, calibration_revision: plan.calibration_revision, poses_revision: plan.poses_revision,
+            grasp_setup_revision: plan.grasp_setup_revision, gripper_calib_revision: plan.gripper_calib_revision, power_budget_revision: plan.power_budget_revision,
             provider_instance_id,
             return_to_start: plan.request.return_to_start,
             return_ok,
@@ -2949,11 +2934,8 @@ mod tests {
             boot_id: 1,
             epoch: 1,
             lease_generation: 1,
-            workspace_revision: 1,
-            calibration_revision: 1,
-            grasp_setup_revision: 1,
-            gripper_calib_revision: 1,
-            power_budget_revision: 1,
+            workspace_revision: 1, calibration_revision: 1, poses_revision: 1,
+            grasp_setup_revision: 1, gripper_calib_revision: 1, power_budget_revision: 1,
             setup,
             cam,
             tcp_offset: [0.0; 3],

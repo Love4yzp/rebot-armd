@@ -650,6 +650,96 @@ async fn preflight_chord(
     })
 }
 
+/// Verify provider instance identity for a `measurement_ref` grasp (M2):
+/// requires both the measurement's recorded `instance_id` and the live provider's `instance_id`
+/// to be present, non-empty, and identical; missing or changed `instance_id` refuses with
+/// `MEASUREMENT_REF_STALE` (422) before motion, unreachable provider refuses with
+/// `DETECTION_UNAVAILABLE` (503).
+pub async fn check_measurement_provider_instance(
+    source: &dyn DetectionSource,
+    cached_mode: &mut Option<Result<ModeInfo, String>>,
+    expected_instance_id: Option<&str>,
+) -> Result<(), ArmError> {
+    let expected = expected_instance_id.map(str::trim).filter(|s| !s.is_empty());
+    let Some(expected_inst) = expected else {
+        let msg = "multiview measurement has no provider instance_id".to_string();
+        let br = crate::grasp_select::BestRefusal {
+            candidate_id: None,
+            phase: "evidence".into(),
+            code: "MEASUREMENT_REF_STALE".into(),
+            message: msg.clone(),
+            value: None,
+            bound: None,
+        };
+        return Err(ArmError::Detailed {
+            status: 422,
+            code: "MEASUREMENT_REF_STALE".into(),
+            message: msg,
+            details: Box::new(serde_json::json!({
+                "failing_phase": "evidence",
+                "outcome": "infeasible",
+                "best_refusal": br.to_json(),
+            })),
+        });
+    };
+    if cached_mode.is_none() {
+        *cached_mode = Some(source.mode_info().await);
+    }
+    let mode = match cached_mode.as_ref().expect("mode just populated") {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = format!("vision provider unreachable while verifying measurement_ref: {e}");
+            let br = crate::grasp_select::BestRefusal {
+                candidate_id: None,
+                phase: "vision_preflight".into(),
+                code: "DETECTION_UNAVAILABLE".into(),
+                message: msg.clone(),
+                value: None,
+                bound: None,
+            };
+            return Err(ArmError::Detailed {
+                status: 503,
+                code: "DETECTION_UNAVAILABLE".into(),
+                message: msg,
+                details: Box::new(serde_json::json!({
+                    "failing_phase": "vision_preflight",
+                    "outcome": "infeasible",
+                    "best_refusal": br.to_json(),
+                })),
+            });
+        }
+    };
+    let actual_inst = mode.instance_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mismatch = match actual_inst {
+        None => Some("vision provider did not report instance_id while verifying measurement_ref".to_string()),
+        Some(actual) if actual != expected_inst => Some(format!(
+            "vision provider instance changed since multiview measurement (measured '{expected_inst}', current '{actual}')"
+        )),
+        Some(_) => None,
+    };
+    if let Some(msg) = mismatch {
+        let br = crate::grasp_select::BestRefusal {
+            candidate_id: None,
+            phase: "evidence".into(),
+            code: "MEASUREMENT_REF_STALE".into(),
+            message: msg.clone(),
+            value: None,
+            bound: None,
+        };
+        return Err(ArmError::Detailed {
+            status: 422,
+            code: "MEASUREMENT_REF_STALE".into(),
+            message: msg,
+            details: Box::new(serde_json::json!({
+                "failing_phase": "evidence",
+                "outcome": "infeasible",
+                "best_refusal": br.to_json(),
+            })),
+        });
+    }
+    Ok(())
+}
+
 /// Task check of a planned grasp, outside the supervisor lock and before the action begins.
 /// Delegates to [`run_preflight`] (`PreflightMode::Live`) so live and dry-run execute the same
 /// ordered checks; binds `expected_generation` on adaptive routes.
@@ -664,44 +754,17 @@ pub async fn preflight(source: &dyn DetectionSource, planned: &mut PlannedGrasp)
     if let Some(refusal) = outcome.refusal {
         return Err(refusal.into_arm_error(is_adaptive));
     }
-    if let Some(expected_inst) = planned
-        .multiview
-        .as_ref()
-        .and_then(|m| m.provider_instance_id.as_deref())
-    {
-        if planned.mode.is_none() {
-            planned.mode = Some(source.mode_info().await);
-        }
-        let actual_inst = planned
-            .mode
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .and_then(|m| m.instance_id.as_deref());
-        if let Some(actual) = actual_inst {
-            if actual != expected_inst {
-                let msg = format!(
-                    "vision provider instance changed since multiview measurement (measured '{expected_inst}', current '{actual}')"
-                );
-                let br = crate::grasp_select::BestRefusal {
-                    candidate_id: None,
-                    phase: "evidence".into(),
-                    code: "MEASUREMENT_REF_STALE".into(),
-                    message: msg.clone(),
-                    value: None,
-                    bound: None,
-                };
-                return Err(ArmError::Detailed {
-                    status: 422,
-                    code: "MEASUREMENT_REF_STALE".into(),
-                    message: msg,
-                    details: Box::new(serde_json::json!({
-                        "failing_phase": "evidence",
-                        "outcome": "infeasible",
-                        "best_refusal": br.to_json(),
-                    })),
-                });
-            }
-        }
+    if planned.request.measurement_ref.is_some() {
+        let expected_inst = planned
+            .measurement_ref_provider_instance_id
+            .as_deref()
+            .or_else(|| {
+                planned
+                    .multiview
+                    .as_ref()
+                    .and_then(|m| m.provider_instance_id.as_deref())
+            });
+        check_measurement_provider_instance(source, &mut planned.mode, expected_inst).await?;
     }
     if let Some(pa) = planned.adaptive.as_mut() {
         pa.expected_generation = planned

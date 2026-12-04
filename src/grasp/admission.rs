@@ -28,6 +28,7 @@ fn recheck_multiview_inner(
         lease_generation,
         workspace_revision: inner.workspace_revision,
         calibration_revision: inner.calibration_revision,
+        poses_revision: inner.poses.revision,
         grasp_setup_revision: inner.grasp_setup_revision,
         gripper_calib_revision: inner.gripper_calib_revision,
         power_budget_revision: inner.power_budget_revision,
@@ -62,6 +63,7 @@ fn recheck_multiview_executor(
         lease_generation: Some(stamp.lease_gen),
         workspace_revision: env.workspace_revision,
         calibration_revision: env.calibration_revision,
+        poses_revision: env.poses_revision,
         grasp_setup_revision: env.grasp_setup_revision,
         gripper_calib_revision: env.gripper_calib_revision,
         power_budget_revision: env.power_budget_revision,
@@ -131,6 +133,43 @@ pub fn begin_macro_spec(
     Ok(spec)
 }
 
+/// Populate atomic `measurement_ref` fence fields (expiry + all 6 revisions + boot/epoch/lease)
+/// on both `spec` and `action_stamp` so `armd-control` enforces them in the same commit step that
+/// installs the macro (M1).
+fn apply_measurement_ref_fence(
+    supervisor: &ArmSupervisor,
+    planned: &PlannedGrasp,
+    spec: &mut crate::rt_core::requests::actions::BeginMacroSpec,
+    action_stamp: Option<&mut crate::rt_core::requests::actions::ActionStamp>,
+) -> Result<(), ArmError> {
+    let Some(ref_id) = planned.request.measurement_ref.as_deref() else {
+        return Ok(());
+    };
+    let Some(rec) = supervisor.multiview_evidence().get(ref_id) else {
+        return Err(ArmError::Rejected {
+            status: 422,
+            code: "MEASUREMENT_REF_INVALID".into(),
+            message: format!("measurement_ref '{ref_id}' is no longer present before motion admission"),
+        });
+    };
+    spec.check_workspace_revision = true;
+    spec.calibration_revision = Some(rec.calibration_revision);
+    spec.poses_revision = Some(rec.poses_revision);
+    spec.grasp_setup_revision = Some(rec.grasp_setup_revision);
+    spec.gripper_calib_revision = Some(rec.gripper_calib_revision);
+    spec.power_budget_revision = Some(rec.power_budget_revision);
+    spec.measurement_ref_expires_at = Some(rec.captured_at + rec.max_age);
+    if let Some(st) = action_stamp {
+        st.config_revision = rec.workspace_revision;
+        st.calibration_revision = Some(rec.calibration_revision);
+        st.poses_revision = Some(rec.poses_revision);
+        st.grasp_setup_revision = Some(rec.grasp_setup_revision);
+        st.gripper_calib_revision = Some(rec.gripper_calib_revision);
+        st.power_budget_revision = Some(rec.power_budget_revision);
+    }
+    Ok(())
+}
+
 /// Begin a planned grasp under a short write lock through the single owner-side
 /// [`crate::rt_core::requests::actions::install_begin_macro`] function and spawn its orchestrator.
 /// Returns (action id, expected duration).
@@ -146,7 +185,7 @@ pub fn begin_with_stamp(
     };
     recheck_multiview_inner(inner, supervisor, &planned, stamp.estop_epoch, Some(stamp.lease_gen))?;
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
-    let spec = begin_macro_spec(
+    let mut spec = begin_macro_spec(
         &planned,
         inner.boot_id,
         inner.config.dof,
@@ -154,7 +193,7 @@ pub fn begin_with_stamp(
         deadline,
     )?;
     let adaptive_rev = planned.adaptive.as_ref().map(|pa| pa.revisions);
-    let action_stamp = ActionStamp {
+    let mut action_stamp = ActionStamp {
         arm: inner.core.id(),
         boot: inner.boot_id,
         admission: stamp,
@@ -168,6 +207,7 @@ pub fn begin_with_stamp(
         parent_generation: 0,
         deadline: Instant::now() + DEFAULT_ACTION_DEADLINE,
     };
+    apply_measurement_ref_fence(supervisor, &planned, &mut spec, Some(&mut action_stamp))?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
         crate::vision_detector::vision_action_in_flight()
     } else {
@@ -208,13 +248,14 @@ pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupe
     if planned.adaptive.is_some() {
         inner.j7_admitted_stamp = None;
     }
-    let spec = begin_macro_spec(
+    let mut spec = begin_macro_spec(
         &planned,
         inner.boot_id,
         inner.config.dof,
         inner.config.gripper_index(),
         deadline,
     )?;
+    apply_measurement_ref_fence(supervisor, &planned, &mut spec, None)?;
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
     } else {
@@ -329,7 +370,7 @@ async fn begin_executor_inner(
     let mut spec = begin_macro_spec(&planned, boot, dof, gripper_idx, deadline)?;
     spec.admission_request_id = stamp.request_id;
     let adaptive_rev = planned.adaptive.as_ref().map(|pa| pa.revisions);
-    let action_stamp = ActionStamp {
+    let mut action_stamp = ActionStamp {
         arm,
         boot,
         admission: stamp,
@@ -343,6 +384,7 @@ async fn begin_executor_inner(
         parent_generation: 0,
         deadline: now + DEFAULT_ACTION_DEADLINE,
     };
+    apply_measurement_ref_fence(supervisor, &planned, &mut spec, Some(&mut action_stamp))?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
         crate::vision_detector::vision_action_in_flight()
     } else {

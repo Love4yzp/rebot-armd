@@ -29,6 +29,7 @@ import queue
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1010,20 +1011,17 @@ class Perception:
         self.depth_model = self._depth
         self.catalogue = {n: v for n, v in MODELS.items() if n != "depth" or self._depth}
         self.generation = 0
+        self.instance_id = f"sim-{uuid.uuid4().hex[:12]}"
         self.swap: dict | None = None  # the pending swap: {"detector"?: name|None, "depth"?: name|None}
         self.swap_state = "idle"
         self.mode, self.enabled, self.last_active = "off", False, "yolo"
         self.subs: dict[str, dict] = {}
         self._ids = itertools.count(1)
         self.cond = threading.Condition()
-        self.frame: dict | None = (
-            None  # newest rendered frame: id, ts_ms, mono, detections
-        )
+        self.frame: dict | None = None  # newest rendered frame: id, ts_ms, mono, detections
         self.latest: dict | None = None  # newest published result
         self.triggers = 0
-        self.pending: list[
-            dict
-        ] = []  # registered triggers: {"called": mono, "pipelines": [...]}
+        self.pending: list[dict] = []  # registered triggers: {"called": mono, "pipelines": [...]}
         self.mask_focus: dict | None = None
         self._gate = 0.0  # mono of the last frame the continuous rate let through
         self.frames_in: list[float] = []
@@ -1249,6 +1247,7 @@ class Perception:
         inf_ms = round(float(frame.get("inference_time_ms", 0.1)), 3)
         body = {
             "api_version": API_VERSION,
+            "instance_id": self.instance_id,
             "success": True,
             "mode": self.mode,
             "frame_id": frame["frame_id"],
@@ -1303,6 +1302,7 @@ class Perception:
             model_name, model_path = "rebot-sim-callable", None
         body = {
             "api_version": API_VERSION,
+            "instance_id": self.instance_id,
             "mode": self.mode,
             "modes": list(MODES),
             "detector_mode": self.detector_mode,

@@ -39,6 +39,7 @@ pub struct MultiviewEvidenceRecord {
     pub epoch: u64,
     pub workspace_revision: u64,
     pub calibration_revision: u64,
+    pub poses_revision: u64,
     pub grasp_setup_revision: u64,
     pub gripper_calib_revision: u64,
     pub power_budget_revision: u64,
@@ -76,6 +77,8 @@ pub struct MultiviewEvidenceRecord {
     pub length_confidence: String,
     pub width_confidence: String,
     pub table_plane_fitted: bool,
+    pub table_plane_z_at_object_m: Option<f64>,
+    pub table_plane_offset_mm: Option<f64>,
     pub table_mad_mm: Option<f64>,
     pub table_check_median_abs_mm: Option<f64>,
 }
@@ -218,6 +221,26 @@ pub fn view_association_is_unique(
     true
 }
 
+/// Require every captured view to report a non-empty `instance_id` and all views to agree on the
+/// exact same provider instance. Returns `None` if empty, any view is missing `instance_id`, or
+/// two views disagree (provider restarted mid-measurement).
+pub fn uniform_provider_instance_id<'a>(
+    ids: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<String> {
+    let mut expected: Option<&str> = None;
+    let mut count = 0usize;
+    for raw in ids {
+        count += 1;
+        let id = raw.map(str::trim).filter(|s| !s.is_empty())?;
+        match expected {
+            None => expected = Some(id),
+            Some(prev) if prev == id => {}
+            Some(_) => return None,
+        }
+    }
+    (count > 0).then(|| expected.map(str::to_string)).flatten()
+}
+
 /// Inputs bundled from a completed `measure_multiview` run to decide whether to publish a
 /// server-held `measurement_ref`.
 pub struct PublishInput<'a> {
@@ -227,6 +250,7 @@ pub struct PublishInput<'a> {
     pub epoch: u64,
     pub workspace_revision: u64,
     pub calibration_revision: u64,
+    pub poses_revision: u64,
     pub grasp_setup_revision: u64,
     pub gripper_calib_revision: u64,
     pub power_budget_revision: u64,
@@ -271,6 +295,12 @@ pub fn maybe_publish(
     if !input.unique_same_label_all_views {
         return (None, Some("ambiguous_same_label"));
     }
+    let Some(provider_instance_id) = input
+        .provider_instance_id
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return (None, Some("provider_instance_missing_or_inconsistent"));
+    };
     let Some(return_pose) = input.return_pose else {
         return (None, Some("return_pose_unavailable"));
     };
@@ -291,6 +321,15 @@ pub fn maybe_publish(
         return (None, Some("non_finite_measurement"));
     }
     let table_mad_mm = input.table_plane.map(|p| p.mad_mm);
+    let table_plane_z_at_object_m = input.table_plane.and_then(|p| {
+        let n = p.plane;
+        (n[2].abs() > 1e-6).then(|| {
+            -(n[0] * m.centroid_m[0] + n[1] * m.centroid_m[1] + n[3]) / n[2]
+        })
+    });
+    let table_plane_offset_mm = table_plane_z_at_object_m
+        .map(|z| (z - input.table_z_m) * 1000.0)
+        .or_else(|| input.table_plane.map(|p| p.offset_mm));
     let height_interval_m = bounded_height_interval(m.height_m, table_mad_mm, m.reproj_rms_px);
     let measurement_ref = store.next_ref(input.boot_id, input.action_id);
     let rec = MultiviewEvidenceRecord {
@@ -301,10 +340,11 @@ pub fn maybe_publish(
         epoch: input.epoch,
         workspace_revision: input.workspace_revision,
         calibration_revision: input.calibration_revision,
+        poses_revision: input.poses_revision,
         grasp_setup_revision: input.grasp_setup_revision,
         gripper_calib_revision: input.gripper_calib_revision,
         power_budget_revision: input.power_budget_revision,
-        provider_instance_id: input.provider_instance_id,
+        provider_instance_id: Some(provider_instance_id),
         label: input.ref_det.label.clone(),
         orig_box_norm: input.orig_box_norm,
         orig_frame_id: input.orig_frame_id,
@@ -337,6 +377,8 @@ pub fn maybe_publish(
         length_confidence: obj.length_confidence.to_string(),
         width_confidence: obj.width_confidence.to_string(),
         table_plane_fitted: input.table_plane.is_some(),
+        table_plane_z_at_object_m,
+        table_plane_offset_mm,
         table_mad_mm,
         table_check_median_abs_mm: input.table_check.median_abs_mm,
     };
