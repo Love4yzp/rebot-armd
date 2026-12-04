@@ -36,8 +36,8 @@ impl ArmConfig {
             Some("rebot_b601_rs") => Some(VendorBinding::RobStride),
             _ => None,
         };
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(v) = inferred {
-            #[cfg(not(target_arch = "wasm32"))]
             tracing::warn!(
                 profile_id = self.profile_id.as_deref().unwrap_or(""),
                 vendor = v.as_str(),

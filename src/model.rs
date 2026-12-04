@@ -3403,13 +3403,6 @@ impl ArmConfig {
             }
         }
         self.validate_vendor_profile_sections(vendor)?;
-        if let Some(pv) = self.vendor {
-            if pv != vendor {
-                return Err(format!(
-                    "profile vendor '{pv}' conflicts with follower vendor '{vendor}'"
-                ));
-            }
-        }
         if self.limits.len() != self.dof {
             return Err(format!(
                 "Limits length {} does not match DOF {}",
