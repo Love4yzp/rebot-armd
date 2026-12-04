@@ -242,6 +242,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             shadow_disable_pass_sent_mask: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pending_disable_shadow: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            shadow_tx_axis_hint: None,
             motor_energized_mask: 0,
             motor_last_ctrl_tx: [None; MAX_MODE_JOINTS],
             motor_keepalive_hold_pos: [None; MAX_MODE_JOINTS],
@@ -1403,6 +1405,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) shadow_disable_pass_sent_mask: u64,
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::driver::can_servo) pending_disable_shadow: Option<PendingDisableShadowBatch>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::can_servo) shadow_tx_axis_hint: Option<usize>,
     /// Bitmask of joints (`1u32 << idx`) that have received a `CMD_ENABLE` frame (or reported
     /// `state == 1`) and have not subsequently received `CMD_DISABLE` or causal post-enable
     /// `state == 0` confirmation. Used to guarantee Damiao `TIMEOUT` watchdog hold continuity

@@ -247,6 +247,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         deadline: Instant,
         permit: &SafeHoldReleasePermit<'_>,
     ) -> Result<(CanFrame, u64, Instant, Option<i128>), TxRefusal> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.shadow_tx_axis_hint = Some(axis);
+        }
         self.send(
             SafeHoldReleaseTx { started_at, permit },
             None,
@@ -283,8 +287,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         };
         let effective_bypass = continuity_bypass.for_tx_kind(tx_kind);
         #[cfg(not(target_arch = "wasm32"))]
+        let shadow_axis_hint = self.shadow_tx_axis_hint.take();
+        #[cfg(not(target_arch = "wasm32"))]
         let mut built_frame_for_shadow: Option<CanFrame> = None;
-        let mut build_opt = Some(build);
         let res = 'send_body: {
             let expected_lease_gen = self.send_lease_gen;
             let has_pos_force_token = kind.pos_force_token().is_some();
@@ -342,7 +347,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     break 'send_body Err(TxRefusal::BuildRefused);
                 }
             }
-            let Some(frame) = build_opt.take().and_then(|b| b(self)) else {
+            let Some(frame) = build(self) else {
                 if let TxKind::RollbackHold(joint) = kind {
                     if self.active_pos_force_joint() == Some(joint)
                         && !self.pos_force_feedback_valid(joint, self.now())
@@ -893,17 +898,17 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Err(ref refusal) = res {
-            if !self.defer_disable_shadow {
-                let frame_for_scope = built_frame_for_shadow
-                    .or_else(|| build_opt.take().and_then(|b| b(self)));
+            if self.shadow_staging.is_enabled() && !self.defer_disable_shadow {
                 let target_idx = match tx_kind {
                     TxKind::RollbackHold(j) | TxKind::MeasuredHold(j) => Some(j),
-                    _ => frame_for_scope.and_then(|f| {
-                        self.motor_ids
-                            .iter()
-                            .position(|&id| u32::from(id) == f.id)
-                            .or_else(|| self.damiao_command_motor_index(&f))
-                    }),
+                    _ => built_frame_for_shadow
+                        .and_then(|f| {
+                            self.motor_ids
+                                .iter()
+                                .position(|&id| u32::from(id) == f.id)
+                                .or_else(|| self.damiao_command_motor_index(&f))
+                        })
+                        .or(shadow_axis_hint),
                 };
                 self.stage_damiao_pretransport_refusal(tx_kind, refusal, target_idx);
             }
@@ -1022,6 +1027,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
             }
             let entry_deadline = Deadline::after(entry.queued_at, self.tx_budget.frame_max_age);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.shadow_tx_axis_hint = Some(entry.joint);
+            }
             match self.send_with_lease(
                 TxKind::Target,
                 Some(entry.stop_stamp),
