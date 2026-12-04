@@ -290,12 +290,28 @@ fn pr2_executor_input_completeness_and_live_parity() {
             kind
         );
     }
-    for unchecked_kind in [
-        ShadowEventKind::Release,
+    // PR3 parity checks cover CausalSample, WriteHold, and WriteMotion -> Agrees.
+    for pr3_checked in [
         ShadowEventKind::CausalSample,
         ShadowEventKind::WriteHold,
         ShadowEventKind::WriteMotion,
     ] {
+        let row = c.get(pr3_checked);
+        assert!(
+            row.comparisons >= 1,
+            "expected >= 1 comparison for PR3-checked {:?}, got {row:?}",
+            pr3_checked
+        );
+        assert_eq!(row.unexplained, 0);
+        assert_eq!(
+            row.status,
+            armd::torque::shadow::EventKindCoverageStatus::Agrees,
+            "expected Agrees status for PR3-checked {:?}, got {row:?}",
+            pr3_checked
+        );
+    }
+    // Unchecked bookkeeping events (Release, TransitionWake) must still NEVER claim Agrees.
+    for unchecked_kind in [ShadowEventKind::Release, ShadowEventKind::TransitionWake] {
         let row = c.get(unchecked_kind);
         assert!(
             row.events >= 1,

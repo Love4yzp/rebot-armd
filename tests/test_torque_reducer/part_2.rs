@@ -1212,7 +1212,19 @@ fn set_event_now_us(ev: &mut Event, new_now: u64) {
         | Event::ParkSettled { now_us, .. }
         | Event::Panic { now_us, .. }
         | Event::ProcessExit { now_us }
-        | Event::BusLoss { now_us, .. } => *now_us = new_now,
+        | Event::BusLoss { now_us, .. }
+        | Event::BootSync { now_us, .. }
+        | Event::AxisFenceUpdate { now_us, .. }
+        | Event::RestEnvelopeUpdate { now_us, .. } => *now_us = new_now,
+        Event::ProcessExitDeferred {
+            deadline_us,
+            now_us,
+            ..
+        } => {
+            let rem = deadline_us.saturating_sub(*now_us);
+            *now_us = new_now;
+            *deadline_us = new_now.saturating_add(rem);
+        }
         Event::CausalSample(s) => {
             let delta = s.now_us.saturating_sub(s.rx_timestamp_us);
             let future_delta = s.rx_timestamp_us.saturating_sub(s.now_us);

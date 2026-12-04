@@ -7,3 +7,5 @@ include!("torque_shadow_part_2.rs");
 include!("torque_shadow_part_3.rs");
 include!("torque_shadow_pr2.rs");
 include!("torque_shadow_pr2_fix.rs");
+include!("torque_shadow_pr3.rs");
+include!("torque_shadow_pr3_gaps.rs");
