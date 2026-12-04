@@ -2364,7 +2364,7 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let return_joints = ctx.sup.measured_positions().await;
     let return_pose = fk_pose_ctx(ctx, &return_joints).await;
     let unique_same_label = caps.iter().all(|cap| {
-        evidence_store::view_association_is_unique(&cap.detections, cap.selected, &ref_det.label, plan.request.min_score)
+        evidence_store::view_association_is_unique(&cap.detections, cap.selected, &ref_det.label, plan.request.min_score, evidence_store::footprint_check_for_view(c.object.as_ref(), c.plane.as_ref(), table_z, &plan.cam, &cap.pose).as_ref())
     });
     let provider_instance_id = evidence_store::uniform_provider_instance_id(caps.iter().map(|c| c.instance_id.as_deref()));
     let model_generation = evidence_store::uniform_model_generation(caps.iter().map(|c| c.model_generation));

@@ -18,9 +18,6 @@ pub const DEFAULT_MAX_AGE_S: f64 = 60.0;
 /// Maximum arm-joint deviation (rad) from the measurement's settled return pose allowed at
 /// publication and at grasp admission.
 pub const RETURN_JOINT_TOL_RAD: f32 = 0.04;
-/// Normalized image distance inside which a second same-label detection marks view association
-/// ambiguous and withholds `measurement_ref` publication.
-pub const AMBIGUOUS_SAME_LABEL_DIST_NORM: f64 = 0.25;
 /// Base vertical half-margin (m) added to the stereo height estimate to form the bounded
 /// `[lo, hi]` height interval.
 pub const HEIGHT_BASE_HALF_MARGIN_M: f64 = 0.005;
@@ -192,14 +189,78 @@ pub fn max_arm_joint_diff(a: &[f32], b: &[f32], arm_dof: usize) -> Option<f32> {
     Some(max_d)
 }
 
-/// Whether `selected_idx` in `detections` is unambiguously the unique same-label candidate near its
-/// centre (no second detection of the same label with `score >= min_score` inside
-/// [`AMBIGUOUS_SAME_LABEL_DIST_NORM`]).
+/// Measured footprint geometry used by [`view_association_is_unique`] to test whether another
+/// same-label detection's mid-height box-centre ray hits the measured footprint inflated by
+/// `2 × xy_error_m`.
+#[derive(Debug, Clone, Copy)]
+pub struct FootprintCheck<'a> {
+    pub centroid_m: [f64; 2],
+    pub length_m: f64,
+    pub width_m: f64,
+    pub yaw_deg: f64,
+    pub mid_z_m: f64,
+    pub xy_error_m: f64,
+    pub cam: &'a CamModel,
+    pub pose_end: &'a Pose,
+}
+
+/// Construct a [`FootprintCheck`] for one captured view from a completed multiview measurement.
+pub fn footprint_check_for_view<'a>(
+    object: Option<&super::ObjectResult>,
+    table_plane: Option<&crate::mview_stereo::TablePlane>,
+    table_z_m: f64,
+    cam: &'a CamModel,
+    pose_end: &'a Pose,
+) -> Option<FootprintCheck<'a>> {
+    let obj = object?;
+    let m = &obj.m;
+    if !m.centroid_m[0].is_finite()
+        || !m.centroid_m[1].is_finite()
+        || !m.length_m.is_finite()
+        || !m.width_m.is_finite()
+        || !m.yaw_deg.is_finite()
+        || !m.height_m.is_finite()
+        || m.length_m <= 0.0
+        || m.width_m <= 0.0
+    {
+        return None;
+    }
+    let base_z = table_plane
+        .and_then(|p| {
+            let n = p.plane;
+            (n[2].abs() > 1e-6)
+                .then(|| -(n[0] * m.centroid_m[0] + n[1] * m.centroid_m[1] + n[3]) / n[2])
+        })
+        .unwrap_or(table_z_m);
+    let xy_error_m =
+        crate::grasp::multiview::measured_xy_error_m(m.reproj_rms_px, table_plane.map(|p| p.mad_mm));
+    Some(FootprintCheck {
+        centroid_m: [m.centroid_m[0], m.centroid_m[1]],
+        length_m: m.length_m,
+        width_m: m.width_m,
+        yaw_deg: m.yaw_deg,
+        mid_z_m: base_z + 0.5 * m.height_m,
+        xy_error_m,
+        cam,
+        pose_end,
+    })
+}
+
+fn boxes_overlap(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// Whether `selected_idx` in `detections` is unambiguously the unique same-label candidate for the
+/// measured target: returns `false` if any OTHER same-label detection (`score >= min_score`) has
+/// a box overlapping the selected box, OR (when `footprint` is provided) its box-centre ray at
+/// mid-height hits the measured footprint inflated by `2 × xy_error_m`. Far-away same-label
+/// objects are allowed.
 pub fn view_association_is_unique(
     detections: &[Detection],
     selected_idx: Option<usize>,
     label: &str,
     min_score: f64,
+    footprint: Option<&FootprintCheck<'_>>,
 ) -> bool {
     let Some(idx) = selected_idx else {
         return false;
@@ -210,14 +271,37 @@ pub fn view_association_is_unique(
     if !sel.label.eq_ignore_ascii_case(label) {
         return false;
     }
-    let c0 = grasp::box_centre(&sel.box_norm);
+    let fp_rect = footprint.map(|fp| {
+        let rect = crate::grasp_select::multiview::oriented_rect_ccw(
+            fp.centroid_m,
+            fp.length_m,
+            fp.width_m,
+            fp.yaw_deg,
+            0.0,
+        );
+        (fp, rect, 2.0 * fp.xy_error_m.max(0.0))
+    });
     for (i, d) in detections.iter().enumerate() {
-        if i == idx || d.score < min_score || !d.label.eq_ignore_ascii_case(label) {
+        if i == idx
+            || d.score < min_score
+            || !d.label.eq_ignore_ascii_case(label)
+            || !d.box_norm.iter().all(|v| v.is_finite())
+            || d.box_norm[2] <= d.box_norm[0]
+            || d.box_norm[3] <= d.box_norm[1]
+        {
             continue;
         }
-        let c = grasp::box_centre(&d.box_norm);
-        if (c[0] - c0[0]).hypot(c[1] - c0[1]) <= AMBIGUOUS_SAME_LABEL_DIST_NORM {
+        if boxes_overlap(&d.box_norm, &sel.box_norm) {
             return false;
+        }
+        if let Some((fp, ref rect, inflate_2x)) = fp_rect {
+            let c = grasp::box_centre(&d.box_norm);
+            if let Some(pt) = fp.cam.plane_point(fp.pose_end, fp.cam.to_px(c), fp.mid_z_m) {
+                let dist_outside = crate::grasp_select::geometry::signed_dist(rect, [pt[0], pt[1]]);
+                if dist_outside.is_finite() && dist_outside <= inflate_2x {
+                    return false;
+                }
+            }
         }
     }
     true

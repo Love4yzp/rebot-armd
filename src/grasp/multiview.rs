@@ -11,8 +11,8 @@ use crate::grasp_select::multiview::{
 };
 use crate::kinematics::Pose;
 use crate::measure_multiview::evidence_store::{
-    max_arm_joint_diff, view_association_is_unique, MultiviewEvidenceRecord, MultiviewEvidenceStore,
-    RETURN_JOINT_TOL_RAD,
+    max_arm_joint_diff, view_association_is_unique, FootprintCheck, MultiviewEvidenceRecord,
+    MultiviewEvidenceStore, RETURN_JOINT_TOL_RAD,
 };
 use crate::motion::MotionError;
 use crate::supervisor::ArmError;
@@ -277,7 +277,7 @@ pub async fn verify_fresh_target(
         let next = if triggered {
             source.trigger_with_focus(crate::grasp::GRASP_PIPELINES, rem_ms.min(2500), Some(&focus)).await
         } else {
-            source.next_frame(after, rem_ms.min(200)).await
+            source.next_frame_strict(after, rem_ms.min(200)).await
         };
         let f = match next {
             Ok(Some(f)) => f,
@@ -326,7 +326,17 @@ pub async fn verify_fresh_target(
     let Some((best_idx, _)) = best_match else {
         return Err(binding_refusal("MEASUREMENT_REF_TARGET_MOVED", last_err.unwrap_or_else(|| format!("fresh start frame has no matching '{}' detection at measured footprint", gate.label))));
     };
-    if !view_association_is_unique(&frame.detections, Some(best_idx), &gate.label, 0.0) {
+    let fp_check = FootprintCheck {
+        centroid_m: rec.centroid_m,
+        length_m: rec.length_m,
+        width_m: rec.width_m,
+        yaw_deg: rec.yaw_deg,
+        mid_z_m: base_z + 0.5 * rec.height_m,
+        xy_error_m: xy_err,
+        cam: &gate.cam,
+        pose_end: &gate.pose_end,
+    };
+    if !view_association_is_unique(&frame.detections, Some(best_idx), &gate.label, 0.0, Some(&fp_check)) {
         return Err(binding_refusal("MEASUREMENT_REF_TARGET_MOVED", format!("ambiguous same-label '{}' detections in fresh start frame", gate.label)));
     }
     Ok(frame.frame_id)

@@ -103,6 +103,13 @@ pub trait DetectionSource: Send + Sync {
     /// The next frame with `frame_id > after` (any frame when `after` is None), waiting up to
     /// `wait_ms`. `Ok(None)` = no new frame in time.
     fn next_frame(&self, after: Option<u64>, wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>>;
+    /// Strict capture-time read of the next frame with `frame_id > after`: charges the full
+    /// request RTT against `policy_captured_at` (`credited_wait_ms = 0`), so a cached reply
+    /// captured before the caller's settle boundary can never appear post-settle regardless of
+    /// `wait_ms`.
+    fn next_frame_strict(&self, after: Option<u64>, wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+        self.next_frame(after, wait_ms)
+    }
     /// Wait for a late YOLO result from the provider instance and generation pinned at admission.
     fn tracking_next_frame<'a>(&'a self, after: Option<u64>, wait_ms: u64, _identity: Option<(&'a str, u64)>, _not_before: Instant) -> BoxFuture<'a, Result<FrameRead, String>> {
         Box::pin(async move { self.next_frame(after, wait_ms).await.map(|frame| (frame, None)) })
@@ -521,6 +528,9 @@ impl DetectionSource for HttpDetectionSource {
     fn next_frame(&self, after: Option<u64>, wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
         Box::pin(async move { self.read_latest(after, wait_ms, None).await.map(|(frame, _)| frame) })
     }
+    fn next_frame_strict(&self, after: Option<u64>, wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+        Box::pin(async move { self.read_latest_strict(after, wait_ms).await.map(|(frame, _)| frame) })
+    }
     fn tracking_next_frame<'a>(&'a self, after: Option<u64>, wait_ms: u64, identity: Option<(&'a str, u64)>, not_before: Instant) -> BoxFuture<'a, Result<FrameRead, String>> {
         Box::pin(async move {
             let Some(identity) = identity else {
@@ -540,6 +550,21 @@ impl HttpDetectionSource {
         let req_started = Instant::now();
         let v = crate::api::proxy::request_json(&self.upstream, "GET", &path, None, Duration::from_millis(wait_ms + 2000)).await?;
         Ok(self.parse_latest(&v, after, req_started, Instant::now(), wait_ms, late_identity))
+    }
+
+    async fn read_latest_strict(&self, after: Option<u64>, wait_ms: u64) -> Result<FrameRead, String> {
+        let wait_ms = wait_ms.min(5000);
+        let path = format!("/api/results/latest?after={}&wait_ms={wait_ms}", after.unwrap_or(0));
+        let req_started = Instant::now();
+        let v = crate::api::proxy::request_json(&self.upstream, "GET", &path, None, Duration::from_millis(wait_ms + 2000)).await?;
+        Ok(self.parse_latest_strict(&v, after, req_started, Instant::now()))
+    }
+
+    /// Strict capture-time parsing for `/api/results/latest`: charges the full request RTT against
+    /// `policy_captured_at` (`credited_wait_ms = 0`), matching the late-result policy so a cached
+    /// reply captured before the settle boundary is never classified as post-settle.
+    fn parse_latest_strict(&self, v: &Value, after: Option<u64>, req_started: Instant, received: Instant) -> FrameRead {
+        (self.frame(v, after, req_started, received, 0), inference_time_ms(v))
     }
 
     fn parse_latest(&self, v: &Value, after: Option<u64>, req_started: Instant, received: Instant, wait_ms: u64, late_identity: Option<(&str, u64)>) -> FrameRead {
@@ -620,10 +645,13 @@ mod tests {
         });
         let (late, inference_ms) = src.parse_latest(&raw, Some(10), started, received, 500, Some(("cam-a", 2)));
         let late = late.unwrap();
+        let strict = src.parse_latest_strict(&raw, Some(10), started, received).0.unwrap();
         let continuous = src.parse_latest(&raw, Some(10), started, received, 500, None).0.unwrap();
 
         assert_eq!(late.captured_at, settle + Duration::from_millis(250));
         assert_eq!(late.policy_captured_at, Some(settle - Duration::from_millis(50)));
+        assert_eq!(strict.captured_at, settle + Duration::from_millis(250));
+        assert_eq!(strict.policy_captured_at, Some(settle - Duration::from_millis(50)));
         assert_eq!(continuous.policy_captured_at, Some(settle + Duration::from_millis(250)));
         assert_eq!(inference_ms, Some(1200.5));
         let parse_late = |raw: &Value, identity| src.parse_latest(raw, Some(10), started, received, 500, Some(identity)).0;
