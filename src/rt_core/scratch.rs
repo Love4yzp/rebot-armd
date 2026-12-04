@@ -71,7 +71,6 @@ pub fn set_str(dst: &mut String, src: &str) {
 #[derive(Debug, Default)]
 pub struct FeedbackScratch {
     pub instants: Vec<Option<Instant>>,
-    pub rx_instants: Vec<Option<Instant>>,
     pub seqs: Vec<u64>,
     pub bounds: Vec<Option<Instant>>,
 }
@@ -111,7 +110,7 @@ impl TickScratch {
         Self {
             states: Vec::with_capacity(n),
             ages: Vec::with_capacity(n),
-            fb: FeedbackScratch { instants: Vec::with_capacity(n), rx_instants: Vec::with_capacity(n), seqs: Vec::with_capacity(n), bounds: Vec::with_capacity(n) },
+            fb: FeedbackScratch { instants: Vec::with_capacity(n), seqs: Vec::with_capacity(n), bounds: Vec::with_capacity(n) },
             park_feedback_watermark: None,
             rx: Vec::with_capacity(n),
             rx_vals: Vec::with_capacity(n),
