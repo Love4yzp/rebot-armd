@@ -387,6 +387,7 @@ fn terminal_capture_action_completion_dwell_saturation_and_positive_control_zero
                 static_restricted: false,
                 holding_after_clear: false,
                 mit_active: false,
+                has_active_trajectory: false,
                 authority: armd::rt_core::requests::motion::PlanAuthority {
                     boot: snap.rt.boot_id,
                     epoch: snap.obs.epoch_id,

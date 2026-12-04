@@ -436,6 +436,7 @@ async fn robstride_bench_only_and_damiao_feetech_unchanged() {
             static_restricted: false,
             holding_after_clear: false,
             mit_active: false,
+            has_active_trajectory: false,
             authority: PlanAuthority {
                 boot: BootId::process(),
                 epoch,
@@ -535,6 +536,7 @@ async fn robstride_bench_only_and_damiao_feetech_unchanged() {
             static_restricted: false,
             holding_after_clear: false,
             mit_active: false,
+            has_active_trajectory: false,
             authority: PlanAuthority {
                 boot: BootId::process(),
                 epoch,
@@ -582,6 +584,7 @@ async fn robstride_bench_only_and_damiao_feetech_unchanged() {
             static_restricted: false,
             holding_after_clear: false,
             mit_active: false,
+            has_active_trajectory: false,
             authority: PlanAuthority {
                 boot: BootId::process(),
                 epoch,
@@ -596,4 +599,96 @@ async fn robstride_bench_only_and_damiao_feetech_unchanged() {
         assert!(prepare_motion(&snap, &big_jog).is_ok());
         assert!(prepare_motion(&snap, &MotionRequest::home(None)).is_ok());
     }
+}
+
+#[tokio::test]
+async fn bench_only_jog_refuses_overlapping_j1_j2_active_trajectory_and_nonzero_velocity() {
+    use armd::rt_core::requests::motion::{
+        install_jog, prepare_motion, verify_motion_authority, MotionInstallError, MotionKind,
+        MotionPlanSnapshot, MotionRequest,
+    };
+
+    let sup_rs = build_robstride_6dof_supervisor();
+    {
+        let mut inner = sup_rs.inner().write().await;
+        inner.lease_enabled = false;
+        inner
+            .core
+            .set_unqualified_scan_status(armd::driver::UnqualifiedScanStatus::Clean);
+    }
+    sup_rs
+        .enable_torque(sup_rs.capture_admission_stamp())
+        .await
+        .expect("RobStride bench enable after clean scan");
+    let mut inner = sup_rs.inner().write().await;
+    let epoch = inner.safety.epoch_id();
+    let idle_snap = MotionPlanSnapshot::from_supervisor(&inner);
+    let base = idle_snap.commanded_positions.clone();
+    let mut j1_target = base.clone();
+    j1_target[0] += 0.08;
+    let mut j2_target = base.clone();
+    j2_target[1] += 0.08;
+
+    let j1_req = MotionRequest::jog(j1_target, None, Some(0.1));
+    let j2_req = MotionRequest::jog(j2_target.clone(), None, Some(0.1));
+
+    // 1. Both prepare cleanly against an idle snapshot; installing J1 starts an active trajectory.
+    let plan_j1 = prepare_motion(&idle_snap, &j1_req).expect("J1 idle bench jog prepares");
+    let plan_j2_raced = prepare_motion(&idle_snap, &j2_req).expect("J2 idle bench jog prepares");
+    let stamp1 = inner.current_admission_stamp();
+    install_jog(&mut inner, stamp1, &plan_j1.slot, plan_j1.heap_traj, Some(epoch), false)
+        .expect("J1 bench jog installs");
+    assert!(inner.active_trajectory.is_some());
+
+    // 2. Concurrent / overlapping J2 commit while J1 trajectory is active MUST be refused with
+    //    ADAPTER_UNQUALIFIED even at t=0 (when v0 is still 0.0).
+    let stamp2 = inner.current_admission_stamp();
+    let err_commit = install_jog(
+        &mut inner,
+        stamp2,
+        &plan_j2_raced.slot,
+        plan_j2_raced.heap_traj,
+        Some(epoch),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_commit, MotionInstallError::AdapterUnqualified);
+
+    // 3. Off-RT prepare_motion while J1 active trajectory is running MUST also refuse J2.
+    let active_snap = MotionPlanSnapshot::from_supervisor(&inner);
+    assert!(active_snap.has_active_trajectory);
+    let err_prep_active = prepare_motion(&active_snap, &j2_req).unwrap_err();
+    assert_eq!(
+        armd::api::rest::ApiError::from(err_prep_active).code.as_deref(),
+        Some("ADAPTER_UNQUALIFIED")
+    );
+
+    // 4. Even after active_trajectory clears, nonzero commanded_velocities[0] (J1 still moving)
+    //    MUST refuse J2 on both prepare_motion and verify_motion_authority.
+    inner.active_trajectory = None;
+    inner.commanded_velocities[0] = 0.05;
+    let moving_snap = MotionPlanSnapshot::from_supervisor(&inner);
+    let err_prep_vel = prepare_motion(&moving_snap, &j2_req).unwrap_err();
+    assert_eq!(
+        armd::api::rest::ApiError::from(err_prep_vel).code.as_deref(),
+        Some("ADAPTER_UNQUALIFIED")
+    );
+    let err_auth_vel = verify_motion_authority(
+        &inner,
+        MotionKind::Jog,
+        Some(0.1),
+        &j2_target,
+        Some(epoch),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_auth_vel, MotionInstallError::AdapterUnqualified);
+
+    // 5. Once J1 finishes (no active trajectory AND commanded_velocities == 0), J2 succeeds!
+    inner.commanded_velocities.fill(0.0);
+    let clean_snap = MotionPlanSnapshot::from_supervisor(&inner);
+    let plan_j2_clean = prepare_motion(&clean_snap, &j2_req).expect("J2 prepares once J1 stops");
+    let stamp3 = inner.current_admission_stamp();
+    install_jog(&mut inner, stamp3, &plan_j2_clean.slot, plan_j2_clean.heap_traj, Some(epoch), false)
+        .expect("J2 installs once J1 is stationary");
 }

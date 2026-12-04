@@ -793,6 +793,7 @@ async fn stalled_consumers_normal_refused_commits_urgent_stop_terminal_retiremen
             static_restricted: false,
             holding_after_clear: false,
             mit_active: false,
+            has_active_trajectory: false,
             authority: PlanAuthority {
                 boot: armd::rt_core::broker::BootId(1),
                 epoch: init_epoch,

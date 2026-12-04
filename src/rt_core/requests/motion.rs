@@ -185,6 +185,7 @@ pub struct MotionPlanSnapshot {
     pub static_restricted: bool,
     pub holding_after_clear: bool,
     pub mit_active: bool,
+    pub has_active_trajectory: bool,
     pub authority: PlanAuthority,
     pub workspace_revision: u64,
     pub motion_config_revision: u64,
@@ -236,6 +237,7 @@ impl MotionPlanSnapshot {
             static_restricted: inner.power.is_static_restricted(),
             holding_after_clear: inner.holding_after_clear(),
             mit_active: inner.mit_active(),
+            has_active_trajectory: inner.active_trajectory.is_some(),
             authority,
             workspace_revision,
             motion_config_revision,
@@ -276,6 +278,7 @@ impl MotionPlanSnapshot {
             static_restricted: snap.rt.owner.static_restricted,
             holding_after_clear: snap.rt.holding_after_clear,
             mit_active: false,
+            has_active_trajectory: snap.rt.owner.motion_active,
             authority: PlanAuthority {
                 boot: snap.rt.boot_id,
                 epoch: snap.obs.epoch_id,
@@ -466,13 +469,16 @@ fn map_admission_err(e: SafetyError) -> MotionInstallError {
 }
 
 /// Zero-allocation bench-only mode gate for `doc_based_unqualified` adapters:
-/// refuses Home/Park and restricts Jog to single-joint, `speed_scale <= 0.1`, `|delta| <= 0.1 rad`.
+/// refuses Home/Park and restricts Jog to one axis at a time (no active trajectory or moving axis),
+/// `speed_scale <= 0.1`, `|delta| <= 0.1 rad`.
 fn check_bench_only_motion(
     unqualified: bool,
     kind: MotionKind,
     speed_scale: Option<f64>,
     target: &[f32],
     commanded: &[f32],
+    commanded_velocities: &[f32],
+    has_active_trajectory: bool,
 ) -> Result<(), MotionInstallError> {
     if !unqualified {
         return Ok(());
@@ -481,6 +487,8 @@ fn check_bench_only_motion(
         MotionKind::Home | MotionKind::Park => Err(MotionInstallError::AdapterUnqualified),
         MotionKind::Jog => crate::supervisor::bench_gate::check_bench_only_joint_jog(
             commanded,
+            commanded_velocities,
+            has_active_trajectory,
             target,
             speed_scale,
         )
@@ -530,9 +538,15 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
         MotionKind::Home => &arm_cfg.home_positions,
         MotionKind::Park => arm_cfg.resting_positions(),
     };
-    if let Err(MotionInstallError::AdapterUnqualified) =
-        check_bench_only_motion(cfg.doc_based_unqualified, req.kind, req.speed_scale, raw_target, &snap.commanded_positions)
-    {
+    if let Err(MotionInstallError::AdapterUnqualified) = check_bench_only_motion(
+        cfg.doc_based_unqualified,
+        req.kind,
+        req.speed_scale,
+        raw_target,
+        &snap.commanded_positions,
+        &snap.commanded_velocities,
+        snap.has_active_trajectory,
+    ) {
         return Err(crate::supervisor::bench_gate::adapter_unqualified_arm_error(req.action_kind));
     }
     if let Err(err) = check_commissioning(arm_cfg, cfg.driver_present, cfg.driver_caps, req.kind, req.speed_scale, raw_target, &snap.commanded_positions) {
@@ -808,7 +822,15 @@ fn check_common_blockers(inner: &SupervisorInner) -> Result<(), MotionInstallErr
 
 /// Zero-allocation, side-effect-free authority & safety validation for jog/home/park commits.
 pub fn verify_motion_authority(inner: &SupervisorInner, kind: MotionKind, speed_scale: Option<f64>, target: &[f32], expected_epoch: Option<u64>, require_fresh_feedback: bool) -> Result<(), MotionInstallError> {
-    check_bench_only_motion(inner.is_doc_based_unqualified(), kind, speed_scale, target, &inner.commanded_positions)?;
+    check_bench_only_motion(
+        inner.is_doc_based_unqualified(),
+        kind,
+        speed_scale,
+        target,
+        &inner.commanded_positions,
+        &inner.commanded_velocities,
+        inner.active_trajectory.is_some(),
+    )?;
     check_commissioning(&inner.config, inner.driver.is_some(), inner.driver_caps, kind, speed_scale, target, &inner.commanded_positions)?;
     inner.check_terminal_fifo_for_new_action().map_err(map_admission_err)?;
     check_common_blockers(inner)?;

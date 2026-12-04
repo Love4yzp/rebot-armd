@@ -402,6 +402,7 @@ fn dual_owner_static_overload_trip_alarm_independent_of_torque_limit_and_restric
                 static_restricted: false,
                 holding_after_clear: false,
                 mit_active: false,
+                has_active_trajectory: false,
                 authority: PlanAuthority {
                     boot: BOOT,
                     epoch: ep,

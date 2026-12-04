@@ -324,6 +324,7 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
                 static_restricted: false,
                 holding_after_clear: false,
                 mit_active: false,
+                has_active_trajectory: false,
                 authority: armd::rt_core::requests::motion::PlanAuthority {
                     boot: snap.rt.boot_id,
                     epoch: snap.obs.epoch_id,

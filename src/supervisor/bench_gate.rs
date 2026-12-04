@@ -22,17 +22,31 @@ pub const BENCH_ONLY_MAX_STEP_RAD: f32 = 0.1;
 const SPEED_SCALE_EPS: f64 = 1e-6;
 const STEP_RAD_EPS: f32 = 1e-5;
 const AXIS_MOVED_EPS: f32 = 1e-5;
+const VEL_MOVING_EPS: f32 = 1e-4;
 
 /// Operator-facing English refusal message explaining bench-only limits and what evidence lifts them.
-pub const ADAPTER_UNQUALIFIED_MESSAGE: &str = "Motor adapter is doc_based_unqualified (bench-only mode: only enable/disable, stop/E-stop, motor_scan, and single-joint joint-space jog at speed_scale <= 0.1 with step <= 0.1 rad are allowed). Complete hardware bench and assembled-arm qualification evidence (causal torque feedback, fault/status verification, and bring-up checklist Stage 6) to lift this restriction.";
+pub const ADAPTER_UNQUALIFIED_MESSAGE: &str = "Motor adapter is doc_based_unqualified (bench-only mode: only enable/disable, stop/E-stop, motor_scan, and single-joint joint-space jog at speed_scale <= 0.1 with step <= 0.1 rad, one axis at a time, are allowed). Complete hardware bench and assembled-arm qualification evidence (causal torque feedback, fault/status verification, and bring-up checklist Stage 6) to lift this restriction.";
 
 /// Zero-allocation check for whether a joint-space jog target satisfies bench-only bounds:
-/// explicit `speed_scale <= 0.1`, at most one axis moved from `commanded`, and `|delta| <= 0.1 rad`.
+/// explicit `speed_scale <= 0.1`, no active trajectory, no axis with nonzero commanded velocity,
+/// at most one axis moved from `commanded`, and `|delta| <= 0.1 rad`.
 pub fn check_bench_only_joint_jog(
     commanded: &[f32],
+    commanded_velocities: &[f32],
+    has_active_trajectory: bool,
     target: &[f32],
     speed_scale: Option<f64>,
 ) -> Result<(), &'static str> {
+    if has_active_trajectory {
+        return Err(ADAPTER_UNQUALIFIED_CODE);
+    }
+    if commanded_velocities.len() != commanded.len()
+        || commanded_velocities
+            .iter()
+            .any(|&v| !v.is_finite() || v.abs() > VEL_MOVING_EPS)
+    {
+        return Err(ADAPTER_UNQUALIFIED_CODE);
+    }
     let Some(scale) = speed_scale else {
         return Err(ADAPTER_UNQUALIFIED_CODE);
     };
