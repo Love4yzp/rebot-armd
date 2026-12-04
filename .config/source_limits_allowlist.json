@@ -8,7 +8,7 @@
     "src/diagnostics/tick.rs": 3337,
     "src/measure_multiview.rs": 3315,
     "src/mit.rs": 7042,
-    "src/model.rs": 4612,
+    "src/model.rs": 4624,
     "src/motion.rs": 3577,
     "src/motor_mode.rs": 3646,
     "src/policy_runtime/runner.rs": 7468,
