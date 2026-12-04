@@ -81,7 +81,7 @@ rebot-armd 分三层。核心可在任何受支持的控制器上运行；套件
 | 残差力矩、碰撞保护 | 6 个手臂关节 |
 | 笛卡尔动作、抓取、放置、重力补偿 | 6 个手臂关节，夹爪为第 7 关节（`dof` 7） |
 
-tip 坐标系是工作空间检查点和笛卡尔目标所在的坐标系；使用链时相机安装（`cam_mount`）以倒数第二个关节为腕部轴。Profile：[`profiles/rebot_b601_rs.json`](../profiles/rebot_b601_rs.json)（B601-RS，未在实机验证），模板 [`kits/_template/profile/example_urdf.json`](../kits/_template/profile/example_urdf.json)。
+tip 坐标系是工作空间检查点和笛卡尔目标所在的坐标系；使用链时相机安装（`cam_mount`）以倒数第二个关节为腕部轴。Profile：[`profiles/rebot_b601_rs.json`](../profiles/rebot_b601_rs.json)（B601-RS，`doc_based_unqualified`，未在实机验证）、[`profiles/star_arm102.json`](../profiles/star_arm102.json)（FashionStar / Star ARM102，`doc_based_unqualified`，占位 URDF 见 [`kits/fashionstar/profile/star_arm102.placeholder.urdf`](../kits/fashionstar/profile/star_arm102.placeholder.urdf)），以及模板 [`kits/_template/profile/example_urdf.json`](../kits/_template/profile/example_urdf.json)。硬件上电与首测清单见 [rs_fs_bringup.zh-CN.md](rs_fs_bringup.zh-CN.md)。
 - 抓取设置也可来自 `ARMD_GRASP_SETUP`（运行时修改并持久化）。
 - 运行时禁入盒（`ARMD_KEEPOUT`，默认 `/userdata/rebot-teleop/keepout.json`）存在时追加到 `workspace.keepout_boxes`（不能删除 profile 中的禁入盒）；命名姿态保存在 `ARMD_POSES`（默认 `/userdata/rebot-teleop/poses.json`）；运行时碰撞保护设置保存在 `ARMD_COLLISION`（默认 `/userdata/rebot-teleop/collision.json`），存在时替换 `collision.enabled`。这些文件由单个写入线程按顺序写入（唯一临时文件、fsync、重命名、目录 fsync；旧状态不会覆盖新状态）；启动时文件无效则记录日志并重命名为 `<name>.bad-<unix 秒>`。
 
@@ -202,6 +202,9 @@ kits/
     hardware/                相机支架 CAD，CERN-OHL-W-2.0（单独 LICENSE）
     calibration/             各支架相机俯角、内参占位值、抓取设置默认值
     docs/                    接线、组装、已验证能力
+  recamera-soarm101/         SO-ARM101 套件（认证中）
+  robstride/                 RobStride（reBot B601-RS）套件手册与 profile 链接（doc_based_unqualified）
+  fashionstar/               FashionStar（Star ARM102）套件手册、profile 链接与 URDF 占位文件（doc_based_unqualified）
 ```
 
 ## 制作第三方套件
