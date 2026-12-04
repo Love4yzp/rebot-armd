@@ -94,7 +94,7 @@ pub use setup::{
     load_setup, load_setup_for_tool, precheck_setup_update, prepare_setup_update,
     refuse_calibrated_fields, serialize_setup_for_tool, setup_path_from_env, update_setup,
     AcquireCameraDown, GraspDeps, GraspSetup, HeightProbeMode, HeightSource, LoadOutcome, PreOpen,
-    PreparedGraspSetup, WidthSource, YawSource, CALIBRATED_FIELDS, CAMERA_DOWN_AUTO_TILT_DEG,
+    PreparedGraspSetup, TableZSource, WidthSource, YawSource, CALIBRATED_FIELDS, CAMERA_DOWN_AUTO_TILT_DEG,
     DEFAULT_SETUP_PATH,
 };
 pub(crate) use setup::log_grasp_width_check;

@@ -4,7 +4,7 @@
 use crate::calibration::{
     effective_floor_for_with_grasp, CalibrationFile, CalibrationStale, FLOOR_BELOW_TABLE_M,
 };
-use crate::grasp::{prepare_setup_update, GraspSetup};
+use crate::grasp::{prepare_setup_update, GraspSetup, TableZSource};
 use crate::jog::snapshot::{
     resolve_jog_floor_margin_m, served_period_s, JogModel, KinSnapshot, DEFAULT_JOG_FLOOR_MARGIN_M,
     FEETECH_JOG_FLOOR_MARGIN_M,
@@ -47,8 +47,8 @@ fn grasp_setup_third_floor_source_priority_and_refresh() {
     assert_eq!(z, None);
 
     // 2. Explicit manual or tcp_touch GraspSetup acts as third source when no valid calibration exists.
-    for tag in ["manual", "tcp_touch"] {
-        let gs = GraspSetup { table_z_m: 0.050, table_z_source: Some(tag.into()), ..Default::default() };
+    for tag in [TableZSource::Manual, TableZSource::TcpTouch] {
+        let gs = GraspSetup { table_z_m: 0.050, table_z_source: Some(tag), ..Default::default() };
         let (eff, src, z) = effective_floor_for_with_grasp(profile_floor, None, "fp", None, &tool, Some(&gs));
         assert_eq!(src, "grasp_setup");
         assert!((f64::from(eff) - (0.050 - FLOOR_BELOW_TABLE_M)).abs() < 1e-6, "eff={eff}");
@@ -68,7 +68,7 @@ fn grasp_setup_third_floor_source_priority_and_refresh() {
         stale: Some(CalibrationStale { reason: "zero".into(), at: "2026-12-04T00:00:00Z".into() }),
         ..Default::default()
     };
-    let gs = GraspSetup { table_z_m: 0.060, table_z_source: Some("tcp_touch".into()), ..Default::default() };
+    let gs = GraspSetup { table_z_m: 0.060, table_z_source: Some(TableZSource::TcpTouch), ..Default::default() };
     let (eff, src, _) = effective_floor_for_with_grasp(profile_floor, Some(&cal), "fp", None, &tool, Some(&gs));
     assert_eq!(src, "grasp_setup");
     assert!((f64::from(eff) - 0.057).abs() < 1e-6);
@@ -83,7 +83,7 @@ fn grasp_setup_third_floor_source_priority_and_refresh() {
     // 5. prepare_setup_update stamps "manual" on manual table_z_m patch; set_grasp_setup refreshes floor.
     let mut inner = SupervisorInner::new(dm_cfg());
     let prep = prepare_setup_update(&inner, &json!({"table_z_m": 0.040}), None, false).unwrap();
-    assert_eq!(prep.setup.table_z_source.as_deref(), Some("manual"));
+    assert_eq!(prep.setup.table_z_source, Some(TableZSource::Manual));
     inner.set_grasp_setup(prep.setup);
     assert_eq!(inner.floor_source, "grasp_setup");
     let ws_floor = inner.config.workspace.as_ref().unwrap().floor_z_m;

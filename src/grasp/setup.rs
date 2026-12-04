@@ -28,7 +28,7 @@ pub struct GraspSetup {
     /// or `None` for the unset profile default. Only an explicitly set `table_z_m` feeds the
     /// effective workspace floor (`source = "grasp_setup"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub table_z_source: Option<String>,
+    pub table_z_source: Option<TableZSource>,
     /// TCP (end_link origin = jaw tips) height above the table for approach and centring (m).
     pub approach_height_m: f64,
     /// TCP height above the table when the jaws close (m).
@@ -159,6 +159,14 @@ pub struct GraspSetup {
     pub tasks: BTreeMap<String, GraspTask>,
 }
 
+
+/// Origin of `GraspSetup.table_z_m` (`"tcp_touch"` or `"manual"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableZSource {
+    TcpTouch,
+    Manual,
+}
 
 /// Object height source (`height_sources`, `height_record`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,10 +316,6 @@ impl GraspSetup {
         let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(msg.to_string()) };
         check((0.0..=20.0).contains(&self.max_tool_tilt_deg), "max_tool_tilt_deg must be in [0, 20]")?;
         check((-0.5..=0.5).contains(&self.table_z_m), "table_z_m must be in [-0.5, 0.5] m")?;
-        check(
-            self.table_z_source.as_deref().is_none_or(|s| matches!(s, "tcp_touch" | "manual")),
-            "table_z_source must be null, \"tcp_touch\", or \"manual\"",
-        )?;
         // >= TABLE_CLEARANCE_M: the jaw tips (TCP) at the grasp height are within the clearance rule
         check(self.grasp_height_m >= TABLE_CLEARANCE_M && self.grasp_height_m <= 0.2, "grasp_height_m must be in [0.005, 0.2] m")?;
         check(self.approach_height_m >= self.grasp_height_m + 0.02 && self.approach_height_m <= 0.4,

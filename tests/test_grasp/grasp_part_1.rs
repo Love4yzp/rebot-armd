@@ -1128,7 +1128,7 @@ fn camera_tilt_change_is_busy_while_a_macro_runs() {
     let err = grasp::update_setup(&mut inner, &json!({"camera_tilt_deg": 25.0})).unwrap_err();
     assert_eq!(armd::api::rest::ApiError::from(err).code.as_deref(), Some("MOTION_BUSY"));
     assert_eq!(inner.config.camera_mount.tilt_deg, 0.0);
-    grasp::update_setup(&mut inner, &json!({"table_z_m": 0.01})).expect("non-geometry field");
+    grasp::update_setup(&mut inner, &json!({"approach_height_m": 0.16})).expect("non-geometry field");
     assert_eq!(inner.workspace_revision, input.workspace_revision, "the running grasp's plans stay fresh");
     let mut inner = common::sim_at(ArmConfig::rebot_dm(), &common::INSPECT);
     inner.set_grasp_setup(GraspSetup::default());
