@@ -19,6 +19,8 @@ const CFG = {
   gripClosed: 0.0,            // J6 rad at 0 % open
   gripOpen: -5.7,             // J7 rad at 100 % open (measured mechanical stop -5.87; open is negative)
   speeds: [0.3, 0.6, 1.0],    // fraction of joint max velocity
+  defaultSpeeds: [0.3, 0.6, 1.0],
+  benchSpeeds: [0.05, 0.1],   // doc_based_unqualified bench-only presets (5% / 10%)
   video: {
     mjpeg: QS.get('video') || '',                           // explicit MJPEG URL overrides the ws stream
     // Camera app H.264-over-WebSocket (debug_stream, --stream-mode ws).
@@ -184,6 +186,7 @@ const S = {
   rtt: null, lastReqAt: 0,
   state: 'Offline', fault: '', faultCode: null,
   speedIdx: 1,
+  docBasedUnqualified: false,
   clientId: CLIENT_ID,
   presetRunning: false,
   ctl: 'joint', input: 'btn',

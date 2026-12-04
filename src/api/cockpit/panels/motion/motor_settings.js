@@ -894,6 +894,9 @@ async function msScanRun(retried = false) {
   MS_SCAN.data = data;
   MS_SCAN.err = null;
   MS_SCAN.scannedAt = Date.now();
+  if (typeof data.doc_based_unqualified === 'boolean' && typeof applyBenchSpeedMode === 'function') {
+    applyBenchSpeedMode(data.doc_based_unqualified);
+  }
   renderMotorSettings();
   return data;
 }

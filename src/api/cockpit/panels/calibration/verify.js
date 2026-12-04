@@ -1040,6 +1040,9 @@ async function loadOwnerDiagnostics() {
         legacy_only_routes: nextRoutes,
       };
       renderOwnerStatus();
+      if (typeof applyBenchSpeedMode === 'function' && (S.ownerDiag.startup_notice != null || d.doc_based_unqualified === true)) {
+        applyBenchSpeedMode(true);
+      }
       if (prevOwner !== S.ownerDiag.effective_owner || prevReason !== S.ownerDiag.owner_reason || prevRoutes !== JSON.stringify(nextRoutes)) {
         if (prevOwner != null && prevOwner !== S.ownerDiag.effective_owner && (S.ownerDiag.effective_owner === 'executor' || S.ownerDiag.effective_owner === 'legacy') && typeof loadSchema === 'function') {
           loadSchema();

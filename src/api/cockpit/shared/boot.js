@@ -9,6 +9,14 @@
 }
 schemaReady = loadSchema();
 loadOwnerDiagnostics();
+fetch('/api/v1/safety/describe', { cache: 'no-store' })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((d) => {
+    if (d && typeof applyBenchSpeedMode === 'function') {
+      applyBenchSpeedMode(d?.hardware?.doc_based_unqualified === true);
+    }
+  })
+  .catch(() => {});
 loadAuthStatus();
 setInterval(() => { if (S.auth.role === 'operator') { renderOpBadge(); opCheckExpiry(); } }, 10000); // minutes left on the badge, renewal before the end of a flow
 initSandbox();
