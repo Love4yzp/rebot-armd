@@ -288,16 +288,22 @@ impl ShadowClock {
         self.clock.as_ref().map_or_else(Instant::now, |c| c.now())
     }
 
+    /// Convert any `Instant` (including pre-origin instants) into biased monotonic µs relative to `origin`.
+    #[inline]
+    pub(crate) fn instant_to_us_from_origin(origin: Instant, ts: Instant) -> u64 {
+        if ts >= origin {
+            let delta = ts.duration_since(origin).as_micros().min(u128::from(u64::MAX)) as u64;
+            SHADOW_ORIGIN_BIAS_US.saturating_add(delta)
+        } else {
+            let delta = origin.duration_since(ts).as_micros().min(u128::from(u64::MAX)) as u64;
+            SHADOW_ORIGIN_BIAS_US.saturating_sub(delta)
+        }
+    }
+
     /// Convert any `Instant` (including pre-origin instants) into biased monotonic µs.
     #[inline]
     pub fn instant_to_us(&self, ts: Instant) -> u64 {
-        if ts >= self.origin {
-            let delta = ts.duration_since(self.origin).as_micros().min(u128::from(u64::MAX)) as u64;
-            SHADOW_ORIGIN_BIAS_US.saturating_add(delta)
-        } else {
-            let delta = self.origin.duration_since(ts).as_micros().min(u128::from(u64::MAX)) as u64;
-            SHADOW_ORIGIN_BIAS_US.saturating_sub(delta)
-        }
+        Self::instant_to_us_from_origin(self.origin, ts)
     }
 
     /// Advance monotonic owner `now_us` from an `Instant`.
@@ -1358,13 +1364,11 @@ impl ShadowRuntime {
         if !has_mode_rb {
             seed_state_native_modes(&mut state);
         }
+        let clock = ShadowClock::new(driver_clock.clone());
         let (tx, rx) = RingBuffer::<ShadowRecord>::new(SHADOW_RING_CAPACITY);
         let consumer_state = state.clone();
         let hub = Arc::new(TorqueShadowHub::enabled(
-            rx,
-            consumer_state,
-            Arc::clone(&overflow),
-            ShadowOwner::Legacy,
+            rx, consumer_state, Arc::clone(&overflow), ShadowOwner::Legacy, clock.origin, driver_clock,
         ));
         let inner = Box::new(ShadowRuntimeInner {
             state,
@@ -1379,7 +1383,7 @@ impl ShadowRuntime {
             enabled: true,
             owner: ShadowOwner::Legacy,
             vendor,
-            clock: ShadowClock::new(driver_clock),
+            clock,
             next_input_seq: 1,
             next_order_seq: 1,
             next_live_op_id: 1,
@@ -1466,6 +1470,7 @@ impl ShadowRuntime {
         // installing the new driver clock and reinitializing the state mirrors.
         self.flush_deferred_steps();
         self.vendor = vendor;
+        let consumer_clock = driver_clock.clone();
         self.clock = ShadowClock::new(driver_clock);
         if !self.enabled {
             return;
@@ -1524,7 +1529,9 @@ impl ShadowRuntime {
         }
         // Preserve `next_input_seq` and all session overflow watermarks/counters across remount!
         if let Some(ref hub) = self.hub {
-            hub.reinit_consumer_preserving_session(rx, consumer_state, self.next_input_seq);
+            hub.reinit_consumer_preserving_session(
+                rx, consumer_state, self.next_input_seq, self.clock.origin, consumer_clock,
+            );
         }
     }
 
@@ -3379,55 +3386,54 @@ struct TorqueShadowConsumer {
     pending_disable: Option<PendingDisableExpectation>,
     pending_stop_settle: Option<super::shadow_parity::PendingStopSettle>,
     enable_deadline_unverified: bool,
+    clock_origin: Instant,
+    consumer_clock: Option<Arc<dyn DriverClock>>,
     bb_queue: Option<ShadowBbQueue>,
 }
 
 impl TorqueShadowConsumer {
     fn new_disabled() -> Self {
         Self {
-            enabled: false,
-            rx: None,
-            state: None,
-            prev_state: None,
-            expected_seq: 1,
-            first_unverifiable_seq: None,
-            overflow_logged_bb: false,
-            events_processed: 0,
-            comparisons_total: 0,
+            enabled: false, rx: None, state: None, prev_state: None,
+            expected_seq: 1, first_unverifiable_seq: None, overflow_logged_bb: false,
+            events_processed: 0, comparisons_total: 0,
             taxonomy: DivergenceTaxonomyCounts::default(),
             coverage_gaps: CoverageGapCounts::default(),
             comparisons_by_kind: EventKindComparisonCounts::default(),
             last_state: ShadowLastState::default(),
             recent_divergences: std::collections::VecDeque::new(),
-            pending_disable: None,
-            pending_stop_settle: None,
+            pending_disable: None, pending_stop_settle: None,
             enable_deadline_unverified: false,
-            bb_queue: None,
+            clock_origin: Instant::now(), consumer_clock: None, bb_queue: None,
         }
     }
 
-    fn new_enabled(rx: Consumer<ShadowRecord>, state: Box<TorqueState>) -> Self {
+    fn new_enabled(
+        rx: Consumer<ShadowRecord>,
+        state: Box<TorqueState>,
+        clock_origin: Instant,
+        consumer_clock: Option<Arc<dyn DriverClock>>,
+    ) -> Self {
         let prev_state = state.clone();
         Self {
-            enabled: true,
-            rx: Some(rx),
-            state: Some(state),
-            prev_state: Some(prev_state),
-            expected_seq: 1,
-            first_unverifiable_seq: None,
-            overflow_logged_bb: false,
-            events_processed: 0,
-            comparisons_total: 0,
+            enabled: true, rx: Some(rx), state: Some(state), prev_state: Some(prev_state),
+            expected_seq: 1, first_unverifiable_seq: None, overflow_logged_bb: false,
+            events_processed: 0, comparisons_total: 0,
             taxonomy: DivergenceTaxonomyCounts::default(),
             coverage_gaps: CoverageGapCounts::default(),
             comparisons_by_kind: EventKindComparisonCounts::default(),
             last_state: ShadowLastState::default(),
             recent_divergences: std::collections::VecDeque::with_capacity(RECENT_DIVERGENCES_CAP),
-            pending_disable: None,
-            pending_stop_settle: None,
+            pending_disable: None, pending_stop_settle: None,
             enable_deadline_unverified: false,
-            bb_queue: None,
+            clock_origin, consumer_clock, bb_queue: None,
         }
+    }
+
+    #[inline]
+    fn consumer_now_us(&self) -> u64 {
+        let now = self.consumer_clock.as_ref().map_or_else(Instant::now, |c| c.now());
+        ShadowClock::instant_to_us_from_origin(self.clock_origin, now).max(self.last_state.now_us)
     }
 
     fn effective_atomic_cutoff(atomics: &ShadowOverflowAtomics) -> Option<u64> {
@@ -3600,6 +3606,14 @@ impl TorqueShadowConsumer {
 
         let post_cutoff = Self::effective_atomic_cutoff(atomics);
         self.update_cutoff(post_cutoff, atomics, active_owner);
+        if self.first_unverifiable_seq.is_none() && self.pending_stop_settle.is_some() {
+            let now_us = self.consumer_now_us();
+            if let Some((pending, detail)) =
+                super::shadow_parity::expire_pending_stop_settle_at(&mut self.pending_stop_settle, now_us)
+            {
+                self.push_divergence(super::shadow_parity::stop_settle_divergence_entry(pending, now_us, detail), atomics);
+            }
+        }
         drained
     }
 
@@ -3607,65 +3621,35 @@ impl TorqueShadowConsumer {
         let ev_kind = ShadowEventKind::from_record(&rec);
         self.comparisons_by_kind.bump_event(ev_kind);
         self.last_state = ShadowLastState {
-            drive_state: rec.post_drive_state,
-            torque_intent: rec.post_intent,
-            release_id: rec.release_id,
-            now_us: rec.now_us,
+            drive_state: rec.post_drive_state, torque_intent: rec.post_intent,
+            release_id: rec.release_id, now_us: rec.now_us,
         };
 
         // 1. Coverage gap accounting (preserve structured entry in recent_divergences).
         if let Some(gap) = rec.coverage_gap {
             self.taxonomy.coverage_gap += 1;
             self.coverage_gaps.bump(gap);
-            self.comparisons_by_kind
-                .bump_category(ev_kind, DivergenceCategory::CoverageGap);
+            self.comparisons_by_kind.bump_category(ev_kind, DivergenceCategory::CoverageGap);
             self.push_recent(ShadowDivergenceEntry {
-                seq: rec.seq,
-                release_id: rec.release_id,
-                now_us: rec.now_us,
-                owner: rec.owner,
-                event_kind: Some(ev_kind),
-                category: DivergenceCategory::CoverageGap,
-                detail: format!("coverage gap: {gap:?}"),
-                violation: None,
-                coverage_gap: Some(gap),
-                reviewed_pr2: None,
+                seq: rec.seq, release_id: rec.release_id, now_us: rec.now_us, owner: rec.owner,
+                event_kind: Some(ev_kind), category: DivergenceCategory::CoverageGap,
+                detail: format!("coverage gap: {gap:?}"), violation: None, coverage_gap: Some(gap), reviewed_pr2: None,
             });
         }
 
-        if matches!(rec.event, Some(Event::Release { .. })) {
-            if let Some((pending, detail)) =
-                super::shadow_parity::step_pending_stop_settle(&mut self.pending_stop_settle, &rec)
-            {
-                self.push_divergence(
-                    ShadowDivergenceEntry {
-                        seq: rec.seq,
-                        release_id: rec.release_id,
-                        now_us: rec.now_us,
-                        owner: pending.owner,
-                        event_kind: Some(pending.ev_kind),
-                        category: DivergenceCategory::OutcomeRefusalMismatch,
-                        detail,
-                        violation: None,
-                        coverage_gap: None,
-                        reviewed_pr2: None,
-                    },
-                    atomics,
-                );
-            }
+        // Check stop-settle deadline/ticks on EVERY ordered record FIRST (before recalibration cancel).
+        if let Some((pending, detail)) =
+            super::shadow_parity::step_pending_stop_settle_on_record(&mut self.pending_stop_settle, &rec)
+        {
+            self.push_divergence(super::shadow_parity::stop_settle_divergence_entry(pending, rec.now_us, detail), atomics);
         }
         // 2. Expire unresolved predicted disable obligations on release / transition-wake boundaries
         //    using the replayed reducer dispatch lifecycle and exact effective deadline (never
         //    prematurely dropping an active budget-paused dispatch that is still within deadline).
-        if matches!(
-            rec.event,
-            Some(Event::Release { .. } | Event::TransitionWake { .. })
-        ) {
+        if matches!(rec.event, Some(Event::Release { .. } | Event::TransitionWake { .. })) {
             if let Some(pending) = self.pending_disable {
                 let dispatch_gone_in_reducer = self.state.as_ref().is_some_and(|st| {
-                    st.groups[0]
-                        .pending_disable_dispatch
-                        .is_none_or(|p| p.dispatch_id != pending.dispatch_id)
+                    st.groups[0].pending_disable_dispatch.is_none_or(|p| p.dispatch_id != pending.dispatch_id)
                 });
                 let past_deadline = pending.deadline_us > 0 && rec.now_us >= pending.deadline_us;
                 let stale_after_gone = dispatch_gone_in_reducer
@@ -3674,23 +3658,13 @@ impl TorqueShadowConsumer {
                     self.pending_disable = None;
                     self.push_divergence(
                         ShadowDivergenceEntry {
-                            seq: rec.seq,
-                            release_id: rec.release_id,
-                            now_us: rec.now_us,
-                            owner: pending.owner,
-                            event_kind: Some(ev_kind),
-                            category: DivergenceCategory::ExtraAction,
+                            seq: rec.seq, release_id: rec.release_id, now_us: rec.now_us, owner: pending.owner,
+                            event_kind: Some(ev_kind), category: DivergenceCategory::ExtraAction,
                             detail: format!(
                                 "predicted disable {:?} (dispatch_id={}, gen={}) unfulfilled for recipients {:#x} by release {}",
-                                pending.kind,
-                                pending.dispatch_id,
-                                pending.generation,
-                                pending.remaining_recipients.raw(),
-                                rec.release_id
+                                pending.kind, pending.dispatch_id, pending.generation, pending.remaining_recipients.raw(), rec.release_id
                             ),
-                            violation: None,
-                            coverage_gap: None,
-                            reviewed_pr2: None,
+                            violation: None, coverage_gap: None, reviewed_pr2: None,
                         },
                         atomics,
                     );
@@ -3724,16 +3698,10 @@ impl TorqueShadowConsumer {
                     if let Some(v) = violation_opt {
                         self.push_divergence(
                             ShadowDivergenceEntry {
-                                seq: rec.seq,
-                                release_id: rec.release_id,
-                                now_us: rec.now_us,
-                                owner: rec.owner,
-                                event_kind: Some(ev_kind),
-                                category: DivergenceCategory::InvariantViolation,
+                                seq: rec.seq, release_id: rec.release_id, now_us: rec.now_us, owner: rec.owner,
+                                event_kind: Some(ev_kind), category: DivergenceCategory::InvariantViolation,
                                 detail: format!("reducer invariant violation: {:?}", v.kind),
-                                violation: Some(v),
-                                coverage_gap: None,
-                                reviewed_pr2: None,
+                                violation: Some(v), coverage_gap: None, reviewed_pr2: None,
                             },
                             atomics,
                         );
@@ -4675,8 +4643,10 @@ impl TorqueShadowHub {
         state: Box<TorqueState>,
         overflow: Arc<ShadowOverflowAtomics>,
         owner: ShadowOwner,
+        clock_origin: Instant,
+        consumer_clock: Option<Arc<dyn DriverClock>>,
     ) -> Self {
-        let consumer = TorqueShadowConsumer::new_enabled(rx, state);
+        let consumer = TorqueShadowConsumer::new_enabled(rx, state, clock_origin, consumer_clock);
         let initial_snap = consumer.snapshot(&overflow, owner, 0, 0);
         Self {
             core: Arc::new(ShadowHubCore {
@@ -4758,6 +4728,8 @@ impl TorqueShadowHub {
         rx: Consumer<ShadowRecord>,
         state: Box<TorqueState>,
         next_expected_seq: u64,
+        clock_origin: Instant,
+        consumer_clock: Option<Arc<dyn DriverClock>>,
     ) {
         if !self.core.enabled {
             return;
@@ -4771,6 +4743,8 @@ impl TorqueShadowHub {
         c.pending_disable = None;
         c.pending_stop_settle = None;
         c.enable_deadline_unverified = false;
+        c.clock_origin = clock_origin;
+        c.consumer_clock = consumer_clock;
         let owner = self.core.active_owner();
         let snap = c.snapshot(
             &self.core.overflow,
@@ -4779,6 +4753,23 @@ impl TorqueShadowHub {
             self.core.bb_dropped.load(Ordering::Relaxed),
         );
         *self.core.published.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+    }
+
+    /// Test-only consumer clock injection for idle stop-settle expiry verification.
+    #[doc(hidden)]
+    pub fn set_consumer_clock_for_test(
+        &self,
+        clock: Option<Arc<dyn DriverClock>>,
+        origin_override: Option<Instant>,
+    ) {
+        if !self.core.enabled {
+            return;
+        }
+        let mut c = self.core.consumer.lock().unwrap_or_else(|e| e.into_inner());
+        c.consumer_clock = clock;
+        if let Some(o) = origin_override {
+            c.clock_origin = o;
+        }
     }
 
     /// Lock-free active owner update (never acquires comparator mutex or waits on disk I/O).

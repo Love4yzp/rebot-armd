@@ -3,7 +3,7 @@
 
 use super::pr3_model::{envelope_blocks_rest_gate, partial_disable_covers_channels};
 use super::reducer::is_rest_gate_participant;
-use super::shadow::{CoverageGapKind, DivergenceCategory, ShadowOwner, ShadowRecord};
+use super::shadow::{CoverageGapKind, DivergenceCategory, ShadowDivergenceEntry, ShadowOwner, ShadowRecord};
 use super::shadow_metrics::ShadowEventKind;
 use super::types::*;
 
@@ -15,11 +15,12 @@ pub(crate) const STOP_SETTLE_MAX_TICKS: u8 = 3;
 /// `Stop` or `LeaseLoss` before flagging a real stop parity divergence (100 ms).
 pub(crate) const STOP_SETTLE_MAX_US: u64 = 100 * US_PER_MS;
 
-/// Deferred stop-settle obligation tracked off-thread by `TorqueShadowConsumer` (S3):
-/// when live is still `SafetyState::Moving` at Stop/LeaseLoss enqueue time (intent already agrees),
-/// wait up to `STOP_SETTLE_MAX_TICKS` releases / `STOP_SETTLE_MAX_US` for live to leave `Moving`.
+/// Deferred stop-settle obligation tracked off-thread by `TorqueShadowConsumer`:
+/// keeps the oldest pending Stop/LeaseLoss whose intent matches while live is still `Moving`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PendingStopSettle {
+    pub seq: u64,
+    pub release_id: u64,
     pub stop_now_us: u64,
     pub owner: ShadowOwner,
     pub ev_kind: ShadowEventKind,
@@ -29,23 +30,55 @@ pub(crate) struct PendingStopSettle {
     pub ticks_observed: u8,
 }
 
-/// Evaluate Stop / LeaseLoss settle progression on a subsequent `Event::Release`.
-/// Returns `Some((pending, detail))` when live remains `Moving` past the settle bound.
-pub(crate) fn step_pending_stop_settle(
+/// Expire a pending Stop/LeaseLoss settle obligation if `now_us >= stop_now_us + STOP_SETTLE_MAX_US`.
+/// Consumes `slot` on expiry so at most ONE `OutcomeRefusalMismatch` is emitted for the original stop.
+pub(crate) fn expire_pending_stop_settle_at(
+    slot: &mut Option<PendingStopSettle>,
+    now_us: u64,
+) -> Option<(PendingStopSettle, String)> {
+    let pending = (*slot)?;
+    let deadline_us = pending.stop_now_us.saturating_add(STOP_SETTLE_MAX_US);
+    if now_us >= deadline_us {
+        *slot = None;
+        let elapsed_us = now_us.saturating_sub(pending.stop_now_us);
+        let detail = format!(
+            "stop parity mismatch ({:?}): live remained Moving at {} us >= {} us bound ({} moving releases); pred=(state={:?}, stopped=true, intent={:?})",
+            pending.stop_kind,
+            elapsed_us,
+            STOP_SETTLE_MAX_US,
+            pending.ticks_observed,
+            pending.pred_drive_state,
+            pending.pred_intent
+        );
+        return Some((pending, detail));
+    }
+    None
+}
+
+/// Evaluate Stop / LeaseLoss settle progression on EVERY ordered record:
+/// 1. FIRST expire if `rec.now_us >= stop_now_us + 100_000` (even on a stopped release or recalibration).
+/// 2. ELSE on `Event::Release`: stopped clears; moving increments count and expires at `>= 3`.
+pub(crate) fn step_pending_stop_settle_on_record(
     slot: &mut Option<PendingStopSettle>,
     rec: &ShadowRecord,
 ) -> Option<(PendingStopSettle, String)> {
+    if let Some(expired) = expire_pending_stop_settle_at(slot, rec.now_us) {
+        return Some(expired);
+    }
+    if !matches!(rec.event, Some(Event::Release { .. })) {
+        return None;
+    }
     let mut pending = (*slot)?;
     if rec.live.live_stopped {
         *slot = None;
         return None;
     }
     pending.ticks_observed = pending.ticks_observed.saturating_add(1);
-    let elapsed_us = rec.now_us.saturating_sub(pending.stop_now_us);
-    if pending.ticks_observed > STOP_SETTLE_MAX_TICKS || elapsed_us > STOP_SETTLE_MAX_US {
+    if pending.ticks_observed >= STOP_SETTLE_MAX_TICKS {
         *slot = None;
+        let elapsed_us = rec.now_us.saturating_sub(pending.stop_now_us);
         let detail = format!(
-            "stop parity mismatch ({:?}): live remained Moving after {} ticks ({} us > bound); pred=(state={:?}, stopped=true, intent={:?})",
+            "stop parity mismatch ({:?}): live remained Moving after {} moving releases ({} us); pred=(state={:?}, stopped=true, intent={:?})",
             pending.stop_kind,
             pending.ticks_observed,
             elapsed_us,
@@ -58,9 +91,29 @@ pub(crate) fn step_pending_stop_settle(
     None
 }
 
+/// Build the single `OutcomeRefusalMismatch` entry attributed to an expired pending stop.
+pub(crate) fn stop_settle_divergence_entry(
+    pending: PendingStopSettle,
+    now_us: u64,
+    detail: String,
+) -> ShadowDivergenceEntry {
+    ShadowDivergenceEntry {
+        seq: pending.seq,
+        release_id: pending.release_id,
+        now_us,
+        owner: pending.owner,
+        event_kind: Some(pending.ev_kind),
+        category: DivergenceCategory::OutcomeRefusalMismatch,
+        detail,
+        violation: None,
+        coverage_gap: None,
+        reviewed_pr2: None,
+    }
+}
+
 /// Check if an `Event::Stop` mismatch is solely live still being in `SafetyState::Moving`
 /// (with matching `torque_intent`) and should be deferred via `PendingStopSettle` instead of
-/// immediately flagging a divergence. Returns `true` if deferred into `slot`.
+/// immediately flagging a divergence. Keeps the oldest pending Stop/LeaseLoss in `slot`.
 pub(crate) fn try_defer_stop_settle(
     slot: &mut Option<PendingStopSettle>,
     rec: &ShadowRecord,
@@ -79,6 +132,8 @@ pub(crate) fn try_defer_stop_settle(
     if rec.post_intent == rec.live.live_intent && pred_stopped && !rec.live.live_stopped {
         if slot.is_none() {
             *slot = Some(PendingStopSettle {
+                seq: rec.seq,
+                release_id: rec.release_id,
                 stop_now_us: rec.now_us,
                 owner: rec.owner,
                 ev_kind,
