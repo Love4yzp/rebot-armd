@@ -1,0 +1,141 @@
+<mujoco model="sensecap_one_pcb_cell">
+  <!--
+    SenseCAP ONE Communication Board V2.0 Pick-and-Place Cell:
+      - Two identical black keyed fixtures (12.5 x 12.5 x 1.1 cm = 0.125 x 0.125 x 0.011 m):
+          Tray A (infeed):      center (0.260, -0.105, 0.000)
+          Tray B (destination): center (0.260, +0.105, 0.000)
+      - Each tray has a 3 mm floor, 8 mm deep Ø96 mm circular pocket, 3:00 anti-rotation boss,
+        and a Ø11 mm central locating pin protruding to z = 0.020 m (9 mm above the tray rim).
+      - SenseCAP ONE circular green PCB (~Ø92 mm, 1.6 mm thick, 28 g) built as an 8-sector ring
+        with a real Ø15 mm central through-hole so it physically slides vertically on/off the
+        central locating pin (any horizontal move before clearing z = 0.020 m physically jams!).
+      - Tall obstacle geoms: 12:00 black 2x10 shrouded pin header (+x side), central JST headers,
+        4:00-5:30 shielded inductors and two tall blue varistors.
+      - Safe dual-cup (40 mm spacing, Ø14 mm cups) landing axis: 10:00 (flat QFN IC) <-> 2:00
+        (bare green solder mask), offset +17 mm in +x from PCB center, cups at y = +-20 mm.
+  -->
+  <default>
+    <default class="world">
+      <geom contype="1" conaffinity="1" condim="4" friction="1.0 0.02 0.002" solref="0.004 1" solimp="0.95 0.99 0.001"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <!-- ================= TRAY A (INFEED FIXTURE: 12.5 x 12.5 x 1.1 cm) ================= -->
+    <body name="tray_a" pos="0.260 -0.105 0">
+      <!-- Base plate: 125 x 125 x 3 mm (z = 0..0.003) -->
+      <geom name="tray_a_floor" class="world" type="box" pos="0 0 0.0015" size="0.0625 0.0625 0.0015"
+            rgba="0.10 0.10 0.11 1"/>
+      <!-- Reflective metal strip on tray bottom (visual) -->
+      <geom name="tray_a_metal_strip" type="box" pos="-0.014 -0.016 0.00305"
+            quat="0.9238795 0 0 -0.3826834" size="0.009 0.026 0.0001"
+            rgba="0.82 0.84 0.86 1" contype="0" conaffinity="0"/>
+      <!-- Outer 12.5 x 12.5 cm perimeter walls (z = 0.003..0.011, 8 mm tall) with Ø97 mm inner pocket -->
+      <geom name="tray_a_wall_n" class="world" type="box" pos="0.0555 0 0.007" size="0.0070 0.0625 0.004" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_a_wall_s" class="world" type="box" pos="-0.0555 0 0.007" size="0.0070 0.0625 0.004" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_a_wall_e" class="world" type="box" pos="0 -0.0555 0.007" size="0.0485 0.0070 0.004" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_a_wall_w" class="world" type="box" pos="0 0.0555 0.007" size="0.0485 0.0070 0.004" rgba="0.12 0.12 0.13 1"/>
+      <!-- 4 corner fillets shaping the Ø96 mm circular pocket strictly inside the 12.5 x 12.5 cm square -->
+      <geom name="tray_a_corner_ne" class="world" type="box" pos="0.0455 -0.0455 0.00695"
+            quat="0.9238795 0 0 -0.3826834" size="0.011 0.016 0.00395" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_a_corner_nw" class="world" type="box" pos="0.0455 0.0455 0.00695"
+            quat="0.9238795 0 0 0.3826834" size="0.011 0.016 0.00395" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_a_corner_se" class="world" type="box" pos="-0.0455 -0.0455 0.00695"
+            quat="0.9238795 0 0 0.3826834" size="0.011 0.016 0.00395" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_a_corner_sw" class="world" type="box" pos="-0.0455 0.0455 0.00695"
+            quat="0.9238795 0 0 -0.3826834" size="0.011 0.016 0.00395" rgba="0.12 0.12 0.13 1"/>
+      <!-- Central cylindrical locating pin (Ø11 mm, z = 0.003..0.020 m) -->
+      <geom name="tray_a_pin" class="world" type="cylinder" pos="0 0 0.0115" size="0.0055 0.0085"
+            rgba="0.16 0.16 0.17 1"/>
+      <geom name="tray_a_pin_cap" type="cylinder" pos="0 0 0.0201" size="0.0054 0.0002"
+            rgba="0.74 0.62 0.46 1" contype="0" conaffinity="0"/>
+      <!-- Status LED on tray rim -->
+      <geom name="tray_a_led" type="box" pos="-0.056 -0.054 0.0115" size="0.004 0.004 0.001"
+            rgba="0.20 0.55 0.90 1" contype="0" conaffinity="0"/>
+    </body>
+
+    <!-- ================= TRAY B (DESTINATION FIXTURE: 12.5 x 12.5 x 1.1 cm) ================= -->
+    <body name="tray_b" pos="0.260 0.105 0">
+      <geom name="tray_b_floor" class="world" type="box" pos="0 0 0.0015" size="0.0625 0.0625 0.0015"
+            rgba="0.10 0.10 0.11 1"/>
+      <geom name="tray_b_metal_strip" type="box" pos="-0.014 -0.016 0.00305"
+            quat="0.9238795 0 0 -0.3826834" size="0.009 0.026 0.0001"
+            rgba="0.82 0.84 0.86 1" contype="0" conaffinity="0"/>
+      <geom name="tray_b_wall_n" class="world" type="box" pos="0.0555 0 0.007" size="0.0070 0.0625 0.004" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_b_wall_s" class="world" type="box" pos="-0.0555 0 0.007" size="0.0070 0.0625 0.004" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_b_wall_e" class="world" type="box" pos="0 -0.0555 0.007" size="0.0485 0.0070 0.004" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_b_wall_w" class="world" type="box" pos="0 0.0555 0.007" size="0.0485 0.0070 0.004" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_b_corner_ne" class="world" type="box" pos="0.0455 -0.0455 0.00695"
+            quat="0.9238795 0 0 -0.3826834" size="0.011 0.016 0.00395" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_b_corner_nw" class="world" type="box" pos="0.0455 0.0455 0.00695"
+            quat="0.9238795 0 0 0.3826834" size="0.011 0.016 0.00395" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_b_corner_se" class="world" type="box" pos="-0.0455 -0.0455 0.00695"
+            quat="0.9238795 0 0 0.3826834" size="0.011 0.016 0.00395" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_b_corner_sw" class="world" type="box" pos="-0.0455 0.0455 0.00695"
+            quat="0.9238795 0 0 -0.3826834" size="0.011 0.016 0.00395" rgba="0.12 0.12 0.13 1"/>
+      <geom name="tray_b_pin" class="world" type="cylinder" pos="0 0 0.0115" size="0.0055 0.0085"
+            rgba="0.16 0.16 0.17 1"/>
+      <geom name="tray_b_pin_cap" type="cylinder" pos="0 0 0.0201" size="0.0054 0.0002"
+            rgba="0.74 0.62 0.46 1" contype="0" conaffinity="0"/>
+      <!-- Stage-complete LED indicator (turns green when PCB is placed cleanly in Tray B) -->
+      <geom name="tray_b_pass_led" type="box" pos="-0.056 0.054 0.0115" size="0.004 0.004 0.001"
+            rgba="0.35 0.38 0.40 1" contype="0" conaffinity="0"/>
+    </body>
+
+    <!-- ================= SENSECAP ONE COMMUNICATION BOARD V2.0 (Ø92 mm, 1.6 mm, 28 g) ================= -->
+    <body name="sensecap_pcb" pos="0.260 -0.105 0.0038">
+      <freejoint name="sensecap_pcb_joint"/>
+      <inertial pos="0 0 0" mass="0.028" diaginertia="1.8e-5 1.8e-5 3.4e-5"/>
+
+      <!--
+        8-sector solid collision ring forming the Ø92 mm circular PCB with a real Ø15 mm central bore
+        (group 3 hidden from camera renders, alpha=1 so mj_ray detects it; crisp visual disk in group 2).
+      -->
+      <geom name="pcb_ring_0" class="world" group="3" type="box" pos="0.02575 0 0" size="0.01825 0.0155 0.0008"
+            rgba="0.09 0.50 0.24 1" friction="1.0 0.02 0.002"/>
+      <geom name="pcb_ring_1" class="world" group="3" type="box" pos="0.01821 0.01821 0" quat="0.9238795 0 0 0.3826834"
+            size="0.01825 0.0155 0.0008" rgba="0.09 0.50 0.24 1" friction="1.0 0.02 0.002"/>
+      <geom name="pcb_ring_2" class="world" group="3" type="box" pos="0 0.02575 0" quat="0.7071068 0 0 0.7071068"
+            size="0.01825 0.0155 0.0008" rgba="0.09 0.50 0.24 1" friction="1.0 0.02 0.002"/>
+      <geom name="pcb_ring_3" class="world" group="3" type="box" pos="-0.01821 0.01821 0" quat="0.3826834 0 0 0.9238795"
+            size="0.01825 0.0155 0.0008" rgba="0.09 0.50 0.24 1" friction="1.0 0.02 0.002"/>
+      <geom name="pcb_ring_4" class="world" group="3" type="box" pos="-0.02575 0 0" size="0.01825 0.0155 0.0008"
+            rgba="0.09 0.50 0.24 1" friction="1.0 0.02 0.002"/>
+      <geom name="pcb_ring_5" class="world" group="3" type="box" pos="-0.01821 -0.01821 0" quat="0.9238795 0 0 0.3826834"
+            size="0.01825 0.0155 0.0008" rgba="0.09 0.50 0.24 1" friction="1.0 0.02 0.002"/>
+      <geom name="pcb_ring_6" class="world" group="3" type="box" pos="0 -0.02575 0" quat="0.7071068 0 0 0.7071068"
+            size="0.01825 0.0155 0.0008" rgba="0.09 0.50 0.24 1" friction="1.0 0.02 0.002"/>
+      <geom name="pcb_ring_7" class="world" group="3" type="box" pos="0.01821 -0.01821 0" quat="0.3826834 0 0 0.9238795"
+            size="0.01825 0.0155 0.0008" rgba="0.09 0.50 0.24 1" friction="1.0 0.02 0.002"/>
+      <!-- Visual-only circular green PCB disk + central hole cutout hint (group 2; skipped by suction ray) -->
+      <geom name="pcb_visual_disk" group="2" type="cylinder" pos="0 0 0" size="0.0455 0.0008"
+            rgba="0.08 0.52 0.25 1" contype="0" conaffinity="0"/>
+      <geom name="pcb_visual_hole" group="2" type="cylinder" pos="0 0 0.00005" size="0.0074 0.00082"
+            rgba="0.08 0.08 0.09 1" contype="0" conaffinity="0"/>
+
+      <!-- 12:00 black 2x10 shrouded pin header (+x edge, 9 mm tall -> NO-SUCTION OBSTACLE) -->
+      <geom name="pcb_obstacle_header_12h" class="world" type="box" pos="0.0365 0 0.0053"
+            size="0.0045 0.0135 0.0045" rgba="0.10 0.10 0.12 1"/>
+
+      <!-- 10:00 flat QFN MCU (flush 0.8 mm -> safe suction landing zone) -->
+      <geom name="pcb_flat_qfn_10h" class="world" type="box" pos="0.017 0.020 0.0012"
+            size="0.005 0.005 0.0004" rgba="0.18 0.19 0.21 1"/>
+
+      <!-- Central white JST headers near pin (TO_THP1 / TO_THP2 -> NO-SUCTION OBSTACLE) -->
+      <geom name="pcb_obstacle_jst_1" class="world" type="box" pos="0.010 -0.004 0.0028"
+            size="0.0025 0.0040 0.0020" rgba="0.92 0.90 0.85 1"/>
+      <geom name="pcb_obstacle_jst_2" class="world" type="box" pos="0.002 -0.010 0.0028"
+            size="0.0040 0.0025 0.0020" rgba="0.92 0.90 0.85 1"/>
+
+      <!-- 4:00-5:30 shielded inductors and two tall blue varistors (-> NO-SUCTION OBSTACLE) -->
+      <geom name="pcb_obstacle_inductor_1" class="world" type="box" pos="-0.006 -0.031 0.0025"
+            size="0.0035 0.0035 0.0017" rgba="0.68 0.70 0.72 1"/>
+      <geom name="pcb_obstacle_inductor_2" class="world" type="box" pos="-0.026 -0.019 0.0025"
+            size="0.0035 0.0035 0.0017" rgba="0.68 0.70 0.72 1"/>
+      <geom name="pcb_obstacle_varistor_1" class="world" type="cylinder" pos="-0.010 -0.037 0.0045"
+            size="0.0038 0.0037" rgba="0.08 0.44 0.88 1"/>
+      <geom name="pcb_obstacle_varistor_2" class="world" type="cylinder" pos="-0.024 -0.026 0.0045"
+            size="0.0038 0.0037" rgba="0.08 0.44 0.88 1"/>
+    </body>
+  </worldbody>
+</mujoco>

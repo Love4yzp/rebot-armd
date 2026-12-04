@@ -43,7 +43,7 @@ where
                 --cell <JSON>                Multi-arm cell topology file (rebot-cell/v1; or ARMD_CELL; off by default)\n\
                 --cell-host <ID>             Local host ID inside --cell hosts map (or ARMD_CELL_HOST; default auto-identify)\n\
                 --tool <JSON>                Tool pack manifest (tool.json; or ARMD_TOOL)\n\
-                --tool-url <IP_OR_WS_URL>    External end-effector controller IP or WS URL (e.g. 10.8.0.137 or ws://10.8.0.137/ws; or ARMD_TOOL_URL)\n\
+                --tool-url <IP_OR_URL>       External end-effector URL (e.g. 10.8.0.137, ws://10.8.0.137/ws, or sim://127.0.0.1:8090; or ARMD_TOOL_URL)\n\
                 --tool-info <JSON>           Validate tool.json and print single-line summary JSON to stdout\n\
                 --robot <ID>                 Target robot profile for --tool-info (b601dm, so101, so100, b601rs)\n\
                 --port <PORT>                HTTP / WebSocket port (default 8765)\n\
@@ -416,10 +416,16 @@ fn apply_cli_tool_with_env(
     Ok(updated)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolIoBackendConfig {
+    ElectronicSucker(armd::tool_io::ElectronicSuckerConfig),
+    SimIo(armd::tool_io::SimIoConfig),
+}
+
 fn resolve_tool_io_config(
     config: &ArmConfig,
     cli_tool_url: Option<&str>,
-) -> Result<Option<armd::tool_io::ElectronicSuckerConfig>, String> {
+) -> Result<Option<ToolIoBackendConfig>, String> {
     let env_url = std::env::var("ARMD_TOOL_URL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -431,7 +437,7 @@ fn resolve_tool_io_config_with_env(
     config: &ArmConfig,
     cli_tool_url: Option<&str>,
     env_tool_url: Option<&str>,
-) -> Result<Option<armd::tool_io::ElectronicSuckerConfig>, String> {
+) -> Result<Option<ToolIoBackendConfig>, String> {
     let raw_url = cli_tool_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -445,6 +451,10 @@ fn resolve_tool_io_config_with_env(
             config.active_tool.id, config.active_tool.kind
         ));
     }
+    if url.starts_with("sim://") || url.starts_with("SIM://") {
+        let cfg = armd::tool_io::SimIoConfig::from_url(url)?;
+        return Ok(Some(ToolIoBackendConfig::SimIo(cfg)));
+    }
     let cfg = armd::tool_io::ElectronicSuckerConfig::from_url(url)?;
     if cfg.is_mdns_host() {
         warn!(
@@ -452,7 +462,7 @@ fn resolve_tool_io_config_with_env(
             cfg.host
         );
     }
-    Ok(Some(cfg))
+    Ok(Some(ToolIoBackendConfig::ElectronicSucker(cfg)))
 }
 
 fn run_tool_info(path: &str, robot: Option<&str>) -> Result<String, String> {

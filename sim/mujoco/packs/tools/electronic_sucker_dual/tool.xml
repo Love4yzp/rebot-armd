@@ -1,0 +1,89 @@
+<mujoco model="electronic_sucker_dual_tool">
+  <!--
+    Fixed-spacing dual vacuum suction end-effector for reBot B601-DM (Option A).
+    Matches Spencer's physical rig bolted onto the stock B601-DM linear rail:
+      - Dual-cup center-to-center spacing: 40 mm (y = -0.020 m and +0.020 m)
+      - Single 2-stage silicone bellows cup OD: 14 mm (radius = 0.007 m)
+      - Current full-length black 3D-printed riser pillars (~82 mm) + spring buffer (~30 mm) + cup (~15 mm)
+      - Cup tip plane at x = +0.067 m in end_link frame (tcp_offset = [0.067, 0.0, 0.0]).
+        When the black pillars are shortened later by Delta m, shift pillar_arm x/size,
+        buffer/cup x positions, suction_cup_{1,2} sites, and tool.json tcp_offset[0] by -Delta.
+    Quaternions are used for rotated cylinders so orientations are independent of compiler angle units.
+  -->
+  <default>
+    <!-- Match rebot_b601dm_scene.xml arm geom collision mask: collide with world (1), not arm links (2) -->
+    <geom contype="2" conaffinity="1" condim="4" friction="1.0 0.02 0.002" solref="0.004 1" solimp="0.95 0.99 0.001"/>
+  </default>
+  <worldbody>
+    <!-- Stock J7 Damiao motor housing (kept physically; J7 held locked in suction mode) -->
+    <geom name="suction_motor_housing" type="box" pos="-0.130 0 0" size="0.0233 0.030 0.030"
+          rgba="0.18 0.20 0.22 1"/>
+
+    <!-- Black wrist hose-routing clip around Ø57 motor (dual_cylinder_clip_v11 silhouette) -->
+    <geom name="wrist_hose_clip_body" type="box" pos="-0.118 0 -0.038" size="0.006 0.038 0.012"
+          rgba="0.10 0.11 0.12 1" contype="0" conaffinity="0"/>
+
+    <!-- Stock B601-DM lime-green rail frame + steel linear guide bar -->
+    <geom name="suction_rail_frame" type="box" pos="-0.092 0 0" size="0.014 0.092 0.016"
+          rgba="0.54 0.72 0.16 1"/>
+    <geom name="suction_rail_steel" type="box" pos="-0.077 0 0" size="0.004 0.078 0.010"
+          rgba="0.60 0.63 0.66 1"/>
+
+    <!-- Stock silver slider carriages locked at 40 mm center-to-center (y = -0.020, +0.020) -->
+    <geom name="carriage_right" type="box" pos="-0.070 -0.020 0" size="0.010 0.013 0.015"
+          rgba="0.76 0.78 0.80 1"/>
+    <geom name="carriage_left" type="box" pos="-0.070 0.020 0" size="0.010 0.013 0.015"
+          rgba="0.76 0.78 0.80 1"/>
+
+    <!-- Current full-length black 3D-printed dual riser pillars (82 mm: x = -0.060 to +0.022) -->
+    <geom name="pillar_base_right" type="box" pos="-0.056 -0.020 0" size="0.004 0.011 0.011"
+          rgba="0.12 0.13 0.14 1"/>
+    <geom name="pillar_base_left" type="box" pos="-0.056 0.020 0" size="0.004 0.011 0.011"
+          rgba="0.12 0.13 0.14 1"/>
+    <geom name="pillar_arm_right" type="box" pos="-0.019 -0.020 0" size="0.041 0.0085 0.010"
+          rgba="0.12 0.13 0.14 1"/>
+    <geom name="pillar_arm_left" type="box" pos="-0.019 0.020 0" size="0.041 0.0085 0.010"
+          rgba="0.12 0.13 0.14 1"/>
+
+    <!-- Spring-loaded stainless vacuum buffers (30 mm: x = +0.022 to +0.052) -->
+    <geom name="buffer_collar_right" type="cylinder" pos="0.026 -0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.0045" rgba="0.72 0.74 0.77 1"/>
+    <geom name="buffer_collar_left" type="cylinder" pos="0.026 0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.0045" rgba="0.72 0.74 0.77 1"/>
+    <geom name="buffer_spring_right" type="cylinder" pos="0.039 -0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.0055 0.0095" rgba="0.62 0.65 0.68 1"/>
+    <geom name="buffer_spring_left" type="cylinder" pos="0.039 0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.0055 0.0095" rgba="0.62 0.65 0.68 1"/>
+    <geom name="buffer_nut_right" type="cylinder" pos="0.0495 -0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.0072 0.0025" rgba="0.80 0.82 0.85 1"/>
+    <geom name="buffer_nut_left" type="cylinder" pos="0.0495 0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.0072 0.0025" rgba="0.80 0.82 0.85 1"/>
+
+    <!-- Translucent 2-stage silicone bellows suction cups: OD 14 mm (radius 0.007 m), x = +0.052 to +0.067 -->
+    <geom name="suction_cup_1_upper" type="cylinder" pos="0.056 -0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.004" rgba="0.84 0.89 0.94 0.85"/>
+    <geom name="suction_cup_1_lip" type="cylinder" pos="0.0635 -0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.0035" rgba="0.78 0.86 0.94 0.92" friction="1.6 0.02 0.002"/>
+
+    <geom name="suction_cup_2_upper" type="cylinder" pos="0.056 0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.004" rgba="0.84 0.89 0.94 0.85"/>
+    <geom name="suction_cup_2_lip" type="cylinder" pos="0.0635 0.020 0" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.0035" rgba="0.78 0.86 0.94 0.92" friction="1.6 0.02 0.002"/>
+
+    <!-- Sites: dual-cup midpoint TCP and individual 14 mm cup tip centers -->
+    <site name="tcp" pos="0.067 0 0" size="0.004" rgba="1 0.34 0.16 0.8"/>
+    <site name="suction_cup_1" pos="0.067 -0.020 0" size="0.003" rgba="0.15 0.75 0.95 0.9"/>
+    <site name="suction_cup_2" pos="0.067 0.020 0" size="0.003" rgba="0.15 0.75 0.95 0.9"/>
+
+    <!-- Virtual 7th axis placeholder so rebot-sim preserves 7-DOF UDP wire parity with armd -->
+    <body name="suction_valve_body" pos="-0.110 0 0">
+      <joint name="suction_valve" type="slide" axis="0 1 0" range="-0.06 0.06" damping="2"/>
+      <inertial pos="0 0 0" mass="0.01" diaginertia="1e-6 1e-6 1e-6"/>
+      <geom name="suction_valve_dummy" type="sphere" size="0.003" rgba="0.2 0.8 0.9 1"
+            contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="m7_suction" joint="suction_valve" gear="1" kp="20" dampratio="1" forcerange="-5 5"/>
+  </actuator>
+</mujoco>

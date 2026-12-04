@@ -845,13 +845,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let executor_handle = started?;
     armd::gripper_calib::spawn_baseline_persister(supervisor.clone());
     // Start external end-effector I/O adapter + lossless safety interlock off the RT control thread.
-    let mut tool_io: Option<Arc<armd::tool_io::ToolIoRuntime>> = tool_io_cfg.map(|cfg| {
-        info!(
-            "Starting Electronic-Sucker WS adapter + BoundedRetention safety interlock (off-RT) -> {}",
-            cfg.control_ws_url(false)
-        );
-        let ee: armd::tool_io::EndEffectorHandle =
-            Arc::new(armd::tool_io::ElectronicSuckerWsAdapter::spawn(cfg));
+    let mut tool_io: Option<Arc<armd::tool_io::ToolIoRuntime>> = tool_io_cfg.map(|backend| {
+        let ee: armd::tool_io::EndEffectorHandle = match backend {
+            ToolIoBackendConfig::ElectronicSucker(cfg) => {
+                info!(
+                    "Starting Electronic-Sucker WS adapter + BoundedRetention safety interlock (off-RT) -> {}",
+                    cfg.control_ws_url(false)
+                );
+                Arc::new(armd::tool_io::ElectronicSuckerWsAdapter::spawn(cfg))
+            }
+            ToolIoBackendConfig::SimIo(cfg) => {
+                info!(
+                    "Starting MuJoCo SimIoAdapter + BoundedRetention safety interlock (off-RT) -> {}",
+                    cfg.io_url
+                );
+                Arc::new(armd::tool_io::SimIoAdapter::spawn(cfg))
+            }
+        };
         let rt = armd::tool_io::ToolIoRuntime::new(ee, armd::tool_io::ToolIoSafetyConfig::default());
         supervisor.set_tool_io(rt.clone());
         rt.spawn_interlock(supervisor.clone());
@@ -1159,25 +1169,51 @@ mod shutdown_tests {
             resolve_tool_io_config_with_env(&applied, Some("ws://10.8.0.137/ws"), None)
                 .unwrap()
                 .expect("suction tool url must resolve");
-        assert_eq!(resolved.host, "10.8.0.137");
-        assert_eq!(
-            resolved.control_ws_url(false),
-            "ws://10.8.0.137/ws?role=control"
-        );
+        match resolved {
+            ToolIoBackendConfig::ElectronicSucker(cfg) => {
+                assert_eq!(cfg.host, "10.8.0.137");
+                assert_eq!(
+                    cfg.control_ws_url(false),
+                    "ws://10.8.0.137/ws?role=control"
+                );
+            }
+            other => panic!("expected ElectronicSucker backend, got {other:?}"),
+        }
 
         // Bare IP / host:port inputs from reCamera console UI also resolve cleanly.
         let bare = resolve_tool_io_config_with_env(&applied, Some("10.8.0.137"), None)
             .unwrap()
             .expect("bare IP must resolve");
-        assert_eq!(bare.host, "10.8.0.137");
-        assert_eq!(bare.port, 80);
-        assert_eq!(bare.control_ws_url(false), "ws://10.8.0.137/ws?role=control");
+        match bare {
+            ToolIoBackendConfig::ElectronicSucker(cfg) => {
+                assert_eq!(cfg.host, "10.8.0.137");
+                assert_eq!(cfg.port, 80);
+                assert_eq!(cfg.control_ws_url(false), "ws://10.8.0.137/ws?role=control");
+            }
+            other => panic!("expected ElectronicSucker backend, got {other:?}"),
+        }
+
+        // MuJoCo simulator I/O URL resolves cleanly to SimIo backend.
+        let sim_io = resolve_tool_io_config_with_env(&applied, Some("sim://127.0.0.1:8090"), None)
+            .unwrap()
+            .expect("sim:// tool url must resolve");
+        match sim_io {
+            ToolIoBackendConfig::SimIo(cfg) => {
+                assert_eq!(cfg.io_url, "http://127.0.0.1:8090/sim/io");
+            }
+            other => panic!("expected SimIo backend, got {other:?}"),
+        }
 
         let bare_port = resolve_tool_io_config_with_env(&applied, Some("10.8.0.137:8080"), None)
             .unwrap()
             .expect("bare IP:port must resolve");
-        assert_eq!(bare_port.host, "10.8.0.137");
-        assert_eq!(bare_port.port, 8080);
+        match bare_port {
+            ToolIoBackendConfig::ElectronicSucker(cfg) => {
+                assert_eq!(cfg.host, "10.8.0.137");
+                assert_eq!(cfg.port, 8080);
+            }
+            other => panic!("expected ElectronicSucker backend, got {other:?}"),
+        }
 
         assert!(resolve_tool_io_config_with_env(&applied, Some("http://10.8.0.137"), None).is_err());
     }

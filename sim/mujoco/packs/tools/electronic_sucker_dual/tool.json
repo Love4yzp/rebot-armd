@@ -1,0 +1,46 @@
+{
+  "id": "electronic_sucker_dual",
+  "name": "Electronic-Sucker Dual Fixed Suction (40 mm / Ø14 mm)",
+  "kind": "suction",
+  "version": "1.0.0",
+  "description": "Fixed-spacing dual vacuum suction head on stock B601-DM linear rail: 40 mm center-to-center spacing, Ø14 mm 2-stage silicone bellows cups, current full-length black riser pillars (tcp_offset=[0.067, 0, 0]).",
+  "tool_xml": "tool.xml",
+  "robots": ["b601dm"],
+  "attach_body": "end_link",
+  "replace_bodies": ["finger_left", "finger_right"],
+  "replace_geoms": ["palm", "motor_housing"],
+  "replace_equalities": ["jaw_coupling"],
+  "replace_actuators": ["m7"],
+  "driven_joint": "suction_valve",
+  "actuator": "m7_suction",
+  "motor_to_joint_scale": 0.007456140350877194,
+  "finger_geoms": ["suction_cup_1_lip", "suction_cup_2_lip"],
+  "tcp_site": "tcp",
+  "tcp_offset": [0.067, 0.0, 0.0],
+  "suction_range_m": 0.008,
+  "io": [
+    {
+      "name": "vacuum",
+      "kind": "bool",
+      "direction": "output",
+      "default": false,
+      "description": "Dual-cup vacuum actuation output"
+    },
+    {
+      "name": "vacuum_engaged",
+      "kind": "bool",
+      "direction": "input",
+      "default": false,
+      "description": "Physical dual-cup vacuum weld engagement state"
+    }
+  ],
+  "armd": {
+    "extra_check_points_end_m": [
+      [0.067, -0.020, 0.0],
+      [0.067, 0.020, 0.0],
+      [0.050, -0.020, 0.0],
+      [0.050, 0.020, 0.0]
+    ],
+    "physical_contact_end_m": [0.067, 0.0, 0.0]
+  }
+}

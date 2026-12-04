@@ -9,6 +9,7 @@
 
 pub mod electronic_sucker;
 pub mod safety;
+pub mod sim_io;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -23,6 +24,7 @@ pub use safety::{
     ArmSafetyView, ToolIoRuntime, ToolIoSafetyConfig, DEFAULT_ESTOP_RETENTION,
     DEFAULT_PARK_RETENTION_MAX,
 };
+pub use sim_io::{SimIoAdapter, SimIoConfig};
 
 /// Boxed `Send` future matching the style used by `grasp::DetectionSource`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
