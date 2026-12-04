@@ -571,15 +571,11 @@ fn try_floor_candidate(
             && k::norm(&w_try) == 0.0;
         if pure_lat && intr <= super::floor::MAX_LATERAL_BOW_COMP_M && cand.scale > 1e-6 {
             let lift = (intr / cand.scale.max(0.25)).min(super::floor::MAX_LATERAL_BOW_COMP_M);
-            if let Some(c2) = solve_cartesian_candidate(m, q_ref, tcp_ref, inp, dt, v_try, w_try, lift) {
-                if fl.intrusion(m, &m.frames(&c2.q_c)) <= super::floor::FLOOR_EPS_M {
-                    cand = c2;
-                } else {
-                    return None;
-                }
-            } else {
+            let c2 = solve_cartesian_candidate(m, q_ref, tcp_ref, inp, dt, v_try, w_try, lift)?;
+            if fl.intrusion(m, &m.frames(&c2.q_c)) > super::floor::FLOOR_EPS_M {
                 return None;
             }
+            cand = c2;
         } else {
             return None;
         }
