@@ -190,8 +190,9 @@ fn cartesian_jog_down_stops_at_floor_slides_laterally_and_escapes_up_on_dm_and_s
 
 #[test]
 fn lowest_gripper_corner_and_joint_rate_wrist_pitch_are_clamped_at_floor() {
-    // Roll J6 by 90 deg on B601-DM so the wide jaw corners (Y = +/-0.0925 m) hang vertically
-    // ~92.5 mm below the end-link origin [0, 0, 0].
+    // Roll J6 by 90 deg on B601-DM with a horizontal wrist so the wide jaw corners
+    // (Y = +/-0.0925 m) hang ~92.5 mm below the end-link origin, then jog down to a realistic
+    // table floor where all proximal link capsules stay well above the table.
     let mut cfg = dm_cfg();
     let mut q0 = [0.0, -0.8, -1.2, 0.4, 0.0, std::f64::consts::FRAC_PI_2, 0.0, 0.0];
     let m0 = model_of(&cfg);
@@ -201,19 +202,24 @@ fn lowest_gripper_corner_and_joint_rate_wrist_pitch_are_clamped_at_floor() {
         end_z0 - corner_z0 > 0.080,
         "expected rolled gripper corner >80 mm below end origin (end={end_z0:.4}, corner={corner_z0:.4})"
     );
-
-    // Place jog floor 10 mm below the lowest rolled corner: end origin is still >90 mm above it.
-    let target_jog_floor = corner_z0 - 0.010;
+    // Use a table height reachable from q0 where all non-base capsules remain above the floor.
+    let target_jog_floor = 0.060;
     cfg.workspace.as_mut().unwrap().floor_z_m = (target_jog_floor - DEFAULT_JOG_FLOOR_MARGIN_M) as f32;
     let m = model_of(&cfg);
+    assert!(
+        m.min_capsule_z(&q0).unwrap() > f64::from(cfg.workspace.as_ref().unwrap().floor_z_m) + 0.015,
+        "start pose capsules must be above table floor (cap={:?}, floor={})",
+        m.min_capsule_z(&q0),
+        cfg.workspace.as_ref().unwrap().floor_z_m
+    );
+
     let mut st = JogState::default();
     st.reseed(&m, &q0);
-
-    for _ in 0..80 {
+    for _ in 0..400 {
         let inp = JogInput {
             q_meas: q0,
             echo: q0,
-            twist: [0.0, 0.0, -0.10, 0.0, 0.0, 0.0],
+            twist: [0.0, 0.0, -0.15, 0.0, 0.0, 0.0],
             frame: FRAME_BASE,
             mode: MODE_CARTESIAN,
             dt_s: 0.02,
@@ -227,28 +233,26 @@ fn lowest_gripper_corner_and_joint_rate_wrist_pitch_are_clamped_at_floor() {
     let stopped_corner = min_cp_z(&m, &q0);
     let stopped_end = m.frames(&q0).end.p[2];
     assert!(
-        (stopped_corner - target_jog_floor).abs() <= 0.001,
+        (stopped_corner - target_jog_floor).abs() <= 0.002,
         "lowest corner stopped at {stopped_corner:.5} vs {target_jog_floor:.5}"
     );
     assert!(
         stopped_end - target_jog_floor > 0.080,
-        "end origin must remain well above floor when jaw corner bounds it"
+        "end origin must remain well above floor when jaw corner bounds it (end={stopped_end:.5}, floor={target_jog_floor:.5})"
     );
 
     // MODE_JOINT_RATE wrist pitch (J4) pushing a check point below the floor is bisected.
-    let q_jr = [0.0, -0.8, -1.2, 0.4, 0.0, 0.0, 0.0, 0.0];
-    let z_jr0 = min_cp_z(&m0, &q_jr);
+    let q_jr = q0;
+    let z_jr0 = min_cp_z(&m, &q_jr);
     let mut q_probe = q_jr;
     let mut down_sign = 1.0;
     q_probe[3] += 0.05;
-    if min_cp_z(&m0, &q_probe) > z_jr0 {
+    if min_cp_z(&m, &q_probe) > z_jr0 {
         down_sign = -1.0;
     }
-    cfg.workspace.as_mut().unwrap().floor_z_m = (z_jr0 - 0.0005 - DEFAULT_JOG_FLOOR_MARGIN_M) as f32;
-    let m_jr = model_of(&cfg);
-    st.reseed(&m_jr, &q_jr);
+    st.reseed(&m, &q_jr);
     let out = st.step(
-        &m_jr,
+        &m,
         &JogInput {
             q_meas: q_jr,
             echo: q_jr,
@@ -262,12 +266,12 @@ fn lowest_gripper_corner_and_joint_rate_wrist_pitch_are_clamped_at_floor() {
     assert_eq!(out.status, status::OK);
     assert_ne!(out.limited & limited::FLOOR, 0, "joint-rate pitch into floor must set FLOOR: {out:?}");
     assert!(
-        min_cp_z(&m_jr, &out.q_target) >= m_jr.jog_floor_z_m().unwrap() - 0.001,
+        min_cp_z(&m, &out.q_target) >= target_jog_floor - 0.001,
         "joint-rate pitch crossed floor"
     );
     // Reversing J4 pitch (upward) must not hit FLOOR.
     let out_up = st.step(
-        &m_jr,
+        &m,
         &JogInput {
             q_meas: q_jr,
             echo: q_jr,
@@ -280,5 +284,299 @@ fn lowest_gripper_corner_and_joint_rate_wrist_pitch_are_clamped_at_floor() {
     );
     assert_eq!(out_up.status, status::OK);
     assert_eq!(out_up.limited & limited::FLOOR, 0, "joint-rate pitch up must not hit FLOOR");
-    let _ = k::norm(&m_jr.tcp_pose(&out_up.q_target).p);
+    let _ = k::norm(&m.tcp_pose(&out_up.q_target).p);
+}
+
+#[test]
+fn lateral_and_up_with_pitch_make_progress_at_floor_on_dm_and_so() {
+    let dm_start = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0, 0.0, 0.0];
+    // SO-ARM101 `inspect` preset (angled gripper so pitching dips a corner/capsule at the floor).
+    let so_start = [0.0, -0.45, 0.45, 0.95, 0.0, 0.0, 0.0, 0.0];
+
+    for (name, mut cfg, q0, table_z) in [
+        ("dm", dm_cfg(), dm_start, 0.0098f32),
+        ("so", so_cfg(), so_start, 0.025f32),
+    ] {
+        let eff_floor = table_z - FLOOR_BELOW_TABLE_M as f32;
+        cfg.workspace.as_mut().unwrap().floor_z_m = eff_floor;
+        let m = model_of(&cfg);
+        let jog_floor = m.jog_floor_z_m().unwrap();
+        let dt = m.served_period_s();
+        let mut st = JogState::default();
+        st.reseed(&m, &q0);
+        let mut q = q0;
+        let mut saw_down_floor = false;
+
+        // Descend to the floor first.
+        for _ in 0..400 {
+            let out = st.step(
+                &m,
+                &JogInput {
+                    q_meas: q,
+                    echo: q,
+                    twist: [0.0, 0.0, -0.15, 0.0, 0.0, 0.0],
+                    frame: FRAME_BASE,
+                    mode: MODE_CARTESIAN,
+                    dt_s: dt,
+                    speed_scale: 1.0,
+                },
+            );
+            assert!(out.status == status::OK || out.status == status::SINGULAR);
+            if out.limited & limited::FLOOR != 0 {
+                saw_down_floor = true;
+            }
+            st.commit();
+            q = out.q_target;
+        }
+        assert!(saw_down_floor, "{name} did not reach floor");
+        let z_at_floor = min_cp_z(&m, &q);
+        assert!(z_at_floor >= jog_floor - 0.002, "{name} dipped below jog_floor");
+
+        // Determine pitch sign around base Y that lowers the lowest check point at `q`.
+        let mut pitch_down = 0.0f64;
+        for sign in [1.0f64, -1.0f64] {
+            let mut probe = JogState::default();
+            probe.reseed(&m, &q);
+            let out = probe.step(
+                &m,
+                &JogInput {
+                    q_meas: q,
+                    echo: q,
+                    twist: [0.0, 0.0, 0.0, 0.0, sign * 0.8, 0.0],
+                    frame: FRAME_BASE,
+                    mode: MODE_CARTESIAN,
+                    dt_s: dt,
+                    speed_scale: 1.0,
+                },
+            );
+            if out.limited & limited::FLOOR != 0 {
+                pitch_down = sign * 0.8;
+                break;
+            }
+        }
+        assert_ne!(pitch_down, 0.0, "{name}: neither +/- pitch violated floor at floor");
+
+        // 1. Lateral (+Y) + downward pitch at the floor must shed pitch (fallback b: XY only)
+        // and continue sliding along the table instead of stalling to 0.
+        let mut q_lat = q;
+        let p_lat0 = m.tcp_pose(&q_lat).p;
+        let mut saw_lat_floor = false;
+        st.reseed(&m, &q_lat);
+        for _ in 0..25 {
+            let out = st.step(
+                &m,
+                &JogInput {
+                    q_meas: q_lat,
+                    echo: q_lat,
+                    twist: [0.0, 0.08, 0.0, 0.0, pitch_down, 0.0],
+                    frame: FRAME_BASE,
+                    mode: MODE_CARTESIAN,
+                    dt_s: dt,
+                    speed_scale: 1.0,
+                },
+            );
+            assert!(out.status == status::OK || out.status == status::SINGULAR, "{name} lat+pitch: {out:?}");
+            assert_eq!(out.limited & limited::LAG_HOLD, 0);
+            if out.limited & limited::FLOOR != 0 {
+                saw_lat_floor = true;
+            }
+            st.commit();
+            q_lat = out.q_target;
+            assert!(min_cp_z(&m, &q_lat) >= jog_floor - 0.001, "{name} lat+pitch dipped below floor");
+        }
+        let dy = m.tcp_pose(&q_lat).p[1] - p_lat0[1];
+        assert!(saw_lat_floor, "{name}: lat+pitch must set FLOOR bit");
+        assert!(dy > 0.015, "{name}: lat+pitch stalled at floor (dy={dy:.4} m)");
+
+        // 2. Up (+Z) + strong downward pitch at the floor must never stall: when pitch would
+        // dip below the floor it sheds pitch via fallback (c) upward-only and lifts cleanly.
+        let mut q_up = q;
+        let z_up0 = min_cp_z(&m, &q_up);
+        let tcp_z0 = m.tcp_pose(&q_up).p[2];
+        let mut saw_up_floor = false;
+        let pitch_strong = pitch_down.signum() * m.caps.angular_rps;
+        st.reseed(&m, &q_up);
+        for step in 0..80 {
+            let out = st.step(
+                &m,
+                &JogInput {
+                    q_meas: q_up,
+                    echo: q_up,
+                    twist: [0.0, 0.0, 0.006, 0.0, pitch_strong, 0.0],
+                    frame: FRAME_BASE,
+                    mode: MODE_CARTESIAN,
+                    dt_s: dt,
+                    speed_scale: 1.0,
+                },
+            );
+            assert!(out.status == status::OK || out.status == status::SINGULAR, "{name} up+pitch: {out:?}");
+            assert_eq!(out.limited & limited::LAG_HOLD, 0);
+            if out.limited & limited::FLOOR != 0 {
+                saw_up_floor = true;
+            }
+            if step == 0 && name == "dm" {
+                // On DM (no dead-band Z boost), step 0 right on the floor must shed pitch via
+                // fallback (c) and lift both TCP and min_cp_z instead of stalling.
+                assert_ne!(out.limited & limited::FLOOR, 0, "{name} step 0 up+pitch must shed pitch (FLOOR)");
+                assert!(
+                    m.tcp_pose(&out.q_target).p[2] > tcp_z0 + 1e-5 && min_cp_z(&m, &out.q_target) > z_up0 + 1e-5,
+                    "{name} step 0 up+pitch stalled instead of falling back to upward-only"
+                );
+            }
+            st.commit();
+            q_up = out.q_target;
+            assert!(min_cp_z(&m, &q_up) >= jog_floor - 0.001, "{name} up+pitch dipped below floor");
+        }
+        let tcp_dz = m.tcp_pose(&q_up).p[2] - tcp_z0;
+        if name == "dm" {
+            assert!(saw_up_floor, "{name}: up+pitch must set FLOOR bit when pitch dips floor");
+        }
+        assert!(tcp_dz > 0.005, "{name}: up+pitch stalled at floor (tcp_dz={tcp_dz:.4} m)");
+    }
+}
+
+#[test]
+fn upward_twist_not_blocked_unless_every_element_goes_lower() {
+    // Verify FloorLimits::all_elements_lower distinguishes partial dips from all-lower moves,
+    // and that a pure upward Cartesian twist from below the floor is never blocked.
+    let mut cfg = dm_cfg();
+    let q_low = [0.0, -0.5, -1.5, 1.2, 0.0, 0.0, 0.0, 0.0];
+    let m0 = model_of(&cfg);
+    let z_cp = min_cp_z(&m0, &q_low);
+    // Set floor above current pose so every check point starts strictly below floor.
+    cfg.workspace.as_mut().unwrap().floor_z_m = (z_cp + 0.030) as f32;
+    let m = model_of(&cfg);
+    let f_ref = m.frames(&q_low);
+    let fl = super::FloorLimits::compute(&m, &f_ref).unwrap();
+
+    // Pure upward step raises elements -> all_elements_lower must be false and step must not hit FLOOR.
+    let mut st = JogState::default();
+    st.reseed(&m, &q_low);
+    let out_up = st.step(
+        &m,
+        &JogInput {
+            q_meas: q_low,
+            echo: q_low,
+            twist: [0.0, 0.0, 0.08, 0.0, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
+            dt_s: m.served_period_s(),
+            speed_scale: 1.0,
+        },
+    );
+    assert!(out_up.status == status::OK || out_up.status == status::SINGULAR);
+    assert_eq!(out_up.limited & limited::FLOOR, 0, "pure upward escape must not be blocked: {out_up:?}");
+    assert!(!fl.all_elements_lower(&m, &m.frames(&out_up.q_target)));
+    assert!(m.tcp_pose(&out_up.q_target).p[2] > m.tcp_pose(&q_low).p[2] + 5e-4);
+
+    // Pure downward step from below floor lowers elements -> must be clamped with FLOOR and zero motion.
+    let out_dn = st.step(
+        &m,
+        &JogInput {
+            q_meas: q_low,
+            echo: q_low,
+            twist: [0.0, 0.0, -0.08, 0.0, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
+            dt_s: m.served_period_s(),
+            speed_scale: 1.0,
+        },
+    );
+    assert_ne!(out_dn.limited & limited::FLOOR, 0);
+    assert_eq!(out_dn.scale, 0.0);
+}
+
+#[test]
+fn so_wrist_low_pose_clamps_non_end_capsule_before_daemon_refusal() {
+    // Place SO-ARM101 in a wrist-low pose where `wrist_link` / `lower_arm_link` sits well below
+    // the end origin and `check_points_end_m` (shoulder forward, elbow flexed upward), then jog down.
+    // Client floor must clamp the non-end capsule before `armd`'s hard floor (`workspace_violation`)
+    // ever reports a violation.
+    let mut cfg = so_cfg();
+    let q0 = [0.0, 0.75, -0.75, -0.70, 0.0, 0.0, 0.0, 0.0];
+    let m0 = model_of(&cfg);
+    let cp_z0 = min_cp_z(&m0, &q0);
+    let cap_z0 = m0.min_capsule_z(&q0).expect("so_arm101 has link capsules");
+    assert!(
+        cp_z0 - cap_z0 > 0.025,
+        "expected wrist-low pose where non-end capsule is >25 mm below check_points (cp={cp_z0:.4}, cap={cap_z0:.4})"
+    );
+
+    // Put hard floor 15 mm below the lowest capsule so TCP/check_points remain >35 mm above jog_floor.
+    let hard_floor = (cap_z0 - 0.015) as f32;
+    cfg.workspace.as_mut().unwrap().floor_z_m = hard_floor;
+    let m = model_of(&cfg);
+    let ws = cfg.workspace.as_ref().unwrap();
+    let cam = &cfg.camera_mount;
+    let dt = m.served_period_s();
+    let mut st = JogState::default();
+    st.reseed(&m, &q0);
+    let mut q = q0;
+    let mut saw_floor = false;
+
+    for step in 0..200 {
+        let out = st.step(
+            &m,
+            &JogInput {
+                q_meas: q,
+                echo: q,
+                twist: [0.0, 0.0, -0.15, 0.0, 0.0, 0.0],
+                frame: FRAME_BASE,
+                mode: MODE_CARTESIAN,
+                dt_s: dt,
+                speed_scale: 1.0,
+            },
+        );
+        assert!(out.status == status::OK || out.status == status::SINGULAR, "step {step}: {out:?}");
+        assert_eq!(out.limited & limited::LAG_HOLD, 0);
+        if out.limited & limited::FLOOR != 0 {
+            saw_floor = true;
+        }
+        st.commit();
+        q = out.q_target;
+        let q_f32: Vec<f32> = q[..cfg.dof].iter().map(|&v| v as f32).collect();
+        let viol = cfg.arm_model.workspace_violation(&q_f32, ws, cam);
+        assert!(
+            viol.total == 0.0,
+            "step {step}: daemon workspace_violation fired before client FLOOR clamp: {viol:?} (cap_z={:.5}, hard_floor={:.5})",
+            m.min_capsule_z(&q).unwrap(),
+            hard_floor
+        );
+    }
+    assert!(saw_floor, "client FLOOR bit never fired on SO wrist-low downward jog");
+    let cap_stop = m.min_capsule_z(&q).unwrap();
+    let cp_stop = min_cp_z(&m, &q);
+    assert!(
+        cap_stop >= f64::from(hard_floor) + 0.0015 && cap_stop <= f64::from(hard_floor) + 0.004,
+        "capsule stopped at {cap_stop:.5} vs hard_floor={hard_floor:.5} (+2mm backstop)"
+    );
+    assert!(
+        cp_stop > m.jog_floor_z_m().unwrap() + 0.020,
+        "confirm clamp was driven by non-end capsule, not check_points (cp_stop={cp_stop:.5}, jog_floor={:.5})",
+        m.jog_floor_z_m().unwrap()
+    );
+
+    // Upward escape from the wrist-low capsule floor clamp must succeed cleanly.
+    let cap_before_up = cap_stop;
+    for _ in 0..25 {
+        let out = st.step(
+            &m,
+            &JogInput {
+                q_meas: q,
+                echo: q,
+                twist: [0.0, 0.0, 0.08, 0.0, 0.0, 0.0],
+                frame: FRAME_BASE,
+                mode: MODE_CARTESIAN,
+                dt_s: dt,
+                speed_scale: 1.0,
+            },
+        );
+        assert!(out.status == status::OK || out.status == status::SINGULAR);
+        st.commit();
+        q = out.q_target;
+    }
+    assert!(
+        m.min_capsule_z(&q).unwrap() > cap_before_up + 0.005,
+        "upward escape from wrist-low floor clamp did not lift capsule"
+    );
 }

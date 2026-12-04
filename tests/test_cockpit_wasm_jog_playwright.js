@@ -761,7 +761,39 @@ async function caseFloor(browser, prof) {
     check(latState === 'Active' && Math.abs(latDyMm) >= 10.0, `Floor ${prof}: lateral motion at floor continued (dy=${latDyMm.toFixed(1)} mm)`);
     check(lat1.minZ >= jogFloor - 0.002, `Floor ${prof}: lateral motion stayed above floor (minZ=${lat1.minZ.toFixed(5)} m)`);
 
-    // 3. Moving UP always works and clears FLOOR bit.
+    // 2b. Lateral at floor WITH pitch (Base frame: KeyD + KeyE held together) makes lateral progress
+    // instead of stalling to zero when pitch would dip into the floor.
+    await P.evaluate(() => { if (typeof setCartFrame === 'function') setCartFrame('base'); else C.frame = 'base'; });
+    await waitArmable(P);
+    const lp0 = await minCpZ();
+    await P.keyboard.down('KeyE');
+    await holdUntilActive(P, 'KeyD');
+    await sleep(900);
+    const lp1 = await minCpZ();
+    const lpState = await P.evaluate(() => WJ.state);
+    await P.keyboard.up('KeyD');
+    await P.keyboard.up('KeyE');
+    await waitIdle(P);
+    const lpDyMm = (lp1.tcpY - lp0.tcpY) * 1000;
+    check(lpState === 'Active' && Math.abs(lpDyMm) >= 10.0, `Floor ${prof}: lateral+pitch at floor continued (dy=${lpDyMm.toFixed(1)} mm)`);
+    check(lp1.minZ >= jogFloor - 0.002, `Floor ${prof}: lateral+pitch stayed above floor (minZ=${lp1.minZ.toFixed(5)} m)`);
+
+    // 3. Up WITH pitch at floor (Base frame: ArrowUp + KeyE held together) lifts cleanly off floor.
+    await waitArmable(P);
+    const upP0 = await minCpZ();
+    await P.keyboard.down('KeyE');
+    await holdUntilActive(P, 'ArrowUp');
+    await sleep(800);
+    const upP1 = await minCpZ();
+    const upPState = await P.evaluate(() => WJ.state);
+    await P.keyboard.up('ArrowUp');
+    await P.keyboard.up('KeyE');
+    await waitIdle(P);
+    const upPDzMm = (upP1.tcpZ - upP0.tcpZ) * 1000;
+    check(upPState === 'Active' && upPDzMm >= 10.0, `Floor ${prof}: up+pitch at floor lifted (tcp_dz=+${upPDzMm.toFixed(1)} mm)`);
+    check(upP1.minZ >= jogFloor - 0.002, `Floor ${prof}: up+pitch stayed above floor (minZ=${upP1.minZ.toFixed(5)} m)`);
+
+    // 3b. Pure UP always works and clears FLOOR bit.
     await waitArmable(P);
     const up0 = await minCpZ();
     const trUp0 = await P.evaluate(() => WJ.trace.length);
@@ -773,6 +805,44 @@ async function caseFloor(browser, prof) {
     await waitIdle(P);
     const upDzMm = (up1.minZ - up0.minZ) * 1000;
     check(upDzMm >= 10.0 && upTrace.every((x) => (x.limited & (1 << 15)) === 0), `Floor ${prof}: up motion worked (dz=+${upDzMm.toFixed(1)} mm, floor_bits=${upTrace.filter((x) => (x.limited & (1 << 15)) !== 0).length})`);
+
+    // 4. SO wrist-low pose at floor: non-end capsule (`wrist_link`/`lower_arm_link`) hits floor
+    // while TCP/check_points are still well above jog_floor -> client FLOOR fires before any daemon refusal.
+    let wristLow = null;
+    if (prof === 'so') {
+      const wristWaypoints = [
+        [0.0, -0.20, 0.40, 0.50, 0.0, 0.0],
+        [0.0, 0.30, -0.20, -0.20, 0.0, 0.0],
+        [0.0, 0.75, -0.75, -0.70, 0.0, 0.0],
+      ];
+      await waitFor(() => P.evaluate(() => (S.obs.velocities || []).every((v) => Math.abs(v) < 0.02)), 3000, 'so zero velocity before wrist-low');
+      await P.evaluate(() => setMode('joint'));
+      for (const wp of wristWaypoints) {
+        await P.evaluate((q) => api('/api/v1/motion/jog', { target_positions: q, epoch_id: S.epoch }), wp);
+        await waitFor(() => P.evaluate((q) => S.obs.positions.every((x, i) => Math.abs(x - q[i]) < 0.02) && S.obs.action?.state !== 'running', wp), 15000, 'so wrist-low staging pose');
+      }
+      await P.evaluate(() => { setMode('cart'); setSpeed(2); });
+      await sleep(300);
+      await waitArmable(P);
+      const trW0 = await P.evaluate(() => WJ.trace.length);
+      await holdUntilActive(P, 'ArrowDown');
+      await waitFor(() => P.evaluate((i0) => WJ.trace.slice(i0).some((x) => (x.limited & (1 << 15)) !== 0), trW0), 8000, 'so wrist-low reach floor');
+      await sleep(500);
+      const wState = await P.evaluate(() => ({ state: WJ.state, stepNote: WJ.stepNote }));
+      const wPos = await minCpZ();
+      const wTrace = await P.evaluate((i0) => WJ.trace.slice(i0), trW0);
+      await P.keyboard.up('ArrowDown');
+      await waitIdle(P);
+      const wFloorFrames = wTrace.filter((x) => (x.limited & (1 << 15)) !== 0).length;
+      const wLagHold = wTrace.filter((x) => (x.limited & (1 << 14)) !== 0).length;
+      check(wState.state === 'Active' && wState.stepNote === 'wj.st.floor' && wFloorFrames > 0, `Floor so wrist-low: client FLOOR fired (state=${wState.state}, note=${wState.stepNote}, frames=${wFloorFrames})`);
+      check(wLagHold === 0, `Floor so wrist-low: zero LAG_HOLD (${wLagHold})`);
+      check(wPos.minZ > jogFloor + 0.015, `Floor so wrist-low: clamped by non-end capsule while check_points stayed high (min_cp_z=${wPos.minZ.toFixed(5)} m > ${(jogFloor + 0.015).toFixed(5)} m)`);
+      wristLow = { floor_frames: wFloorFrames, lag_hold_frames: wLagHold, min_cp_z_m: +wPos.minZ.toFixed(5) };
+    }
+
+    const totalUnexpectedRejects = c.px.serverRejects.filter((r) => r.code !== 'STOPPED');
+    check(totalUnexpectedRejects.length === 0, `Floor ${prof}: zero unexpected server rejects across all checks (${totalUnexpectedRejects.length})`);
     check(c.errors.length === 0, `Floor ${prof}: no page errors (${c.errors.join(' | ')})`);
     results.metrics[`floor_${prof}`] = {
       table_z_m: tableZ,
@@ -785,7 +855,10 @@ async function caseFloor(browser, prof) {
       floor_frames: floorFrames,
       lag_hold_frames: lagHoldCount,
       lateral_dy_mm: +latDyMm.toFixed(2),
+      lateral_pitch_dy_mm: +lpDyMm.toFixed(2),
+      up_pitch_tcp_dz_mm: +upPDzMm.toFixed(2),
       up_dz_mm: +upDzMm.toFixed(2),
+      ...(wristLow ? { wrist_low: wristLow } : {}),
       msg_en: activeAtFloor.msg,
       msg_zh: activeAtFloor.zhMsg,
       screenshot: shotPath,
