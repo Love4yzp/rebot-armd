@@ -93,6 +93,7 @@ fn jog_caps_honour_speed_cap_and_jog_speed_scale_max() {
         custom_w.jog = Some(armd::jog::JogProfileConfig {
             view: armd::jog::JogViewConfig { wmax: ok_w },
             cart: armd::jog::JogCartConfig { wmax: ok_w },
+            ..Default::default()
         });
         custom_w.validate().unwrap();
         let s = snapshot(&custom_w);
