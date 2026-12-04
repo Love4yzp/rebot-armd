@@ -549,7 +549,7 @@ async fn robstride_bench_only_and_damiao_feetech_unchanged() {
         let big_jog = MotionRequest::jog(vec![0.2, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0], None, None);
         assert!(prepare_motion(&snap, &big_jog).is_ok(), "{:?}", prepare_motion(&snap, &big_jog).err());
         assert!(prepare_motion(&snap, &MotionRequest::home(None)).is_ok());
-        assert!(verify_motion_authority(&inner, MotionKind::Home, None, &vec![0.0; 7], Some(epoch), false)
+        assert!(verify_motion_authority(&inner, MotionKind::Home, None, &[0.0; 7], Some(epoch), false)
             .map_or_else(|e| e.code() != "ADAPTER_UNQUALIFIED", |_| true));
         #[cfg(feature = "policy-runtime")]
         {
