@@ -1662,9 +1662,6 @@ pub struct ArmConfig {
     /// Optional jog tuning block (`jog.view.wmax` default 0.8 rad/s, `jog.cart.wmax` default 1.5 rad/s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog: Option<crate::jog::JogProfileConfig>,
-    /// Joint-limit behaviour in the WASM jog step ("stop" only for now; None defaults to "stop").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jog_limit_mode: Option<crate::jog::JogLimitMode>,
     /// Same-side (backlash-free) final approach (`src/backlash.rs`); None = direct motions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlash_approach: Option<crate::backlash::BacklashApproach>,
@@ -1838,7 +1835,6 @@ impl Default for ArmConfig {
             jog_speed_scale_max: None,
             jog_lag: None,
             jog: None,
-            jog_limit_mode: None,
             backlash_approach: None,
             collision: None,
             torque_guard: None,
@@ -3711,7 +3707,6 @@ impl ArmConfig {
             jog_speed_scale_max: None,
             jog_lag: None,
             jog: Some(crate::jog::JogProfileConfig::default()),
-            jog_limit_mode: None,
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
             backlash_approach: Some(crate::backlash::BacklashApproach::default()),

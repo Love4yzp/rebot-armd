@@ -33,7 +33,7 @@ fn make_model(cfg: &ArmConfig) -> JogModel {
 fn jog_limit_mode_profile_and_snapshot_validation() {
     // Omitted field defaults to Stop on both profiles.
     for cfg in [dm_cfg(), so_cfg()] {
-        assert_eq!(cfg.jog_limit_mode, None);
+        assert_eq!(cfg.jog.as_ref().and_then(|j| j.limit_mode), None);
         assert_eq!(resolve_jog_limit_mode(&cfg), JogLimitMode::Stop);
         let snap = KinSnapshot::from_config(&cfg, Vec::new(), served_period_s(&cfg), Vec::new()).unwrap();
         assert_eq!(snap.jog_limit_mode, JogLimitMode::Stop);
@@ -49,15 +49,15 @@ fn jog_limit_mode_profile_and_snapshot_validation() {
             .unwrap(),
     )
     .unwrap();
-    raw["jog_limit_mode"] = serde_json::json!("stop");
-    let ok_cfg: ArmConfig = serde_json::from_value(raw.clone()).expect("jog_limit_mode=stop");
-    assert_eq!(ok_cfg.jog_limit_mode, Some(JogLimitMode::Stop));
+    raw["jog"] = serde_json::json!({ "limit_mode": "stop" });
+    let ok_cfg: ArmConfig = serde_json::from_value(raw.clone()).expect("jog.limit_mode=stop");
+    assert_eq!(ok_cfg.jog.as_ref().and_then(|j| j.limit_mode), Some(JogLimitMode::Stop));
 
     for bad in ["position_priority", "clamp", ""] {
-        raw["jog_limit_mode"] = serde_json::json!(bad);
+        raw["jog"] = serde_json::json!({ "limit_mode": bad });
         assert!(
             serde_json::from_value::<ArmConfig>(raw.clone()).is_err(),
-            "profile must reject jog_limit_mode={bad:?}"
+            "profile must reject jog.limit_mode={bad:?}"
         );
     }
 

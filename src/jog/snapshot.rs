@@ -53,9 +53,9 @@ pub enum JogLimitMode {
     Stop,
 }
 
-/// Resolve `jog_limit_mode` (defaults to [`JogLimitMode::Stop`]).
+/// Resolve `jog.limit_mode` (defaults to [`JogLimitMode::Stop`]).
 pub fn resolve_jog_limit_mode(cfg: &ArmConfig) -> JogLimitMode {
-    cfg.jog_limit_mode.unwrap_or_default()
+    cfg.jog.as_ref().and_then(|j| j.limit_mode).unwrap_or_default()
 }
 
 /// Allocation-free resolution of `jog_floor_margin_m` for RT hashing (`kin_content_hash`).
@@ -123,6 +123,9 @@ pub struct JogProfileConfig {
     /// Jog-only clearance above `workspace.floor_z_m` (m, >= 0); None = 0.010 on Feetech arms, 0.005 otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_margin_m: Option<f64>,
+    /// Joint-limit behaviour in the WASM jog step ("stop" only for now; None defaults to "stop").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_mode: Option<JogLimitMode>,
 }
 
 impl JogProfileConfig {
