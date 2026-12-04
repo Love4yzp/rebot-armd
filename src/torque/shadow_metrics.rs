@@ -175,6 +175,19 @@ impl ShadowEventKind {
     }
 }
 
+/// Coverage state for a single [`ShadowEventKind`] exposed in diagnostics and host reports.
+/// Kinds with observed events but no parity comparison are reported as `observed_unchecked`,
+/// never `agrees`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKindCoverageStatus {
+    #[default]
+    NotObserved,
+    ObservedUnchecked,
+    Agrees,
+    Diverged,
+}
+
 /// Comparison and divergence totals for a single [`ShadowEventKind`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventKindCounters {
@@ -183,6 +196,23 @@ pub struct EventKindCounters {
     pub unexplained: u64,
     pub reviewed_pr2: u64,
     pub coverage_gaps: u64,
+    #[serde(default)]
+    pub status: EventKindCoverageStatus,
+}
+
+impl EventKindCounters {
+    #[inline]
+    pub fn refresh_status(&mut self) {
+        self.status = if self.unexplained > 0 {
+            EventKindCoverageStatus::Diverged
+        } else if self.comparisons > 0 {
+            EventKindCoverageStatus::Agrees
+        } else if self.events > 0 {
+            EventKindCoverageStatus::ObservedUnchecked
+        } else {
+            EventKindCoverageStatus::NotObserved
+        };
+    }
 }
 
 /// Per-event-kind counters exposed under `torque_shadow.comparisons_by_kind` so "0 unexplained"
@@ -304,11 +334,15 @@ impl EventKindComparisonCounts {
     }
 
     pub(crate) fn bump_event(&mut self, kind: ShadowEventKind) {
-        self.get_mut(kind).events += 1;
+        let slot = self.get_mut(kind);
+        slot.events += 1;
+        slot.refresh_status();
     }
 
     pub(crate) fn bump_comparison(&mut self, kind: ShadowEventKind) {
-        self.get_mut(kind).comparisons += 1;
+        let slot = self.get_mut(kind);
+        slot.comparisons += 1;
+        slot.refresh_status();
     }
 
     pub(crate) fn bump_category(&mut self, kind: ShadowEventKind, cat: DivergenceCategory) {
@@ -323,6 +357,7 @@ impl EventKindComparisonCounts {
             | DivergenceCategory::OutcomeRefusalMismatch
             | DivergenceCategory::InvariantViolation => slot.unexplained += 1,
         }
+        slot.refresh_status();
     }
 }
 
@@ -464,20 +499,88 @@ impl TorqueShadowDiagnostics {
     }
 }
 
+/// Maximum pending shadow inputs flushed per RT control release.
+pub const SHADOW_RT_FLUSH_MAX_INPUTS: usize = 64;
+
+/// Source cause for owner-side `StopKind::Stop` tap deduplication (per cause per generation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShadowStopCause {
+    UserStop,
+    PolicyStop,
+    CollisionGuard,
+    TorqueGuard,
+}
+
+/// Source cause for owner-side `StopKind::LeaseLoss` tap deduplication (per cause per generation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShadowLeaseLossCause {
+    DisplacedLease,
+    DisconnectHold,
+}
+
 /// Compact `Copy` state embedded in `ShadowRuntime` for lock-free owner tap deduplication
 /// (tracks observed `SafetyManager::latched_fault_kinds()` bits, cached default J7 force limit,
-/// and last emitted `GraspStateUpdate` signature).
+/// last emitted `GraspStateUpdate` signature, and per-cause generation dedupe for Stop/LeaseLoss).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ShadowTapTracker {
     pub observed_fault_kinds: u16,
     pub default_gripper_force_raw: Option<u16>,
     pub last_grasp_sig: Option<(u8, u32, Option<u16>)>,
+    pub last_user_stop_gen: Option<u64>,
+    pub last_policy_stop_gen: Option<u64>,
+    pub last_collision_guard_gen: Option<u64>,
+    pub last_torque_guard_gen: Option<u64>,
+    pub last_displaced_lease_gen: Option<u64>,
+    pub last_disconnect_hold_gen: Option<u64>,
 }
 
 impl ShadowTapTracker {
     #[inline]
     pub fn reset_faults(&mut self, current_mask: u16) {
         self.observed_fault_kinds = current_mask;
+    }
+
+    #[inline]
+    pub fn reset_stop_and_lease_dedup(&mut self) {
+        self.last_user_stop_gen = None;
+        self.last_policy_stop_gen = None;
+        self.last_collision_guard_gen = None;
+        self.last_torque_guard_gen = None;
+        self.last_displaced_lease_gen = None;
+        self.last_disconnect_hold_gen = None;
+    }
+
+    #[inline]
+    pub fn should_emit_stop(&mut self, cause: ShadowStopCause, gen: u64) -> bool {
+        let slot = match cause {
+            ShadowStopCause::UserStop => &mut self.last_user_stop_gen,
+            ShadowStopCause::PolicyStop => &mut self.last_policy_stop_gen,
+            ShadowStopCause::CollisionGuard => &mut self.last_collision_guard_gen,
+            ShadowStopCause::TorqueGuard => &mut self.last_torque_guard_gen,
+        };
+        if *slot == Some(gen) {
+            return false;
+        }
+        *slot = Some(gen);
+        true
+    }
+
+    #[inline]
+    pub fn should_emit_lease_loss(&mut self, cause: ShadowLeaseLossCause, gen: u64) -> bool {
+        let slot = match cause {
+            ShadowLeaseLossCause::DisplacedLease => &mut self.last_displaced_lease_gen,
+            ShadowLeaseLossCause::DisconnectHold => &mut self.last_disconnect_hold_gen,
+        };
+        if *slot == Some(gen) {
+            return false;
+        }
+        *slot = Some(gen);
+        true
+    }
+
+    #[inline]
+    pub fn clear_disconnect_hold_dedup(&mut self) {
+        self.last_disconnect_hold_gen = None;
     }
 
     #[inline]
@@ -507,6 +610,90 @@ impl ShadowTapTracker {
         }
         self.last_grasp_sig = Some(sig);
         true
+    }
+}
+
+/// Parity checks for `Event::Stop`, `Event::BusLoss`, and `Event::GraspStateUpdate` (M2):
+/// - `Stop` / `BusLoss`: compares resulting stopped/faulted drive state and `torque_intent`.
+/// - `GraspStateUpdate`: compares post-step reducer gripper setpoint and force limit against live.
+///
+/// Returns `Some(detail)` on divergence, `None` when live and reducer agree.
+pub(crate) fn check_stop_and_grasp_parity(
+    rec: &ShadowRecord,
+    post_state: Option<&crate::torque::TorqueState>,
+) -> Option<String> {
+    let live = &rec.live;
+    match rec.event {
+        Some(Event::Stop { kind, .. }) => {
+            let pred_stopped = match kind {
+                StopKind::Stop | StopKind::LeaseLoss => !matches!(
+                    rec.post_drive_state,
+                    DriveState::OperationEnabled | DriveState::ReadyToSwitchOn
+                ),
+                StopKind::EStop | StopKind::Watchdog | StopKind::Fault(_) => matches!(
+                    rec.post_drive_state,
+                    DriveState::Fault
+                        | DriveState::FaultReactionActive
+                        | DriveState::FailedHold
+                        | DriveState::ProtectiveDamping
+                        | DriveState::ProtectiveDisabling
+                        | DriveState::ProtectiveDisabled
+                        | DriveState::SafeHold
+                ),
+            };
+            if pred_stopped != live.live_stopped || rec.post_intent != live.live_intent {
+                return Some(format!(
+                    "stop parity mismatch ({kind:?}): pred=(state={:?}, stopped={pred_stopped}, intent={:?}) live=(stopped={}, intent={:?})",
+                    rec.post_drive_state, rec.post_intent, live.live_stopped, live.live_intent
+                ));
+            }
+            None
+        }
+        Some(Event::BusLoss { .. }) => {
+            let pred_faulted = matches!(
+                rec.post_drive_state,
+                DriveState::Fault
+                    | DriveState::FaultReactionActive
+                    | DriveState::FailedHold
+                    | DriveState::ProtectiveDamping
+                    | DriveState::ProtectiveDisabling
+                    | DriveState::ProtectiveDisabled
+                    | DriveState::SafeHold
+            );
+            if pred_faulted != live.live_stopped || rec.post_intent != live.live_intent {
+                return Some(format!(
+                    "bus_loss parity mismatch: pred=(state={:?}, stopped={pred_faulted}, intent={:?}) live=(stopped={}, intent={:?})",
+                    rec.post_drive_state, rec.post_intent, live.live_stopped, live.live_intent
+                ));
+            }
+            None
+        }
+        Some(Event::GraspStateUpdate { channel, .. }) => {
+            let st = post_state?;
+            let ch = channel as usize;
+            if ch >= st.config.channel_count as usize {
+                return Some(format!(
+                    "grasp channel out of range: ch={channel} count={}",
+                    st.config.channel_count
+                ));
+            }
+            let rt = &st.joints[ch];
+            let pred_sp = rt.grasp_setpoint_rad.map(f32::to_bits);
+            let pred_fl = rt.grasp_force_limit_raw;
+            if pred_sp != live.live_grasp_setpoint_bits || pred_fl != live.live_grasp_force_limit_raw
+            {
+                return Some(format!(
+                    "grasp state mismatch on ch {channel}: pred=(setpoint={:?}, force={:?}, state={:?}) live=(setpoint={:?}, force={:?})",
+                    rt.grasp_setpoint_rad,
+                    pred_fl,
+                    rec.post_drive_state,
+                    live.live_grasp_setpoint_bits.map(f32::from_bits),
+                    live.live_grasp_force_limit_raw,
+                ));
+            }
+            None
+        }
+        _ => None,
     }
 }
 

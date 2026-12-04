@@ -847,6 +847,10 @@ pub struct LiveDecisionSummary {
     pub live_motion_allowed: Option<bool>,
     pub live_partial_disable: bool,
     pub live_contention_escalated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_grasp_setpoint_bits: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_grasp_force_limit_raw: Option<u16>,
 }
 
 /// Capability / operation join metadata attached to each `ShadowRecord`.
@@ -1168,6 +1172,7 @@ pub struct ShadowRuntime {
     enable_binding: EnableBinding,
     disable_binding: DisableBinding,
     park_binding: ParkBinding,
+    pending_head: usize,
     pending_len: usize,
     /// `None` when disabled (0 bytes allocated) or after retiring to off-thread drop.
     inner: Option<Box<ShadowRuntimeInner>>,
@@ -1207,6 +1212,7 @@ impl ShadowRuntime {
             enable_binding: EnableBinding::default(),
             disable_binding: DisableBinding::default(),
             park_binding: ParkBinding::default(),
+            pending_head: 0,
             pending_len: 0,
             inner: None,
             overflow: Arc::new(ShadowOverflowAtomics::new()),
@@ -1240,6 +1246,7 @@ impl ShadowRuntime {
                 enable_binding: EnableBinding::default(),
                 disable_binding: DisableBinding::default(),
                 park_binding: ParkBinding::default(),
+                pending_head: 0,
                 pending_len: 0,
                 inner: None,
                 overflow,
@@ -1275,6 +1282,7 @@ impl ShadowRuntime {
                 enable_binding: EnableBinding::default(),
                 disable_binding: DisableBinding::default(),
                 park_binding: ParkBinding::default(),
+                pending_head: 0,
                 pending_len: 0,
                 inner: None,
                 overflow,
@@ -1317,6 +1325,7 @@ impl ShadowRuntime {
             enable_binding: EnableBinding::default(),
             disable_binding: DisableBinding::default(),
             park_binding: ParkBinding::default(),
+            pending_head: 0,
             pending_len: 0,
             inner: Some(inner),
             overflow,
@@ -1411,6 +1420,7 @@ impl ShadowRuntime {
             seed_state_native_modes(&mut new_state);
         }
         apply_live_boot_sync(&mut new_state, sync);
+        self.pending_head = 0;
         self.pending_len = 0;
         self.enable_binding = EnableBinding::default();
         self.disable_binding = DisableBinding::default();
@@ -1533,8 +1543,10 @@ impl ShadowRuntime {
         let Some(ref mut inner) = self.inner else {
             return;
         };
-        if self.pending_len < inner.pending_inputs.len() {
-            inner.pending_inputs[self.pending_len] = Some(ShadowInput {
+        let cap = inner.pending_inputs.len();
+        if self.pending_len < cap {
+            let slot = (self.pending_head + self.pending_len) % cap;
+            inner.pending_inputs[slot] = Some(ShadowInput {
                 seq,
                 edge_instant,
                 kind,
@@ -1591,38 +1603,51 @@ impl ShadowRuntime {
         self.drain_driver_staging_into_fifo(|buf| drv.shadow_mut().drain_shadow_observations(buf));
     }
 
-    /// True when the deferred shadow FIFO has reached half capacity and must flush immediately
-    /// to avoid staging overflow on subsequent releases.
     #[inline]
-    pub fn should_flush_urgently(&self) -> bool {
-        self.enabled && self.pending_len >= OWNER_PENDING_INPUTS_CAP / 2
+    pub fn pending_len(&self) -> usize {
+        self.pending_len
     }
 
-    /// True when any deferred shadow inputs are waiting to be flushed.
     #[inline]
     pub fn has_pending_steps(&self) -> bool {
         self.enabled && self.pending_len > 0
     }
 
-    /// Outer post-write boundary flush: drains `pending_inputs` in exact causal FIFO order,
-    /// steps the single inline `TorqueState` (zero `prev_state` copy, zero `check_invariants` on RT),
-    /// and pushes compact `ShadowRecord`s into the preallocated SPSC ring (`rtrb`).
-    ///
-    /// Zero heap allocations and zero locks, including under full ring saturation.
-    pub fn flush_deferred_steps(&mut self) {
-        if !self.enabled || self.pending_len == 0 || self.inner.is_none() {
-            return;
+    /// Bounded control-thread flush: processes at most `max_inputs` items and stops once `now_fn() > stop_at`.
+    pub fn flush_deferred_steps_bounded(
+        &mut self,
+        max_inputs: usize,
+        stop_at: Option<Instant>,
+        mut now_fn: impl FnMut() -> Instant,
+    ) -> usize {
+        if !self.enabled || self.pending_len == 0 || max_inputs == 0 || self.inner.is_none() {
+            return 0;
         }
-        let count = self.pending_len;
-        self.pending_len = 0;
-        for i in 0..count {
-            let input = self
-                .inner
-                .as_mut()
-                .and_then(|inner| inner.pending_inputs[i].take());
+        let mut processed = 0usize;
+        while processed < max_inputs && self.pending_len > 0 {
+            if stop_at.is_some_and(|dl| now_fn() > dl) {
+                break;
+            }
+            let input = self.inner.as_mut().and_then(|inner| {
+                let cap = inner.pending_inputs.len();
+                let item = inner.pending_inputs[self.pending_head].take();
+                self.pending_head = (self.pending_head + 1) % cap;
+                self.pending_len -= 1;
+                item
+            });
             if let Some(input) = input {
                 self.process_one_input(input);
+                processed += 1;
             }
+        }
+        processed
+    }
+
+    /// Unbounded outer post-write flush (legacy owner, handback, teardown, tests).
+    pub fn flush_deferred_steps(&mut self) {
+        let n = self.pending_len;
+        if n > 0 {
+            self.flush_deferred_steps_bounded(n, None, Instant::now);
         }
     }
 
@@ -2303,6 +2328,8 @@ impl ShadowRuntime {
                     rt_actions,
                     LiveDecisionSummary {
                         comparable: true,
+                        live_grasp_setpoint_bits: Some(setpoint_rad.to_bits()),
+                        live_grasp_force_limit_raw: force_limit_raw,
                         ..LiveDecisionSummary::default()
                     },
                     JoinMeta {
@@ -2518,7 +2545,7 @@ impl ShadowRuntime {
                     None,
                     rt_actions,
                     LiveDecisionSummary {
-                        comparable: true,
+                        comparable: live_stopped && live_intent == TorqueIntent::On,
                         live_intent,
                         live_is_torqued,
                         live_stopped,
@@ -2862,10 +2889,10 @@ impl ShadowRuntime {
                     && !sent_or_ambig.is_empty()
                     && sent_or_ambig != target_mask;
                 let live_intent = self.state_ref().groups[0].torque_intent;
-                // Mark disable, enable, hold, and motion write results comparable so per-kind
-                // comparison counters track every wire-write family cleanly.
-                let is_comparable = live_disable_kind.is_some()
-                    || matches!(kind, WriteKind::Enable | WriteKind::Hold | WriteKind::Motion);
+                // Only credit comparisons for write kinds with an actual parity check
+                // (disable receipt reconciliation 5b and enable unmatched-write check 5a).
+                // Ordinary Hold/Motion writes are reported as `observed_unchecked`.
+                let is_comparable = live_disable_kind.is_some() || kind == WriteKind::Enable;
 
                 self.emit_record(
                     seq,
@@ -4136,6 +4163,25 @@ impl TorqueShadowConsumer {
                     );
                 }
             }
+        }
+        if let Some(detail) =
+            super::shadow_metrics::check_stop_and_grasp_parity(rec, self.state.as_deref())
+        {
+            self.push_divergence(
+                ShadowDivergenceEntry {
+                    seq: rec.seq,
+                    release_id: rec.release_id,
+                    now_us: rec.now_us,
+                    owner: rec.owner,
+                    event_kind: Some(ev_kind),
+                    category: DivergenceCategory::OutcomeRefusalMismatch,
+                    detail,
+                    violation: None,
+                    coverage_gap: None,
+                    reviewed_pr2: None,
+                },
+                atomics,
+            );
         }
     }
 

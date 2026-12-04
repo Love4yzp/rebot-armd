@@ -440,6 +440,7 @@ impl SupervisorInner {
             let tracker = self.torque_shadow.tap_tracker_mut();
             tracker.default_gripper_force_raw = default_force;
             tracker.reset_faults(self.safety.latched_fault_kinds());
+            tracker.reset_stop_and_lease_dedup();
             tracker.clear_grasp_dedup();
             self.torque_shadow.drain_from_driver(&mut *driver);
             self.torque_shadow.flush_deferred_steps();
@@ -467,10 +468,52 @@ impl SupervisorInner {
         }
     }
 
-    /// Flush deferred torque shadow steps immediately when `urgent`, when the staging FIFO is
-    /// nearing half capacity, or when at least `margin` remains before `release_deadline`.
-    /// Otherwise defers the non-urgent flush to the next release so it cannot push this release
-    /// past its deadline. Returns `true` if a flush ran.
+    /// Bounded control-thread shadow flush:
+    /// - On the stopped/urgent path (`urgent == true`), performs NO flush and NO fault-latch scan
+    ///   (defers to the next normal release).
+    /// - Checks release time budget margin FIRST; skips both fault-latch scan and flush if past margin.
+    /// - Runs `sync_shadow_fault_latches()` AFTER the budget check passes.
+    /// - Flushes at most `SHADOW_RT_FLUSH_MAX_INPUTS` (64) pending inputs, stopping as soon as the
+    ///   release time budget margin is reached. Returns number of inputs flushed.
+    #[inline]
+    #[doc(hidden)]
+    pub fn flush_torque_shadow_if_budget_with_clock(
+        &mut self,
+        urgent: bool,
+        mut now_fn: impl FnMut() -> Instant,
+        release_deadline: Instant,
+        margin: Duration,
+    ) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if urgent || !self.torque_shadow.is_enabled() {
+                return 0;
+            }
+            let Some(stop_at) = release_deadline.checked_sub(margin) else {
+                return 0;
+            };
+            if now_fn() > stop_at {
+                return 0;
+            }
+            self.sync_shadow_fault_latches();
+            if !self.torque_shadow.has_pending_steps() {
+                return 0;
+            }
+            self.torque_shadow.flush_deferred_steps_bounded(
+                crate::torque::shadow::SHADOW_RT_FLUSH_MAX_INPUTS,
+                Some(stop_at),
+                now_fn,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (urgent, now_fn, release_deadline, margin);
+            0
+        }
+    }
+
+    /// Convenience wrapper over [`Self::flush_torque_shadow_if_budget_with_clock`] returning `true`
+    /// when at least one pending shadow input was flushed within budget.
     #[inline]
     #[doc(hidden)]
     pub fn flush_torque_shadow_if_budget(
@@ -480,26 +523,7 @@ impl SupervisorInner {
         release_deadline: Instant,
         margin: Duration,
     ) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.sync_shadow_fault_latches();
-            if !self.torque_shadow.has_pending_steps() {
-                return false;
-            }
-            if urgent
-                || self.torque_shadow.should_flush_urgently()
-                || release_deadline.saturating_duration_since(now) >= margin
-            {
-                self.torque_shadow.flush_deferred_steps();
-                return true;
-            }
-            false
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (urgent, now, release_deadline, margin);
-            false
-        }
+        self.flush_torque_shadow_if_budget_with_clock(urgent, || now, release_deadline, margin) > 0
     }
 
     /// Synchronize any newly latched `SafetyManager` fault bits into the shadow stream (single
@@ -649,15 +673,31 @@ impl SupervisorInner {
     #[inline]
     pub(crate) fn shadow_record_user_stop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
+        {
+            let gen = self.current_stop_gen();
+            self.shadow_record_user_stop_for(crate::torque::shadow::ShadowStopCause::UserStop, gen);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn shadow_record_user_stop_for(
+        &mut self,
+        cause: crate::torque::shadow::ShadowStopCause,
+        gen: u64,
+    ) {
         if self.torque_shadow.is_enabled() {
             self.sync_shadow_fault_latches();
+            if !self.torque_shadow.tap_tracker_mut().should_emit_stop(cause, gen) {
+                return;
+            }
             self.torque_shadow.tap_tracker_mut().clear_grasp_dedup();
             self.torque_shadow
                 .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
                     kind: crate::torque::StopKind::Stop,
                     live_intent: self.shadow_live_intent(),
                     live_is_torqued: self.is_torqued,
-                    live_stopped: self.safety.state().is_stopped(),
+                    live_stopped: !matches!(self.safety.state(), SafetyState::Moving),
                 });
         }
     }
@@ -667,7 +707,11 @@ impl SupervisorInner {
         #[cfg(not(target_arch = "wasm32"))]
         if self.torque_shadow.is_enabled() {
             let tracker = self.torque_shadow.tap_tracker_mut();
-            tracker.mark_fault_bit(crate::safety::FaultKind::Estop.bit());
+            let bit = crate::safety::FaultKind::Estop.bit();
+            if (tracker.observed_fault_kinds & bit) != 0 {
+                return;
+            }
+            tracker.mark_fault_bit(bit);
             tracker.clear_grasp_dedup();
             self.torque_shadow
                 .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
@@ -684,7 +728,11 @@ impl SupervisorInner {
         #[cfg(not(target_arch = "wasm32"))]
         if self.torque_shadow.is_enabled() {
             let tracker = self.torque_shadow.tap_tracker_mut();
-            tracker.mark_fault_bit(crate::safety::FaultKind::WatchdogTimeout.bit());
+            let bit = crate::safety::FaultKind::WatchdogTimeout.bit();
+            if (tracker.observed_fault_kinds & bit) != 0 {
+                return;
+            }
+            tracker.mark_fault_bit(bit);
             tracker.clear_grasp_dedup();
             self.torque_shadow
                 .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
@@ -696,19 +744,40 @@ impl SupervisorInner {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn shadow_record_lease_loss(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn shadow_record_lease_loss_for(
+        &mut self,
+        cause: crate::torque::shadow::ShadowLeaseLossCause,
+        gen: u64,
+    ) {
         if self.torque_shadow.is_enabled() {
             self.sync_shadow_fault_latches();
+            if !self
+                .torque_shadow
+                .tap_tracker_mut()
+                .should_emit_lease_loss(cause, gen)
+            {
+                return;
+            }
             self.torque_shadow.tap_tracker_mut().clear_grasp_dedup();
             self.torque_shadow
                 .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
                     kind: crate::torque::StopKind::LeaseLoss,
                     live_intent: self.shadow_live_intent(),
                     live_is_torqued: self.is_torqued,
-                    live_stopped: self.safety.state().is_stopped(),
+                    live_stopped: !matches!(self.safety.state(), SafetyState::Moving),
                 });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shadow_clear_disconnect_hold_dedup(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.torque_shadow.is_enabled() {
+            self.torque_shadow
+                .tap_tracker_mut()
+                .clear_disconnect_hold_dedup();
         }
     }
 
@@ -937,6 +1006,36 @@ impl SupervisorInner {
     #[cfg(any(test, feature = "testing"))]
     pub fn test_record_grasp_intent(&mut self, intent: crate::driver::PosForceIntent) {
         self.shadow_record_grasp_intent(intent);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_shadow_pending_len(&self) -> usize {
+        self.torque_shadow.pending_len()
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_sync_nonblocking_disconnect_fence(&mut self, now: Instant) -> bool {
+        self.sync_nonblocking_disconnect_fence(now)
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_set_pending_disconnect_hold(&mut self, val: u64) {
+        self.pending_disconnect_hold.store(val, Ordering::SeqCst);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_record_user_stop_for(
+        &mut self,
+        cause: crate::torque::shadow::ShadowStopCause,
+        gen: u64,
+    ) {
+        self.shadow_record_user_stop_for(cause, gen);
     }
 
     /// Read current torque shadow diagnostics from `SupervisorInner`'s paired hub.

@@ -660,7 +660,11 @@ impl SupervisorInner {
                 }
                 if !self.lease_loss_preserves_park() {
                     self.stop_motion();
-                    self.shadow_record_lease_loss();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.shadow_record_lease_loss_for(
+                        crate::torque::shadow::ShadowLeaseLossCause::DisplacedLease,
+                        expired_gen,
+                    );
                 }
             } else {
                 let stop_client_motion = !self.lease_loss_preserves_park();
@@ -668,13 +672,20 @@ impl SupervisorInner {
             }
             fenced_any = true;
         }
-        if self.pending_disconnect_hold.load(Ordering::SeqCst) > 0 {
+        let disconnect_hold = self.pending_disconnect_hold.load(Ordering::SeqCst);
+        if disconnect_hold > 0 {
             if !self.lease_loss_preserves_park() {
                 self.stop_motion();
-                self.shadow_record_lease_loss();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.shadow_record_lease_loss_for(
+                    crate::torque::shadow::ShadowLeaseLossCause::DisconnectHold,
+                    disconnect_hold,
+                );
                 self.core.revoke_stream();
             }
             fenced_any = true;
+        } else {
+            self.shadow_clear_disconnect_hold_dedup();
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
         {
@@ -1122,7 +1133,11 @@ impl SupervisorInner {
         }
         if stop_active_motion {
             self.stop_motion();
-            self.shadow_record_lease_loss();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.shadow_record_lease_loss_for(
+                crate::torque::shadow::ShadowLeaseLossCause::DisplacedLease,
+                displaced_gen,
+            );
         }
         self.abort_enable_transition_for_fenced_lease(displaced_gen);
     }

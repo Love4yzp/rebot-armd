@@ -513,7 +513,14 @@ impl SupervisorInner {
                 }),
             );
         } else {
-            self.shadow_record_user_stop();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let gen = self.current_stop_gen();
+                self.shadow_record_user_stop_for(
+                    crate::torque::shadow::ShadowStopCause::CollisionGuard,
+                    gen,
+                );
+            }
         }
         // Pure step has already installed the hold state.
     }

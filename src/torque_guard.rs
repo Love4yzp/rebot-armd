@@ -744,7 +744,14 @@ impl SupervisorInner {
             crate::rt_core::scratch::copy_into(&mut self.target_positions, &hold[..n]);
             crate::rt_core::scratch::copy_into(&mut self.commanded_positions, &hold[..n]);
         } else {
-            self.shadow_record_user_stop();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let gen = self.current_stop_gen();
+                self.shadow_record_user_stop_for(
+                    crate::torque::shadow::ShadowStopCause::TorqueGuard,
+                    gen,
+                );
+            }
         }
     }
 

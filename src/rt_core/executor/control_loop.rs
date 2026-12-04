@@ -526,13 +526,11 @@ pub(super) fn run(
                         .min(Duration::from_nanos(release_period_ns / 2));
                     let shadow_urgent = release_flags != 0
                         || report.stopped
-                        || report.transition_ended.is_some()
-                        || report.poll.park_state_changed
                         || control_stop.load(Ordering::Acquire);
                     let shadow_t0_ns = now_ns_fn();
-                    let _ = core.flush_torque_shadow_if_budget(
+                    let _ = core.flush_torque_shadow_if_budget_with_clock(
                         shadow_urgent,
-                        now_inst(),
+                        now_inst,
                         release_deadline,
                         optional_margin,
                     );
@@ -671,24 +669,14 @@ pub(super) fn run(
                                                 state.drain_retired_states(core, now_inst());
                                                 let wake_shadow_urgent = published
                                                     || report.stopped
-                                                    || report.transition_ended.is_some()
-                                                    || report.poll.park_state_changed
                                                     || control_stop.load(Ordering::Acquire);
                                                 let ws_t0_ns = now_ns_fn();
-                                                let ws_now = now_inst();
-                                                if wake_shadow_urgent
-                                                    || wake_budget
-                                                        .wake_deadline
-                                                        .saturating_duration_since(ws_now)
-                                                        >= SUB_RELEASE_SHADOW_MARGIN
-                                                {
-                                                    let _ = core.flush_torque_shadow_if_budget(
-                                                        wake_shadow_urgent,
-                                                        ws_now,
-                                                        wake_budget.wake_deadline,
-                                                        SUB_RELEASE_SHADOW_MARGIN,
-                                                    );
-                                                }
+                                                let _ = core.flush_torque_shadow_if_budget_with_clock(
+                                                    wake_shadow_urgent,
+                                                    now_inst,
+                                                    wake_budget.wake_deadline,
+                                                    SUB_RELEASE_SHADOW_MARGIN,
+                                                );
                                                 let ws_ns =
                                                     now_ns_fn().saturating_sub(ws_t0_ns);
                                                 let _wake_tail_local = state.run_tail_alloc_probe(
