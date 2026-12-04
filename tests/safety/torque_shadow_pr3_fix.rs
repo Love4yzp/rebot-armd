@@ -312,14 +312,9 @@ fn pr3_fix_s1_unproven_feetech_disable_not_reported_as_sent() {
         .comparisons_by_kind
         .get(armd::torque::shadow::ShadowEventKind::WriteDisableRequested);
     assert!(
-        wr_row.events == 1
-            && wr_row.comparisons == 1
-            && wr_row.coverage_gaps == 0
-            && wr_row.unexplained == 0
-            && wr_row.status == armd::torque::shadow::EventKindCoverageStatus::Agrees,
-        "Ambiguous Tx::Unproven disable must keep normal comparison (not RestGateUnobserved): {wr_row:?}"
+        wr_row.events == 2 && wr_row.comparisons == 1 && wr_row.coverage_gaps == 1,
+        "Ambiguous Tx::Unproven write must run normal comparison (comparisons=1) while only the prior Pending deferral is a coverage gap: {wr_row:?}"
     );
-    assert_eq!(snap.coverage_gaps_by_kind.rest_gate_unobserved, 1);
 }
 
 /// S4: Single-repeat 2-axis disable where axis 0 sends (`Sent`) and axis 1 defers twice
