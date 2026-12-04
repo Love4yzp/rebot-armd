@@ -578,3 +578,146 @@ impl<T: Transport> FeetechArmDriver<T> {
         Ok(())
     }
 }
+
+impl<T: Transport> FeetechArmDriver<T> {
+    fn fill_scan_cached_telemetry(&self, idx: usize, slot: &mut MotorScanJointSlot) {
+        if let Some(at) = self.last_feedback_instant.get(idx).copied().flatten() {
+            if let Some(state) = self.cached_states.get(idx) {
+                slot.position_rad = state.position.is_finite().then_some(state.position);
+                slot.temperature_c = state.temperature.is_finite().then_some(state.temperature);
+            }
+            let age_ms = self
+                .clock_now()
+                .saturating_duration_since(at)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            slot.feedback_age_ms = Some(age_ms);
+        }
+    }
+}
+
+impl<T: Transport> CommissioningExt for FeetechArmDriver<T> {
+    fn scan_motor_identities(&mut self, deadline: Instant) -> Result<MotorScanSnapshot, &'static str> {
+        self.assert_clock_matches_transport();
+        if self.is_enabled() || self.has_any_joint_enabled() || self.torque_transition_pending() {
+            return Err("MOTOR_SCAN_ARMED");
+        }
+        let dof = self.servo_ids.len().min(crate::rt_core::mailbox::MAX_DOF);
+        let mut snapshot = MotorScanSnapshot::new(
+            MotorScanVendor::Feetech,
+            MotorScanKind::FeetechRegisters,
+            dof,
+            false,
+            false,
+            Some("Feetech STS3215 servos do not use a runtime watchdog register restore."),
+        );
+
+        if self.rt.active {
+            for idx in 0..dof {
+                let slot = &mut snapshot.joints[idx];
+                slot.motor_id = Some(u16::from(self.servo_ids[idx]));
+                self.fill_scan_cached_telemetry(idx, slot);
+                slot.responded = false;
+                slot.error = Some("rt_active_read_unavailable");
+            }
+            return Ok(snapshot);
+        }
+
+        const MAX_AXIS_SCAN: Duration = Duration::from_millis(25);
+        for idx in 0..dof {
+            let id = self.servo_ids[idx];
+            snapshot.joints[idx].motor_id = Some(u16::from(id));
+
+            // Allow any previous timeout-triggered line poison to clear within deadline.
+            while self.line_poisoned && !self.poll_poisoned_line_idle() {
+                let rem = deadline.saturating_duration_since(self.clock_now());
+                if rem.is_zero() {
+                    break;
+                }
+                self.clock_sleep(rem.min(Duration::from_millis(2)));
+            }
+
+            let now = self.clock_now();
+            if now >= deadline {
+                self.fill_scan_cached_telemetry(idx, &mut snapshot.joints[idx]);
+                snapshot.joints[idx].responded = false;
+                snapshot.joints[idx].error = Some("deadline_exceeded");
+                continue;
+            }
+            let remaining_axes = (dof - idx) as u32;
+            let axis_slice = deadline.saturating_duration_since(now) / remaining_axes.max(1);
+            let axis_deadline = deadline.min(now + axis_slice.min(MAX_AXIS_SCAN));
+            let mut rx_budget = 64u16;
+
+            let mut model_bytes = [0u8; 2];
+            let model_err = match self.read_register_u8_budgeted(
+                id,
+                feetech::REG_MODEL_L,
+                Some(axis_deadline),
+                &mut rx_budget,
+            ) {
+                Ok((lo, _)) => {
+                    model_bytes[0] = lo;
+                    match self.read_register_u8_budgeted(
+                        id,
+                        feetech::REG_MODEL_L + 1,
+                        Some(axis_deadline),
+                        &mut rx_budget,
+                    ) {
+                        Ok((hi, _)) => {
+                            model_bytes[1] = hi;
+                            None
+                        }
+                        Err(e) => Some(e),
+                    }
+                }
+                Err(e) => Some(e),
+            };
+
+            if let Some(err) = model_err {
+                self.fill_scan_cached_telemetry(idx, &mut snapshot.joints[idx]);
+                snapshot.joints[idx].responded = false;
+                snapshot.joints[idx].error = Some(match err {
+                    ArmDriverError::Timeout(_) => "no_reply",
+                    ArmDriverError::AmbiguousDuplicateReply(_) => "ambiguous_reply",
+                    ArmDriverError::ProtocolStatic("FEETECH_LINE_BUSY") => "line_busy",
+                    _ => "transport_error",
+                });
+                continue;
+            }
+
+            let model = u16::from_le_bytes(model_bytes);
+            snapshot.joints[idx].responded = true;
+            snapshot.joints[idx].model_name = Some(if model == feetech::EXPECTED_MODEL_STS3215 {
+                "STS3215"
+            } else {
+                "unknown"
+            });
+
+            self.fill_scan_cached_telemetry(idx, &mut snapshot.joints[idx]);
+
+            if self.clock_now() < axis_deadline && rx_budget > 0 {
+                if let Ok((v_raw, _)) = self.read_register_u8_budgeted(
+                    id,
+                    feetech::REG_PRESENT_VOLTAGE,
+                    Some(axis_deadline),
+                    &mut rx_budget,
+                ) {
+                    snapshot.joints[idx].voltage_v = Some(f32::from(v_raw) / 10.0);
+                }
+            }
+            if self.clock_now() < axis_deadline && rx_budget > 0 {
+                if let Ok((t_raw, _)) = self.read_register_u8_budgeted(
+                    id,
+                    feetech::REG_PRESENT_TEMPERATURE,
+                    Some(axis_deadline),
+                    &mut rx_budget,
+                ) {
+                    snapshot.joints[idx].temperature_c = Some(f32::from(t_raw));
+                }
+            }
+        }
+
+        Ok(snapshot)
+    }
+}

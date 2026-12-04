@@ -544,6 +544,17 @@ impl CommissioningExt for ZeroOffsetDriver {
         }
         Some(fb)
     }
+    fn scan_motor_identities(&mut self, deadline: Instant) -> Result<MotorScanSnapshot, &'static str> {
+        let mut snapshot = self.inner.commissioning_mut().scan_motor_identities(deadline)?;
+        let n = snapshot.dof.min(snapshot.joints.len());
+        for (i, slot) in snapshot.joints[..n].iter_mut().enumerate() {
+            if let Some(pos) = slot.position_rad {
+                let shifted = pos - self.off(i);
+                slot.position_rad = shifted.is_finite().then_some(shifted);
+            }
+        }
+        Ok(snapshot)
+    }
 }
 
 impl JointModeExt for ZeroOffsetDriver {

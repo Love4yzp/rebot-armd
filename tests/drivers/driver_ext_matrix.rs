@@ -63,16 +63,17 @@ fn follower_accessor_matrix() {
     //                                    tx mode comm jmode mit pf  bus shadow jzero
     let damiao = [T, T, T, T, T, T, T, T, F];
     let sim = [F, F, T, T, F, F, F, T, F];
+    let scan_only = [F, F, T, F, F, F, F, T, F];
     let legacy = [F, F, F, F, F, F, F, T, F];
 
     let mut dm = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect());
     assert_matrix("Damiao", &mut dm, damiao);
     let mut ft = FeetechArmDriver::new(MockTransport::new(), vec![1, 2, 3, 4, 5, 6]);
-    assert_matrix("Feetech", &mut ft, legacy);
+    assert_matrix("Feetech", &mut ft, scan_only);
     let mut fs = FashionStarArmDriver::new(MockTransport::new(), vec![1, 2, 3, 4, 5, 6]);
     assert_matrix("FashionStar", &mut fs, legacy);
     let mut rs = RobStrideArmDriver::new(MockCanTransport::new(), (1..=6).collect());
-    assert_matrix("RobStride", &mut rs, legacy);
+    assert_matrix("RobStride", &mut rs, scan_only);
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let (mut sm, _) = sim_bootstrap::connect(&sock, 7, 1);
     assert_matrix("Sim", &mut sm, sim);
@@ -86,11 +87,11 @@ fn follower_accessor_matrix() {
     let mut dm_w = ZeroOffsetDriver::new(Box::new(dm), &[0.0; 7]);
     assert_matrix("Damiao (ZeroOffsetDriver)", &mut dm_w, with_jzero(damiao));
     let mut ft_w = ZeroOffsetDriver::new(Box::new(ft), &[0.0; 6]);
-    assert_matrix("Feetech (ZeroOffsetDriver)", &mut ft_w, with_jzero(legacy));
+    assert_matrix("Feetech (ZeroOffsetDriver)", &mut ft_w, with_jzero(scan_only));
     let mut fs_w = ZeroOffsetDriver::new(Box::new(fs), &[0.0; 6]);
     assert_matrix("FashionStar (ZeroOffsetDriver)", &mut fs_w, with_jzero(legacy));
     let mut rs_w = ZeroOffsetDriver::new(Box::new(rs), &[0.0; 6]);
-    assert_matrix("RobStride (ZeroOffsetDriver)", &mut rs_w, with_jzero(legacy));
+    assert_matrix("RobStride (ZeroOffsetDriver)", &mut rs_w, with_jzero(scan_only));
     let mut sm_w = ZeroOffsetDriver::new(Box::new(sm), &[0.0; 7]);
     assert_matrix("Sim (ZeroOffsetDriver)", &mut sm_w, with_jzero(sim));
 }

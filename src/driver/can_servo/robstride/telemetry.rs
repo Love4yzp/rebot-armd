@@ -217,25 +217,36 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         deadline: Instant,
         max_rx: u16,
     ) -> Result<Option<RobStrideParamReply>, ArmDriverError> {
+        if self.rt_active() {
+            return Err(ArmDriverError::ProtocolStatic(
+                "RobStride param read is not permitted during an active RT release",
+            ));
+        }
+        self.poll_param_read_inner(axis, param_index, deadline, max_rx)
+    }
+
+    fn poll_param_read_inner(
+        &mut self,
+        axis: usize,
+        param_index: u16,
+        deadline: Instant,
+        max_rx: u16,
+    ) -> Result<Option<RobStrideParamReply>, ArmDriverError> {
         let Some(&motor_id) = self.motor_ids.get(axis) else {
             return Err(ArmDriverError::JointCountMismatch {
                 expected: self.motor_ids.len(),
                 actual: axis + 1,
             });
         };
-        if self.rt_active() {
-            return Err(ArmDriverError::ProtocolStatic(
-                "RobStride param read is not permitted during an active RT release",
-            ));
-        }
         if self.now() >= deadline {
             return Ok(None);
         }
         self.last_param_reply[axis] = None;
         let frame = robstride::build_param_read_frame(motor_id, self.master_id, param_index);
         let tx_at = self.now();
-        self.can.transmit(&frame)?;
-        self.can.flush()?;
+        if !self.scan_transmit(&frame, deadline)? {
+            return Ok(None);
+        }
 
         self.await_bounded_reply(deadline, max_rx, |drv| {
             drv.last_param_reply[axis].and_then(|(reply, rx_at)| {
@@ -269,6 +280,25 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         Ok((volts.is_finite() && volts >= 0.0).then_some(volts))
     }
 
+    fn poll_bus_voltage_scan(
+        &mut self,
+        axis: usize,
+        deadline: Instant,
+        max_rx: u16,
+    ) -> Result<Option<f32>, ArmDriverError> {
+        let Some(param_index) = self.voltage_param_index.get(axis).copied().flatten() else {
+            return Ok(None);
+        };
+        let Some(reply) = self.poll_param_read_inner(axis, param_index, deadline, max_rx)? else {
+            return Ok(None);
+        };
+        if !reply.is_ok() {
+            return Ok(None);
+        }
+        let volts = reply.as_f32();
+        Ok((volts.is_finite() && volts >= 0.0).then_some(volts))
+    }
+
     /// Bounded read-only watchdog parameter readback when `watchdog.param_index` is configured.
     /// Never writes parameters; startup watchdog restore stays disabled until hardware verification.
     pub fn read_watchdog_param(
@@ -290,31 +320,78 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         deadline: Instant,
         max_rx: u16,
     ) -> Result<Option<RobStrideDeviceIdentity>, ArmDriverError> {
+        if self.rt_active() {
+            return Err(ArmDriverError::ProtocolStatic(
+                "RobStride device-ID probe is not permitted during an active RT release",
+            ));
+        }
+        match self.probe_device_id_scan(axis, deadline, max_rx)? {
+            ScanProbeOutcome::Replied(id) => Ok(Some(id)),
+            ScanProbeOutcome::NoReply | ScanProbeOutcome::TxBudgetOrDeadline => Ok(None),
+        }
+    }
+
+    fn probe_device_id_scan(
+        &mut self,
+        axis: usize,
+        deadline: Instant,
+        max_rx: u16,
+    ) -> Result<ScanProbeOutcome, ArmDriverError> {
         let Some(&motor_id) = self.motor_ids.get(axis) else {
             return Err(ArmDriverError::JointCountMismatch {
                 expected: self.motor_ids.len(),
                 actual: axis + 1,
             });
         };
-        if self.rt_active() {
-            return Err(ArmDriverError::ProtocolStatic(
-                "RobStride device-ID probe is not permitted during an active RT release",
-            ));
-        }
         if self.now() >= deadline {
-            return Ok(None);
+            return Ok(ScanProbeOutcome::TxBudgetOrDeadline);
         }
         self.last_device_identity[axis] = None;
         let frame = robstride::build_get_device_id_frame(motor_id, self.master_id);
         let tx_at = self.now();
-        self.can.transmit(&frame)?;
-        self.can.flush()?;
+        if !self.scan_transmit(&frame, deadline)? {
+            return Ok(ScanProbeOutcome::TxBudgetOrDeadline);
+        }
 
-        self.await_bounded_reply(deadline, max_rx, |drv| {
+        let found = self.await_bounded_reply(deadline, max_rx, |drv| {
             drv.last_device_identity[axis].and_then(|(identity, rx_at)| {
                 (identity.motor_id == motor_id && rx_at >= tx_at).then_some(identity)
             })
+        })?;
+        Ok(match found {
+            Some(id) => ScanProbeOutcome::Replied(id),
+            None => ScanProbeOutcome::NoReply,
         })
+    }
+
+    fn scan_transmit(&mut self, frame: &CanFrame, deadline: Instant) -> Result<bool, ArmDriverError> {
+        if let Some(io) = self.rt.io {
+            if self.rt.used.tx.saturating_sub(self.rt.protective_attempts) >= io.tx_remaining
+                || self.now() >= deadline.min(io.tx_cutoff)
+            {
+                return Ok(false);
+            }
+            self.rt.used.tx = self.rt.used.tx.saturating_add(1);
+            match self.can.transmit(frame) {
+                Ok(()) => {
+                    if !self.can.flush_is_noop() && self.now() < deadline.min(io.tx_cutoff) {
+                        self.can.flush()?;
+                    }
+                    Ok(true)
+                }
+                Err(TransportError::WouldBlock | TransportError::NoBufferSpace) => Ok(false),
+                Err(err) => Err(err.into()),
+            }
+        } else {
+            if self.now() >= deadline {
+                return Ok(false);
+            }
+            self.can.transmit(frame)?;
+            if !self.can.flush_is_noop() {
+                self.can.flush()?;
+            }
+            Ok(true)
+        }
     }
 
     fn await_bounded_reply<T>(
@@ -326,14 +403,35 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         const POLL_STEP: Duration = Duration::from_millis(1);
         let mut remaining_rx = usize::from(max_rx);
         while remaining_rx > 0 && self.now() < deadline {
+            let rx_cap = if let Some(io) = self.rt.io {
+                remaining_rx.min(usize::from(io.rx_remaining.saturating_sub(self.rt.used.rx)))
+            } else {
+                remaining_rx
+            };
+            if rx_cap == 0 {
+                break;
+            }
             let span = deadline.saturating_duration_since(self.now());
+            #[cfg(target_os = "linux")]
+            let (processed, drained, hit_err) = if self.rt.io.is_some() {
+                crate::transport::socketcan::with_bounded_receive(|| {
+                    self.drain_rx_bounded(rx_cap, Some(deadline), span.max(Duration::from_micros(1)))
+                })
+            } else {
+                self.drain_rx_bounded(rx_cap, Some(deadline), span.max(Duration::from_micros(1)))
+            };
+            #[cfg(not(target_os = "linux"))]
             let (processed, drained, hit_err) =
-                self.drain_rx_bounded(remaining_rx, Some(deadline), span.max(Duration::from_micros(1)));
+                self.drain_rx_bounded(rx_cap, Some(deadline), span.max(Duration::from_micros(1)));
+            if self.rt.io.is_some() {
+                self.rt.used.rx = self.rt.used.rx.saturating_add(processed);
+                self.rt.used.rx_drained = drained;
+            }
             remaining_rx = remaining_rx.saturating_sub(usize::from(processed));
             if let Some(found) = matched(self) {
                 return Ok(Some(found));
             }
-            if hit_err || remaining_rx == 0 || self.now() >= deadline {
+            if hit_err || remaining_rx == 0 || (!drained && processed == 0) || self.now() >= deadline {
                 break;
             }
             if drained {
@@ -351,7 +449,112 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         }
         Ok(matched(self))
     }
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanProbeOutcome {
+    Replied(RobStrideDeviceIdentity),
+    NoReply,
+    TxBudgetOrDeadline,
+}
+
+impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
+    fn scan_motor_identities(&mut self, deadline: Instant) -> Result<MotorScanSnapshot, &'static str> {
+        if self.is_enabled() || self.has_any_joint_enabled() || self.torque_transition_pending() {
+            return Err("MOTOR_SCAN_ARMED");
+        }
+        let dof = self.motor_ids.len().min(crate::rt_core::mailbox::MAX_DOF);
+        let effective_deadline = match self.rt.io {
+            Some(io) => deadline.min(io.tx_cutoff),
+            None => deadline,
+        };
+        let mut snapshot = MotorScanSnapshot::new(
+            MotorScanVendor::RobStride,
+            MotorScanKind::RobStrideType0,
+            dof,
+            true,
+            false,
+            Some("RobStride startup watchdog restore is disabled until hardware verification is complete (doc_based_unqualified)."),
+        );
+
+        const MAX_AXIS_PROBE: Duration = Duration::from_millis(25);
+        const MAX_AXIS_VBUS: Duration = Duration::from_millis(15);
+
+        for axis in 0..dof {
+            let slot = &mut snapshot.joints[axis];
+            slot.motor_id = Some(u16::from(self.motor_ids[axis]));
+            slot.model_name = Some(self.models[axis].name());
+
+            let now = self.now();
+            if now >= effective_deadline {
+                slot.responded = false;
+                slot.error = Some("deadline_exceeded");
+            } else {
+                let remaining_axes = (dof - axis) as u32;
+                let axis_slice = effective_deadline.saturating_duration_since(now) / remaining_axes.max(1);
+                let axis_deadline = effective_deadline.min(now + axis_slice.min(MAX_AXIS_PROBE));
+
+                match self.probe_device_id_scan(axis, axis_deadline, 32) {
+                    Ok(ScanProbeOutcome::Replied(identity)) => {
+                        slot.responded = true;
+                        slot.mcu_uid = Some(identity.mcu_uid);
+                    }
+                    Ok(ScanProbeOutcome::NoReply) => {
+                        slot.responded = false;
+                        slot.error = Some("no_reply");
+                    }
+                    Ok(ScanProbeOutcome::TxBudgetOrDeadline) => {
+                        slot.responded = false;
+                        slot.error = Some(if self.rt.io.is_some() && self.now() < effective_deadline {
+                            "tx_budget_exhausted"
+                        } else {
+                            "deadline_exceeded"
+                        });
+                    }
+                    Err(_) => {
+                        slot.responded = false;
+                        slot.error = Some("transport_error");
+                    }
+                }
+            }
+
+            if slot.responded {
+                if let Some(v) = self.fresh_bus_voltage(axis, Duration::from_secs(5)) {
+                    slot.voltage_v = v.is_finite().then_some(v);
+                } else if self.supports_voltage(axis) && self.now() < effective_deadline {
+                    let remaining_axes = (dof - axis) as u32;
+                    let rem = effective_deadline.saturating_duration_since(self.now());
+                    let v_slice = (rem / remaining_axes.max(1)).min(MAX_AXIS_VBUS);
+                    if !v_slice.is_zero() {
+                        if let Ok(Some(v)) = self.poll_bus_voltage_scan(axis, self.now() + v_slice, 16) {
+                            slot.voltage_v = v.is_finite().then_some(v);
+                        }
+                    }
+                }
+            }
+
+            if let Some(fb_at) = self.last_feedback_instant.get(axis).copied().flatten() {
+                if let Some(state) = self.cached_states.get(axis) {
+                    slot.position_rad = state.position.is_finite().then_some(state.position);
+                    slot.temperature_c = state.temperature.is_finite().then_some(state.temperature);
+                }
+                let age_ms = self
+                    .since(fb_at)
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                slot.feedback_age_ms = Some(age_ms);
+            }
+        }
+
+        Ok(snapshot)
+    }
+}
+
+/// Hardware/documentation note for telemetry-only helpers.
+#[allow(dead_code)]
+const _: &str = crate::rt_core::executor::start_state::UNQUALIFIED_NOTICE;
+
+impl<C: CanTransport> RobStrideArmDriver<C> {
     pub(super) fn observe_mode_status(&mut self, idx: usize, status: RobStrideModeStatus) {
         if self.last_mode_status[idx] == Some(RobStrideModeStatus::Motor)
             && status == RobStrideModeStatus::Reset

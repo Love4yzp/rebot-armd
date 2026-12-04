@@ -717,6 +717,10 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         self.rt_available().then_some(self)
     }
 
+    fn commissioning_ext(&self) -> Option<&dyn CommissioningExt> { Some(self) }
+
+    fn commissioning_ext_mut(&mut self) -> Option<&mut dyn CommissioningExt> { Some(self) }
+
     fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
         if self.rt_active() {
             self.rt_motion(targets)
