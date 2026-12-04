@@ -57,6 +57,7 @@ SCAN_J2_RAD = -1.25
 SCAN_J3_RAD = -2.05
 TALL_SCAN_J2_RAD = -0.35
 TALL_SCAN_J3_RAD = -2.45
+READY_POSE_Q = [0.0, SCAN_J2_RAD, SCAN_J3_RAD, 1.5, 0.0, 0.0, 0.0]
 
 BASELINE_GRID: tuple[float, ...] = (0.08, 0.06, 0.05)
 SPEED_GRID: tuple[float, ...] = (0.3, 0.5)
@@ -470,6 +471,8 @@ class SimRig:
         rec = self.client.wait_action(self.client.command("/api/v1/motion/home", {})["action_id"], timeout=30.0)
         if rec["state"] != "done":
             raise RuntimeError(f"initial home failed: {rec}")
+        # Lift the arm to a high standoff pose before any seeded measurement starts.
+        self.move_to_joints(READY_POSE_Q)
 
     def close(self) -> None:
         if self.client is not None:
@@ -501,15 +504,20 @@ class SimRig:
     def move_to_joints(self, q: list[float]) -> None:
         assert self.client is not None
         last_rec: dict[str, Any] | None = None
-        for attempt in range(2):
-            ack = self.client.command("/api/v1/motion/jog", {"target_positions": q, "speed_scale": 0.4})
+        for attempt in range(3):
+            ack = self.client.command("/api/v1/motion/jog", {"target_positions": q, "speed_scale": 0.6})
             rec = self.client.wait_action(ack["action_id"], timeout=45.0)
             if rec["state"] == "done":
                 time.sleep(0.25)
                 return
             last_rec = rec
-            if attempt == 0 and rec.get("code") == "STOPPED":
+            if rec.get("code") == "STOPPED" and attempt < 2:
                 time.sleep(0.4)
+                if q != READY_POSE_Q:
+                    b_ack = self.client.send_command("/api/v1/motion/jog", {"target_positions": READY_POSE_Q, "speed_scale": 0.6})
+                    if b_ack["type"] == "command_ack":
+                        self.client.wait_action(b_ack["action_id"], timeout=45.0)
+                    time.sleep(0.25)
                 continue
             break
         raise RuntimeError(f"scan jog failed: {last_rec}")
@@ -539,6 +547,12 @@ def run_paired_seed(
     target_z = min(shape.height_m * 0.5, 0.10)
     scan_q = rig._scan_solver.solve((obj_pos[0], obj_pos[1], target_z), tall=shape.height_m > 0.15)
     rig.move_to_joints(scan_q)
+    # Re-reset the scene after positioning so the object is guaranteed upright and undisturbed.
+    state = rig.reset_scene(seed)
+    obj = next(o for o in state["objects"] if o["name"] == shape.scene_kind)
+    obj_pos = [float(v) for v in obj["pos"]]
+    quat = [float(v) for v in obj["quat"]]
+    gt_yaw_deg = wrap_yaw_deg_180(math.degrees(2.0 * math.atan2(quat[3], quat[0])))
 
     results: list[dict[str, Any]] = []
     for cfg in configs:
@@ -811,7 +825,21 @@ def _run_shard(
     try:
         rig.start()
         for seed in seeds:
-            out.extend(run_paired_seed(rig, shape, seed, configs))
+            for attempt in range(2):
+                try:
+                    seed_res = run_paired_seed(rig, shape, seed, configs)
+                    out.extend(seed_res)
+                    ok_n = sum(1 for r in seed_res if r["success"])
+                    print(f"[progress] {shape.name} seed={seed} ok={ok_n}/{len(seed_res)}", flush=True)
+                    break
+                except Exception as exc:
+                    if attempt == 0:
+                        print(f"[warn] {shape.name} seed={seed} failed ({exc}); restarting rig and retrying", flush=True)
+                        rig.close()
+                        rig = SimRig(shape.scene_kind, armd_bin, use_mesa=use_mesa)
+                        rig.start()
+                    else:
+                        raise
     finally:
         rig.close()
     return out
