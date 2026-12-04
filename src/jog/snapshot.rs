@@ -286,6 +286,8 @@ pub struct JogModel {
     pub(crate) vmax: [f64; JOG_MAX_DOF],
     /// Per-arm-joint lag-model speed cap (rad/s); `f64::INFINITY` when uncapped.
     pub(crate) v_lag: [f64; JOG_MAX_DOF],
+    /// Per-arm-joint resolved servo dead band (rad); `0.0` when absent.
+    pub(crate) dead_band: [f64; JOG_MAX_DOF],
     pub(crate) lead: f64,
     pub(crate) period: f64,
     pub(crate) caps: JogCaps,
@@ -374,7 +376,9 @@ impl JogModel {
             ));
         }
         let v_lag = s.jog_lag.validate_and_extract(arm_dof, lead)?;
-        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, lead, period, caps: c, tuning: t })
+        let mut dead_band = [0.0; JOG_MAX_DOF];
+        dead_band[..arm_dof].copy_from_slice(&s.jog_lag.dead_band_rad[..arm_dof]);
+        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, dead_band, lead, period, caps: c, tuning: t })
     }
 
     /// Parse JSON and rebuild.
@@ -389,6 +393,8 @@ impl JogModel {
     pub fn arm_dof(&self) -> usize { self.arm_dof }
     pub fn served_period_s(&self) -> f64 { self.period }
     pub fn lag_max_velocity(&self) -> &[f64; JOG_MAX_DOF] { &self.v_lag }
+    pub fn dead_band_rad(&self) -> &[f64; JOG_MAX_DOF] { &self.dead_band }
+    pub(crate) fn has_dead_band(&self) -> bool { self.dead_band[..self.arm_dof].iter().any(|&b| b > 0.0) }
     pub fn r_end_cam(&self) -> &Mat3 { &self.r_end_cam }
 
     /// World frames of the end link for armd angles `q` (at least `arm_dof` entries).
