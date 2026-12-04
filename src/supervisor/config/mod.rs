@@ -847,8 +847,8 @@ impl SupervisorInner {
         proposal: &crate::rt_core::config_iface::ConfigProposal,
         ctx: &crate::rt_core::ops::CommitCtx,
     ) -> Result<crate::rt_core::config_iface::Reservation, ArmError> {
-        use crate::rt_core::config_iface::{ConfigAuthority, Reserved};
-        match ConfigAuthority::reserve(self, proposal, ctx) {
+        use crate::rt_core::config_iface::Reserved;
+        match crate::supervisor::SupervisorInner::reserve(self, proposal, ctx) {
             Reserved::Granted(r) => Ok(r),
             Reserved::Refused { code: "REVISION_MISMATCH", current } => {
                 Err(ArmError::PolicyRevisionMismatch { expected: proposal.expected_revision, current })
@@ -882,12 +882,11 @@ impl SupervisorInner {
     /// ([`crate::rt_core::config_iface::ConfigAuthority::persisted`]). On refusal the
     /// reservation is released and the error returned.
     pub fn config_persisted(&mut self, r: crate::rt_core::config_iface::Reservation, durability: crate::rt_core::config_iface::Durability) -> Result<crate::rt_core::config_iface::Reservation, ArmError> {
-        use crate::rt_core::config_iface::ConfigAuthority;
-        match ConfigAuthority::persisted(self, &r, durability) {
+        match crate::supervisor::SupervisorInner::persisted(self, &r, durability) {
             Ok(()) => Ok(r),
             Err(code) => {
                 let domain = r.domain();
-                let _ = ConfigAuthority::release(self, r);
+                let _ = crate::supervisor::SupervisorInner::release(self, r);
                 Err(ArmError::Internal(format!("{domain:?} configuration persisted outside its reservation: {code}")))
             }
         }
@@ -903,28 +902,28 @@ impl SupervisorInner {
         r: crate::rt_core::config_iface::Reservation,
         apply: impl FnOnce(&mut Self) -> Result<T, ArmError>,
     ) -> Result<(T, u64), ArmError> {
-        use crate::rt_core::config_iface::{Activated, ConfigAuthority};
+        use crate::rt_core::config_iface::Activated;
         let (domain, from) = (r.domain(), r.from());
         if self.core.config_held(domain).is_none_or(|h| h.grant != Some(r.grant())) {
-            let _ = ConfigAuthority::release(self, r);
+            let _ = crate::supervisor::SupervisorInner::release(self, r);
             return Err(ArmError::Internal(format!("{domain:?} configuration activated without its reservation")));
         }
         let value = match apply(self) {
             Ok(v) => v,
             Err(e) => {
-                if ConfigAuthority::revision(self, domain) == from {
-                    let _ = ConfigAuthority::release(self, r);
+                if crate::supervisor::SupervisorInner::revision(self, domain) == from {
+                    let _ = crate::supervisor::SupervisorInner::release(self, r);
                 } else {
                     // partly applied: activation ends the hold (or reconciles) at the revision reached
-                    if let Activated::Refused { reservation, .. } = ConfigAuthority::activate(self, r) { let _ = ConfigAuthority::release(self, reservation); }
+                    if let Activated::Refused { reservation, .. } = crate::supervisor::SupervisorInner::activate(self, r) { let _ = crate::supervisor::SupervisorInner::release(self, reservation); }
                 }
                 return Err(e);
             }
         };
-        match ConfigAuthority::activate(self, r) {
+        match crate::supervisor::SupervisorInner::activate(self, r) {
             Activated::Active { revision, .. } => Ok((value, revision)),
             Activated::Refused { code, reservation } => {
-                let _ = ConfigAuthority::release(self, reservation);
+                let _ = crate::supervisor::SupervisorInner::release(self, reservation);
                 Err(ArmError::Internal(format!("{domain:?} configuration not activated: {code}")))
             }
             Activated::Reconciling { code } => {

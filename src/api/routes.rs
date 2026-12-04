@@ -1,7 +1,7 @@
 //! Unified REST + WebSocket route capability registry (Executor Services Layer, spec item 1).
 //!
 //! Single source of truth for:
-//! - Route ownership classification (`OwnerAgnostic` | `ExecutorRequest` | `LegacyOnly`)
+//! - Route ownership classification (`OwnerAgnostic` | `ExecutorRequest`)
 //! - Operator authorization policy, lease policy, and fault-fence availability
 //! - Axum REST router registration (`build_rest_router`) and owner/fault gate (`dispatch_rest_gate`)
 //! - Unified `lookup(RouteKey) -> Option<&'static RouteSpec>` covering every REST route and every
@@ -53,27 +53,6 @@ impl RestMethod {
     }
 }
 
-/// Unregistered REST request used to exercise the router's 404 fallback.
-pub const LEGACY_ONLY_REST_PROBE: (RestMethod, &str) =
-    (RestMethod::Post, crate::gripper_calib::CALIBRATE_PATH);
-
-/// Test-only WS command used to exercise the LegacyOnly refusal.
-#[cfg(any(test, feature = "testing"))]
-pub const LEGACY_ONLY_WS_PROBE: &str = "/api/v1/test/legacy_only";
-
-/// Builds an Axum HTTP request targeting [`LEGACY_ONLY_REST_PROBE`] with a method-appropriate body.
-pub fn build_legacy_only_rest_probe_request() -> Request<Body> {
-    let (method, path) = LEGACY_ONLY_REST_PROBE;
-    let builder = Request::builder().method(method.to_http()).uri(path);
-    match method {
-        RestMethod::Post => builder
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(Body::from("{}"))
-            .unwrap(),
-        RestMethod::Get | RestMethod::Delete => builder.body(Body::empty()).unwrap(),
-    }
-}
-
 /// Primary lookup key in the unified REST + WS route capability registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RouteKey {
@@ -111,8 +90,6 @@ pub enum RouteOwnership {
     OwnerAgnostic,
     /// Routed through the active owner (Legacy or RT executor; owner and broker authority revalidated at execution).
     ExecutorRequest,
-    /// Requires the legacy supervisor lock; refused with `503 EXECUTOR_ROUTING_PENDING` on `OWNER_EXECUTOR`.
-    LegacyOnly,
 }
 
 /// Operator authorization policy declared in [`RouteSpec`].
@@ -487,8 +464,6 @@ struct RouteRegistry {
     rest_param: Vec<(RestMethod, &'static str, RouteSpec)>,
     ws_commands: HashMap<&'static str, RouteSpec>,
     ws_frames: HashMap<FrameKind, RouteSpec>,
-    legacy_only_rest: Vec<&'static str>,
-    legacy_only_ws: Vec<&'static str>,
 }
 
 static REGISTRY: LazyLock<RouteRegistry> = LazyLock::new(|| {
@@ -499,8 +474,6 @@ static REGISTRY: LazyLock<RouteRegistry> = LazyLock::new(|| {
     let mut rest_param = Vec::new();
     let mut ws_commands = HashMap::new();
     let mut ws_frames = HashMap::new();
-    let mut legacy_only_rest = Vec::new();
-    let mut legacy_only_ws = Vec::new();
 
     for entry in REST_ROUTES {
         assert!(
@@ -513,11 +486,6 @@ static REGISTRY: LazyLock<RouteRegistry> = LazyLock::new(|| {
             by_key.insert(key, entry.spec).is_none(),
             "duplicate REST route in capability registry: {key:?}"
         );
-        if entry.spec.ownership == RouteOwnership::LegacyOnly
-            && !legacy_only_rest.contains(&entry.template)
-        {
-            legacy_only_rest.push(entry.template);
-        }
         if entry.template.contains('{') {
             rest_param.push((entry.method, entry.template, entry.spec));
         } else {
@@ -547,9 +515,6 @@ static REGISTRY: LazyLock<RouteRegistry> = LazyLock::new(|| {
         );
         match (entry.key.kind, entry.key.path) {
             (FrameKind::Command, Some(cmd)) => {
-                if spec.ownership == RouteOwnership::LegacyOnly && !legacy_only_ws.contains(&cmd) {
-                    legacy_only_ws.push(cmd);
-                }
                 ws_commands.insert(cmd, spec);
             }
             (kind, None) => {
@@ -559,9 +524,6 @@ static REGISTRY: LazyLock<RouteRegistry> = LazyLock::new(|| {
         }
     }
 
-    legacy_only_rest.sort_unstable();
-    legacy_only_ws.sort_unstable();
-
     RouteRegistry {
         by_key,
         rest_get_exact,
@@ -570,24 +532,12 @@ static REGISTRY: LazyLock<RouteRegistry> = LazyLock::new(|| {
         rest_param,
         ws_commands,
         ws_frames,
-        legacy_only_rest,
-        legacy_only_ws,
     }
 });
 
 /// Pre-initializes the unified route registry (called once at router construction).
 pub fn prewarm_registry() {
     LazyLock::force(&REGISTRY);
-}
-
-/// Sorted list of REST templates currently classified as [`RouteOwnership::LegacyOnly`].
-pub fn legacy_only_rest_routes() -> &'static [&'static str] {
-    &REGISTRY.legacy_only_rest
-}
-
-/// Sorted list of WS command paths currently classified as [`RouteOwnership::LegacyOnly`].
-pub fn legacy_only_ws_commands() -> &'static [&'static str] {
-    &REGISTRY.legacy_only_ws
 }
 
 /// Exact lookup by [`RouteKey`] (REST method + template or WS frame kind + command).
@@ -1048,10 +998,7 @@ mod tests {
             lookup(RouteKey::rest(RestMethod::Get, "/")).unwrap().owner_unavailable,
             OwnerUnavailableAvailability::Allowed
         );
-        // Every registered REST route is migrated; the REST probe is an unregistered path that
-        // fails closed on the executor (checked below), so no REST route is LegacyOnly.
-        assert!(legacy_only_rest_routes().is_empty(), "{:?}", legacy_only_rest_routes());
-        assert!(legacy_only_ws_commands().contains(&LEGACY_ONLY_WS_PROBE));
+        // Every registered REST and WS route is migrated onto OwnerAgnostic or ExecutorRequest.
         assert_eq!(
             lookup(RouteKey::ws_command(crate::gripper_calib::CALIBRATE_PATH)).unwrap().ownership,
             RouteOwnership::ExecutorRequest
@@ -1071,14 +1018,8 @@ mod tests {
             RouteOwnership::ExecutorRequest
         );
         assert!(
-            REST_ROUTES
-                .iter()
-                .all(|e| e.spec.ownership != RouteOwnership::LegacyOnly),
-            "all registered REST routes are migrated off LegacyOnly"
-        );
-        assert!(
-            lookup(RouteKey::rest(LEGACY_ONLY_REST_PROBE.0, LEGACY_ONLY_REST_PROBE.1)).is_none(),
-            "LEGACY_ONLY_REST_PROBE must fail closed on OWNER_EXECUTOR"
+            lookup(RouteKey::rest(RestMethod::Post, crate::gripper_calib::CALIBRATE_PATH)).is_none(),
+            "unregistered REST calibration path must fail closed on OWNER_EXECUTOR"
         );
         assert_eq!(
             lookup(RouteKey::ws_command("/api/v1/mode/gravity_comp")).unwrap().ownership,
@@ -1099,10 +1040,6 @@ mod tests {
         assert_eq!(
             lookup(RouteKey::ws_command("/api/v1/record/start")).unwrap().ownership,
             RouteOwnership::ExecutorRequest
-        );
-        assert_eq!(
-            lookup(RouteKey::ws_command(LEGACY_ONLY_WS_PROBE)).unwrap().ownership,
-            RouteOwnership::LegacyOnly
         );
         assert_eq!(
             lookup(RouteKey::rest(RestMethod::Post, "/api/v1/safety/e_stop")).unwrap().fault,
@@ -1226,12 +1163,19 @@ mod tests {
             .unwrap();
         assert_eq!(post_mode.status(), StatusCode::FORBIDDEN);
 
-        let legacy_rec = router
+        let unregistered_post = router
             .clone()
-            .oneshot(build_legacy_only_rest_probe_request())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(crate::gripper_calib::CALIBRATE_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        assert_eq!(legacy_rec.status(), StatusCode::NOT_FOUND);
+        assert_eq!(unregistered_post.status(), StatusCode::NOT_FOUND);
 
         let opt_exec = router
             .clone()
@@ -1405,22 +1349,8 @@ mod tests {
         assert_eq!(st_leg["owner_reason"], "startup_fallback_to_legacy");
         assert_eq!(st_leg["is_fallback"], true);
         assert_eq!(st_leg["detached_safe_hold"], false);
-        assert!(
-            !st_leg["legacy_only_routes"]["ws"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v == crate::gripper_calib::CALIBRATE_PATH)
-        );
-        assert_eq!(
-            st_leg["legacy_only_routes"]["rest"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect::<Vec<_>>(),
-            legacy_only_rest_routes().iter().map(|s| s.to_string()).collect::<Vec<_>>()
-        );
+        assert_eq!(st_leg["legacy_only_routes"]["ws"], serde_json::json!([]));
+        assert_eq!(st_leg["legacy_only_routes"]["rest"], serde_json::json!([]));
 
         // 2. Active RT executor + internal_fault_fenced().
         sup.set_owner_reason(crate::model::OwnerReason::AutoQualified).await;

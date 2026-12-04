@@ -23,7 +23,7 @@ use tokio_tungstenite::connect_async;
 use armd::driver::{ArmDriver, DamiaoArmDriver};
 use armd::model::ControlMode;
 use armd::protocol::damiao::DamiaoLimits;
-use armd::rt_core::broker::{AdmitError, Authority, BootId, Capacities, ClientId, Reply, Submit};
+use armd::rt_core::broker::{AdmitError, Authority, BootId, Capacities, ClientId, DeliveryDecision, Reply, Submit};
 use armd::rt_core::executor::{
     validate_startup_owner, ExecutorConfig, MaintenanceOp, MaintenanceResult, PanicPolicy,
     PersistTestHooks, RtExecutorHandle, RtOwner,
@@ -114,12 +114,13 @@ async fn rest_and_ws_estop_and_urgent_stop_with_ordinary_queues_full() {
         .expect("active WS lease connection id");
     let ep0 = sup.get_observation().await.epoch_id;
     assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep1 = sup.get_observation().await.epoch_id;
-    assert_eq!(rpc(&mut ws, gen, ep1, "/api/v1/motion/jog", json!({"target_positions": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 1.0})).await["type"], "command_ack");
 
     let delay = Arc::new(Mutex::new(None));
-    let ecfg = ExecutorConfig { capacities: Capacities { commands: 1, plans: 1, replies: 2 }, ..ExecutorConfig::for_tests(Duration::from_millis(5)) };
+    let ecfg = ExecutorConfig { capacities: Capacities { commands: 1, plans: 2, replies: 3 }, ..ExecutorConfig::for_tests(Duration::from_millis(5)) };
     let handle = sup.start_executor_with_hooks(ecfg, PersistTestHooks { release_delay_once: Some(delay.clone()), ..Default::default() }).await.unwrap();
+    wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
+    let ep1 = sup.observation().await.unwrap().epoch_id;
+    assert_eq!(rpc(&mut ws, gen, ep1, "/api/v1/motion/jog", json!({"target_positions": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 1.0})).await["type"], "command_ack");
     let http = reqwest::Client::new();
 
     // Pause one release, saturate Broker (Commands/Plans/Replies) + TargetWriter + MaintClient simultaneously.
@@ -143,7 +144,12 @@ async fn rest_and_ws_estop_and_urgent_stop_with_ordinary_queues_full() {
     assert!(sg >= 1 && sg == handle.stop_requests().applied());
     let (mut saw_cmd_stopped, mut saw_tgt_stopped) = (false, false);
     wait_until(Duration::from_secs(1), || {
-        handle.broker().lock().unwrap().poll(|_, r| { if matches!(r, Reply::Refused { code: "STOPPED", .. }) { saw_cmd_stopped = true; } true });
+        handle.poll_external_replies(|_, r| {
+            if matches!(r, Reply::Refused { code: "STOPPED", .. }) {
+                saw_cmd_stopped = true;
+            }
+            DeliveryDecision::Delivered
+        });
         handle.target_writer().lock().unwrap().outcomes(|o| if o.result.err().is_some_and(|r| r.code == "STOPPED") { saw_tgt_stopped = true; });
         saw_cmd_stopped && saw_tgt_stopped
     }).await;
@@ -164,6 +170,7 @@ async fn rest_and_ws_estop_and_urgent_stop_with_ordinary_queues_full() {
     // Clear fault, saturate again, verify WS `estop` and `e_stop` both return exact applied epoch_sync.
     for kind in ["estop", "e_stop"] {
         assert_eq!(sup.clear_fault().await.unwrap(), SafetyState::Idle);
+        handle.poll_external_replies(|_, _| DeliveryDecision::Delivered);
         let ep_c = sup.observation().await.unwrap().epoch_id;
         *delay.lock().unwrap() = Some(Duration::from_millis(30));
         wait_until(Duration::from_secs(1), || delay.lock().unwrap().is_none()).await;
@@ -246,9 +253,10 @@ async fn stale_and_foreign_callers_rest_restrictions_and_legacy_semantics() {
     let (mut ws_owner, gen) = controller(addr).await;
     let ep0 = sup.get_observation().await.epoch_id;
     assert_eq!(rpc(&mut ws_owner, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep = sup.get_observation().await.epoch_id;
-    assert_eq!(rpc(&mut ws_owner, gen, ep, "/api/v1/motion/jog", json!({"target_positions": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 1.0})).await["type"], "command_ack");
     let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+    wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
+    let ep = sup.observation().await.unwrap().epoch_id;
+    assert_eq!(rpc(&mut ws_owner, gen, ep, "/api/v1/motion/jog", json!({"target_positions": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 1.0})).await["type"], "command_ack");
 
     // REST `/api/v1/torque` and `/api/v1/motion/jog` serve the connection-lease conflict from
     // StateHub (409 LEASE_ACTIVE while ws_owner holds the lease).
@@ -256,17 +264,14 @@ async fn stale_and_foreign_callers_rest_restrictions_and_legacy_semantics() {
     assert_eq!((r_rest.status(), r_rest.json::<serde_json::Value>().await.unwrap()["code"].as_str()), (reqwest::StatusCode::CONFLICT, Some("LEASE_ACTIVE")));
     let r_jog = http.post(format!("http://{addr}/api/v1/motion/jog")).json(&json!({"target_positions": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]})).send().await.unwrap();
     assert_eq!((r_jog.status(), r_jog.json::<serde_json::Value>().await.unwrap()["code"].as_str()), (reqwest::StatusCode::CONFLICT, Some("LEASE_ACTIVE")));
-    let r_legacy = common::send_legacy_only_rest_probe(&http, &format!("http://{addr}"), None).await;
-    assert_eq!(r_legacy.status(), reqwest::StatusCode::NOT_FOUND);
+    let r_unreg = http.post(format!("http://{addr}{}", armd::gripper_calib::CALIBRATE_PATH)).json(&json!({})).send().await.unwrap();
+    assert_eq!(r_unreg.status(), reqwest::StatusCode::NOT_FOUND);
 
     let (mut ws_foreign, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
     // PR L1 routes `acquire_lease` through the RT executor: foreign acquire sees `controller_busy`
-    // while `ws_owner` holds the lease, whereas an unmigrated motion command still fails closed
-    // with `503 EXECUTOR_ROUTING_PENDING`.
+    // while `ws_owner` holds the lease.
     let acq = ws_reply(&mut ws_foreign, json!({"type": "acquire_lease", "client_id": "intruder", "seq": 1}), &["lease_rejected"]).await;
     assert_eq!(acq["error"].as_str(), Some("controller_busy"), "{acq}");
-    let unmigrated = ws_reply(&mut ws_foreign, json!({"type": "command", "request_id": 1, "generation": gen, "epoch_id": ep, "path": armd::api::routes::LEGACY_ONLY_WS_PROBE, "body": {}}), &["command_reject"]).await;
-    assert_eq!((unmigrated["status"].as_u64(), unmigrated["code"].as_str()), (Some(503), Some("EXECUTOR_ROUTING_PENDING")), "{unmigrated}");
     let spoof = ws_reply(&mut ws_foreign, json!({"type": "command", "request_id": 1, "generation": gen, "client_id": "test_controller", "epoch_id": ep, "path": "/api/v1/motion/stop", "body": {}}), &["command_reject"]).await;
     assert_eq!((spoof["status"].as_u64(), spoof["code"].as_str(), spoof["epoch_id"].as_u64()), (Some(409), Some("LEASE_LOST"), Some(ep)), "{spoof}");
     assert_eq!(handle.stop_requests().current(), 0);
@@ -412,7 +417,12 @@ async fn no_stale_dynamic_frames_after_applied_stop_and_post_stop_frame_transmit
 
     let (mut saw_cmd_stopped, mut saw_tgt_stopped) = (false, false);
     wait_until(Duration::from_secs(1), || {
-        handle.broker().lock().unwrap().poll(|_, r| { if matches!(r, Reply::Refused { code: "STOPPED", .. }) { saw_cmd_stopped = true; } true });
+        handle.poll_external_replies(|_, r| {
+            if matches!(r, Reply::Refused { code: "STOPPED", .. }) {
+                saw_cmd_stopped = true;
+            }
+            DeliveryDecision::Delivered
+        });
         handle.target_writer().lock().unwrap().outcomes(|o| if o.result.err().is_some_and(|r| r.code == "STOPPED") { saw_tgt_stopped = true; });
         saw_cmd_stopped && saw_tgt_stopped
     }).await;
@@ -801,6 +811,45 @@ fn slow_dry_run_body() -> serde_json::Value {
     json!({"dry_run": true, "task": "slow", "label": "cup", "box_norm": [0.45, 0.45, 0.55, 0.55], "frame_id": 1})
 }
 
+async fn start_broker_jog_during_detector_wait(
+    sup: &Arc<ArmSupervisor>,
+    handle: &RtExecutorHandle,
+    conn_id: &str,
+) {
+    let conn_num: u64 = conn_id
+        .strip_prefix("connection:")
+        .and_then(|s| s.parse().ok())
+        .expect("numeric WS connection id");
+    let published = sup.hub().latest().expect("published snapshot for broker jog");
+    let cfg = sup.hub().motion_config().expect("motion config on hub");
+    let mut plan_snap = armd::rt_core::requests::motion::MotionPlanSnapshot::from_published(&published, cfg).unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    plan_snap.authority.deadline = dl;
+    let mut target = published.obs.positions.clone();
+    target[0] += 0.15;
+    let plan = armd::rt_core::requests::motion::prepare_motion(
+        &plan_snap,
+        &armd::rt_core::requests::motion::MotionRequest::jog(target, Some(2.0), None),
+    ).unwrap();
+    let req = handle.broker().lock().unwrap().submit(
+        ClientId(conn_num),
+        1,
+        published.rt.owner.authority,
+        dl,
+        Submit::Install(&move |slot: &mut PlanSlot| armd::rt_core::requests::motion::stage_jog(slot, &plan.slot)),
+    ).unwrap();
+    let mut acked = false;
+    wait_until(Duration::from_secs(1), || {
+        handle.poll_external_replies(|_, r| {
+            if matches!(r, Reply::Ack { request, .. } if request == req) {
+                acked = true;
+            }
+            DeliveryDecision::Delivered
+        });
+        acked && sup.hub().latest().is_some_and(|s| s.obs.action.as_ref().is_some_and(|a| a.is_running()))
+    }).await;
+}
+
 // 6. Blocked writer (stalled socket) + full ordinary queue: E-stop still latches within one release,
 //    Stop still reaches the owner (executor & legacy), and bounded per-write timeout closes stalled sockets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -813,8 +862,6 @@ async fn stalled_writer_and_full_ordinary_queue_still_latches_estop_and_reaches_
     let _guard_exec = WriteHookGuard(conn_exec.clone());
     let ep0 = sup.get_observation().await.epoch_id;
     assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep1 = sup.get_observation().await.epoch_id;
-    assert_eq!(rpc(&mut ws, gen, ep1, "/api/v1/motion/jog", json!({"target_positions": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 1.0})).await["type"], "command_ack");
 
     let delay = Arc::new(Mutex::new(None));
     let handle = sup.start_executor_with_hooks(
@@ -822,6 +869,8 @@ async fn stalled_writer_and_full_ordinary_queue_still_latches_estop_and_reaches_
         PersistTestHooks { release_delay_once: Some(delay.clone()), ..Default::default() },
     ).await.unwrap();
     wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
+    let ep1 = sup.observation().await.unwrap().epoch_id;
+    assert_eq!(rpc(&mut ws, gen, ep1, "/api/v1/motion/jog", json!({"target_positions": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 1.0})).await["type"], "command_ack");
     let ep_live = sup.observation().await.unwrap().epoch_id;
 
     // Stall the socket writer inside `write_ws_frame`.
@@ -870,38 +919,45 @@ async fn stalled_writer_and_full_ordinary_queue_still_latches_estop_and_reaches_
     assert!(got_sync && got_stop_ack, "expected both urgent replies: sync={got_sync}, stop_ack={got_stop_ack}");
     handle.stop_and_join();
 
-    // (b) Legacy mode: writer stalled + worker blocked in slow detector + inbound ordinary queue 64/64 full (+ BACKLOG_FULL).
+    // (b) Executor mode with slow dry-run detector: writer stalled + worker blocked in slow detector + inbound ordinary queue 64/64 full (+ BACKLOG_FULL).
     let det = SlowDetector::new();
     let sup_l = Arc::new(ArmSupervisor::new(config_with_slow_task()));
     let addr_l = serve_with_slow_detector(sup_l.clone(), det.clone()).await;
+    let handle_l = sup_l.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+    wait_until(Duration::from_secs(1), || handle_l.stats().steps.load(Ordering::Relaxed) >= 2).await;
     let (mut ws_l, gen_l) = controller(addr_l).await;
-    let conn_l = sup_l.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
+    let conn_l = armd::api::ws::test_ws_connection_id_for_supervisor(&sup_l).unwrap();
     let _guard_l = WriteHookGuard(conn_l.clone());
-    let ep_l = sup_l.get_observation().await.epoch_id;
+    let ep_l = sup_l.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     assert_eq!(rpc(&mut ws_l, gen_l, ep_l, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep_l = sup_l.get_observation().await.epoch_id;
+    let ep_l = sup_l.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
     // Block worker inside `dry_run_task` (`mode_info().await`), start active motion, stall writer, and fill inbound ordinary queue (64/64) + 1 BACKLOG_FULL.
     send(&mut ws_l, json!({"type": "command", "request_id": 300, "generation": gen_l, "epoch_id": ep_l, "path": "/api/v1/action/grasp", "body": slow_dry_run_body()})).await;
     wait_until(Duration::from_secs(1), || det.entered.load(Ordering::SeqCst)).await;
-    { let mut i = sup_l.inner().write().await; let a = i.check_admission(sup_l.capture_admission_stamp()).unwrap(); armd::SupervisorInner::jog_action(a, vec![0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], Some(2.0), Some(ep_l), "legacy_jog") }.unwrap();
-    assert!(sup_l.inner().read().await.active_trajectory.is_some());
+    start_broker_jog_during_detector_wait(&sup_l, &handle_l, &conn_l).await;
     armd::api::ws::set_test_ws_write_paused(&conn_l, true);
     for k in 0..65u64 {
         send(&mut ws_l, json!({"type": "command", "request_id": 301 + k, "generation": gen_l, "epoch_id": ep_l, "path": "/api/v1/motion/home", "body": {}})).await;
     }
     wait_until(Duration::from_secs(1), || armd::api::ws::test_ws_writer_blocked_count(&conn_l) >= 1).await;
 
-    // Stop on the same socket reaches legacy owner and stops active motion while worker & writer are BOTH blocked.
+    // Stop on the same socket reaches RT owner and stops active motion while worker & writer are BOTH blocked.
     send(&mut ws_l, json!({"type": "command", "request_id": 400, "generation": gen_l, "epoch_id": ep_l, "path": "/api/v1/motion/stop", "body": {}})).await;
-    wait_until(Duration::from_millis(200), || sup_l.inner().try_read().is_ok_and(|g| g.active_trajectory.is_none())).await;
+    wait_until(Duration::from_millis(300), || {
+        handle_l.stop_requests().applied() >= 1
+            && sup_l.hub().latest().is_some_and(|s| s.obs.action.as_ref().is_none_or(|a| !a.is_running()))
+    }).await;
 
     // E-stop on the same socket latches & applies while worker & writer are BOTH blocked.
     send(&mut ws_l, json!({"type": "estop"})).await;
     wait_until(Duration::from_millis(100), || sup_l.e_stop_latched.load(Ordering::SeqCst)).await;
-    wait_until(Duration::from_millis(200), || sup_l.inner().try_read().is_ok_and(|g| *g.safety.state() == SafetyState::EStop)).await;
+    wait_until(Duration::from_millis(200), || {
+        sup_l.hub().latest().is_some_and(|s| s.obs.safety_state == SafetyState::EStop)
+    }).await;
     det.release_now();
     armd::api::ws::set_test_ws_write_paused(&conn_l, false);
+    handle_l.stop_and_join();
 
     // (c) Bounded per-write timeout closes a permanently stalled socket and releases its lease.
     let (addr_t, sup_t) = spawn_server(ArmConfig { lease_timeout_ms: 5_000, ..ArmConfig::rebot_dm() }).await;
@@ -923,17 +979,19 @@ async fn slow_dry_run_detector_does_not_block_estop_or_stop_on_same_socket() {
     let det = SlowDetector::new();
     let sup = Arc::new(ArmSupervisor::new(config_with_slow_task()));
     let addr = serve_with_slow_detector(sup.clone(), det.clone()).await;
+    let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+    wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
     let (mut ws, gen) = controller(addr).await;
-    let ep0 = sup.get_observation().await.epoch_id;
+    let conn_id = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
+    let ep0 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep1 = sup.get_observation().await.epoch_id;
+    let ep1 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
     // Start slow dry-run grasp awaiting detector `mode_info().await`.
     send(&mut ws, json!({"type": "command", "request_id": 500, "generation": gen, "epoch_id": ep1, "path": "/api/v1/action/grasp", "body": slow_dry_run_body()})).await;
     wait_until(Duration::from_secs(1), || det.entered.load(Ordering::SeqCst)).await;
     // Start active motion while worker is blocked on the detector so Stop has live motion to halt.
-    { let mut i = sup.inner().write().await; let a = i.check_admission(sup.capture_admission_stamp()).unwrap(); armd::SupervisorInner::jog_action(a, vec![0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], Some(2.0), Some(ep1), "slow_dry_run_jog") }.unwrap();
-    assert!(sup.inner().read().await.active_trajectory.is_some());
+    start_broker_jog_during_detector_wait(&sup, &handle, &conn_id).await;
 
     // While worker is blocked on the detector, Stop on the SAME socket applies immediately and stops motion.
     let t_stop = Instant::now();
@@ -941,7 +999,8 @@ async fn slow_dry_run_detector_does_not_block_estop_or_stop_on_same_socket() {
     let stop_ack = next_of(&mut ws, &["command_ack", "command_reject"]).await;
     assert_eq!((stop_ack["type"].as_str(), stop_ack["request_id"].as_u64()), (Some("command_ack"), Some(501)), "{stop_ack}");
     assert!(t_stop.elapsed() < Duration::from_millis(200), "Stop blocked behind dry-run detector: {:?}", t_stop.elapsed());
-    assert!(sup.inner().read().await.active_trajectory.is_none(), "Stop did not stop active motion");
+    assert!(handle.stop_requests().applied() >= 1);
+    assert!(sup.fresh_snapshot(None).await.unwrap().obs.action.as_ref().is_none_or(|a| !a.is_running()), "Stop did not stop active motion");
 
     // Still while worker is blocked on the detector, E-stop on the SAME socket latches & replies immediately.
     let t_estop = Instant::now();
@@ -957,6 +1016,7 @@ async fn slow_dry_run_detector_does_not_block_estop_or_stop_on_same_socket() {
     let dry_ack = next_of(&mut ws, &["command_ack", "command_reject"]).await;
     assert_eq!((dry_ack["type"].as_str(), dry_ack["request_id"].as_u64()), (Some("command_ack"), Some(500)), "{dry_ack}");
     assert!(dry_ack["epoch_id"].as_u64().unwrap() >= estop_epoch, "dry-run reply regressed epoch: {dry_ack}");
+    handle.stop_and_join();
 }
 
 // 8. Two Stops in a row with the first pending: coalesced into one applied generation, never enter ordinary backlog.
@@ -1147,58 +1207,99 @@ impl Drop for WorkerLockHookGuard {
     }
 }
 
-// 11. Round 3 Item 1 (Blocker): popped ordinary motion command held right before owner lock is
-//     refused as STOPPED after a Stop applies under the lock, and zero motion starts.
+struct BlockingPlanHookGuard(String);
+impl Drop for BlockingPlanHookGuard {
+    fn drop(&mut self) {
+        armd::api::ws::set_test_ws_blocking_plan_paused(&self.0, false);
+    }
+}
+
+// 11. Round 3 Item 1 (Blocker): popped ordinary motion command held right before owner install is
+//     refused as STOPPED after a Stop applies on the owner (both RT executor jog and legacy gravity_comp).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn popped_motion_command_held_at_lock_is_refused_after_legacy_stop() {
-    let (addr, sup) = spawn_server(ArmConfig { lease_timeout_ms: 5_000, ..ArmConfig::rebot_dm() }).await;
-    let (mut ws, gen) = controller(addr).await;
-    let ep = sup.get_observation().await.epoch_id;
-    let conn_id = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
-    let _worker_guard = WorkerLockHookGuard(conn_id.clone());
-    assert_eq!(rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep = sup.get_observation().await.epoch_id;
+    // (a) RT Executor: popped `/api/v1/motion/jog` held in `spawn_blocking` planner is refused STOPPED after Stop.
+    {
+        let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 5_000, ..ArmConfig::rebot_dm() }));
+        let addr = serve(sup.clone()).await;
+        let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+        wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
+        let (mut ws, gen) = controller(addr).await;
+        let conn_id = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
+        let _plan_guard = BlockingPlanHookGuard(conn_id.clone());
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+        assert_eq!(rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
-    // Hold the ordinary worker right after it pops the jog frame and before `inner.write()`.
-    armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, true);
-    send(&mut ws, json!({"type": "command", "request_id": 10, "generation": gen, "epoch_id": ep, "path": "/api/v1/motion/jog", "body": {"target_positions": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 1.0}})).await;
-    wait_until(Duration::from_secs(1), || armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn_id) >= 1).await;
+        // Hold the ordinary worker right after it pops the jog frame and enters off-lock planning.
+        armd::api::ws::set_test_ws_blocking_plan_paused(&conn_id, true);
+        send(&mut ws, json!({"type": "command", "request_id": 10, "generation": gen, "epoch_id": ep, "path": "/api/v1/motion/jog", "body": {"target_positions": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 1.0}})).await;
+        wait_until(Duration::from_secs(1), || armd::api::ws::test_ws_blocking_plan_blocked_count(&conn_id) >= 1).await;
 
-    // Apply a Stop while the popped jog is held at the lock boundary.
-    send(&mut ws, json!({"type": "command", "request_id": 11, "generation": gen, "epoch_id": ep, "path": "/api/v1/motion/stop", "body": {}})).await;
-    let stop_ack = next_of(&mut ws, &["command_ack", "command_reject"]).await;
-    assert_eq!((stop_ack["type"].as_str(), stop_ack["request_id"].as_u64()), (Some("command_ack"), Some(11)), "{stop_ack}");
+        // Apply a Stop while the popped jog is held before install.
+        send(&mut ws, json!({"type": "command", "request_id": 11, "generation": gen, "epoch_id": ep, "path": "/api/v1/motion/stop", "body": {}})).await;
+        let stop_ack = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+        assert_eq!((stop_ack["type"].as_str(), stop_ack["request_id"].as_u64()), (Some("command_ack"), Some(11)), "{stop_ack}");
 
-    // Release the held jog -> acquires `inner.write()`, sees stale admission stop generation, refuses STOPPED.
-    armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, false);
-    let jog_rej = next_of(&mut ws, &["command_ack", "command_reject"]).await;
-    assert_eq!((jog_rej["type"].as_str(), jog_rej["request_id"].as_u64(), jog_rej["status"].as_u64(), jog_rej["code"].as_str()),
-        (Some("command_reject"), Some(10), Some(409), Some("STOPPED")), "{jog_rej}");
-    assert!(sup.inner().read().await.active_trajectory.is_none(), "popped jog must NOT start motion after Stop applied");
+        // Release the held jog -> broker install sees stale admission stop generation, refuses STOPPED.
+        armd::api::ws::set_test_ws_blocking_plan_paused(&conn_id, false);
+        let jog_rej = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+        assert_eq!((jog_rej["type"].as_str(), jog_rej["request_id"].as_u64(), jog_rej["status"].as_u64(), jog_rej["code"].as_str()),
+            (Some("command_reject"), Some(10), Some(409), Some("STOPPED")), "{jog_rej}");
+        assert!(sup.fresh_snapshot(None).await.unwrap().obs.action.is_none(), "popped jog must NOT start motion after Stop applied");
 
-    // Subsequent motion command admitted AFTER Stop succeeds cleanly.
-    send(&mut ws, json!({"type": "command", "request_id": 12, "generation": gen, "epoch_id": ep, "path": "/api/v1/motion/jog", "body": {"target_positions": [0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 0.5}})).await;
-    let ok_jog = next_of(&mut ws, &["command_ack", "command_reject"]).await;
-    assert_eq!((ok_jog["type"].as_str(), ok_jog["request_id"].as_u64()), (Some("command_ack"), Some(12)), "{ok_jog}");
-    assert!(sup.inner().read().await.active_trajectory.is_some());
+        // Subsequent motion command admitted AFTER Stop succeeds cleanly.
+        send(&mut ws, json!({"type": "command", "request_id": 12, "generation": gen, "epoch_id": ep, "path": "/api/v1/motion/jog", "body": {"target_positions": [0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 0.5}})).await;
+        let ok_jog = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+        assert_eq!((ok_jog["type"].as_str(), ok_jog["request_id"].as_u64()), (Some("command_ack"), Some(12)), "{ok_jog}");
+        assert!(sup.fresh_snapshot(None).await.unwrap().obs.action.as_ref().is_some_and(|a| a.is_running()));
+        handle.stop_and_join();
+    }
+
+    // (b) Legacy CommandAsync: popped `/api/v1/mode/gravity_comp` held before owner lock is refused STOPPED after legacy Stop.
+    {
+        let (addr, sup) = spawn_server(ArmConfig { lease_timeout_ms: 5_000, ..ArmConfig::rebot_dm() }).await;
+        let (mut ws, gen) = controller(addr).await;
+        let ep = sup.get_observation().await.epoch_id;
+        let conn_id = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
+        let _worker_guard = WorkerLockHookGuard(conn_id.clone());
+        assert_eq!(rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+        let ep = sup.get_observation().await.epoch_id;
+
+        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, true);
+        send(&mut ws, json!({"type": "command", "request_id": 20, "generation": gen, "epoch_id": ep, "path": "/api/v1/mode/gravity_comp", "body": {"enable": true}})).await;
+        wait_until(Duration::from_secs(1), || armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn_id) >= 1).await;
+
+        send(&mut ws, json!({"type": "command", "request_id": 21, "generation": gen, "epoch_id": ep, "path": "/api/v1/motion/stop", "body": {}})).await;
+        let stop_ack = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+        assert_eq!((stop_ack["type"].as_str(), stop_ack["request_id"].as_u64()), (Some("command_ack"), Some(21)), "{stop_ack}");
+
+        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, false);
+        let gc_rej = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+        assert_eq!((gc_rej["type"].as_str(), gc_rej["request_id"].as_u64(), gc_rej["status"].as_u64(), gc_rej["code"].as_str()),
+            (Some("command_reject"), Some(20), Some(409), Some("STOPPED")), "{gc_rej}");
+        assert!(!sup.inner().read().await.gravity_comp_active(), "popped gravity_comp must NOT activate after Stop applied");
+
+        send(&mut ws, json!({"type": "command", "request_id": 22, "generation": gen, "epoch_id": ep, "path": "/api/v1/mode/gravity_comp", "body": {"enable": true}})).await;
+        let ok_gc = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+        assert_eq!((ok_gc["type"].as_str(), ok_gc["request_id"].as_u64()), (Some("command_ack"), Some(22)), "{ok_gc}");
+        assert!(sup.inner().read().await.gravity_comp_active());
+    }
 }
 
 // 12. Round 3 Item 2 (Major): urgent Stop request_id does not advance ordinary `last_request`, so
 //     send-order allocation (ordinary 5, Stop 6, ordinary 7) never fails INVALID_COMMAND.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn urgent_stop_does_not_reject_earlier_or_later_ordinary_request_ids() {
-    let det = SlowDetector::new();
-    let sup = Arc::new(ArmSupervisor::new(config_with_slow_task()));
-    let addr = serve_with_slow_detector(sup.clone(), det.clone()).await;
+    // (a) Ordinary 5 (stop-exempt torque disable) held before owner check while Stop 6 ACKs; releasing 5 + sending 7 both ACK.
+    let (addr, sup) = spawn_server(ArmConfig { lease_timeout_ms: 5_000, ..ArmConfig::rebot_dm() }).await;
     let (mut ws, gen) = controller(addr).await;
     let ep = sup.get_observation().await.epoch_id;
     let conn_id = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
     let _worker_guard = WorkerLockHookGuard(conn_id.clone());
 
-    // (a) Ordinary 5 (read-only dry-run) held before lock while Stop 6 ACKs; releasing 5 + sending 7 both ACK.
-    det.release_now();
     armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, true);
-    send(&mut ws, json!({"type": "command", "request_id": 5, "generation": gen, "epoch_id": ep, "path": "/api/v1/action/grasp", "body": slow_dry_run_body()})).await;
+    send(&mut ws, json!({"type": "command", "request_id": 5, "generation": gen, "epoch_id": ep, "path": "/api/v1/torque", "body": {"enable": false}})).await;
     wait_until(Duration::from_secs(1), || armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn_id) >= 1).await;
 
     send(&mut ws, json!({"type": "command", "request_id": 6, "generation": gen, "epoch_id": ep, "path": "/api/v1/motion/stop", "body": {}})).await;
@@ -1216,10 +1317,12 @@ async fn urgent_stop_does_not_reject_earlier_or_later_ordinary_request_ids() {
     let det2 = SlowDetector::new();
     let sup2 = Arc::new(ArmSupervisor::new(config_with_slow_task()));
     let addr2 = serve_with_slow_detector(sup2.clone(), det2.clone()).await;
+    let handle2 = sup2.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+    wait_until(Duration::from_secs(1), || handle2.stats().steps.load(Ordering::Relaxed) >= 2).await;
     let (mut ws2, gen2) = controller(addr2).await;
-    let ep2 = sup2.get_observation().await.epoch_id;
+    let ep2 = sup2.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     assert_eq!(rpc(&mut ws2, gen2, ep2, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep2 = sup2.get_observation().await.epoch_id;
+    let ep2 = sup2.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     send(&mut ws2, json!({"type": "command", "request_id": 4, "generation": gen2, "epoch_id": ep2, "path": "/api/v1/action/grasp", "body": slow_dry_run_body()})).await;
     wait_until(Duration::from_secs(1), || det2.entered.load(Ordering::SeqCst)).await;
     send(&mut ws2, json!({"type": "command", "request_id": 5, "generation": gen2, "epoch_id": ep2, "path": "/api/v1/torque", "body": {"enable": true}})).await;
@@ -1244,6 +1347,7 @@ async fn urgent_stop_does_not_reject_earlier_or_later_ordinary_request_ids() {
     send(&mut ws2, json!({"type": "command", "request_id": 7, "generation": gen2, "epoch_id": ep2, "path": "/api/v1/torque", "body": {"enable": true}})).await;
     let m7 = next_of(&mut ws2, &["command_ack", "command_reject"]).await;
     assert_eq!((m7["type"].as_str(), m7["request_id"].as_u64()), (Some("command_ack"), Some(7)), "{m7}");
+    handle2.stop_and_join();
 }
 
 // 13. Round 3 Item 3 (Major): E-stop burst exceeding urgent reply capacity (64) still latches

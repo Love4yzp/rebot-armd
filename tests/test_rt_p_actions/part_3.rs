@@ -562,13 +562,11 @@ async fn r2_m2_legacy_gripper_and_move_to_pose_ack_precedes_stop_terminal() {
     }
     let _reset = ResetDelay;
 
-    let (addr, sup) = common::spawn_server(ArmConfig {
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig {
         collision: None,
         lease_timeout_ms: 60_000,
         ..ArmConfig::rebot_dm()
-    })
-    .await;
-    sup.start_dispatcher().unwrap();
+    }));
     let mut pose_q = INSPECT.to_vec();
     pose_q[0] += 0.08;
     {
@@ -580,8 +578,16 @@ async fn r2_m2_legacy_gripper_and_move_to_pose_ack_precedes_stop_terminal() {
         let a = inner.check_admission(s).unwrap();
         SupervisorInner::enable_torque(a).unwrap();
         armd::poses::save(&mut inner, &json!({"name": "m2_pose", "positions": pose_q})).unwrap();
+        for _ in 0..3 {
+            inner.tick(DT);
+        }
     }
-    sup.tick(DT).await;
+    let (addr, sup, guard) = common::spawn_executor_server_with_supervisor(sup).await;
+    let wait_pub = Instant::now() + Duration::from_secs(3);
+    while sup.hub().latest().is_none_or(|s| s.rt.owner.boot.is_zero()) {
+        assert!(Instant::now() < wait_pub, "executor did not publish initial snapshot");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     let (mut ws, gen) = common::controller(addr).await;
     common::drain(&mut ws, 40).await;
@@ -592,14 +598,12 @@ async fn r2_m2_legacy_gripper_and_move_to_pose_ack_precedes_stop_terminal() {
         (101u64, "/api/v1/action/gripper", json!({"command": "open", "speed": 1.0}), "gripper"),
         (102u64, "/api/v1/action/move_to_pose", json!({"name": "m2_pose", "speed_scale": 1.0}), "move_to_pose"),
     ] {
-        let epoch = sup.inner().read().await.safety.epoch_id();
+        let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
         let prev_id = sup
-            .inner()
-            .read()
-            .await
-            .last_action
-            .as_ref()
-            .map_or(0, |a| a.id);
+            .hub()
+            .latest()
+            .and_then(|s| s.obs.action.as_ref().map(|a| a.id))
+            .unwrap_or(0);
 
         common::send(
             &mut ws,
@@ -614,28 +618,30 @@ async fn r2_m2_legacy_gripper_and_move_to_pose_ack_precedes_stop_terminal() {
         )
         .await;
 
-        // Wait until the deferred install commits the new action under the supervisor lock,
-        // while TEST_DEFERRED_ACK_DELAY_MS holds back the ACK from ordinary_tx.
+        // Wait until the executor commits the new action on RT, while TEST_DEFERRED_ACK_DELAY_MS
+        // holds back the ACK from ordinary_out_tx.
         let mut installed_id = None;
         let wait_dl = Instant::now() + Duration::from_secs(3);
         while Instant::now() < wait_dl {
-            if let Some(a) = sup.inner().read().await.last_action.as_ref() {
+            if let Some(a) = sup.hub().latest().and_then(|s| s.obs.action.clone()) {
                 if a.id > prev_id && a.kind == expected_kind && a.is_running() {
                     installed_id = Some(a.id);
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let action_id = installed_id.expect("deferred action must install before delay expires");
 
-        // Immediately commit a Stop right after install (BEFORE the 120ms ACK delay finishes!)
-        // so `TerminalBroadcaster` receives the `cancelled` terminal while the ACK is still pending.
+        // Immediately trigger an urgent Stop right after install (BEFORE the 120ms ACK delay finishes!)
+        // so the broker delivers the `cancelled` terminal while the wire-ACK barrier is active.
+        let stop_gen = sup.executor_handle().unwrap().stop_requests().request();
+        let stop_dl = Instant::now() + Duration::from_secs(1);
+        while sup.executor_handle().unwrap().stop_requests().applied() < stop_gen
+            && Instant::now() < stop_dl
         {
-            let mut inner = sup.inner().write().await;
-            assert!(inner.authorized_stop(), "Stop must cancel the newly installed {expected_kind}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        sup.tick(DT).await;
 
         // Read WS frames in wire order: ACK for `action_id` MUST arrive strictly BEFORE any
         // terminal observation (`state != "running"`) for `action_id`!
@@ -678,6 +684,7 @@ async fn r2_m2_legacy_gripper_and_move_to_pose_ack_precedes_stop_terminal() {
         assert!(saw_ack, "must receive command_ack for {expected_kind}");
         assert!(saw_cancelled_terminal, "must receive cancelled terminal for {expected_kind}");
     }
+    drop(guard);
 }
 
 #[test]

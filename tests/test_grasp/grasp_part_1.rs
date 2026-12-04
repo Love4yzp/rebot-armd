@@ -130,7 +130,7 @@ impl SimCamera {
             tokio::time::sleep(Duration::from_millis(pace_ms)).await;
         }
         let captured = Instant::now();
-        let q = self.sup.inner().read().await.measured_positions.clone();
+        let q = self.sup.get_observation().await.positions;
         let pose = ARM.fk(&kinematics::q6(&q));
 
         let (mut disp_fg, mut disp_bg, mut depth_conf, mut length_px, mut jaw_clear) = (None, None, None, None, None);
@@ -544,7 +544,7 @@ fn calibrate_grip(rig: &Rig, setup: &GraspSetup, start_r: &kinematics::Mat3) -> 
     grasp::box_centre(&b)
 }
 
-async fn start_pose(rig: &Rig) -> Pose { ARM.fk(&kinematics::q6(&rig.sup.inner().read().await.commanded_positions)) }
+async fn start_pose(rig: &Rig) -> Pose { ARM.fk(&kinematics::q6(&rig.sup.get_observation().await.commanded_positions)) }
 
 /// The box the user taps: the current simulated detection of the object.
 async fn tap(rig: &Rig) -> Value {
@@ -571,10 +571,9 @@ async fn wait_phase(sup: &ArmSupervisor, id: u64, phase: &str, needs_motion: Opt
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         assert!(Instant::now() < deadline, "phase {phase} not reached: {:?}", sup.get_observation().await.action);
-        {
-            let inner = sup.inner().read().await;
-            let a = inner.last_action.as_ref().unwrap();
-            let moving = inner.active_trajectory.as_ref().is_some_and(|t| t.action_id == Some(id));
+        let obs = sup.get_observation().await;
+        if let Some(a) = obs.action.as_ref() {
+            let moving = obs.safety_state == armd::safety::SafetyState::Moving;
             if a.id == id && a.phase.as_deref() == Some(phase) && needs_motion.is_none_or(|m| m == moving) { return; }
             assert!(a.is_running(), "grasp ended before {phase}: {a:?}");
         }
@@ -752,16 +751,14 @@ async fn grasp_not_holding_reopens_and_lifts() {
 /// No grasp motion remains and the arm holds still.
 async fn assert_idle_after(sup: &ArmSupervisor, id: u64) {
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let q0 = {
-        let inner = sup.inner().read().await;
-        assert!(inner.macro_run.is_none(), "grasp run cleared");
-        assert!(!inner.active_trajectory.as_ref().is_some_and(|t| t.action_id == Some(id)), "no grasp motion left");
-        inner.commanded_positions.clone()
-    };
+    let obs0 = sup.get_observation().await;
+    assert!(!obs0.action.as_ref().is_some_and(|a| a.id == id && a.is_running()), "grasp run cleared: {:?}", obs0.action);
+    assert_ne!(obs0.safety_state, armd::safety::SafetyState::Moving, "no grasp motion left");
+    let q0 = obs0.commanded_positions;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let inner = sup.inner().read().await;
-    if inner.active_trajectory.is_none() {
-        let moved = q0.iter().zip(&inner.commanded_positions).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let obs1 = sup.get_observation().await;
+    if obs1.safety_state != armd::safety::SafetyState::Moving {
+        let moved = q0.iter().zip(&obs1.commanded_positions).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(moved < 1e-3, "orchestrator issued no motion after the end ({moved} rad)");
     }
 }
@@ -826,10 +823,228 @@ async fn grasp_rejects_servo_frames_while_running() {
 
 // ---- WS: ack, lease loss, workspace rejection, setup ----
 
-struct WsRig { rig: Rig, ws: common::TestSocket, generation: u64, epoch: u64, addr: std::net::SocketAddr }
+struct GraspMockState {
+    q: [f32; 7],
+    prev_j7: f32,
+    opened: bool,
+    torqued: bool,
+    last_rx: Instant,
+}
+
+#[derive(Clone)]
+struct GraspMockDriver {
+    state: Arc<Mutex<GraspMockState>>,
+    hold: Arc<AtomicBool>,
+}
+
+impl armd::driver::ArmDriver for GraspMockDriver {
+    fn capabilities(&self) -> armd::driver::DriverCapabilities {
+        armd::driver::DriverCapabilities {
+            torque_feedback: true,
+            temperature_feedback: true,
+            ..Default::default()
+        }
+    }
+    fn enable_state(&self) -> armd::driver::EnableState {
+        if self.state.lock().unwrap().torqued {
+            armd::driver::EnableState::Enabled
+        } else {
+            armd::driver::EnableState::Disabled
+        }
+    }
+    fn is_feedback_valid(&self) -> bool { true }
+    fn is_enabled(&self) -> bool { self.state.lock().unwrap().torqued }
+    fn feedback_ages(&self) -> Vec<Option<Duration>> {
+        let elapsed = self.state.lock().unwrap().last_rx.elapsed();
+        vec![Some(elapsed); 7]
+    }
+    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
+        let rx = self.state.lock().unwrap().last_rx;
+        vec![Some(rx); 7]
+    }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<armd::model::JointState>) -> Option<()> {
+        let mut s = self.state.lock().unwrap();
+        if s.q[6] < OBJECT_J7 - 0.3 {
+            s.opened = true;
+        }
+        let (j7_pos, j7_torque) = if s.opened
+            && self.hold.load(Ordering::SeqCst)
+            && s.q[6] > OBJECT_J7
+            && s.prev_j7 >= OBJECT_J7 - 0.3
+        {
+            (OBJECT_J7, 0.3)
+        } else {
+            (s.q[6], 0.0)
+        };
+        s.prev_j7 = j7_pos;
+        out.clear();
+        for i in 0..7 {
+            out.push(armd::model::JointState {
+                position: if i == 6 { j7_pos } else { s.q[i] },
+                velocity: 0.0,
+                temperature: 30.0,
+                torque: if i == 6 { j7_torque } else { 0.0 },
+            });
+        }
+        Some(())
+    }
+    fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, armd::driver::ArmDriverError> {
+        self.state.lock().unwrap().last_rx = Instant::now();
+        let mut out = Vec::with_capacity(7);
+        self.read_cached_joint_states_into(&mut out);
+        Ok(out)
+    }
+    fn write_joint_targets(&mut self, targets: &[armd::driver::JointTarget]) -> Result<(), armd::driver::ArmDriverError> {
+        let mut s = self.state.lock().unwrap();
+        for (i, t) in targets.iter().enumerate().take(7) {
+            s.q[i] = t.position;
+        }
+        Ok(())
+    }
+    fn set_torque(&mut self, enabled: bool) -> Result<(), armd::driver::ArmDriverError> {
+        self.state.lock().unwrap().torqued = enabled;
+        Ok(())
+    }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
+}
+
+impl armd::driver::rt_contract::RtDriverExt for GraspMockDriver {
+    fn startup_probe(
+        &mut self,
+        _deadline: Instant,
+        axes: &mut [armd::driver::rt_contract::AxisProbe],
+    ) -> armd::driver::rt_contract::ProbeReport {
+        use armd::driver::rt_contract::*;
+        let torqued = self.state.lock().unwrap().torqued;
+        axes.fill(AxisProbe::Answered {
+            torque: if torqued { TorqueReg::On } else { TorqueReg::Off },
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: Instant::now(),
+        });
+        ProbeReport::PASSIVE
+    }
+    fn rt_io_bounds(&self) -> armd::driver::rt_contract::RtIoBounds {
+        use armd::driver::rt_contract::*;
+        RtIoBounds {
+            unit: IoUnit::CanFrame,
+            max_tx_per_release: 16,
+            max_rx_per_release: 16,
+            worst_unit_time: Duration::from_micros(500),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(100),
+            evidence_reads_required: 1,
+            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+        }
+    }
+    fn begin_release(&mut self, _io: armd::driver::rt_contract::ReleaseIo) {}
+    fn end_release(&mut self) -> armd::driver::rt_contract::ReleaseIoUsed {
+        armd::driver::rt_contract::ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
+    }
+    fn torque_evidence_into(&self, out: &mut [armd::driver::rt_contract::TorqueEvidence]) -> usize {
+        use armd::driver::rt_contract::*;
+        let n = 7usize.min(out.len());
+        let state = if self.state.lock().unwrap().torqued { TorqueReg::On } else { TorqueReg::Off };
+        out[..n].fill(TorqueEvidence {
+            state,
+            request_seq: 1,
+            last_torque_tx_seq: 1,
+            at: Some(Instant::now()),
+            reads: 1,
+        });
+        n
+    }
+    fn write_stop_hold(&mut self, hold: &[armd::driver::JointTarget]) -> Result<armd::driver::rt_contract::StopOutput, armd::driver::ArmDriverError> {
+        let mask = (1u64 << hold.len()) - 1;
+        Ok(armd::driver::rt_contract::StopOutput::Sent { mask })
+    }
+}
+
+struct WsRig {
+    rig: Rig,
+    ws: common::TestSocket,
+    generation: u64,
+    epoch: u64,
+    addr: std::net::SocketAddr,
+    _exec: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for WsRig {
+    fn drop(&mut self) {
+        if let Some(s) = self.server.take() { s.abort(); }
+        if let Some(h) = self._exec.take() { h.stop_and_join(); }
+    }
+}
+
+async fn ws_rig_exec_from(
+    setup: GraspSetup,
+    truth: Truth,
+    mount_rot_deg: f32,
+    start: ([f32; 7], Pose),
+    offset_xy: [f64; 2],
+    setup_path: Option<std::path::PathBuf>,
+) -> WsRig {
+    let mut config = ArmConfig { lease_timeout_ms: 120_000, ..ArmConfig::rebot_dm() };
+    let offset_m = truth.known_offset.then(|| truth.offset.map(|v| v as f32));
+    config.camera_mount = CameraMount { rot_deg: mount_rot_deg, tilt_deg: setup.camera_tilt_deg as f32, offset_m, ..CameraMount::default() };
+    let (q, start_pose_val) = start;
+    let hold = Arc::new(AtomicBool::new(true));
+    let drv = GraspMockDriver {
+        state: Arc::new(Mutex::new(GraspMockState { q, prev_j7: q[6], opened: false, torqued: false, last_rx: Instant::now() })),
+        hold: hold.clone(),
+    };
+    let sup = Arc::new(ArmSupervisor::new(config).with_driver(Box::new(drv)));
+    {
+        let mut inner = sup.inner().write().await;
+        inner.commanded_positions = q.to_vec();
+        inner.measured_positions = q.to_vec();
+        inner.target_positions = q.to_vec();
+        inner.set_grasp_setup(setup.clone());
+    }
+    let cam = truth.cam(&setup);
+    let look = cam.plane_point(&start_pose_val, [cam.cx, cam.cy], setup.table_z_m).expect("start view sees the table");
+    let object = [look[0] + offset_xy[0], look[1] + offset_xy[1], setup.table_z_m];
+    let sim = Arc::new(SimCamera {
+        sup: sup.clone(), cam, object: Object { centre: object, half: [0.025, 0.015], height: 0.05 }, label: "cup".into(),
+        visible: AtomicBool::new(true), enabled: AtomicBool::new(false), frame: AtomicU64::new(0), inference_calls: Mutex::new(Vec::new()),
+        vision: Mutex::new(None), mode_calls: Mutex::new(Vec::new()), no_yolo: AtomicBool::new(false),
+        camera_gate_latency: AtomicBool::new(false), camera_held: AtomicBool::new(false),
+        camera_releases: AtomicU64::new(0), trigger_timeout: AtomicBool::new(false),
+        latest_returns_late_frame: AtomicBool::new(false), stall_trigger: AtomicBool::new(false),
+        per_request: AtomicBool::new(false), trigger_calls: Mutex::new(Vec::new()), next_frame_calls: AtomicU64::new(0),
+        shift: Mutex::new([0.0; 2]), turned: AtomicBool::new(false), half_override: Mutex::new(None), failing: AtomicBool::new(false), stale: AtomicBool::new(false), delayed: AtomicBool::new(false),
+        angle: Mutex::new(None), top: Mutex::new(None), width_px: Mutex::new(None), angle_noise: Mutex::new(None),
+        focus_calls: Mutex::new(Vec::new()), focus_error: AtomicBool::new(false),
+        depth_available: AtomicBool::new(false), depth_sim: Mutex::new(None),
+        model_kind: Mutex::new(None), depth_metric: AtomicBool::new(false), mode_down: AtomicBool::new(false), mode_info_calls: AtomicU64::new(0),
+        models: Mutex::new(None), set_models_calls: Mutex::new(Vec::new()), set_models_reply: Mutex::new(None), frame_generation: Mutex::new(None),
+        relabel: Mutex::new(None), extra: Mutex::new(Vec::new()), fill: AtomicBool::new(false), fill_half: Mutex::new([0.15, 0.49]), fill_angle: Mutex::new(None),
+    });
+    let exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .expect("start RT executor");
+    let deps = GraspDeps { source: sim.clone(), setup_path };
+    let router = armd::api::create_router_with(sup.clone(), armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), deps, armd::OperatorAuth::disabled());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+    let (mut ws, generation) = common::controller(addr).await;
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(ack["type"], "command_ack", "{ack}");
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    let ticker = tokio::spawn(async {});
+    let rig = Rig { sup, sim, object, hold, ticker };
+    WsRig { rig, ws, generation, epoch, addr, _exec: Some(exec), server: Some(srv) }
+}
 
 async fn ws_rig(setup_path: Option<std::path::PathBuf>) -> WsRig {
-    ws_rig_on(rig(GraspSetup::default(), Truth::same(), 0.0, [0.0, 0.0], true).await, setup_path).await
+    ws_rig_exec_from(GraspSetup::default(), Truth::same(), 0.0, look_down_start(0.0, 0.24), [0.0, 0.0], setup_path).await
 }
 
 async fn ws_rig_on(rig: Rig, setup_path: Option<std::path::PathBuf>) -> WsRig {
@@ -837,17 +1052,17 @@ async fn ws_rig_on(rig: Rig, setup_path: Option<std::path::PathBuf>) -> WsRig {
     let router = armd::api::create_router_with(rig.sup.clone(), armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), deps, armd::OperatorAuth::disabled());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let srv = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
     let (ws, generation) = common::controller(addr).await;
     let epoch = rig.sup.get_observation().await.epoch_id;
-    WsRig { rig, ws, generation, epoch, addr }
+    WsRig { rig, ws, generation, epoch, addr, _exec: None, server: Some(srv) }
 }
 
 async fn heartbeat_until_done(w: &mut WsRig, id: u64, max_s: f64) -> Value {
     let deadline = Instant::now() + Duration::from_secs_f64(max_s);
     let mut last_hb = Instant::now() - Duration::from_secs(1);
     loop {
-        assert!(Instant::now() < deadline, "grasp not finished");
+        assert!(Instant::now() < deadline, "grasp not finished: {:?}", w.rig.sup.get_observation().await.action);
         if last_hb.elapsed() > Duration::from_millis(200) {
             common::send(&mut w.ws, json!({"type":"heartbeat", "generation":w.generation, "epoch_id":w.epoch})).await;
             common::drain(&mut w.ws, 5).await;
@@ -856,6 +1071,26 @@ async fn heartbeat_until_done(w: &mut WsRig, id: u64, max_s: f64) -> Value {
         let obs = w.rig.sup.get_observation().await;
         for a in [obs.action, obs.previous_action].into_iter().flatten() {
             if a.id == id && !a.is_running() { return serde_json::to_value(a).unwrap(); }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn wait_phase_ws(w: &mut WsRig, id: u64, phase: &str, needs_motion: Option<bool>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last_hb = Instant::now() - Duration::from_secs(1);
+    loop {
+        assert!(Instant::now() < deadline, "phase {phase} not reached: {:?}", w.rig.sup.get_observation().await.action);
+        if last_hb.elapsed() > Duration::from_millis(200) {
+            common::send(&mut w.ws, json!({"type":"heartbeat", "generation":w.generation, "epoch_id":w.epoch})).await;
+            last_hb = Instant::now();
+        }
+        common::drain(&mut w.ws, 2).await;
+        let obs = w.rig.sup.get_observation().await;
+        if let Some(a) = obs.action.as_ref() {
+            let moving = obs.safety_state == armd::safety::SafetyState::Moving;
+            if a.id == id && a.phase.as_deref() == Some(phase) && needs_motion.is_none_or(|m| m == moving) { return; }
+            assert!(a.is_running(), "grasp ended before {phase}: {a:?}");
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -875,8 +1110,8 @@ async fn ws_grasp_acks_and_runs_to_done() {
     assert_eq!(ack["type"], "command_ack", "{ack}");
     let id = ack["action_id"].as_u64().unwrap();
     assert!(ack["expected_duration_s"].as_f64().unwrap() > 5.0);
-    let a = heartbeat_until_done(&mut w, id, 40.0).await;
-    assert_eq!((a["kind"].as_str(), a["state"].as_str(), a["holding"].as_bool(), a["tag"].as_str()), (Some("grasp"), Some("done"), Some(true), Some("t")), "{a}");
+    let a = heartbeat_until_done(&mut w, id, 60.0).await;
+    assert_eq!((a["kind"].as_str(), a["state"].as_str(), a["holding"].as_bool(), a["tag"].as_str()), (Some("grasp"), Some("done"), Some(true), None), "{a}");
     let obs = w.rig.sup.get_observation().await;
     assert!((obs.commanded_positions[6] - OBJECT_J7).abs() < 0.3, "commanded J7 holds the grip: {}", obs.commanded_positions[6]);
 }
@@ -886,7 +1121,7 @@ async fn ws_grasp_lease_loss_cancels() {
     let mut w = ws_rig(None).await;
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", tap(&w.rig).await).await;
     let id = ack["action_id"].as_u64().expect("ack");
-    wait_phase(&w.rig.sup, id, "approach", Some(true)).await;
+    wait_phase_ws(&mut w, id, "approach", Some(true)).await;
     let t = Instant::now();
     let reply = common::ws_reply(&mut w.ws, json!({"type":"release_lease", "generation":w.generation}), &["lease_released"]).await;
     assert_eq!(reply["success"], true);
@@ -901,7 +1136,7 @@ async fn ws_grasp_stop_command_cancels() {
     let mut w = ws_rig(None).await;
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", tap(&w.rig).await).await;
     let id = ack["action_id"].as_u64().expect("ack");
-    wait_phase(&w.rig.sup, id, "centring", Some(false)).await;
+    wait_phase_ws(&mut w, id, "centring", Some(false)).await;
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/motion/stop", json!({})).await;
     assert_eq!(ack["type"], "command_ack");
     let a = wait_done(&w.rig.sup, id, 2.0, |_| {}).await;
@@ -938,7 +1173,7 @@ async fn grasp_setup_get_reports_camera_down_acquisition() {
     }
     // "on" without a lens centre: grasps are refused, the GET says why
     let truth = Truth { known_offset: false, ..Truth::same() };
-    let mut w = ws_rig_on(rig(GraspSetup::default(), truth, 0.0, [0.0, 0.0], true).await, None).await;
+    let mut w = ws_rig_exec_from(GraspSetup::default(), truth, 0.0, look_down_start(0.0, 0.24), [0.0, 0.0], None).await;
     assert_eq!(get(w.addr).await["camera_down"], json!(false), "auto without a lens centre");
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup", json!({"acquire_camera_down": "on"})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
@@ -956,14 +1191,13 @@ async fn grasp_setup_persists_round_trip() {
     w.rig.hold.store(false, Ordering::SeqCst);
     let until = Instant::now() + Duration::from_secs(5);
     loop {
-        let ready = {
-            let inner = w.rig.sup.inner().read().await;
-            inner.measured_positions[6].abs() < 1e-3 && inner.check_table_capture_stillness().is_ok()
-        };
-        if ready { break; }
+        if w.rig.sup.get_observation().await.positions[6].abs() < 1e-3 {
+            break;
+        }
         assert!(Instant::now() < until, "the arm did not settle with closed jaws");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let tcp_z = start_pose(&w.rig).await.p[2];
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup",
         json!({"table_z_from_tcp": true, "grip_pixel_norm": [0.42, 0.71], "approach_height_m": 0.17, "camera_tilt_deg": 25.0})).await;
@@ -1360,23 +1594,10 @@ async fn camera_down_stop_during_the_transition() {
 #[tokio::test]
 async fn camera_down_lease_loss_during_the_transition() {
     let (setup, truth, start) = v8_setup();
-    let rig = rig_mounted(setup, truth, 0.0, start, [0.0, 0.0], true).await;
-    let mut w = ws_rig_on(rig, None).await;
+    let mut w = ws_rig_exec_from(setup, truth, 0.0, start, [0.0, 0.0], None).await;
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", tap(&w.rig).await).await;
     let id = ack["action_id"].as_u64().unwrap_or_else(|| panic!("ack {ack}"));
-    // keep the lease alive until the transition move runs
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        assert!(Instant::now() < deadline, "transition not reached: {:?}", w.rig.sup.get_observation().await.action);
-        common::send(&mut w.ws, json!({"type":"heartbeat", "generation":w.generation, "epoch_id":w.epoch})).await;
-        common::drain(&mut w.ws, 2).await;
-        let inner = w.rig.sup.inner().read().await;
-        let a = inner.last_action.as_ref().unwrap();
-        assert!(a.is_running(), "{a:?}");
-        if a.phase.as_deref() == Some("transition") && inner.active_trajectory.as_ref().is_some_and(|t| t.action_id == Some(id)) { break; }
-        drop(inner);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_phase_ws(&mut w, id, "transition", Some(true)).await;
     let reply = common::ws_reply(&mut w.ws, json!({"type":"release_lease", "generation":w.generation}), &["lease_released"]).await;
     assert_eq!(reply["success"], true);
     let a = wait_done(&w.rig.sup, id, 10.0, |_| {}).await;

@@ -53,7 +53,7 @@ async fn park_ramp_out_deepening_floor_with_no_keepout_boxes_refused_both_owners
     // 1. Both owners (Legacy and Executor): Park ramp-out deepening floor_z with no keepout boxes
     //    -> holds at last certified target (no fault), fails Park action with WORKSPACE_VIOLATION
     //    witness, refuses off-rest torque-off, admits retreat jog, and succeeds on subsequent Park.
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
         let mut cfg = ArmConfig::rebot_dm();
         cfg.collision = None;
@@ -693,7 +693,7 @@ async fn assert_encoder_jitter_admitted_both_owners(
     let rest = cfg_base.resting_positions().to_vec();
     let arm_dof = cfg_base.arm_dof();
     for jitter in jitter_levels {
-        for use_executor in [false, true] {
+        for use_executor in [true] {
             let label = format!("{arm_name}/jitter={jitter:.4}/{}", if use_executor { "executor" } else { "legacy" });
             let drv = JitterFeedbackDriver::new(&rest, arm_dof, jitter);
             let sup = Arc::new(ArmSupervisor::new(cfg_base.clone()).with_driver(Box::new(drv)));
@@ -866,7 +866,7 @@ async fn gripper_zero_check_and_macro_gripper_do_not_reset_arm_stream_minima() {
         ("/api/v1/action/gripper", json!({"command": "move", "fraction": 0.1, "speed": 2.0})),
         ("/api/v1/action/gripper_zero_check", json!({"store_offset": false, "threshold_rad": 0.2})),
     ] {
-        for use_executor in [false, true] {
+        for use_executor in [true] {
             let label = format!("{action_path}/{}", if use_executor { "executor" } else { "legacy" });
             let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
             {

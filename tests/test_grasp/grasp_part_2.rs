@@ -741,36 +741,36 @@ async fn noisy_angles_skips_align_and_too_wide_fires_along_jaw_axis() {
 #[tokio::test]
 async fn dry_run_checks_reachability_without_starting_action() {
     let setup = GraspSetup { camera_tilt_deg: 0.0, ..GraspSetup::default() };
-    let rig = rig(setup.clone(), centred_lens(), 0.0, [0.0, 0.0], false).await;
-    let body_ok = tap(&rig).await;
+    let mut w = ws_rig_exec_from(setup, centred_lens(), 0.0, look_down_start(0.0, 0.24), [0.0, 0.0], None).await;
+    let body_ok = tap(&w.rig).await;
     let mut body_dry = body_ok.clone();
     body_dry["dry_run"] = json!(true);
 
     // 1. In-reach target passes dry run
-    let (reachable, code, message) = grasp::dry_run(&rig.sup, &body_dry).await;
+    let (reachable, code, message) = grasp::dry_run(&w.rig.sup, &body_dry).await;
     assert!(reachable, "in-reach target should be reachable");
     assert_eq!(code, None);
     assert_eq!(message, None);
 
     // Verify no action started and no macro alive
-    assert!(!rig.sup.inner().read().await.macro_alive(1));
-    assert!(rig.sup.inner().read().await.last_action.is_none());
+    let obs = w.rig.sup.get_observation().await;
+    assert!(obs.action.is_none() && obs.previous_action.is_none());
 
     // 2. Unreachable target (out of reach / workspace violation) fails dry run
     let mut body_out = body_dry.clone();
     body_out["overrides"] = json!({"table_z_m": -0.3, "approach_height_m": 0.1});
-    let (reachable, code, message) = grasp::dry_run(&rig.sup, &body_out).await;
+    let (reachable, code, message) = grasp::dry_run(&w.rig.sup, &body_out).await;
     assert!(!reachable, "workspace violation target should be unreachable");
     assert!(code.is_some(), "code should be Some on unreachable: {code:?}");
     assert!(message.is_some());
 
-
     // 3. WS command_ack supports dry_run
-    let mut w = ws_rig_on(rig, None).await;
     let res = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", body_dry).await;
     assert_eq!(res["type"], "command_ack");
     assert_eq!(res["reachable"], true);
     assert!(res["action_id"].is_null(), "dry run should not return action_id");
+    let obs = w.rig.sup.get_observation().await;
+    assert!(obs.action.is_none() && obs.previous_action.is_none());
 }
 
 #[tokio::test]

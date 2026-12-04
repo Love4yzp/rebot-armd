@@ -494,9 +494,11 @@ impl<T: Transport> Line<T> {
 impl<T: Transport> Line<T> {
     pub fn set_strict_byte_gate(&mut self, strict: bool) { self.strict_byte_gate = strict; }
     pub fn has_pending_echo(&self) -> bool { self.echo_len != 0 }
+    #[cfg(any(test, feature = "testing"))]
     pub fn pending_echo_remaining(&self) -> usize { self.echo_len.saturating_sub(self.echo_matched) }
     pub fn spacing_skips(&self) -> u64 { self.spacing_skips }
     pub fn quarantine_reason(&self) -> Option<QuarantineReason> { self.quarantine_reason }
+    #[cfg(any(test, feature = "testing"))]
     pub fn mark_reopened(&mut self) { let now = self.clock_now(); self.enter_quarantine(now, now, QuarantineReason::Reopened); }
 
     pub fn tx_exchange(&mut self, mut req: TxRequest, packet: &[u8], fence: &TxFence, sources: &FenceSources<'_>) -> LineTxOutcome {

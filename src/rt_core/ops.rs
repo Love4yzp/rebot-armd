@@ -26,7 +26,7 @@ use super::broker::{
     CommandRefusalDetail, TransitionOp,
 };
 use super::budget::{ReleaseBudget, DEFAULT_TX_ATTEMPT_BUDGET};
-use super::config_iface::{Activated, ConfigAuthority, ConfigDomain, ConfigProposal, Durability, Released, Reservation, Reserved};
+use super::config_iface::{Activated, ConfigDomain, ConfigProposal, Durability, Released, Reservation, Reserved};
 use super::ids::ArmId;
 use super::mailbox::{target_mailbox, Refusal, TargetFrame, TargetOutcome, TargetReader, TargetWriter, MAX_DOF};
 use super::urgent::{StopRequests, UrgentStop, UrgentStopIntake, UrgentStopOutcome};
@@ -2067,8 +2067,8 @@ impl CoreOps for SupervisorInner {
 /// `from + 1`) and [`ConfigAuthority::activate`]s the reservation, which confirms the new
 /// revision and ends the hold. A failure before the rename releases the reservation; a
 /// failure after it leaves the hold `Reconciling`.
-impl ConfigAuthority for SupervisorInner {
-    fn revision(&self, domain: ConfigDomain) -> u64 {
+impl SupervisorInner {
+    pub fn revision(&self, domain: ConfigDomain) -> u64 {
         match domain {
             ConfigDomain::Workspace => self.workspace_revision,
             ConfigDomain::Keepout => self.keepout.revision,
@@ -2082,7 +2082,7 @@ impl ConfigAuthority for SupervisorInner {
         }
     }
 
-    fn reserve(&mut self, p: &ConfigProposal, ctx: &CommitCtx) -> Reserved {
+    pub fn reserve(&mut self, p: &ConfigProposal, ctx: &CommitCtx) -> Reserved {
         let current = self.revision(p.domain);
         if p.stamp.boot.is_zero() || ctx.boot.is_zero() {
             return Reserved::Refused { code: "WRONG_TARGET", current };
@@ -2095,14 +2095,14 @@ impl ConfigAuthority for SupervisorInner {
         }
     }
 
-    fn persisted(&mut self, r: &Reservation, durability: Durability) -> Result<(), &'static str> { self.core.config_mut().persisted(r, durability) }
+    pub fn persisted(&mut self, r: &Reservation, durability: Durability) -> Result<(), &'static str> { self.core.config_mut().persisted(r, durability) }
 
     /// Confirms a reservation whose candidate was applied: the domain must be at `from + 1`.
-    /// The durability is the one reported by [`ConfigAuthority::persisted`] (`Volatile`
+    /// The durability is the one reported by [`Self::persisted`] (`Volatile`
     /// without it). Refusals: `NOT_HELD` (another grant or none), `RECONCILING`,
     /// `NOT_APPLIED` (still at `from`), `REVISION_MISMATCH` (moved elsewhere); before
     /// persistence the reservation comes back, after it the hold is `Reconciling`.
-    fn activate(&mut self, r: Reservation) -> Activated {
+    pub fn activate(&mut self, r: Reservation) -> Activated {
         let Some(held) = self.core.config_held(r.domain()).filter(|h| h.grant == Some(r.grant())) else {
             return Activated::Refused { code: "NOT_HELD", reservation: r };
         };
@@ -2120,14 +2120,14 @@ impl ConfigAuthority for SupervisorInner {
         Activated::Active { revision, durability }
     }
 
-    fn release(&mut self, r: Reservation) -> Released { self.core.config_mut().release(r) }
+    pub fn release(&mut self, r: Reservation) -> Released { self.core.config_mut().release(r) }
 
-    fn begin_reconcile(&mut self, domain: ConfigDomain) -> bool {
+    pub fn begin_reconcile(&mut self, domain: ConfigDomain) -> bool {
         let active = self.revision(domain);
         self.core.config_mut().begin_reconcile(domain, active)
     }
 
-    fn finish_reconcile(&mut self, domain: ConfigDomain) -> bool { self.core.config_mut().finish_reconcile(domain) }
+    pub fn finish_reconcile(&mut self, domain: ConfigDomain) -> bool { self.core.config_mut().finish_reconcile(domain) }
 }
 
 /// A core double for contract tests: refuses every commit and target (`NOT_WIRED`), moves
@@ -3257,7 +3257,7 @@ impl<O: CoreOps> ReleaseFixture<O> {
     }
 }
 
-impl<O: CoreOps + ConfigAuthority> ReleaseFixture<O> {
+impl ReleaseFixture<SupervisorInner> {
     /// Reserves a configuration proposal against the fixture's real boot identity, virtual
     /// clock, and live urgent-stop generation (applying any pending stop first).
     pub fn reserve_config(&mut self, proposal: &ConfigProposal) -> Reserved {

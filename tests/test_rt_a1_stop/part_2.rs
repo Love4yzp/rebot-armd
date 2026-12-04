@@ -11,10 +11,12 @@ async fn auth_and_heartbeat_bypass_full_ordinary_backlog_and_fatal_overflow_flus
     cfg.lease_timeout_ms = 250;
     let sup = Arc::new(ArmSupervisor::new(cfg));
     let addr = serve_with_slow_detector(sup.clone(), det.clone()).await;
+    let h1 = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+    wait_until(Duration::from_secs(1), || h1.stats().steps.load(Ordering::Relaxed) >= 2).await;
     let (mut ws, gen) = controller(addr).await;
-    let ep = sup.get_observation().await.epoch_id;
+    let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     assert_eq!(rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep = sup.get_observation().await.epoch_id;
+    let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
     // Block worker inside slow dry-run, then saturate OrdinaryQueue (64 frames) + verify frame #65 hits BACKLOG_FULL.
     send(&mut ws, json!({"type": "command", "request_id": 100, "generation": gen, "epoch_id": ep, "path": "/api/v1/action/grasp", "body": slow_dry_run_body()})).await;
@@ -34,26 +36,29 @@ async fn auth_and_heartbeat_bypass_full_ordinary_backlog_and_fatal_overflow_flus
     for _ in 0..8 {
         send(&mut ws, json!({"type": "heartbeat", "generation": gen, "epoch_id": ep})).await;
         tokio::time::sleep(Duration::from_millis(45)).await;
-        sup.tick(0.02).await;
     }
     {
-        let inner = sup.inner().read().await;
-        assert!(inner.active_lease.is_some(), "lease expired while heartbeats were sent past full ordinary backlog");
-        assert!(inner.watchdog_park.is_none(), "watchdog parked despite live heartbeats");
+        let snap = sup.fresh_snapshot(None).await.unwrap();
+        assert_ne!(snap.owner.lease_generation, 0, "lease expired while heartbeats were sent past full ordinary backlog");
+        assert_eq!(snap.rt.watchdog_park_pending_gen, 0, "watchdog parked despite live heartbeats");
+        assert!(snap.obs.action.is_none(), "watchdog park must not start");
     }
     det.release_now();
+    h1.stop_and_join();
 
     // (b) Reader-triggered fatal overflow (inbound backlog full + outbound queue full): writer flushes
     //     explicit OUTBOUND_QUEUE_FULL error frame + Close(1013) within <= 1 s grace before teardown.
     let det2 = SlowDetector::new();
     let sup2 = Arc::new(ArmSupervisor::new(config_with_slow_task()));
     let addr2 = serve_with_slow_detector(sup2.clone(), det2.clone()).await;
+    let h2 = sup2.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+    wait_until(Duration::from_secs(1), || h2.stats().steps.load(Ordering::Relaxed) >= 2).await;
     let (mut ws2, gen2) = controller(addr2).await;
-    let conn2 = sup2.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
+    let conn2 = armd::api::ws::test_ws_connection_id_for_supervisor(&sup2).unwrap();
     let _guard2 = WriteHookGuard(conn2.clone());
-    let ep2 = sup2.get_observation().await.epoch_id;
+    let ep2 = sup2.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     assert_eq!(rpc(&mut ws2, gen2, ep2, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep2 = sup2.get_observation().await.epoch_id;
+    let ep2 = sup2.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
     send(&mut ws2, json!({"type": "command", "request_id": 200, "generation": gen2, "epoch_id": ep2, "path": "/api/v1/action/grasp", "body": slow_dry_run_body()})).await;
     wait_until(Duration::from_secs(1), || det2.entered.load(Ordering::SeqCst)).await;
@@ -90,6 +95,7 @@ async fn auth_and_heartbeat_bypass_full_ordinary_backlog_and_fatal_overflow_flus
     assert!(saw_close, "connection must close after flushing fatal error frame");
     assert!(t_unpause.elapsed() < Duration::from_secs(1), "fatal flush exceeded 1 s grace");
     det2.release_now();
+    h2.stop_and_join();
 }
 
 // 16. Round 3 Item 6 (Major): teardown tracks and joins all spawned connection tasks (macro
@@ -121,12 +127,14 @@ async fn connection_teardown_joins_spawned_tasks_and_releases_late_acquire_under
         inner.target_positions = q7;
     }
     let addr = serve_with_slow_detector(sup.clone(), det.clone()).await;
+    let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+    wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
     let (mut ws, gen) = controller(addr).await;
-    let conn_id = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
-    let ep = sup.get_observation().await.epoch_id;
+    let conn_id = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
+    let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     let torque_ack = ws_reply(&mut ws, json!({"type": "command", "request_id": 1, "generation": gen, "epoch_id": ep, "path": "/api/v1/torque", "body": {"enable": true}}), &["command_ack", "command_reject"]).await;
     assert_eq!(torque_ack["type"], "command_ack", "{torque_ack}");
-    let ep = sup.get_observation().await.epoch_id;
+    let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
     // Launch a real grasp macro whose preflight blocks inside `SlowDetector::mode_info()`.
     send(&mut ws, json!({
@@ -141,8 +149,11 @@ async fn connection_teardown_joins_spawned_tasks_and_releases_late_acquire_under
     drop(ws);
     wait_until(Duration::from_secs(1), || !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn_id)).await;
     assert_eq!(det.active_calls.load(Ordering::SeqCst), 0, "macro preflight task outlived connection teardown");
-    assert!(sup.inner().read().await.active_lease.is_none(), "lease must be released on teardown");
-    assert!(sup.get_observation().await.action.is_none(), "aborted macro must never start");
+    wait_until(Duration::from_secs(1), || sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)).await;
+    let snap = sup.fresh_snapshot(None).await.unwrap();
+    assert_eq!(snap.owner.lease_generation, 0, "lease must be released on teardown");
+    assert!(snap.obs.action.is_none(), "aborted macro must never start");
+    handle.stop_and_join();
 
     // (b) Late `acquire_lease` held at owner lock during disconnect is cleaned up (never leaks a lease).
     let (addr2, sup2) = spawn_server(ArmConfig { lease_timeout_ms: 5_000, ..ArmConfig::rebot_dm() }).await;
@@ -316,28 +327,30 @@ async fn motion_start_gate_table_refuses_every_entry_point_after_stop() {
             MotionStartKind::Preset => {
                 let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }));
                 let addr = serve(sup.clone()).await;
+                let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+                wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
                 let (mut ws, gen) = controller(addr).await;
-                let ep0 = sup.get_observation().await.epoch_id;
+                let conn_id = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
+                let ep0 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
                 assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-                let ep = sup.get_observation().await.epoch_id;
-                let conn_id = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
+                let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
-                // Pause worker right after popping the preset (so Stop cannot drain it from the queue),
-                // deliver urgent Stop, then resume worker: preset must still be refused via AdmissionStamp.
-                armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, true);
+                // Pause planner right after popping the preset (so Stop cannot drain it from the queue),
+                // deliver urgent Stop, then resume planner: preset must still be refused via Authority stop_generation.
+                armd::api::ws::set_test_ws_blocking_plan_paused(&conn_id, true);
                 send(&mut ws, json!({"type": "preset", "generation": gen, "epoch_id": ep, "name": "home"})).await;
                 wait_until(Duration::from_secs(1), || {
-                    armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn_id) >= 1
+                    armd::api::ws::test_ws_blocking_plan_blocked_count(&conn_id) >= 1
                 }).await;
                 let stop_ack = rpc(&mut ws, gen, ep, "/api/v1/motion/stop", json!({})).await;
                 assert_eq!(stop_ack["type"], "command_ack", "{stop_ack}");
-                armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, false);
+                armd::api::ws::set_test_ws_blocking_plan_paused(&conn_id, false);
 
                 let reply = next_of(&mut ws, &["preset_ack", "preset_reject"]).await;
                 assert_eq!(reply["type"], "preset_reject", "{reply}");
                 assert_eq!(reply["code"], "STOPPED", "{reply}");
-                let inner = sup.inner().read().await;
-                assert_no_motion(&inner, None, "Preset");
+                assert!(sup.fresh_snapshot(None).await.unwrap().obs.action.is_none(), "Preset: no new action may start");
+                handle.stop_and_join();
             }
             MotionStartKind::MoveTo => {
                 let goal: [f64; 6] = std::array::from_fn(|i| f64::from(INSPECT[i]));
@@ -911,44 +924,53 @@ async fn motion_start_gate_table_refuses_every_entry_point_after_stop() {
         let sandbox = Arc::new(SandboxState::new(dir.path().to_path_buf()));
         sandbox.set_policy_load_delay_ms(120);
         let sup = Arc::new(ArmSupervisor::new(cfg));
-        let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        tokio::spawn(async move {
+            let _exec = sup
+                .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                    Duration::from_millis(10),
+                ))
+                .await
+                .unwrap();
+            let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
 
-        let (mut ws, gen) = controller(addr).await;
-        let ep = sup.get_observation().await.epoch_id;
-        // Send policy/start (admitted at stop_gen=0), wait until loading starts, then send urgent Stop.
-        send(&mut ws, json!({
-            "type": "command", "request_id": 1001, "generation": gen, "epoch_id": ep,
-            "path": "/api/v1/action/policy/start",
-            "body": {"policy_id": "gate_pol", "mode": "shadow"}
-        })).await;
-        wait_until(Duration::from_secs(2), || {
-            sup.inner().try_read().is_ok_and(|g| g.policy_loading)
-        }).await;
-        send(&mut ws, json!({
-            "type": "command", "request_id": 1002, "generation": gen, "epoch_id": ep,
-            "path": "/api/v1/motion/stop", "body": {}
-        })).await;
+            let (mut ws, gen) = controller(addr).await;
+            let ep = sup.get_observation().await.epoch_id;
+            // Send policy/start (admitted at stop_gen=0), wait until loading starts, then send urgent Stop.
+            send(&mut ws, json!({
+                "type": "command", "request_id": 1001, "generation": gen, "epoch_id": ep,
+                "path": "/api/v1/action/policy/start",
+                "body": {"policy_id": "gate_pol", "mode": "shadow"}
+            })).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            send(&mut ws, json!({
+                "type": "command", "request_id": 1002, "generation": gen, "epoch_id": ep,
+                "path": "/api/v1/motion/stop", "body": {}
+            })).await;
 
-        let mut saw_stop_ack = false;
-        let mut saw_policy_stopped = false;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !(saw_stop_ack && saw_policy_stopped) && Instant::now() < deadline {
-            let msg = next_of(&mut ws, &["command_ack", "command_reject"]).await;
-            if msg["request_id"] == 1002 {
-                assert_eq!(msg["type"], "command_ack", "{msg}");
-                assert!(msg["stop_generation"].as_u64().unwrap_or(0) >= 1, "{msg}");
-                saw_stop_ack = true;
-            } else if msg["request_id"] == 1001 {
-                assert_eq!(msg["type"], "command_reject", "{msg}");
-                assert_eq!(msg["code"], "STOPPED", "{msg}");
-                saw_policy_stopped = true;
+            let mut saw_stop_ack = false;
+            let mut saw_policy_stopped = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !(saw_stop_ack && saw_policy_stopped) && Instant::now() < deadline {
+                let msg = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+                if msg["request_id"] == 1002 {
+                    assert_eq!(msg["type"], "command_ack", "{msg}");
+                    assert!(msg["stop_generation"].as_u64().unwrap_or(0) >= 1, "{msg}");
+                    saw_stop_ack = true;
+                } else if msg["request_id"] == 1001 {
+                    assert_eq!(msg["type"], "command_reject", "{msg}");
+                    assert_eq!(msg["code"], "STOPPED", "{msg}");
+                    saw_policy_stopped = true;
+                }
             }
-        }
-        assert!(saw_stop_ack && saw_policy_stopped, "stop={saw_stop_ack} policy={saw_policy_stopped}");
-        assert!(sup.inner().read().await.policy_run.is_none(), "policy must NOT start after Stop");
+            assert!(saw_stop_ack && saw_policy_stopped, "stop={saw_stop_ack} policy={saw_policy_stopped}");
+            assert!(
+                sup.get_observation().await.policy.as_ref().is_none_or(|p| !p.active),
+                "policy must NOT start after Stop"
+            );
+        }).await.unwrap();
     }
 
     // Also verify lease_gen mismatch -> LEASE_LOST and estop_epoch mismatch -> ESTOP_ACTIVE / EPOCH_MISMATCH.
@@ -1036,7 +1058,7 @@ fn start_motion_wrapper_enforces_stamp_and_no_motion_entry_point_resamples() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let required_signatures = [
         ("src/supervisor/driver_transitions/enable_prepare.rs", "pub fn enable_torque("),
-        ("src/supervisor/driver_transitions/torque_off_gate.rs", "pub(crate) fn begin_enable_torque_transition("),
+        ("src/supervisor/driver_transitions/torque_off_gate.rs", "pub(crate) fn begin_enable_torque_transition_with_seq("),
         ("src/supervisor/motion.rs", "pub fn jog("),
         ("src/supervisor/motion.rs", "pub fn jog_action("),
         ("src/supervisor/motion.rs", "pub fn jog_action_with_speed_scale("),

@@ -76,6 +76,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
 
     /// Bounded passive startup intake. Type 2 provides IDs, faults and telemetry,
     /// so the probe always returns false for physical disarm confirmation.
+    #[cfg(any(test, feature = "testing"))]
     pub fn rt_startup_probe(&mut self, deadline: Instant) -> bool {
         let _ = self.rt_startup_intake(deadline, None);
         false

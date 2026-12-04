@@ -1824,32 +1824,6 @@ impl SupervisorInner {
         }
     }
 
-    /// Whether the joint-space quintic to the arm joints `q` would pass the checks of
-    /// [`start_quintic`](Self::start_quintic) that depend on the path (soft limits, swept
-    /// workspace); nothing starts. Used for the `path: "joint"` hint of a failed straight line.
-    pub fn joint_goal_feasible(&self, q: &[f64; 6]) -> bool {
-        let target = self.joint_goal_target(q);
-        let limits = self.planning_limits();
-        let scope = crate::model::PlanningScope::arm_only(&self.config);
-        if target.iter().zip(&self.config.limits).any(|(t, l)| !t.is_finite() || *t < l.min_position || *t > l.max_position) {
-            return false;
-        }
-        if crate::motion::check_planning_limits_f32(&self.commanded_positions, &self.config.limits, scope, Some(0.0)).is_err()
-            || crate::motion::check_planning_limits_f32(&target, &self.config.limits, scope, None).is_err()
-        {
-            return false;
-        }
-        let Ok(traj) = crate::trajectory::TrajectoryPlanner::plan(
-            &self.commanded_positions, &vec![0.0; self.config.dof], &target, &vec![0.0; self.config.dof], None, &limits) else { return false; };
-        if crate::motion::check_quintic_planning_limits(&traj, &self.config.limits, scope).is_err() {
-            return false;
-        }
-        match self.workspace_samples_from_measured(&traj, Some(&self.measured_positions)) {
-            Ok(samples) => self.check_workspace_path_from_measured(&self.commanded_positions, Some(&self.measured_positions), samples.iter().map(Vec::as_slice)).is_ok(),
-            Err(_) => false,
-        }
-    }
-
     /// The commanded joints with the arm joints replaced by `q` (gripper and extra joints kept).
     pub(crate) fn joint_goal_target(&self, q: &[f64; 6]) -> Vec<f32> {
         joint_goal_target_from(&self.commanded_positions, q, self.config.arm_dof(), self.config.gripper_index())
@@ -1972,8 +1946,8 @@ impl SupervisorInner {
     /// configuration reservation inhibiting motion (`CONFIG_BUSY`) and valid feedback
     /// (`FEEDBACK_STALE`). None: the install's own checks decide. Changes nothing.
     pub fn motion_commit_blocker(&self, admitted: &crate::rt_core::broker::Authority) -> Option<&'static str> {
-        use crate::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
-        if ConfigAuthority::revision(self, ConfigDomain::Workspace) != admitted.config_revision { return Some("PLAN_STALE"); }
+        use crate::rt_core::config_iface::ConfigDomain;
+        if crate::supervisor::SupervisorInner::revision(self, ConfigDomain::Workspace) != admitted.config_revision { return Some("PLAN_STALE"); }
         if self.core.motion_inhibited_by_config() { return Some("CONFIG_BUSY"); }
         if !self.commit_feedback_valid() { return Some("FEEDBACK_STALE"); }
         None

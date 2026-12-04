@@ -1389,7 +1389,7 @@ impl RtExecutorHandle {
             if let Some(mut core) = self.shared.lifecycle.take_handed_back_core() {
                 if !publish_gate_acquired {
                     let active_rev =
-                        ConfigAuthority::revision(&*core, ConfigDomain::GripperCalibration);
+                        crate::supervisor::SupervisorInner::revision(&core, ConfigDomain::GripperCalibration);
                     core.core
                         .config_mut()
                         .force_reconcile(ConfigDomain::GripperCalibration, active_rev);

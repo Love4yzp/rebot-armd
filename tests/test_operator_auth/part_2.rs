@@ -82,6 +82,10 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
 
     let auth = OperatorAuth::enforced("123456", 1800);
     sup.set_operator_auth_enforced(true).await;
+    let _main_exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .unwrap();
     let det_up = armd::api::proxy::DetectorUpstream::parse(&format!("http://{vision_addr}")).unwrap();
     let grasp_deps = armd::grasp::GraspDeps::http(det_up.clone(), Some(setup_path.clone()));
     let cal_deps = armd::calibration::CalibrationDeps::new(
@@ -167,19 +171,32 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
     // 5. PERSIST_FAILED before rename preserves disk, memory, and revision (blocker on poses_path + unreachable setup_path)
     let blocker = dir.path().join("blocker_file");
     std::fs::write(&blocker, b"x").unwrap();
+    let sup_ps_fail = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(TestArm::new())));
     {
-        let mut inner = sup.inner().write().await;
+        let mut inner = sup_ps_fail.inner().write().await;
         inner.poses.path = Some(blocker.join("poses.json"));
+        inner.commanded_positions = INSPECT.to_vec();
+        inner.measured_positions = INSPECT.to_vec();
+        inner.target_positions = INSPECT.to_vec();
     }
-    let fail_ps = common::rpc(&mut ws, g, epoch, "/api/v1/poses/save", json!({"name": "bad", "expected_revision": 3})).await;
-    assert_eq!(fail_ps["code"], "PERSIST_FAILED");
-    let g_poses_after_fail: Value = client.get(format!("{base}/api/v1/poses")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(g_poses_after_fail["revision"], 3);
+    let (addr_ps, _ps_exec_guard) = spawn_executor_auth_server(sup_ps_fail.clone(), OperatorAuth::enforced("123456", 1800)).await;
+    let tok_ps = client.post(format!("http://{addr_ps}/api/v1/auth/unlock")).json(&json!({"pin": "123456"})).send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let mut ws_ps = connect_ws_with_header(addr_ps, "Authorization", Some(&format!("Bearer {tok_ps}"))).await;
+    let g_ps = acquire(&mut ws_ps, "op_ps", false).await["generation"].as_u64().unwrap();
+    let ep_ps = sup_ps_fail.get_observation().await.epoch_id;
+    let fail_ps = common::rpc(&mut ws_ps, g_ps, ep_ps, "/api/v1/poses/save", json!({"name": "bad", "expected_revision": 1})).await;
+    assert_eq!(fail_ps["code"], "PERSIST_FAILED", "{fail_ps}");
+    let g_poses_after_fail: Value = client.get(format!("http://{addr_ps}/api/v1/poses")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(g_poses_after_fail["revision"], 1);
     assert_eq!(g_poses_after_fail["poses"].as_array().unwrap().len(), 0);
 
     // For grasp/setup PERSIST_FAILED: spawn an auth router whose GraspDeps.setup_path is under blocker
     let sup_gs_fail = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(TestArm::new())));
     sup_gs_fail.set_operator_auth_enforced(true).await;
+    let gs_exec = sup_gs_fail
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .unwrap();
     let auth_gs = OperatorAuth::enforced("123456", 1800);
     let det_gs = armd::api::proxy::DetectorUpstream::from_env();
     let router_gs = armd::api::create_router_with(
@@ -199,12 +216,7 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
     assert_eq!(fail_gs["code"], "PERSIST_FAILED", "{fail_gs}");
     let g_grasp_after_fail: Value = client.get(format!("http://{addr_gs}/api/v1/grasp/setup")).send().await.unwrap().json().await.unwrap();
     assert_eq!(g_grasp_after_fail["revision"], 1);
-
-    // Restore writable poses path for post-stage lock re-checks
-    {
-        let mut inner = sup.inner().write().await;
-        inner.poses.path = Some(poses_path.clone());
-    }
+    let _ = tokio::task::spawn_blocking(move || gs_exec.stop_and_join()).await;
 
     // 6. Post-stage re-check: auth/lock during poses/save staging -> OPERATOR_REQUIRED, zero mutation, zero temp files
     use futures_util::StreamExt;
@@ -251,12 +263,35 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
     assert_eq!(g_grasp_lease["revision"], 3);
     assert!((g_grasp_lease["setup"]["table_z_m"].as_f64().unwrap() - 0.03).abs() < 1e-6);
 
-    // 7. Calibration apply & restore via WS increment grasp_setup_revision and write atomically
-    let mut g3_ws = connect_ws_with_header(addr, "Authorization", Some(&format!("Bearer {tok2}"))).await;
+    // 7. Calibration apply & restore via WS increment grasp_setup_revision and write atomically (executor-owned)
+    let sup_cal = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(TestArm::new())));
+    armd::grasp::load_into(&sup_cal, &setup_path).await;
+    sup_cal.set_operator_auth_enforced(true).await;
+    let cal_exec = sup_cal.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap();
+    let cal_auth = OperatorAuth::enforced("123456", 1800);
+    let det_cal = armd::api::proxy::DetectorUpstream::parse(&format!("http://{vision_addr}")).unwrap();
+    let cal_router = armd::api::create_router_calibration(
+        sup_cal.clone(),
+        det_cal.clone(),
+        armd::grasp::GraspDeps::http(det_cal.clone(), Some(setup_path.clone())),
+        armd::diagnostics::DiagnosticsState::global(),
+        armd::calibration::CalibrationDeps::new(
+            dir.path().join("calibration.json"),
+            Some(setup_path.clone()),
+            det_cal,
+        ),
+        cal_auth,
+    );
+    let l_cal = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_cal = l_cal.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l_cal, cal_router).await.unwrap(); });
+    let base_cal = format!("http://{addr_cal}");
+    let tok_cal = client.post(format!("{base_cal}/api/v1/auth/unlock")).json(&json!({"pin": "123456"})).send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let mut g3_ws = connect_ws_with_header(addr_cal, "Authorization", Some(&format!("Bearer {tok_cal}"))).await;
     let granted3 = acquire(&mut g3_ws, "op3", true).await;
     assert_eq!(granted3["type"], "lease_granted", "{granted3}");
     let g3 = granted3["generation"].as_u64().unwrap();
-    let cur_epoch = sup.get_observation().await.epoch_id;
+    let cur_epoch = sup_cal.get_observation().await.epoch_id;
     let q_tilt = armd::kinematics::r_to_quat(&armd::chain::ArmModel::REBOT_DEV_ARM.cam_mount(false, 0.0, -15.0));
     let apply_body = json!({
         "intrinsics": {"fx": 831.5, "fy": 829.0, "cx": 318.2, "cy": 183.4, "k1": 0.05, "k2": -0.1, "p1": 0.0, "p2": 0.0, "k3": 0.0, "width": 640, "height": 360, "marker_size": 0.05},
@@ -266,23 +301,27 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
     });
     let apply_out = common::rpc(&mut g3_ws, g3, cur_epoch, "/api/v1/calibration/apply", apply_body).await;
     assert_eq!(apply_out["type"], "command_ack", "{apply_out}");
-    assert_eq!(apply_out["grasp_revision"], 4, "{apply_out}");
+    assert_eq!(apply_out["grasp_revision"], 2, "{apply_out}");
     let backup_name = std::path::Path::new(apply_out["backup"].as_str().unwrap())
         .file_name().unwrap().to_string_lossy().into_owned();
-    let g_grasp4: Value = client.get(format!("{base}/api/v1/grasp/setup")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(g_grasp4["revision"], 4);
+    let g_grasp4: Value = client.get(format!("{base_cal}/api/v1/grasp/setup")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(g_grasp4["revision"], 2);
 
     let restore_out = common::rpc(&mut g3_ws, g3, cur_epoch, "/api/v1/calibration/restore", json!({"backup": backup_name})).await;
     assert_eq!(restore_out["type"], "command_ack", "{restore_out}");
-    assert_eq!(restore_out["grasp_revision"], 5, "{restore_out}");
-    let g_grasp5: Value = client.get(format!("{base}/api/v1/grasp/setup")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(g_grasp5["revision"], 5);
+    assert_eq!(restore_out["grasp_revision"], 3, "{restore_out}");
+    let g_grasp5: Value = client.get(format!("{base_cal}/api/v1/grasp/setup")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(g_grasp5["revision"], 3);
     assert!((g_grasp5["setup"]["table_z_m"].as_f64().unwrap() - 0.03).abs() < 1e-6);
+    let _ = tokio::task::spawn_blocking(move || cal_exec.stop_and_join()).await;
 
     // Post-stage epoch re-check: trigger EStop during collision staging -> EPOCH_MISMATCH, zero mutation
+    let mut g4_ws = connect_ws_with_header(addr, "Authorization", Some(&format!("Bearer {tok2}"))).await;
+    let g4 = acquire(&mut g4_ws, "op4", true).await["generation"].as_u64().unwrap();
+    let cur_epoch = sup.get_observation().await.epoch_id;
     armd::persist::TEST_WRITE_DELAY_MS.store(250, std::sync::atomic::Ordering::Relaxed);
-    common::send(&mut g3_ws, json!({
-        "type": "command", "request_id": 700_003, "generation": g3, "epoch_id": cur_epoch,
+    common::send(&mut g4_ws, json!({
+        "type": "command", "request_id": 700_003, "generation": g4, "epoch_id": cur_epoch,
         "path": "/api/v1/safety/collision", "body": {"enabled": true, "expected_revision": 1}
     })).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -290,7 +329,7 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
     assert_eq!(es.status(), 200);
     let rej_epoch = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let msg: Value = serde_json::from_str(&g3_ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            let msg: Value = serde_json::from_str(&g4_ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
             if msg.get("request_id") == Some(&json!(700_003)) { break msg; }
         }
     }).await.unwrap();
@@ -309,6 +348,10 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
     }
+    let sim_exec = sup_sim
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .unwrap();
     let det_sim = armd::api::proxy::DetectorUpstream::from_env();
     let router_sim = armd::api::create_router_with(
         sup_sim.clone(),
@@ -328,6 +371,8 @@ async fn poses_grasp_setup_and_calibration_revision_and_atomic_persist() {
     let sim_gs = common::rpc(&mut ws_sim, g_sim, ep_sim, "/api/v1/grasp/setup", json!({"table_z_m": 0.04})).await;
     assert_eq!(sim_gs["type"], "command_ack", "{sim_gs}");
     assert_eq!(sim_gs["revision"], 2);
+    let _ = tokio::task::spawn_blocking(move || sim_exec.stop_and_join()).await;
+    let _ = tokio::task::spawn_blocking(move || _main_exec.stop_and_join()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -426,15 +471,11 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop {
-            interval.tick().await;
-            ticker.tick(0.02).await;
-        }
-    });
+    let srv_a = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+    let exec_a = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .expect("start RT executor");
 
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
@@ -453,7 +494,11 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         common::send(&mut ws, json!({"type": "heartbeat", "generation": g, "epoch_id": epoch})).await;
-        if sup.inner().read().await.zero_check_persisting == Some(aid) {
+        common::drain(&mut ws, 5).await;
+        let snap = sup.fresh_snapshot(None).await.unwrap();
+        if snap.rt.owner.zero_check_persisting
+            && snap.obs.action.as_ref().is_some_and(|a| a.id == aid)
+        {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "zero_check did not enter persisting state");
@@ -479,12 +524,36 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
     let disk: Value = serde_json::from_str(&std::fs::read_to_string(&calib_path).unwrap()).unwrap();
     assert!((disk["offset_rad"].as_f64().unwrap() - 0.01).abs() < 1e-6);
     assert_eq!(sup.gripper_calibration_response().await.revision, 1);
+    drop(ws);
+    srv_a.abort();
+    let _ = tokio::task::spawn_blocking(move || exec_a.stop_and_join()).await;
 
-    // B. Locking operator session while calibration/apply is running -> OPERATOR_REQUIRED before local disk writes
-    let tok2 = client.post(format!("{base}/api/v1/auth/unlock")).json(&json!({"pin": "123456"})).send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
-    let mut ws2 = connect_ws_with_header(addr, "Authorization", Some(&format!("Bearer {tok2}"))).await;
+    // B. Locking operator session while calibration/apply is running -> OPERATOR_REQUIRED before local disk writes (executor-owned)
+    let sup_cal = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    sup_cal.set_operator_auth_enforced(true).await;
+    let cal_exec = sup_cal.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap();
+    let cal_auth = OperatorAuth::enforced("123456", 1800);
+    let det_cal = armd::api::proxy::DetectorUpstream::parse(&format!("http://{vision_addr}")).unwrap();
+    let cal_router = armd::api::create_router_calibration(
+        sup_cal.clone(),
+        det_cal.clone(),
+        armd::grasp::GraspDeps::http(det_cal.clone(), Some(setup_path.clone())),
+        armd::diagnostics::DiagnosticsState::global(),
+        armd::calibration::CalibrationDeps::new(
+            dir.path().join("calibration.json"),
+            Some(setup_path.clone()),
+            det_cal,
+        ),
+        cal_auth,
+    );
+    let l_cal = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_cal = l_cal.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l_cal, cal_router).await.unwrap(); });
+    let base_cal = format!("http://{addr_cal}");
+    let tok2 = client.post(format!("{base_cal}/api/v1/auth/unlock")).json(&json!({"pin": "123456"})).send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let mut ws2 = connect_ws_with_header(addr_cal, "Authorization", Some(&format!("Bearer {tok2}"))).await;
     let g2 = acquire(&mut ws2, "op_cal", true).await["generation"].as_u64().unwrap();
-    let ep2 = sup.get_observation().await.epoch_id;
+    let ep2 = sup_cal.get_observation().await.epoch_id;
     vision_delay.store(250, std::sync::atomic::Ordering::Relaxed);
     let q_tilt = armd::kinematics::r_to_quat(&armd::chain::ArmModel::REBOT_DEV_ARM.cam_mount(false, 0.0, -15.0));
     common::send(&mut ws2, json!({
@@ -498,7 +567,7 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
         }
     })).await;
     tokio::time::sleep(Duration::from_millis(60)).await;
-    let lock_res2 = client.post(format!("{base}/api/v1/auth/lock")).header(AUTHORIZATION.as_str(), format!("Bearer {tok2}")).send().await.unwrap();
+    let lock_res2 = client.post(format!("{base_cal}/api/v1/auth/lock")).header(AUTHORIZATION.as_str(), format!("Bearer {tok2}")).send().await.unwrap();
     assert_eq!(lock_res2.status(), 200);
     use futures_util::StreamExt;
     let cal_rej = tokio::time::timeout(Duration::from_secs(5), async {
@@ -511,7 +580,8 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
     assert_eq!(cal_rej["type"], "command_reject", "{cal_rej}");
     assert_eq!(cal_rej["code"], "OPERATOR_REQUIRED", "{cal_rej}");
     assert!(!dir.path().join("calibration.json").exists());
-    assert_eq!(sup.inner().read().await.grasp_setup_revision, 1);
+    assert_eq!(sup_cal.published_config().await.unwrap().grasp_setup_revision, 1);
+    let _ = tokio::task::spawn_blocking(move || cal_exec.stop_and_join()).await;
 
     // C. Lease expiration during zero_check staging (even if active_lease has not yet been swept by a tick) -> LEASE_LOST
     let mut cfg_short = ArmConfig::rebot_dm();
@@ -569,7 +639,7 @@ async fn delayed_zero_check_and_calibration_recheck_operator_session_and_lease_e
 async fn ws_auth_message_switches_the_operator_session_without_reconnecting() {
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     let auth = OperatorAuth::enforced("123456", 1800);
-    let addr = spawn_auth_server(sup.clone(), auth).await;
+    let (addr, _exec_guard) = spawn_executor_auth_server(sup.clone(), auth).await;
     let mut ws = connect_ws_with_header(addr, "Authorization", None).await;
     let granted = acquire(&mut ws, "cockpit", false).await;
     let gen = granted["generation"].as_u64().unwrap();
@@ -588,7 +658,7 @@ async fn ws_auth_message_switches_the_operator_session_without_reconnecting() {
     let ok = common::rpc(&mut ws, gen, epoch, "/api/v1/workspace/keepout", json!({"boxes": []})).await;
     assert_eq!(ok["code"], "INVALID_COMMAND", "same socket, same lease: {ok}");
     assert!(ok["message"].as_str().unwrap().contains("expected_revision"), "{ok}");
-    assert_eq!(sup.inner().read().await.active_lease.as_ref().unwrap().generation, gen);
+    assert_eq!(sup.get_observation().await.lease_holder.as_deref(), Some("cockpit"));
 
     let ack = common::ws_reply(&mut ws, json!({"type": "auth", "token": null}), &["auth_ack"]).await;
     assert_eq!(ack["role"], "program", "{ack}");

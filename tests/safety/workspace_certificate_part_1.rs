@@ -206,7 +206,7 @@ async fn continuous_return_between_knot_reentry_partial_return_and_wire_witness_
     assert!(p_inward[0] < f64::from(ko.min_m[0]) - 0.004 || p_inward[2] < f64::from(ko.min_m[2]) - 0.004 || p_inward[2] > f64::from(ko.max_m[2]) + 0.004);
     ws.keepout_boxes.push(ko);
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
         let (mut ws_sock, gen, ep, sup, srv, tick, exec) =
             start_owner_rig(cfg.clone(), &q_start, use_executor).await;
@@ -428,7 +428,7 @@ async fn unverified_jog_half_displacement_advice_and_witness_alone_both_owners()
     cfg.zero_reference = None;
     cfg.home_positions = q_full.to_vec();
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
         let (mut ws_sock, gen, ep, sup, srv, tick, exec) =
             start_owner_rig(cfg.clone(), &q_start, use_executor).await;
@@ -659,7 +659,7 @@ async fn between_knot_clearance_exit_and_reentry_rejected_both_owners() {
     let floor_z = (0.5 * (ze + z_peak)) as f32;
     cfg.workspace.as_mut().unwrap().floor_z_m = floor_z;
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
         let (mut ws_sock, gen, ep, sup, srv, tick, exec) =
             start_owner_rig(cfg.clone(), &q_start, use_executor).await;
@@ -719,7 +719,7 @@ async fn cartesian_move_relative_unverified_advice_and_witness_alone_both_owners
     // the exact corner -> returns witness alone WITHOUT advice!
     let cfg_no_advice = make_cart_cfg(p0[0] + 0.0054, p0[1] + 0.0216);
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
         // A) Advice present and executable via fresh admission.
         {

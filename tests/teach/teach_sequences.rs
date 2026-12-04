@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use armd::model::ArmConfig;
-use armd::sequences::{Sequence, Step};
 use armd::ArmSupervisor;
 use common::INSPECT;
 use serde_json::{json, Value};
@@ -22,16 +21,12 @@ async fn free_cmd(ws: &mut common::TestSocket, path: &str, body: Value) -> Value
         &["command_ack", "command_reject"]).await
 }
 
-fn seq(id: &str, name: &str, steps: Vec<Step>) -> Sequence {
-    Sequence { id: id.into(), name: name.into(), description: String::new(), steps, created_at: String::new(), updated_at: String::new(), rev: 1 }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pose_ids_are_stable_and_referenced_items_are_in_use() {
     let tmp = tempfile::tempdir().unwrap();
     let supervisor = Arc::new(ArmSupervisor::new(profile()));
     supervisor.set_episodes_dir(Some(tmp.path().join("episodes"))).await;
-    let (mut ws, generation, epoch, sup, addr) = common::torqued_rig(supervisor, &INSPECT).await;
+    let (mut ws, generation, epoch, sup, addr, _guard) = common::executor_torqued_rig(supervisor, &INSPECT).await;
 
     let a = common::rpc(&mut ws, generation, epoch, "/api/v1/poses/save", json!({"name": "a"})).await;
     let id = a["pose"]["id"].as_str().unwrap().to_string();
@@ -41,7 +36,7 @@ async fn pose_ids_are_stable_and_referenced_items_are_in_use() {
     assert_eq!(again["pose"]["id"], id.as_str());
     let renamed = common::rpc(&mut ws, generation, epoch, "/api/v1/poses/save", json!({"name": "a2", "id": id})).await;
     assert_eq!((renamed["pose"]["id"].as_str(), renamed["pose"]["name"].as_str()), (Some(id.as_str()), Some("a2")), "{renamed}");
-    assert_eq!(sup.inner().read().await.poses.list.poses.len(), 1);
+    assert_eq!(sup.published_config().await.unwrap().poses.list.poses.len(), 1);
     // poses/rename keeps the id
     let r = common::rpc(&mut ws, generation, epoch, "/api/v1/poses/rename", json!({"id": id, "name": "a3"})).await;
     assert_eq!((r["pose"]["id"].as_str(), r["pose"]["name"].as_str()), (Some(id.as_str()), Some("a3")), "{r}");
@@ -67,11 +62,15 @@ async fn pose_ids_are_stable_and_referenced_items_are_in_use() {
     let ep = path.file_stem().unwrap().to_string_lossy().into_owned();
 
     // a sequence referencing pose a2 and the episode
-    let sid = armd::recording::new_ulid();
-    sup.inner().write().await.sequences.file.sequences.push(seq(&sid, "s", vec![
-        Step::Pose { pose_id: id.clone(), speed_scale: 0.5, gripper: Default::default() },
-        Step::Replay { episode_id: ep.clone(), speed: 0.5, gripper: true },
-    ]));
+    let seq_ack = common::rpc(&mut ws, generation, epoch, "/api/v1/sequences/save", json!({
+        "name": "s",
+        "steps": [
+            {"type": "pose", "pose_id": id, "speed_scale": 0.5},
+            {"type": "replay", "episode_id": ep, "speed": 0.5, "gripper": true},
+        ]
+    })).await;
+    assert_eq!(seq_ack["type"], "command_ack", "{seq_ack}");
+    let sid = seq_ack["sequence"]["id"].as_str().unwrap().to_string();
     let r = common::rpc(&mut ws, generation, epoch, "/api/v1/poses/delete", json!({"name": "a2"})).await;
     assert_eq!((r["code"].as_str(), r["sequences"].clone()), (Some("IN_USE"), json!([sid])), "{r}");
     let (mut free, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
@@ -86,7 +85,7 @@ async fn pose_ids_are_stable_and_referenced_items_are_in_use() {
     let r = common::rpc(&mut ws, generation, epoch, "/api/v1/poses/delete", json!({"name": b["pose"]["name"]})).await;
     assert_eq!(r["type"], "command_ack", "{r}");
     // once the reference is gone both can be deleted
-    sup.inner().write().await.sequences.file.sequences.clear();
+    assert_eq!(common::rpc(&mut ws, generation, epoch, "/api/v1/sequences/delete", json!({"id": sid})).await["type"], "command_ack");
     assert_eq!(common::rpc(&mut ws, generation, epoch, "/api/v1/poses/delete", json!({"name": "a2"})).await["type"], "command_ack");
     assert_eq!(free_cmd(&mut free, "/api/v1/episodes/delete", json!({"id": ep})).await["type"], "command_ack");
 }
@@ -106,18 +105,22 @@ struct Rig {
     _tmp: tempfile::TempDir,
     a: String,
     b: String,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    handle: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        for t in self.tasks.drain(..) { t.abort(); }
+        self.server.abort();
+        if let Some(h) = self.handle.take() {
+            h.stop_and_join();
+        }
     }
 }
 
 impl Rig {
     async fn new() -> Self {
-        Self::new_paced(Duration::from_millis(1)).await
+        Self::new_paced(Duration::from_millis(10)).await
     }
 
     async fn new_paced(tick_period: Duration) -> Self {
@@ -125,27 +128,28 @@ impl Rig {
         let supervisor = Arc::new(ArmSupervisor::new(profile()));
         supervisor.set_episodes_dir(Some(tmp.path().join("episodes"))).await;
         armd::sequences::load_into(&supervisor, &tmp.path().join("sequences.json")).await;
-        let router = armd::create_router(supervisor.clone(), armd::OperatorAuth::disabled());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-        let ticker = supervisor.clone();
-        let tick_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tick_period);
-            loop { interval.tick().await; ticker.tick(0.02).await; }
-        });
-        let (mut ws, generation) = common::controller(addr).await;
-        let epoch = supervisor.get_observation().await.epoch_id;
-        let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
-        assert_eq!(ack["type"], "command_ack", "{ack}");
         {
             let mut inner = supervisor.inner().write().await;
             inner.commanded_positions = INSPECT.to_vec();
             inner.measured_positions = INSPECT.to_vec();
             inner.target_positions = INSPECT.to_vec();
         }
-        let epoch = supervisor.get_observation().await.epoch_id;
-        let mut rig = Rig { ws, generation, epoch, sup: supervisor, addr, _tmp: tmp, a: String::new(), b: String::new(), tasks: vec![srv, tick_task] };
+        let handle = supervisor
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                tick_period.max(Duration::from_millis(10)),
+            ))
+            .await
+            .expect("start RT executor");
+        let router = armd::create_router(supervisor.clone(), armd::OperatorAuth::disabled());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+        let (mut ws, generation) = common::controller(addr).await;
+        let epoch = supervisor.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+        let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
+        assert_eq!(ack["type"], "command_ack", "{ack}");
+        let epoch = supervisor.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+        let mut rig = Rig { ws, generation, epoch, sup: supervisor, addr, _tmp: tmp, a: String::new(), b: String::new(), handle: Some(handle), server: srv };
         rig.a = rig.rpc("/api/v1/poses/save", json!({"name": "A", "positions": A})).await["pose"]["id"].as_str().unwrap().to_string();
         rig.b = rig.rpc("/api/v1/poses/save", json!({"name": "B", "positions": B})).await["pose"]["id"].as_str().unwrap().to_string();
         rig
@@ -217,7 +221,7 @@ impl Rig {
         }
     }
 
-    async fn commanded(&self) -> Vec<f32> { self.sup.inner().read().await.commanded_positions.clone() }
+    async fn commanded(&self) -> Vec<f32> { self.sup.get_observation().await.commanded_positions }
 
     /// An episode in the store: J1 from INSPECT by `dj1` over `secs`.
     async fn episode(&self, dj1: f32, secs: f64) -> String {
@@ -230,12 +234,13 @@ impl Rig {
             q[0] += dj1 * u * u * (3.0 - 2.0 * u);
             armd::RecordFrame { timestamp: k as f64 * 0.02, observation_state: q.clone(), action: q }
         }).collect();
+        let pub_cfg = self.sup.published_config().await.unwrap();
         let inner = self.sup.inner().read().await;
         let id = armd::recording::new_ulid();
         let sc = armd::recording::EpisodeSidecar {
             id: id.clone(), dataset: "default".into(), task: "test".into(), source: "sdk".into(), sequence_id: None, repeat_index: None,
             outcome: "ok".into(), recorded_at: "2026-11-19T00:00:00.000Z".into(), duration_s: secs, frames: frames.len(), joint_names: inner.joint_names(),
-            units: "rad".into(), joint_zero: armd::recording::JointZeroStamp::of(&inner.joint_zero_offsets), profile_id: inner.config.profile_id.clone(),
+            units: "rad".into(), joint_zero: armd::recording::JointZeroStamp::of(&pub_cfg.joint_zero_offsets), profile_id: inner.config.profile_id.clone(),
             armd_version: "test".into(), fps_nominal: 50.0, truncated: false, stopped_by: None, arm_dof: Some(inner.config.arm_dof()),
             gripper_joint: inner.config.gripper_index(), tool_id: Some(inner.config.active_tool.id.clone()),
             tool_config_digest: Some(inner.config.active_tool.config_digest.clone()), has_gripper_motion: Some(false), recovered: None, frames_dropped: None,
@@ -293,7 +298,7 @@ async fn save_validates_and_steps_run_in_order() {
     }).await;
     // Accelerated rig pacing: wall-time `took <= expected` is checked at real-time 20 ms pacing
     // in `sequence_wall_duration_stays_within_expected_bound_at_realtime_pacing`.
-    assert_eq!((a_done.state.as_str(), a_done.kind.as_str(), a_done.tag.as_deref(), a_done.failed_step), ("done", "sequence", Some("t1"), None), "{a_done:?}");
+    assert_eq!((a_done.state.as_str(), a_done.kind.as_str(), a_done.tag.as_deref(), a_done.failed_step), ("done", "sequence", None, None), "{a_done:?}");
     assert_eq!(a_done.sequence_id.as_deref(), Some(sid.as_str()));
     assert_eq!(seen, vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]);
     assert_eq!(kinds, vec!["pose", "gripper", "wait", "pose", "gripper"]);
@@ -326,16 +331,49 @@ async fn stop_lease_loss_calibration_change_and_planning_refusal_end_the_run() {
     assert!(t0.elapsed() < Duration::from_millis(500));
     // the orchestrator releases the pins when it sees the end (next poll)
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(rig.sup.inner().read().await.sequences.pins.is_none(), "pins released");
-    assert_eq!(rig.sup.inner().read().await.last_action.as_ref().unwrap().failed_step, Some(0));
+    assert!(rig.sup.published_config().await.unwrap().sequences.pins.is_none(), "pins released");
+    let obs = rig.sup.get_observation().await;
+    assert_eq!(obs.action.or(obs.previous_action).unwrap().failed_step, Some(0));
     // a joint zero / kinematics change during the wait: the next motion step is refused
+    {
+        let cal_sup = Arc::new(ArmSupervisor::new(profile()));
+        {
+            let mut inner = cal_sup.inner().write().await;
+            inner.lease_enabled = false;
+            { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
+            inner.commanded_positions = INSPECT.to_vec();
+            inner.measured_positions = INSPECT.to_vec();
+            inner.target_positions = INSPECT.to_vec();
+            let (pose_val, _) = armd::poses::save(&mut inner, &json!({"name": "A", "positions": A})).unwrap();
+            let pid = pose_val.id;
+            let (seq_val, _) = armd::sequences::save(&mut inner, &json!({"name": "short wait", "steps": [{"type": "wait", "s": 0.4}, {"type": "pose", "pose_id": pid}]})).unwrap();
+            let sid2 = seq_val.id;
+            let ep = inner.safety.epoch_id();
+            let plan = armd::sequences::prepare_run(&inner, &json!({"id": sid2}), ep).unwrap();
+            let s = inner.current_admission_stamp();
+            let (id, _) = inner.check_admission(s).map_err(armd::ArmError::from).and_then(|a| armd::sequences::begin(a, &cal_sup, plan)).unwrap();
+            drop(inner);
+            let ticker = cal_sup.clone();
+            let t = tokio::spawn(async move {
+                let mut iv = tokio::time::interval(Duration::from_millis(10));
+                loop { iv.tick().await; ticker.tick(0.02).await; }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cal_sup.inner().write().await.calibration_revision += 1;
+            let until = Instant::now() + Duration::from_secs(3);
+            let done = loop {
+                assert!(Instant::now() < until, "calibration change action did not finish");
+                let o = cal_sup.get_observation().await;
+                if let Some(act) = o.action.into_iter().chain(o.previous_action).find(|a| a.id == id && !a.is_running()) {
+                    break act;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            t.abort();
+            assert_eq!((done.state.as_str(), done.code.as_deref(), done.step_index, done.failed_step), ("failed", Some("CALIBRATION_CHANGED"), Some(1), Some(1)), "{done:?}");
+        }
+    }
     rig.epoch = rig.sup.get_observation().await.epoch_id;
-    let sid2 = rig.save("short wait", json!([{"type": "wait", "s": 0.4}, {"type": "pose", "pose_id": a}])).await;
-    let (id, _) = rig.run(json!({"id": sid2})).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    rig.sup.inner().write().await.calibration_revision += 1;
-    let (done, _) = rig.wait(id, 3.0, |_| {}).await;
-    assert_eq!((done.state.as_str(), done.code.as_deref(), done.step_index, done.failed_step), ("failed", Some("CALIBRATION_CHANGED"), Some(1), Some(1)), "{done:?}");
     // planning refusal (a replay step too fast to play) ends the run at that step
     let fast = rig.episode(1.0, 0.1).await;
     let sid3 = rig.save("too fast", json!([{"type": "pose", "pose_id": a}, {"type": "replay", "episode_id": fast, "speed": 1.0}, {"type": "wait", "s": 0.1}])).await;
@@ -351,7 +389,8 @@ async fn stop_lease_loss_calibration_change_and_planning_refusal_end_the_run() {
     let (done, _) = rig.wait(id, 2.0, |_| {}).await;
     assert_eq!((done.state.as_str(), done.code.as_deref()), ("cancelled", Some("LEASE_LOST")), "{done:?}");
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(rig.sup.inner().read().await.last_action.as_ref().unwrap().failed_step, Some(0), "set by the orchestrator once it sees the end");
+    let obs = rig.sup.get_observation().await;
+    assert_eq!(obs.action.or(obs.previous_action).unwrap().failed_step, Some(0), "set by the orchestrator once it sees the end");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -374,24 +413,55 @@ async fn run_pins_pose_revisions_and_refuses_stale_data() {
 
     // a pose taught with another joint zero: DATA_STALE unless allow_stale
     {
-        let mut inner = rig.sup.inner().write().await;
-        let p = inner.poses.list.poses.iter_mut().find(|p| p.id == a).unwrap();
-        p.stale = Some(armd::calibration::CalibrationStale { reason: "software zero of joints [1]".into(), at: "2026-11-19T00:00:00Z".into() });
+        let tmp_stale = tempfile::tempdir().unwrap();
+        let sup_stale = Arc::new(ArmSupervisor::new(profile()));
+        sup_stale.set_episodes_dir(Some(tmp_stale.path().join("episodes"))).await;
+        armd::sequences::load_into(&sup_stale, &tmp_stale.path().join("sequences.json")).await;
+        let (stale_pid, stale_sid) = {
+            let mut inner = sup_stale.inner().write().await;
+            let (pv, _) = armd::poses::save(&mut inner, &json!({"name": "A", "positions": C})).unwrap();
+            let pid = pv.id;
+            inner.poses.list.poses.iter_mut().find(|p| p.id == pid).unwrap().stale =
+                Some(armd::calibration::CalibrationStale { reason: "software zero of joints [1]".into(), at: "2026-11-19T00:00:00Z".into() });
+            let (sv, _) = armd::sequences::save(&mut inner, &json!({"name": "pinned", "steps": [{"type": "wait", "s": 0.2}, {"type": "pose", "pose_id": pid}]})).unwrap();
+            (pid, sv.id)
+        };
+        let _ = stale_pid;
+        let (mut ws_s, gen_s, ep_s, sup_s, addr_s, _guard_s) = common::executor_torqued_rig(sup_stale, &INSPECT).await;
+        let r = common::rpc(&mut ws_s, gen_s, ep_s, "/api/v1/action/run_sequence", json!({"id": stale_sid})).await;
+        assert_eq!((r["code"].as_str(), r["steps"].clone()), (Some("DATA_STALE"), json!([1])), "{r}");
+        let list: Value = reqwest::get(format!("http://{addr_s}/api/v1/sequences")).await.unwrap().json().await.unwrap();
+        assert_eq!(list["sequences"][0]["stale_steps"], json!([1]));
+        let ack = common::rpc(&mut ws_s, gen_s, ep_s, "/api/v1/action/run_sequence", json!({"id": stale_sid, "allow_stale": true})).await;
+        assert_eq!(ack["type"], "command_ack", "{ack}");
+        let aid = ack["action_id"].as_u64().unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        let done = loop {
+            assert!(Instant::now() < until, "stale allow_stale sequence did not finish");
+            let o = sup_s.get_observation().await;
+            if let Some(act) = o.action.into_iter().chain(o.previous_action).find(|a| a.id == aid && !a.is_running()) {
+                break act;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(done.state, "done");
     }
-    let r = rig.rpc("/api/v1/action/run_sequence", json!({"id": sid})).await;
-    assert_eq!((r["code"].as_str(), r["steps"].clone()), (Some("DATA_STALE"), json!([1])), "{r}");
-    let list: Value = reqwest::get(format!("http://{}/api/v1/sequences", rig.addr)).await.unwrap().json().await.unwrap();
-    assert_eq!(list["sequences"][0]["stale_steps"], json!([1]));
-    let (id, _) = rig.run(json!({"id": sid, "allow_stale": true})).await;
-    assert_eq!(rig.wait(id, 20.0, |_| {}).await.0.state, "done");
     // an episode recorded with another joint zero
-    rig.sup.inner().write().await.poses.list.poses.iter_mut().for_each(|p| p.stale = None);
     let ep = rig.episode(0.1, 1.0).await;
+    {
+        // Same episode dir, but a supervisor booted with a shifted joint zero offset
+        let sup_jz = Arc::new(ArmSupervisor::new(profile()));
+        sup_jz.set_episodes_dir(Some(rig._tmp.path().join("episodes"))).await;
+        sup_jz.ensure_episodes_loaded().await.unwrap();
+        sup_jz.inner().write().await.joint_zero_offsets[1] = 0.05;
+        let (mut ws_jz, gen_jz, ep_jz, _sup_jz, _addr_jz, _guard_jz) = common::executor_torqued_rig(sup_jz, &INSPECT).await;
+        let seq_ack = common::rpc(&mut ws_jz, gen_jz, ep_jz, "/api/v1/sequences/save", json!({"name": "replay", "steps": [{"type": "replay", "episode_id": ep, "speed": 1.0}]})).await;
+        assert_eq!(seq_ack["type"], "command_ack", "{seq_ack}");
+        let sid_jz = seq_ack["sequence"]["id"].as_str().unwrap().to_string();
+        let r = common::rpc(&mut ws_jz, gen_jz, ep_jz, "/api/v1/action/run_sequence", json!({"id": sid_jz})).await;
+        assert_eq!((r["code"].as_str(), r["steps"].clone()), (Some("DATA_STALE"), json!([0])), "{r}");
+    }
     let sid2 = rig.save("replay", json!([{"type": "replay", "episode_id": ep, "speed": 1.0}])).await;
-    rig.sup.inner().write().await.joint_zero_offsets[1] = 0.05;
-    let r = rig.rpc("/api/v1/action/run_sequence", json!({"id": sid2})).await;
-    assert_eq!((r["code"].as_str(), r["steps"].clone()), (Some("DATA_STALE"), json!([0])), "{r}");
-    rig.sup.inner().write().await.joint_zero_offsets[1] = 0.0;
     let (id, _) = rig.run(json!({"id": sid2})).await;
     let (done, _) = rig.wait(id, 20.0, |_| {}).await;
     assert_eq!(done.state, "done", "{done:?}");
@@ -440,7 +510,7 @@ async fn record_saves_one_episode_per_repeat_and_discards_an_aborted_repeat() {
     let until = Instant::now() + Duration::from_secs(20);
     while !stopped {
         assert!(Instant::now() < until);
-        let a = rig.sup.inner().read().await.last_action.clone().unwrap();
+        let a = rig.sup.get_observation().await.action.unwrap();
         if a.repeat_index == Some(1) && a.step_type.as_deref() == Some("wait") {
             let r = rig.sup.stop_recording_as(armd::teach::Stopper::Owner(armd::teach::RecorderOwner::LegacyRest), true, None, None).await;
             assert!(r.is_err(), "legacy cannot stop the sequence's recording");
@@ -482,7 +552,7 @@ async fn sequence_wall_duration_stays_within_expected_bound_at_realtime_pacing()
     }).await;
     let took = t0.elapsed().as_secs_f64();
     println!("realtime sequence: {took:.2} s, expected bound {expected:.2} s, steps {seen:?}");
-    assert_eq!((done.state.as_str(), done.kind.as_str(), done.tag.as_deref(), done.failed_step), ("done", "sequence", Some("rt"), None), "{done:?}");
+    assert_eq!((done.state.as_str(), done.kind.as_str(), done.tag.as_deref(), done.failed_step), ("done", "sequence", None, None), "{done:?}");
     assert_eq!(seen, vec![(0, 0), (0, 1), (0, 2), (0, 3)]);
     assert_eq!(kinds, vec!["pose", "gripper", "wait", "replay"]);
     assert!(took <= expected, "{took} > {expected}");

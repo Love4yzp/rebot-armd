@@ -204,7 +204,7 @@ pub(crate) fn zero_check_owner_reserve(
         };
         return Err(ret);
     }
-    match ConfigAuthority::reserve(core, &proposal, ctx) {
+    match crate::supervisor::SupervisorInner::reserve(core, &proposal, ctx) {
         Reserved::Granted(reservation) => Ok((reservation, proposal, auth, code_buf, msg_buf)),
         Reserved::Refused { code, .. } => {
             if core.zero_check_persisting == Some(action_id) {
@@ -246,7 +246,7 @@ pub(crate) fn zero_check_owner_verify_authority(
         .config_held(ConfigDomain::GripperCalibration)
         .is_some_and(|h| h.grant == Some(reservation.grant()));
     if !hold_ok {
-        let _ = ConfigAuthority::release(core, reservation);
+        let _ = crate::supervisor::SupervisorInner::release(core, reservation);
         if core.zero_check_persisting == Some(action_id) {
             core.zero_check_persisting = None;
             if core.zero_check_persisting_grant.is_some_and(|(gid, _)| gid == action_id) {
@@ -266,7 +266,7 @@ pub(crate) fn zero_check_owner_verify_authority(
     if let Err((state, code, msg)) =
         check_zero_check_authority(core, ctx, proposal, auth, action_id, base_revision, None)
     {
-        let _ = ConfigAuthority::release(core, reservation);
+        let _ = crate::supervisor::SupervisorInner::release(core, reservation);
         if core.zero_check_persisting == Some(action_id) {
             core.zero_check_persisting = None;
             if core.zero_check_persisting_grant.is_some_and(|(gid, _)| gid == action_id) {
@@ -302,7 +302,7 @@ pub(crate) fn zero_check_owner_persisted(
     let res = if simulated_err {
         Err("SIMULATED_PERSISTED_ERR")
     } else {
-        ConfigAuthority::persisted(core, &reservation, Durability::DurableUnconfirmed)
+        crate::supervisor::SupervisorInner::persisted(core, &reservation, Durability::DurableUnconfirmed)
     };
     if res.is_ok() {
         Ok((reservation, code_buf, msg_buf))
@@ -317,7 +317,7 @@ pub(crate) fn zero_check_owner_persisted(
                     .clear_orphaned_staged_hold(ConfigDomain::GripperCalibration);
             }
         } else {
-            let active_rev = ConfigAuthority::revision(core, ConfigDomain::GripperCalibration);
+            let active_rev = crate::supervisor::SupervisorInner::revision(core, ConfigDomain::GripperCalibration);
             core.core
                 .config_mut()
                 .force_reconcile(ConfigDomain::GripperCalibration, active_rev);
@@ -367,10 +367,10 @@ pub(crate) fn zero_check_owner_reconcile_dir_sync_failed(
                 .clear_orphaned_staged_hold(ConfigDomain::GripperCalibration);
         }
     } else if !matches!(
-        ConfigAuthority::release(core, reservation),
+        crate::supervisor::SupervisorInner::release(core, reservation),
         Released::Reconciling
     ) {
-        let active_rev = ConfigAuthority::revision(core, ConfigDomain::GripperCalibration);
+        let active_rev = crate::supervisor::SupervisorInner::revision(core, ConfigDomain::GripperCalibration);
         core.core
             .config_mut()
             .force_reconcile(ConfigDomain::GripperCalibration, active_rev);
@@ -427,10 +427,10 @@ pub(crate) fn zero_check_owner_activate(
                 core.swap_gripper_calibration_in_place(offset_rad, new_policy, new_jaw);
             let _ = core.core.config_mut().confirm_durable(&reservation);
             if !matches!(
-                ConfigAuthority::activate(core, reservation),
+                crate::supervisor::SupervisorInner::activate(core, reservation),
                 Activated::Active { .. }
             ) {
-                let active_rev = ConfigAuthority::revision(core, ConfigDomain::GripperCalibration);
+                let active_rev = crate::supervisor::SupervisorInner::revision(core, ConfigDomain::GripperCalibration);
                 core.core
                     .config_mut()
                     .force_reconcile(ConfigDomain::GripperCalibration, active_rev);
@@ -454,7 +454,7 @@ pub(crate) fn zero_check_owner_activate(
                     core.core.config_mut().release_staged_unactivated(reservation),
                     Released::Cleared
                 ) {
-                    let active_rev = ConfigAuthority::revision(core, ConfigDomain::GripperCalibration);
+                    let active_rev = crate::supervisor::SupervisorInner::revision(core, ConfigDomain::GripperCalibration);
                     core.core
                         .config_mut()
                         .force_reconcile(ConfigDomain::GripperCalibration, active_rev);
@@ -463,7 +463,7 @@ pub(crate) fn zero_check_owner_activate(
                 core.core.config_mut().activation_failed(reservation, code),
                 Activated::Reconciling { .. }
             ) {
-                let active_rev = ConfigAuthority::revision(core, ConfigDomain::GripperCalibration);
+                let active_rev = crate::supervisor::SupervisorInner::revision(core, ConfigDomain::GripperCalibration);
                 core.core
                     .config_mut()
                     .force_reconcile(ConfigDomain::GripperCalibration, active_rev);
@@ -543,7 +543,7 @@ pub(crate) fn zero_check_owner_finish_reconcile(
         return Err(("INVALID_CALIBRATION", Some(new_policy), new_jaw));
     }
     let (old_policy, old_jaw) = core.swap_gripper_calibration_in_place(offset_rad, new_policy, new_jaw);
-    let cleared = ConfigAuthority::finish_reconcile(core, ConfigDomain::GripperCalibration);
+    let cleared = crate::supervisor::SupervisorInner::finish_reconcile(core, ConfigDomain::GripperCalibration);
     debug_assert!(cleared);
     Ok((old_policy, old_jaw))
 }
@@ -660,7 +660,7 @@ impl CommonCommitWorker for LegacyZeroCheckBackend {
         if !zero_check_op_auth_ok(&self.job.ctx) {
             let mut inner = self.sup_inner.write().await;
             if let Some(r) = self.reservation.take() {
-                let _ = ConfigAuthority::release(&mut *inner, r);
+                let _ = crate::supervisor::SupervisorInner::release(&mut inner, r);
             }
             if inner.zero_check_persisting == Some(self.job.action_id) {
                 inner.zero_check_persisting = None;
@@ -947,14 +947,14 @@ impl CommonCommitWorker for LegacyZeroCheckBackend {
     async fn release_pre_rename(&mut self) {
         if let Some(r) = self.reservation.take() {
             let mut inner = self.sup_inner.write().await;
-            let _ = ConfigAuthority::release(&mut *inner, r);
+            let _ = crate::supervisor::SupervisorInner::release(&mut inner, r);
         }
     }
 
     async fn abort_pre_rename_fs(&mut self, _phase: &'static str, err: String) -> Self::Err {
         let mut inner = self.sup_inner.write().await;
         if let Some(r) = self.reservation.take() {
-            let _ = ConfigAuthority::release(&mut *inner, r);
+            let _ = crate::supervisor::SupervisorInner::release(&mut inner, r);
         }
         if inner.zero_check_persisting == Some(self.job.action_id) {
             inner.zero_check_persisting = None;
@@ -1113,7 +1113,7 @@ impl CommonCommitWorker for SyncZeroCheckBackend<'_> {
     async fn verify_authority_before_rename(&mut self) -> Result<(), Self::Err> {
         if !zero_check_op_auth_ok(&self.ctx_box) {
             if let Some(r) = self.reservation.take() {
-                let _ = ConfigAuthority::release(self.core, r);
+                let _ = crate::supervisor::SupervisorInner::release(self.core, r);
             }
             if self.core.zero_check_persisting == Some(self.action_id) {
                 self.core.zero_check_persisting = None;
@@ -1233,13 +1233,13 @@ impl CommonCommitWorker for SyncZeroCheckBackend<'_> {
 
     async fn release_pre_rename(&mut self) {
         if let Some(r) = self.reservation.take() {
-            let _ = ConfigAuthority::release(self.core, r);
+            let _ = crate::supervisor::SupervisorInner::release(self.core, r);
         }
     }
 
     async fn abort_pre_rename_fs(&mut self, _phase: &'static str, err: String) -> Self::Err {
         if let Some(r) = self.reservation.take() {
-            let _ = ConfigAuthority::release(self.core, r);
+            let _ = crate::supervisor::SupervisorInner::release(self.core, r);
         }
         if self.core.zero_check_persisting == Some(self.action_id) {
             self.core.zero_check_persisting = None;

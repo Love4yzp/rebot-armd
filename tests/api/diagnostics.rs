@@ -192,7 +192,7 @@ async fn tick_records_lock_wait_and_the_reader_that_caused_it() {
         let sup = sup.clone();
         tokio::spawn(async move { sup.tick(0.02).await; })
     };
-    std::thread::sleep(Duration::from_millis(15));
+    tokio::time::sleep(Duration::from_millis(20)).await;
     drop(reader);
     ticker.await.unwrap();
     let snap = sup.tick_stats();

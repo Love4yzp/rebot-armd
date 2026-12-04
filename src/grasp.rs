@@ -97,7 +97,6 @@ pub use setup::{
     PreparedGraspSetup, WidthSource, YawSource, CALIBRATED_FIELDS, CAMERA_DOWN_AUTO_TILT_DEG,
     DEFAULT_SETUP_PATH,
 };
-pub(crate) use setup::log_grasp_width_check;
 use setup::refuse_calibrated_request;
 
 pub use tasks::{

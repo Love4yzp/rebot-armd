@@ -22,7 +22,7 @@ fn install_reserve_config(
         retired.reserved_sequence_pins = seq_reserved_pins;
         return Err(err);
     }
-    let current_rev = ConfigAuthority::revision(core, proposal.domain);
+    let current_rev = crate::supervisor::SupervisorInner::revision(core, proposal.domain);
     if proposal.expected_revision != current_rev {
         retire_precheck_payloads(precheck, retired);
         retired.reserved_sequence_pins = seq_reserved_pins;
@@ -53,7 +53,7 @@ fn install_reserve_config(
         retired.reserved_sequence_pins = seq_reserved_pins;
         return Err(err);
     }
-    match ConfigAuthority::reserve(core, &proposal, ctx) {
+    match crate::supervisor::SupervisorInner::reserve(core, &proposal, ctx) {
         Reserved::Granted(reservation) => {
             core.record_consumed_stamp(auth.admission.request_id);
             if proposal.domain == ConfigDomain::Sequences {
@@ -123,7 +123,7 @@ fn install_verify_authority(
         return Err(ConfigError::WrongTarget);
     }
     check_config_authority(core, ctx, proposal, auth, false)?;
-    let current_rev = ConfigAuthority::revision(core, domain);
+    let current_rev = crate::supervisor::SupervisorInner::revision(core, domain);
     if proposal.expected_revision != current_rev {
         return Err(ConfigError::RevisionMismatch {
             expected: proposal.expected_revision,
@@ -220,11 +220,11 @@ fn install_persisted_config(
     req: PersistedConfig,
 ) -> Result<Reservation, ConfigError> {
     let domain = req.reservation.domain();
-    match ConfigAuthority::persisted(core, &req.reservation, req.durability) {
+    match crate::supervisor::SupervisorInner::persisted(core, &req.reservation, req.durability) {
         Ok(()) => Ok(req.reservation),
         Err(code) => {
             // Persistence #5: disk rename already occurred; unconditionally force Reconciling.
-            let active_rev = ConfigAuthority::revision(core, domain);
+            let active_rev = crate::supervisor::SupervisorInner::revision(core, domain);
             core.core.config_mut().force_reconcile(domain, active_rev);
             Err(ConfigError::Reconciling(code))
         }
@@ -243,7 +243,7 @@ fn fail_activation(
     match core.core.config_mut().activation_failed(reservation, code) {
         Activated::Reconciling { code } => ConfigError::Reconciling(code),
         Activated::Refused { code, reservation } => {
-            let rel = ConfigAuthority::release(core, reservation);
+            let rel = crate::supervisor::SupervisorInner::release(core, reservation);
             if domain == ConfigDomain::Sequences && rel == Released::Cleared {
                 retired.reserved_sequence_pins = core.sequences.reserved_pins.take();
             }
@@ -264,7 +264,7 @@ fn fail_activation(
             }
         }
         Activated::Active { .. } => {
-            let active_rev = ConfigAuthority::revision(core, domain);
+            let active_rev = crate::supervisor::SupervisorInner::revision(core, domain);
             core.core.config_mut().force_reconcile(domain, active_rev);
             ConfigError::Reconciling(code)
         }
@@ -295,9 +295,9 @@ fn install_activate_config(
         .is_none_or(|h| h.grant != Some(reservation.grant()))
     {
         retired.unused_candidate = Some(candidate);
-        let _ = ConfigAuthority::release(core, reservation);
+        let _ = crate::supervisor::SupervisorInner::release(core, reservation);
         if durability != Durability::Volatile {
-            let active_rev = ConfigAuthority::revision(core, domain);
+            let active_rev = crate::supervisor::SupervisorInner::revision(core, domain);
             core.core.config_mut().force_reconcile(domain, active_rev);
             return Err(ConfigError::Reconciling("NOT_HELD"));
         }
@@ -328,7 +328,7 @@ fn install_activate_config(
         return Err(fail_activation(core, reservation, code, candidate, retired));
     }
 
-    let current_rev = ConfigAuthority::revision(core, domain);
+    let current_rev = crate::supervisor::SupervisorInner::revision(core, domain);
     if current_rev != expected_from {
         return Err(fail_activation(core, reservation, "REVISION_MISMATCH", candidate, retired));
     }
@@ -355,12 +355,12 @@ fn install_activate_config(
         let _ = core.core.config_mut().confirm_durable(&reservation);
     }
 
-    match ConfigAuthority::activate(core, reservation) {
+    match crate::supervisor::SupervisorInner::activate(core, reservation) {
         Activated::Active { revision, durability } => {
             Ok(ConfigActivated::from_core(core, revision, durability, ctx.now))
         }
         Activated::Refused { code, reservation } => {
-            let _ = ConfigAuthority::release(core, reservation);
+            let _ = crate::supervisor::SupervisorInner::release(core, reservation);
             Err(ConfigError::Busy(code))
         }
         Activated::Reconciling { code } => Err(ConfigError::Reconciling(code)),
@@ -910,7 +910,7 @@ fn install_finish_reconcile(
         retired.unused_candidate = Some(candidate);
         return Err(err);
     }
-    let current_rev = ConfigAuthority::revision(core, domain);
+    let current_rev = crate::supervisor::SupervisorInner::revision(core, domain);
     if current_rev != expected_from {
         retired.unused_candidate = Some(candidate);
         return Err(ConfigError::RevisionMismatch {
@@ -947,7 +947,7 @@ fn install_finish_reconcile(
     }
 
     swap_config_candidate_in_place(core, candidate, retired);
-    let cleared = ConfigAuthority::finish_reconcile(core, domain);
+    let cleared = crate::supervisor::SupervisorInner::finish_reconcile(core, domain);
     debug_assert!(cleared);
     if let Some(cleanup_tid) = cleanup_marker_txn_id {
         // Retain calibration transaction exclusion atomically while the retry unlinks its
@@ -957,7 +957,7 @@ fn install_finish_reconcile(
     }
     Ok(ConfigActivated::from_core(
         core,
-        ConfigAuthority::revision(core, domain),
+        crate::supervisor::SupervisorInner::revision(core, domain),
         Durability::Durable,
         ctx.now,
     ))

@@ -454,24 +454,17 @@ async fn ws_policy_load_does_not_block_heartbeats_stop_or_disconnect() {
     let mut cfg = make_6dof_config();
     cfg.lease_timeout_ms = 140; // Shorter than 220ms load delay: proves heartbeats keep lease alive!
     let sup = Arc::new(ArmSupervisor::new(cfg));
+    let _exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .unwrap();
     let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
-    });
-
-    let tick_sup = sup.clone();
-    let tick_stop = Arc::new(Mutex::new(false));
-    let tick_stop_c = tick_stop.clone();
-    let tick_task = tokio::spawn(async move {
-        loop {
-            if *tick_stop_c.lock().unwrap() {
-                break;
-            }
-            tick_sup.tick(0.02).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
     });
 
     let client = reqwest::Client::new();
@@ -579,7 +572,7 @@ async fn ws_policy_load_does_not_block_heartbeats_stop_or_disconnect() {
     let r_start = start_reply.expect("start reply received");
     assert_eq!(r_start["type"], "command_reject", "{r_start}");
     assert_eq!(r_start["code"], "STOPPED", "{r_start}");
-    assert!(sup.inner().read().await.policy_run.is_none());
+    assert!(sup.get_observation().await.policy.is_none());
 
     // Case 2: Start policy again, send heartbeats every 40ms while 220ms load runs (> 140ms watchdog!).
     // Heartbeats keep lease alive and policy starts cleanly.
@@ -660,10 +653,10 @@ async fn ws_policy_load_does_not_block_heartbeats_stop_or_disconnect() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     drop(ws2);
     tokio::time::sleep(Duration::from_millis(260)).await;
-    assert!(sup.inner().read().await.policy_run.is_none(), "disconnected socket must not install PolicyRun");
-
-    *tick_stop.lock().unwrap() = true;
-    let _ = tick_task.await;
+    assert!(
+        sup.get_observation().await.policy.as_ref().is_none_or(|p| !p.active),
+        "disconnected socket must not install active PolicyRun"
+    );
 }
 
 #[tokio::test]
@@ -717,6 +710,12 @@ async fn overlapping_policy_load_is_rejected_with_motion_busy() {
     let sandbox = Arc::new(SandboxState::new(sandbox_dir.path().to_path_buf()));
     sandbox.set_policy_load_delay_ms(220);
     let sup_ws = Arc::new(ArmSupervisor::new(cfg));
+    let _exec_ws = sup_ws
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(20),
+        ))
+        .await
+        .unwrap();
     let router = create_router_with_sandbox(sup_ws.clone(), OperatorAuth::disabled(), sandbox);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -790,7 +789,6 @@ async fn overlapping_policy_load_is_rejected_with_motion_busy() {
     let r1 = r1.expect("missing pack reply");
     assert_eq!(r1["type"], "command_reject", "{r1}");
     assert_eq!(r1["code"], "POLICY_NOT_FOUND", "{r1}");
-    assert!(!sup_ws.inner().read().await.policy_loading, "policy_loading must be cleared after failed load");
 
     // Subsequent valid start succeeds and overlapping start is also rejected with MOTION_BUSY.
     ws.send(Message::Text(
@@ -804,9 +802,8 @@ async fn overlapping_policy_load_is_rejected_with_motion_busy() {
     ))
     .await
     .unwrap();
-    // Wait briefly so request 3 has set policy_loading = true, then send request 4 on ws.
+    // Wait briefly so request 3 has reserved loading, then send request 4 on ws.
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(sup_ws.inner().read().await.policy_loading);
     ws.send(Message::Text(
         serde_json::json!({
             "type": "command", "request_id": 4, "generation": gen_ws, "epoch_id": 1,
@@ -840,7 +837,6 @@ async fn overlapping_policy_load_is_rejected_with_motion_busy() {
     assert_eq!(r4["code"], "MOTION_BUSY", "{r4}");
     let r3 = r3.expect("valid start #3 reply");
     assert_eq!(r3["type"], "command_ack", "{r3}");
-    assert!(!sup_ws.inner().read().await.policy_loading, "policy_loading must be cleared after successful start");
 }
 
 #[tokio::test]

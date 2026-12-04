@@ -164,13 +164,20 @@ async fn pf1_mock_ws_replay_success_reject_cancel_stop_and_handover() {
         ..ArmConfig::rebot_dm()
     };
     let sup = Arc::new(ArmSupervisor::new(cfg));
-    {
+    let seq_id = {
         let mut inner = sup.inner().write().await;
         inner.commanded_positions = INSPECT.to_vec();
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
+        armd::poses::save(&mut inner, &json!({"name": "pf1_pose", "positions": INSPECT})).unwrap();
+        let (seq, _) = armd::sequences::save(
+            &mut inner,
+            &json!({"name": "pf1_seq", "steps": [{"type": "wait", "s": 0.05}]}),
+        )
+        .unwrap();
         inner.tick(0.02);
-    }
+        seq.id
+    };
     sup.start_dispatcher().unwrap();
     let router = create_router(sup.clone(), OperatorAuth::disabled());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -187,34 +194,6 @@ async fn pf1_mock_ws_replay_success_reject_cancel_stop_and_handover() {
     let ep0 = sup.get_observation().await.epoch_id;
     let tq_ack = rpc(&mut ws_ctrl, gen_ctrl, ep0, "/api/v1/torque", json!({"enable": true})).await;
     assert_eq!(tq_ack["type"], "command_ack", "{tq_ack}");
-    // Save a pose & a 1-step wait sequence while still in Legacy so we test move_to_pose + run_sequence.
-    let ep1 = sup.get_observation().await.epoch_id;
-    let p_ack = rpc(
-        &mut ws_ctrl,
-        gen_ctrl,
-        ep1,
-        "/api/v1/poses/save",
-        json!({"name": "pf1_pose", "positions": INSPECT}),
-    )
-    .await;
-    assert_eq!(p_ack["type"], "command_ack", "{p_ack}");
-    let s_ack = rpc(
-        &mut ws_ctrl,
-        gen_ctrl,
-        ep1,
-        "/api/v1/sequences/save",
-        json!({"name": "pf1_seq", "steps": [{"type": "wait", "s": 0.05}]}),
-    )
-    .await;
-    assert_eq!(s_ack["type"], "command_ack", "{s_ack}");
-    let seq_id = s_ack["sequence"]["id"]
-        .as_str()
-        .or_else(|| s_ack["id"].as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            // Read saved sequence id from hub prep_env if not echoed on ack.
-            "pf1_seq".to_string()
-        });
 
     // Handover to RT Executor while ws_ctrl and ws_obs remain connected!
     let handle = sup
@@ -491,16 +470,6 @@ async fn pf1_mock_ws_replay_success_reject_cancel_stop_and_handover() {
     .await;
     req_id += 1;
     assert_ne!(rec_rej["code"].as_str(), Some("EXECUTOR_ROUTING_PENDING"), "{rec_rej}");
-
-    // Unmigrated `LEGACY_ONLY_WS_PROBE` stays at 503 EXECUTOR_ROUTING_PENDING.
-    let unmig_rej = ws_reply(
-        &mut ws_ctrl,
-        json!({"type": "command", "request_id": req_id, "generation": gen_ctrl, "epoch_id": ep, "path": armd::api::routes::LEGACY_ONLY_WS_PROBE, "body": {}}),
-        &["command_reject"],
-    )
-    .await;
-    req_id += 1;
-    assert_eq!((unmig_rej["status"].as_u64(), unmig_rej["code"].as_str()), (Some(503), Some("EXECUTOR_ROUTING_PENDING")), "{unmig_rej}");
 
     // (d) Cancel/Stop mid-action: slow move_to -> ACK -> urgent Stop -> cancelled terminal!
     let slow_ack = ws_reply(

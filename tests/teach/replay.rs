@@ -621,7 +621,7 @@ async fn ws_replay_list_delete_and_disconnect_cancels() {
     save(tmp.path(), "fast", &wave(INSPECT, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 2.0));
     let supervisor = Arc::new(ArmSupervisor::new(profile()));
     supervisor.set_episodes_dir(Some(tmp.path().to_path_buf())).await;
-    let (mut ws, generation, epoch, supervisor, addr) = common::torqued_rig(supervisor, &INSPECT).await;
+    let (mut ws, generation, epoch, supervisor, addr, _exec) = common::executor_torqued_rig(supervisor, &INSPECT).await;
     let client = reqwest::Client::new();
 
     // list

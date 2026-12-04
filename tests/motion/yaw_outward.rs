@@ -205,52 +205,15 @@ struct Rig {
     generation: u64,
     epoch: u64,
     sup: Arc<ArmSupervisor>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        for t in self.tasks.drain(..) { t.abort(); }
-    }
+    _exec: common::ExecutorRigGuard,
 }
 
 impl Rig {
     async fn new() -> Self {
         let home: [f32; 7] = std::array::from_fn(|i| profile().home_positions.get(i).copied().unwrap_or(0.0));
         let sup = Arc::new(ArmSupervisor::new(profile()));
-        let router = armd::create_router(sup.clone(), armd::OperatorAuth::disabled());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-        let ticker = sup.clone();
-        // Advance 50 Hz simulated trajectories at accelerated wall-clock rate while moving.
-        let tick_task = tokio::spawn(async move {
-            loop {
-                let moving = ticker.inner().read().await.active_trajectory.is_some();
-                if moving {
-                    for _ in 0..4 {
-                        ticker.tick(0.02).await;
-                        if ticker.inner().read().await.active_trajectory.is_none() { break; }
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                } else {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    ticker.tick(0.02).await;
-                }
-            }
-        });
-        let (mut ws, generation) = common::controller(addr).await;
-        let epoch = sup.get_observation().await.epoch_id;
-        let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
-        assert_eq!(ack["type"], "command_ack", "{ack}");
-        {
-            let mut inner = sup.inner().write().await;
-            inner.commanded_positions = home.to_vec();
-            inner.measured_positions = home.to_vec();
-            inner.target_positions = home.to_vec();
-        }
-        let epoch = sup.get_observation().await.epoch_id;
-        Rig { ws, generation, epoch, sup, tasks: vec![srv, tick_task] }
+        let (ws, generation, epoch, sup, _addr, _exec) = common::executor_torqued_rig(sup, &home).await;
+        Rig { ws, generation, epoch, sup, _exec }
     }
     async fn rpc(&mut self, path: &str, body: Value) -> Value { common::rpc(&mut self.ws, self.generation, self.epoch, path, body).await }
     async fn wait(&mut self, id: u64) -> armd::motion::ActionStatus {
@@ -267,7 +230,7 @@ impl Rig {
             if let Some(a) = obs.action.into_iter().chain(obs.previous_action).find(|a| a.id == id) {
                 if !a.is_running() { return a; }
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     async fn run(&mut self, path: &str, body: Value) -> Result<armd::motion::ActionStatus, Value> {
@@ -275,7 +238,7 @@ impl Rig {
         if ack["type"] != "command_ack" { return Err(ack); }
         Ok(self.wait(ack["action_id"].as_u64().unwrap()).await)
     }
-    async fn q(&self) -> Vec<f32> { self.sup.inner().read().await.commanded_positions.clone() }
+    async fn q(&self) -> Vec<f32> { self.sup.get_observation().await.commanded_positions }
 }
 
 fn tcp(q: &[f32]) -> Pose { kinematics::fk(&kinematics::q6(q)) }

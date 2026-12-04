@@ -24,18 +24,16 @@ use common::{TestSocket, INSPECT};
 
 async fn spawn_auth_server(supervisor: Arc<ArmSupervisor>, auth: OperatorAuth) -> SocketAddr {
     supervisor.set_operator_auth_enforced(auth.is_enforced()).await;
+    let _exec = supervisor
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .expect("start RT executor");
     let router = create_router_with_auth(supervisor.clone(), auth);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = supervisor.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop {
-            interval.tick().await;
-            ticker.tick(0.02).await;
-        }
-    });
     addr
 }
 

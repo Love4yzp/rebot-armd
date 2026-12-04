@@ -700,33 +700,6 @@ pub(crate) async fn run_mit_qualification_for_enable_executor(
     }
 }
 
-/// WS [`QUALIFICATION_PATH`] task (the calibration busy flag is held, so no other calibration
-/// write changes `calibration.json` meanwhile): recheck the lease, write the complete document
-/// atomically (temporary file + rename), then publish it live. A failed write changes nothing.
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn store_qualification(sup: &crate::supervisor::ArmSupervisor, deps: &crate::calibration::CalibrationDeps,
-    file: crate::calibration::CalibrationFile, check: &crate::calibration::LeaseCheck) -> Result<Value, CalibError> {
-    if sup.owner_mode() != crate::supervisor::OWNER_LEGACY {
-        return Err(CalibError::new(
-            409,
-            "EXECUTOR_UNSUPPORTED",
-            format!("{QUALIFICATION_PATH} is unavailable on the RT executor in this armd version. Check the API documentation for supported operations."),
-        ));
-    }
-    {
-        let mut inner = sup.inner().write().await;
-        check(&mut inner)?;
-    }
-    let text = serde_json::to_string_pretty(&file).map_err(|e| CalibError::new(500, "INTERNAL", e.to_string()))?;
-    crate::calibration::put_file(deps.path.clone(), Some(text)).await
-        .map_err(|e| CalibError::new(500, "PERSIST_FAILED", format!("calibration file {}: {e}; nothing changed", deps.path.display())))?;
-    let joints: Vec<usize> = file.mit_record().ok().flatten().map_or_else(Vec::new, |q| q.joints.iter().map(|j| j.joint).collect());
-    let mut inner = sup.inner().write().await;
-    inner.set_calibration(Some(file));
-    tracing::warn!("MIT qualification stored for joints {joints:?}");
-    Ok(json!({"stored": true, "joints": joints}))
-}
-
 /// `v` is above `max` or not a number.
 fn exceeds(v: f32, max: f32) -> bool { v.is_nan() || v > max }
 
@@ -4499,7 +4472,7 @@ impl crate::supervisor::SupervisorInner {
             self.commissioning
                 .set_error(CommissioningOpState::Cancelled, status, code, reason);
             if self.commissioning.hw_mutated || self.commissioning.disk_mutated {
-                let active_rev = crate::rt_core::config_iface::ConfigAuthority::revision(
+                let active_rev = crate::supervisor::SupervisorInner::revision(
                     self,
                     crate::rt_core::config_iface::ConfigDomain::Calibration,
                 );
@@ -4542,7 +4515,7 @@ impl crate::supervisor::SupervisorInner {
         let must_reconcile = force_reconcile
             || (!clean_complete && (self.commissioning.hw_mutated || self.commissioning.disk_mutated));
         if must_reconcile {
-            let active_rev = crate::rt_core::config_iface::ConfigAuthority::revision(
+            let active_rev = crate::supervisor::SupervisorInner::revision(
                 self,
                 crate::rt_core::config_iface::ConfigDomain::Calibration,
             );
@@ -5099,7 +5072,7 @@ impl crate::supervisor::SupervisorInner {
         self.commissioning.error_code = code;
         self.commissioning.error_msg = msg;
         if self.commissioning.hw_mutated || self.commissioning.disk_mutated {
-            let active_rev = crate::rt_core::config_iface::ConfigAuthority::revision(
+            let active_rev = crate::supervisor::SupervisorInner::revision(
                 self,
                 crate::rt_core::config_iface::ConfigDomain::Calibration,
             );
@@ -6641,68 +6614,6 @@ fn timeout_unit_json() -> Value {
         "unit_verified": false,
         "note": "50 us per count is documented by Damiao and not verified on this firmware; RAM only (0x55), lost at power-off",
     })
-}
-
-/// Synchronous under-lock preflight for legacy WS `/api/v1/calibration/mit_timeout`.
-/// Performs zero CAN or disk I/O: validates the request body, checks driver/torque-off/busy
-/// preconditions, and reserves a `calibration_txn_id` for non-dry-run RAM writes so the actual
-/// register I/O runs off `SupervisorLock` through the ticked C-F1 commissioning engine.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_mit_timeout_legacy_preflight(
-    inner: &mut crate::supervisor::SupervisorInner,
-    body: &Value,
-) -> Result<(TimeoutCommand, Option<u64>), CalibError> {
-    let cmd = parse_timeout_command(&inner.config, body)?;
-    if inner.driver.is_none() {
-        return Err(CalibError::new(400, "UNSUPPORTED", "no motor driver"));
-    }
-    if inner.commissioning.is_occupied() {
-        return Err(CalibError::new(
-            409,
-            "CONFIG_BUSY",
-            "a hardware commissioning operation is already running",
-        ));
-    }
-    if cmd.dry_run {
-        return Ok((cmd, None));
-    }
-    if inner.calibration_busy || inner.core.config().held().is_some() {
-        return Err(CalibError::new(
-            409,
-            "CONFIG_BUSY",
-            "a calibration apply, restore or motor zero is running",
-        ));
-    }
-    if inner.estop_pending() || inner.safety.state().is_stopped() {
-        return Err(CalibError::new(
-            409,
-            "MIT_TIMEOUT_ARMED",
-            "the arm is stopped or faulted; clear the fault first",
-        ));
-    }
-    if inner.is_torqued
-        || inner.disable_pending
-        || inner.torque_transition.is_some()
-        || inner.handover_settling_since.is_some()
-    {
-        return Err(CalibError::new(
-            409,
-            "MIT_TIMEOUT_ARMED",
-            "torque must be off (load mechanically supported) for the TIMEOUT commissioning",
-        ));
-    }
-    if inner.active_trajectory.is_some()
-        || inner.servo_target.is_some()
-        || inner.gravity_comp.is_some()
-        || inner.last_action.as_ref().is_some_and(|a| a.is_running())
-        || inner.macro_run.is_some()
-    {
-        return Err(CalibError::new(409, "MIT_TIMEOUT_ARMED", "a motion is running"));
-    }
-    let txn_id = crate::rt_core::requests::config::next_calibration_txn_id();
-    inner.calibration_busy = true;
-    inner.calibration_txn_id = Some(txn_id);
-    Ok((cmd, Some(txn_id)))
 }
 
 /// Synchronous preflight for executor-mode WS `/api/v1/calibration/mit_timeout`.

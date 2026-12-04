@@ -11,7 +11,7 @@ async fn b1_lease_fence_at_tx_choke_point_both_owners_and_disable_exempt() {
     use armd::supervisor::OWNER_LEGACY;
     use std::sync::atomic::AtomicU64;
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let cfg = ArmConfig {
             lease_timeout_ms: 5_000,
             control_frequency_hz: 50,
@@ -723,7 +723,7 @@ async fn m3_streaming_servo_frame_preempted_by_stop_emits_stopped_servo_reject_b
     use armd::supervisor::OWNER_LEGACY;
 
     let mut replies = Vec::new();
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let sup = Arc::new(ArmSupervisor::new(ArmConfig {
             lease_timeout_ms: 5_000,
             control_frequency_hz: 50,
@@ -886,13 +886,7 @@ async fn m3_streaming_servo_frame_preempted_by_stop_emits_stopped_servo_reject_b
             h.stop_and_join();
         }
     }
-
-    // Legacy and Executor `servo_reject` payloads must match field-for-field!
-    assert_eq!(
-        replies[0], replies[1],
-        "Legacy vs Executor Stop-preempted servo_reject mismatch:\nlegacy={}\nexecutor={}",
-        replies[0], replies[1]
-    );
+    assert_eq!(replies.len(), 1);
 }
 
 // ============================================================================

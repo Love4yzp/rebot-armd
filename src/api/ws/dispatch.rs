@@ -6,8 +6,6 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-#[cfg(feature = "policy-runtime")]
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::Value;
@@ -136,6 +134,8 @@ pub(super) enum AuthRequirement {
     OwnerGrant(crate::rt_core::requests::lease::OwnerAuthPolicy),
     /// Conditional operator privilege evaluated under the supervisor write lock by a family predicate.
     Conditional(fn(&WsAuth, &mut SupervisorInner, &str, &Value, u64) -> Option<ApiError>),
+    /// Conditional operator privilege evaluated inside the executor family handler.
+    ConditionalExecutor,
     /// Conditional operator privilege evaluated pre-lock for lease-free commands.
     ConditionalLeaseFree(fn(&WsAuth, &str, &Value) -> Option<ApiError>),
     /// Authorization checked inside the handler itself (e.g. `acquire_lease` `force: true` emitting `lease_rejected`).
@@ -151,7 +151,7 @@ impl AuthRequirement {
             Self::None => Some(OwnerAuthPolicy::None),
             Self::Operator(label) => Some(OwnerAuthPolicy::Operator(label)),
             Self::OwnerGrant(policy) => Some(policy),
-            Self::Conditional(_) | Self::ConditionalLeaseFree(_) | Self::InHandler => None,
+            Self::Conditional(_) | Self::ConditionalExecutor | Self::ConditionalLeaseFree(_) | Self::InHandler => None,
         }
     }
 
@@ -165,7 +165,7 @@ impl AuthRequirement {
         epoch: u64,
     ) -> Option<ApiError> {
         match self {
-            Self::None | Self::InHandler => None,
+            Self::None | Self::InHandler | Self::ConditionalExecutor => None,
             Self::Operator(label) => {
                 if ws_auth.is_operator() {
                     None
@@ -218,7 +218,7 @@ impl AuthRequirement {
                 }
             }
             Self::ConditionalLeaseFree(pred) => pred(ws_auth, path, body),
-            Self::Conditional(_) | Self::OwnerGrant(_) => {
+            Self::Conditional(_) | Self::ConditionalExecutor | Self::OwnerGrant(_) => {
                 unreachable!("lease-free row cannot use an owner-locked auth predicate")
             }
         }
@@ -286,41 +286,10 @@ pub(super) struct LeaseFreeCtx<'a> {
     pub(super) worker_tasks: &'a ConnectionTasks,
 }
 
-/// Context passed to owner-locked WS handlers (`&mut SupervisorInner` held).
-pub(super) struct OwnerDispatchCtx<'a> {
-    pub(super) inner: &'a mut SupervisorInner,
-    pub(super) stamp: AdmissionStamp,
-    pub(super) received_at: std::time::Instant,
-    pub(super) path: &'a str,
-    pub(super) value: &'a Value,
-    pub(super) epoch: u64,
-    pub(super) local_generation: u64,
-    pub(super) ws_auth: &'a WsAuth,
-    pub(super) recv_supervisor: &'a Arc<ArmSupervisor>,
-    pub(super) recv_deps: &'a crate::grasp::GraspDeps,
-    pub(super) recv_calib: &'a crate::calibration::CalibrationDeps,
-    pub(super) last_sequence: &'a mut Option<u64>,
-    pub(super) action_pending: &'a mut actions::ActionPending,
-    pub(super) pending_motion: &'a mut Option<motion::PendingMotion>,
-    pub(super) cached_motion_cfg: Option<&'a Arc<crate::rt_core::requests::motion::MotionConfigSnapshot>>,
-    pub(super) preparsed_motion: &'a mut Option<motion::PreparsedMotion>,
-    pub(super) pending_config_write: &'a mut Option<config::PendingConfigJob>,
-    pub(super) pending_calibration: &'a mut Option<(Value, calibration::CalibJob, u64, u64, bool)>,
-}
-
-/// Lightweight WS reply payload captured under `SupervisorLock` and formatted into JSON
-/// strictly AFTER the lock guard is released (zero JSON serialization under the guard).
+/// Fail-closed non-executor WS reply payload captured under `SupervisorLock` and formatted into
+/// JSON strictly AFTER the lock guard is released (zero JSON serialization under the guard).
 #[allow(clippy::large_enum_variant)]
 pub(super) enum OwnerReply {
-    CommandAck {
-        snap: super::AckSnapshot,
-        started: super::Started,
-    },
-    CommandAckJob {
-        snap: super::AckSnapshot,
-        started: super::Started,
-        job_id: String,
-    },
     CommandReject {
         epoch: u64,
         error: ApiError,
@@ -330,16 +299,7 @@ pub(super) enum OwnerReply {
         name: String,
         error: ApiError,
     },
-    PresetCalibrationBusy {
-        epoch: u64,
-    },
     ServoRejectReason(&'static str),
-    ServoRejectApi {
-        epoch: u64,
-        error: ApiError,
-    },
-    FieldsAck(Value),
-    CalibReject(crate::calibration::CalibError),
     LeaseLost {
         epoch: u64,
         local_generation: u64,
@@ -350,11 +310,6 @@ pub(super) enum OwnerReply {
         safety_state: crate::safety::SafetyState,
     },
     InvalidRequestId,
-    #[cfg(feature = "policy-runtime")]
-    PolicyStopAck {
-        snap: super::AckSnapshot,
-        stopped: bool,
-    },
 }
 
 impl OwnerReply {
@@ -363,21 +318,8 @@ impl OwnerReply {
         raw_kind: &str,
         frame_kind: FrameKind,
         value: &Value,
-        #[cfg(feature = "policy-runtime")] pending_policy_loads: &AtomicUsize,
     ) -> Value {
         match self {
-            Self::CommandAck { snap, started } => {
-                super::command_ack_from_snap(&snap, &value["request_id"], started)
-            }
-            Self::CommandAckJob {
-                snap,
-                started,
-                job_id,
-            } => {
-                let mut ack = super::command_ack_from_snap(&snap, &value["request_id"], started);
-                ack["job_id"] = serde_json::json!(job_id);
-                ack
-            }
             Self::CommandReject { epoch, error } => {
                 super::command_reject_at(epoch, &value["request_id"], error)
             }
@@ -386,28 +328,9 @@ impl OwnerReply {
                 reply["name"] = serde_json::json!(name);
                 reply
             }
-            Self::PresetCalibrationBusy { epoch } => serde_json::json!({
-                "type": "preset_reject",
-                "name": value.get("name"),
-                "status": 409,
-                "code": "MOTION_BUSY",
-                "error": "MOTION_BUSY",
-                "message": "a camera calibration apply or restore is running",
-                "epoch_id": epoch,
-            }),
             Self::ServoRejectReason(reason) => {
                 serde_json::json!({"type": "servo_reject", "reason": reason})
             }
-            Self::ServoRejectApi { epoch, error } => {
-                let stopped = error.code.as_deref() == Some("STOPPED");
-                let mut r = super::rejection(error, "servo_reject", epoch);
-                if stopped {
-                    r["reason"] = serde_json::json!("stopped");
-                }
-                r
-            }
-            Self::FieldsAck(reply) => super::fields_ack(&value["request_id"], reply),
-            Self::CalibReject(e) => calibration::calibration_reject(&value["request_id"], &e),
             Self::LeaseLost {
                 epoch,
                 local_generation,
@@ -462,13 +385,6 @@ impl OwnerReply {
                 "message": "request_id must be present and strictly increase",
                 "error": "INVALID_COMMAND",
             }),
-            #[cfg(feature = "policy-runtime")]
-            Self::PolicyStopAck { snap, stopped } => {
-                let had_pending = pending_policy_loads.load(std::sync::atomic::Ordering::SeqCst) > 0;
-                let mut ack = super::command_ack_from_snap(&snap, &value["request_id"], None);
-                ack["stopped"] = serde_json::json!(stopped || had_pending);
-                ack
-            }
         }
     }
 }
@@ -540,15 +456,13 @@ pub(super) enum DispatchHandler {
     CommandAsync(for<'a> fn(CommandAsyncCtx<'a>) -> CommandAsyncFuture<'a>),
     /// Pre-lock lease-free command handler (`depth_measure`, `teach`).
     LeaseFree(fn(LeaseFreeCtx<'_>)),
-    /// Owner-locked handler executed under `supervisor.inner().write()`.
-    Owner(fn(&mut OwnerDispatchCtx<'_>) -> Option<OwnerReply>),
+    /// Routed exclusively through the RT executor via `executor_route`.
+    ExecutorOnly,
 }
 
 /// Direct RT-executor dispatch target for a WS entry (replaces sequential owner probing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExecutorWsRoute {
-    /// Not routed on the RT executor (`RouteOwnership::LegacyOnly`).
-    None,
     /// Dispatched via unified / owner-agnostic lane (`UrgentEStop`, `UrgentStop`, `Auth`,
     /// `Heartbeat`, `SessionAsync`, `CommandAsync`).
     Unified,
@@ -600,7 +514,9 @@ impl DispatchEntry {
             AuthRequirement::None => OperatorPolicy::None,
             AuthRequirement::Operator(_) => OperatorPolicy::Required,
             AuthRequirement::OwnerGrant(_) => OperatorPolicy::OwnerGrant,
-            AuthRequirement::Conditional(_) | AuthRequirement::ConditionalLeaseFree(_) => {
+            AuthRequirement::Conditional(_)
+            | AuthRequirement::ConditionalExecutor
+            | AuthRequirement::ConditionalLeaseFree(_) => {
                 OperatorPolicy::Conditional
             }
             AuthRequirement::InHandler => OperatorPolicy::InHandler,
@@ -688,14 +604,6 @@ pub(crate) fn all_entries() -> impl Iterator<Item = &'static DispatchEntry> {
 /// metadata is mutually consistent with executable routing at table initialization time.
 fn validate_entry(entry: &DispatchEntry) {
     assert!(!entry.handler_name.is_empty(), "{:?}", entry.key);
-    match entry.ownership {
-        RouteOwnership::LegacyOnly => {
-            assert_eq!(entry.executor_route, ExecutorWsRoute::None, "{:?}", entry.key);
-        }
-        RouteOwnership::OwnerAgnostic | RouteOwnership::ExecutorRequest => {
-            assert_ne!(entry.executor_route, ExecutorWsRoute::None, "{:?}", entry.key);
-        }
-    }
     match entry.handler {
         DispatchHandler::UrgentEStop(_) => {
             assert_eq!(entry.admission, AdmissionClass::UrgentEStop, "{:?}", entry.key);
@@ -765,13 +673,13 @@ fn validate_entry(entry: &DispatchEntry) {
             assert!(
                 matches!(
                     entry.executor_route,
-                    ExecutorWsRoute::None | ExecutorWsRoute::Unified | ExecutorWsRoute::LeaseFree
+                    ExecutorWsRoute::Unified | ExecutorWsRoute::LeaseFree
                 ),
-                "LeaseFree handler must use None (LegacyOnly), Unified or LeaseFree (ExecutorRequest) route: {:?}",
+                "LeaseFree handler must use Unified or LeaseFree (ExecutorRequest) route: {:?}",
                 entry.key
             );
         }
-        DispatchHandler::Owner(_) => {
+        DispatchHandler::ExecutorOnly => {
             assert!(
                 matches!(
                     entry.admission,
@@ -1054,9 +962,9 @@ mod tests {
             lease: LeaseRequirement::Required,
             auth: AuthRequirement::None,
             reply: ReplyPolicy::CommandDeferred,
-            ownership: RouteOwnership::LegacyOnly,
+            ownership: RouteOwnership::ExecutorRequest,
             fault: FaultAvailability::Fenced,
-            executor_route: ExecutorWsRoute::None,
+            executor_route: ExecutorWsRoute::LeaseFree,
         };
         validate_entry(&bad);
     }

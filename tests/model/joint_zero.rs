@@ -5,7 +5,7 @@
 mod common;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -119,42 +119,57 @@ struct Rig {
     epoch: u64,
     deps: CalibrationDeps,
     dir: tempfile::TempDir,
-    stop: Arc<AtomicBool>,
+    server: tokio::task::JoinHandle<()>,
+    exec_handle: Option<armd::rt_core::executor::RtExecutorHandle>,
 }
 
 impl Drop for Rig {
-    fn drop(&mut self) { self.stop.store(true, Ordering::SeqCst); }
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Some(h) = self.exec_handle.take() { std::thread::spawn(move || { h.stop_and_join(); }); }
+    }
 }
 
-async fn rig(setup: impl FnOnce(&Path)) -> Rig {
+async fn rig_with(
+    driver: Option<Box<dyn ArmDriver>>,
+    init_q: [f32; 7],
+    init_inner: impl FnOnce(&mut armd::SupervisorInner),
+    setup: impl FnOnce(&Path),
+) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
     let up = armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap();
     let mut deps = CalibrationDeps::new(dir.path().join("calibration.json"), Some(dir.path().join("grasp_setup.json")), up.clone());
     deps.backup_dir = dir.path().join("backups");
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    if let Some(d) = driver { sup.set_driver(d).await; }
     {
         let mut inner = sup.inner().write().await;
         inner.poses.path = Some(dir.path().join("poses.json"));
         inner.gripper_calib_path = Some(dir.path().join("gripper_calib.json"));
+        inner.measured_positions = init_q.to_vec();
+        inner.commanded_positions = init_q.to_vec();
+        inner.target_positions = init_q.to_vec();
+        inner.zero_check_pending = true;
+        init_inner(&mut inner);
     }
     calibration::load_into(&sup, &deps.path, None).await.unwrap();
+    let sup_c = sup.clone();
+    let exec_handle = Some(tokio::spawn(async move {
+        sup_c.start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20))).await.unwrap()
+    }).await.unwrap());
     let router = armd::api::create_router_calibration(sup.clone(), up.clone(), armd::grasp::GraspDeps::http(up, None),
         armd::diagnostics::DiagnosticsState::global(), deps.clone(), armd::auth::OperatorAuth::disabled());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let stop = Arc::new(AtomicBool::new(false));
-    let (tsup, tstop) = (sup.clone(), stop.clone());
-    tokio::spawn(async move {
-        while !tstop.load(Ordering::SeqCst) {
-            tsup.tick(0.02).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
     let (ws, generation) = common::controller(addr).await;
     let epoch = sup.get_observation().await.epoch_id;
-    Rig { sup, ws, generation, epoch, deps, dir, stop }
+    Rig { sup, ws, generation, epoch, deps, dir, server, exec_handle }
+}
+
+async fn rig(init_q: [f32; 7], setup: impl FnOnce(&Path)) -> Rig {
+    rig_with(None, init_q, |_| {}, setup).await
 }
 
 static REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3_000_000);
@@ -173,23 +188,6 @@ async fn cmd(r: &mut Rig, path: &str, body: Value) -> Value {
     }
 }
 
-/// Without a driver every tick mirrors commanded_positions into measured_positions, so a test
-/// moves the simulated arm through all three (writing only measured_positions is undone by the
-/// next 20 ms tick and races the code under test).
-fn put_joint(inner: &mut armd::SupervisorInner, j: usize, v: f32) {
-    inner.measured_positions[j] = v;
-    inner.commanded_positions[j] = v;
-    inner.target_positions[j] = v;
-}
-
-async fn set_q(r: &Rig, q: [f32; 7]) {
-    let mut inner = r.sup.inner().write().await;
-    inner.measured_positions = q.to_vec();
-    inner.commanded_positions = q.to_vec();
-    inner.target_positions = q.to_vec();
-    inner.zero_check_pending = true;
-}
-
 async fn status(r: &Rig) -> Value { calibration::status(&r.sup, &r.deps).await }
 
 async fn wait_status(r: &Rig, want: &str) -> Value {
@@ -203,27 +201,26 @@ async fn wait_status(r: &Rig, want: &str) -> Value {
 
 #[tokio::test]
 async fn legacy_j6_is_detected_at_rest_and_never_moves_the_arm() {
-    let r = rig(|_| {}).await;
-    set_q(&r, LEGACY_REST).await;
+    let arm = common::TestArm::new();
+    arm.0.lock().unwrap().q = LEGACY_REST;
+    let r = rig_with(Some(Box::new(arm.clone())), LEGACY_REST, |_| {}, |_| {}).await;
     let s = wait_status(&r, "legacy_j6").await;
     assert!(s["zero_convention"]["message"].as_str().unwrap().contains("J6 reads 90.2 deg"), "{s}");
     let schema = serde_json::to_value(r.sup.get_schema().await).unwrap();
     assert_eq!(schema["zero_convention"]["status"], json!("legacy_j6"));
     assert_eq!(schema["zero_reference"]["positions"], json!(vec![0.0; 7]));
-    let inner = r.sup.inner().read().await;
-    assert_eq!(inner.measured_positions, LEGACY_REST.to_vec(), "never moved");
-    assert!(!inner.is_torqued);
-    drop(inner);
+    let obs = r.sup.get_observation().await;
+    assert_eq!(obs.positions, LEGACY_REST.to_vec(), "never moved");
+    assert!(!obs.is_torqued);
     // sticky: J6 reading 0 later (e.g. after a park that rolled the wrist) does not clear it
-    set_q(&r, [0.0; 7]).await;
+    arm.0.lock().unwrap().q = [0.0; 7];
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(status(&r).await["zero_convention"]["status"], json!("legacy_j6"));
 }
 
 #[tokio::test]
 async fn software_zero_captures_marks_poses_stale_and_restores() {
-    let mut r = rig(|_| {}).await;
-    set_q(&r, LEGACY_REST).await;
+    let mut r = rig(LEGACY_REST, |_| {}).await;
     wait_status(&r, "legacy_j6").await;
     let saved = cmd(&mut r, "/api/v1/poses/save", json!({"name": "bin_a"})).await;
     assert_eq!(saved["type"], "command_ack", "{saved}");
@@ -236,7 +233,7 @@ async fn software_zero_captures_marks_poses_stale_and_restores() {
     assert_eq!(ok["type"], "command_ack", "{ok}");
     assert!((ok["offsets_after"][5].as_f64().unwrap() - 1.574).abs() < 1e-5, "{ok}");
     assert_eq!(ok["joints"][0]["verified"], json!(true), "{ok}");
-    let q = r.sup.inner().read().await.measured_positions.clone();
+    let q = r.sup.get_observation().await.positions;
     assert!(q[5].abs() < 1e-6 && (q[0] - LEGACY_REST[0]).abs() < 1e-7, "J6 reads the reference, others unchanged: {q:?}");
     // calibration.json holds the joint zero; the backup and the stale pose
     let file: Value = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
@@ -257,7 +254,7 @@ async fn software_zero_captures_marks_poses_stale_and_restores() {
     let back = cmd(&mut r, RESTORE, json!({"backup": backup})).await;
     assert_eq!(back["type"], "command_ack", "{back}");
     assert_eq!(back["offsets_after"], json!(vec![0.0; 7]));
-    let q = r.sup.inner().read().await.measured_positions.clone();
+    let q = r.sup.get_observation().await.positions;
     assert!((q[5] - 1.574).abs() < 1e-5, "{q:?}");
     assert!(!r.deps.path.exists(), "nothing left in calibration.json: removed");
     // re-saving a pose clears its stale mark
@@ -267,12 +264,12 @@ async fn software_zero_captures_marks_poses_stale_and_restores() {
 
 #[tokio::test]
 async fn software_zero_refuses_a_moving_arm() {
-    let mut r = rig(|_| {}).await;
-    set_q(&r, [0.01; 7]).await;
-    let sup = r.sup.clone();
+    let arm = common::TestArm::new();
+    arm.0.lock().unwrap().q = [0.01; 7];
+    let mut r = rig_with(Some(Box::new(arm.clone())), [0.01; 7], |_| {}, |_| {}).await;
     let mover = tokio::spawn(async move {
         for i in 0..40 {
-            put_joint(&mut *sup.inner().write().await, 1, 0.01 + 0.002 * i as f32);
+            arm.0.lock().unwrap().q[1] = 0.01 + 0.002 * i as f32;
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     });
@@ -282,16 +279,11 @@ async fn software_zero_refuses_a_moving_arm() {
     assert!(!r.deps.path.exists());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn motor_zero_marks_poses_and_gripper_calibration_stale() {
-    let mut r = rig(|_| {}).await;
-    set_q(&r, LEGACY_REST).await;
+    let mut r = rig_with(None, LEGACY_REST, |inner| { inner.gripper_calib_offset = Some(0.02); }, |_| {}).await;
     wait_status(&r, "legacy_j6").await;
     assert_eq!(cmd(&mut r, "/api/v1/poses/save", json!({"name": "scan"})).await["type"], "command_ack");
-    {
-        let mut inner = r.sup.inner().write().await;
-        inner.gripper_calib_offset = Some(0.02);
-    }
     let ok = cmd(&mut r, PATH, json!({"joints": [6, 7], "method": "motor", "force": true})).await;
     assert_eq!(ok["type"], "command_ack", "{ok}");
     assert_eq!(ok["invalidated"]["poses_stale"], json!(["scan"]), "{ok}");
@@ -307,12 +299,9 @@ async fn motor_zero_marks_poses_and_gripper_calibration_stale() {
     // the motor zero of J6 ended the legacy verdict; the arm reads the rest pose now
     wait_status(&r, "ok").await;
     // a zero of a joint already at its reference (< 0.5 deg) marks nothing more stale
-    {
-        let mut inner = r.sup.inner().write().await;
-        for p in inner.poses.list.poses.iter_mut() { p.stale = None; }
-        put_joint(&mut inner, 0, 0.004); // 0.23 deg
-    }
-    let ok = cmd(&mut r, PATH, json!({"joints": [1], "method": "motor"})).await;
+    let mut r2 = rig_with(None, [0.004, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], |_| {}, |_| {}).await;
+    assert_eq!(cmd(&mut r2, "/api/v1/poses/save", json!({"name": "scan"})).await["type"], "command_ack");
+    let ok = cmd(&mut r2, PATH, json!({"joints": [1], "method": "motor"})).await;
     assert_eq!(ok["type"], "command_ack", "{ok}");
     assert_eq!(ok["invalidated"]["poses_stale"], json!([]), "{ok}");
 }

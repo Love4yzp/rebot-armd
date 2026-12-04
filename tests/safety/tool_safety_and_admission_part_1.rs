@@ -206,7 +206,7 @@ async fn b1_commissioning_admission_gates_ordinary_motions_and_persists_confirm(
         inner.tool_commissioning_path = Some(comm_path.clone());
         inner.gripper_calib_path = Some(calib_path.clone());
     }
-    let (mut ws, gen, epoch, _sup, addr) = common::torqued_rig(sup, &INSPECT).await;
+    let (mut ws, gen, epoch, _sup, addr, _exec) = common::executor_torqued_rig(sup, &INSPECT).await;
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
 

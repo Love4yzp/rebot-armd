@@ -625,15 +625,6 @@ fn pending_swap_is_settled(pending: PendingSwap, pm: &crate::grasp::ProviderMode
     }
 }
 
-/// Fast non-blocking check for whether an unsettled provider swap is currently recorded.
-pub(crate) fn has_pending_swap() -> bool {
-    VISION_USE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_swap
-        .is_some()
-}
-
 /// Reconcile a previously fetched `ProviderModels` against any unsettled `pending_swap` while
 /// holding the exclusive `SwitchGuard`. Returns `409 VISION_BUSY` if the provider has not yet
 /// settled; clears `pending_swap` once confirmed.

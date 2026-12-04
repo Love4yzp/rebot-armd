@@ -76,7 +76,7 @@ async fn executor_distinguishes_unknown_commands_from_unrouted_commands() {
     }
 
     let unrouted = json!({
-        "type": "command", "path": crate::api::routes::LEGACY_ONLY_WS_PROBE,
+        "type": "command", "path": "/api/v1/motion/jog",
         "request_id": 5, "body": {},
     });
     let reply = owner_routing_reject(&unrouted, None, &supervisor, "ws:1", 7).unwrap();

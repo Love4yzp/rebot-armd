@@ -29,7 +29,7 @@ use crate::rt_core::broker::{
     ActionId, Authority, BootId, Broker, ClientId, CommandRefusalDetail, DeliveryDecision, Descriptor, PlanHandle,
     PlanSlotRef, Reply, RequestId, Stamp,
 };
-use crate::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
+use crate::rt_core::config_iface::ConfigDomain;
 use crate::rt_core::ids::ArmId;
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::ops::{
@@ -889,7 +889,7 @@ fn check_action_authority_ex(
         epoch: inner.safety.epoch_id(),
         stop_generation: ctx.stop_generation,
         config_revision: if check_workspace_rev {
-            ConfigAuthority::revision(inner, ConfigDomain::Workspace)
+            crate::supervisor::SupervisorInner::revision(inner, ConfigDomain::Workspace)
         } else {
             stamp.config_revision
         },
@@ -4626,8 +4626,8 @@ fn install_begin_macro_committed(
         let _ = this.quiesce_macro_children_rt(old_id);
     }
     let id = if this.rt_executor_owned {
-        this.begin_action_rt_tagged(spec.kind.action_kind_str(),
-            (spec.kind == MacroKind::GripperCalibrate && spec.tag_present).then_some(spec.tag))
+        let tag = (spec.kind == MacroKind::GripperCalibrate && spec.tag_present).then_some(spec.tag);
+        this.begin_action_rt_tagged(spec.kind.action_kind_str(), tag)
     } else {
         let tag = legacy_tag.or_else(|| (!spec.tag.is_empty()).then(|| spec.tag.as_str().to_owned()));
         this.begin_action(spec.kind.action_kind_str(), tag)
@@ -4645,11 +4645,7 @@ fn install_begin_macro_committed(
         this.j7_admitted_stamp = None;
     }
     if let Some(d) = spec.macro_deadline {
-        let tc = if spec.timeout_code.is_empty() {
-            "TIMEOUT"
-        } else {
-            spec.timeout_code.as_str()
-        };
+        let tc = if spec.timeout_code.is_empty() { "TIMEOUT" } else { spec.timeout_code.as_str() };
         run = run.with_deadline(Some(d), tc);
     }
     this.macro_run = Some(run);

@@ -1614,6 +1614,14 @@ async fn move_to_goal(ctx: &MacroCtx, plan: &Plan, phase: &str, goal: Pose) -> R
     move_joints(ctx, plan, phase, &q).await
 }
 
+async fn set_phase(ctx: &MacroCtx, phase: &str, progress: f32) {
+    if ctx.is_executor() {
+        ctx.publish_executor_phase(phase, progress);
+    } else {
+        ctx.sup.inner().write().await.set_action_phase(ctx.id, phase, progress, None, None);
+    }
+}
+
 /// Joint-space quintic sub-motion to the arm joints `q` (gripper kept).
 async fn move_joints(ctx: &MacroCtx, plan: &Plan, phase: &str, q: &[f64; 6]) -> Result<(), (Stop, bool)> {
     let before = |s: Stop| (s, false);
@@ -1628,9 +1636,7 @@ async fn move_joints(ctx: &MacroCtx, plan: &Plan, phase: &str, q: &[f64; 6]) -> 
         snap.env.config.gripper_index(),
     );
     let limits = snap.env.planning_limits(Some(plan.request.speed_scale));
-    if !ctx.is_executor() {
-        ctx.sup.inner().write().await.set_action_phase(ctx.id, phase, 0.0, None, None);
-    }
+    set_phase(ctx, phase, 0.0).await;
     let scope = Some(crate::model::PlanningScope::arm_only(&snap.env.config));
     ctx.install_joint_child_scoped(
         phase,
@@ -1774,9 +1780,7 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
     for (k, &i) in order.iter().enumerate() {
         let o = offsets[i];
         if is_start(&o) { continue; } // the start capture
-        if !ctx.is_executor() {
-            ctx.sup.inner().write().await.set_action_phase(ctx.id, &format!("view:{k}"), k as f32 / (total + 1.0), None, None);
-        }
+        set_phase(ctx, &format!("view:{k}"), k as f32 / (total + 1.0)).await;
         let t_view = Instant::now();
         let mut candidates = vec![o];
         let mut tried = 0;
@@ -1801,9 +1805,7 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
                         used.retain(|u| dist2(u, &o) > 1e-9);
                         used.push(c);
                     }
-                    if !ctx.is_executor() {
-                        ctx.sup.inner().write().await.set_action_phase(ctx.id, &format!("capture:{k}"), k as f32 / (total + 1.0), None, None);
-                    }
+                    set_phase(ctx, &format!("capture:{k}"), k as f32 / (total + 1.0)).await;
                     let mut cap = capture(ctx, plan, src, frame_source, negotiated_gray, c, shift, margin, markers, plan.request.settle_min_s).await.map_err(|s| (s, true))?;
                     cap.timing.motion_ms = motion_ms;
                     // where the look-at point is in the captured view (measured joints)
@@ -2585,9 +2587,7 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let held = hold.insert(CameraHold::start(src_arc.clone(), frame_source == FrameSource::Gray, camera_hold_client(ctx.id)).await);
     let camera_hold = held.status;
     timing.negotiate_ms = t_neg.elapsed().as_secs_f64() * 1000.0;
-    if !ctx.is_executor() {
-        ctx.sup.inner().write().await.set_action_phase(ctx.id, "capture:start", 0.0, None, None);
-    }
+    set_phase(ctx, "capture:start", 0.0).await;
     let t_detect = Instant::now();
     // the start view: no minimum wait (the arm was not moved by this action), still windows only
     let first = capture(ctx, plan, src, frame_source, negotiated_gray_format.as_ref(), [0.0, 0.0], [0.0, 0.0], f64::NAN, markers, 0.0).await?;
@@ -2646,9 +2646,7 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let keep_views_for_debug = plan.request.debug && frame_source == FrameSource::Gray;
     let sil_inputs = sil_inputs(&caps, plan.request.min_score);
     let size = plan.cam.size;
-    if !ctx.is_executor() {
-        ctx.sup.inner().write().await.set_action_phase(ctx.id, "compute", 0.9, None, None);
-    }
+    set_phase(ctx, "compute", 0.9).await;
     let task = tokio::task::spawn_blocking(move || {
         let t0 = Instant::now();
         let sils = silhouettes(&sil_inputs, size);

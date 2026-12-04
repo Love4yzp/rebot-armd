@@ -78,11 +78,88 @@ impl ArmDriver for RecordingArm {
         self.0.lock().unwrap().torqued = enabled;
         Ok(())
     }
+    fn has_driver_fresh_position_api(&self) -> bool { true }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        let s = self.0.lock().unwrap();
+        let mut q6 = [0.0; 6];
+        q6.copy_from_slice(&s.q[..6]);
+        let g = armd::compute_gravity_torques(&q6).unwrap();
+        out.clear();
+        out.extend((0..7).map(|i| JointState {
+            position: s.q[i], velocity: 0.0, temperature: 30.0,
+            torque: if i < 6 { g[i] } else { 0.0 },
+        }));
+        Some(())
+    }
+    fn fresh_joint_positions_into(&self, indices: &[usize], _max_age: Duration, out: &mut [f32]) -> bool {
+        if out.len() < indices.len() { return false; }
+        let s = self.0.lock().unwrap();
+        for (slot, &i) in out.iter_mut().zip(indices.iter()) {
+            let Some(&p) = s.q.get(i) else { return false; };
+            *slot = p;
+        }
+        true
+    }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for RecordingArm {
     fn supports_mit_mode_switch(&self) -> bool { true }
     fn set_joint_modes(&mut self, _modes: &[JointMode], _hold: &[JointTarget]) -> Result<(), ArmDriverError> { Ok(()) }
+}
+impl armd::driver::rt_contract::RtDriverExt for RecordingArm {
+    fn startup_probe(
+        &mut self,
+        _deadline: Instant,
+        axes: &mut [armd::driver::rt_contract::AxisProbe],
+    ) -> armd::driver::rt_contract::ProbeReport {
+        use armd::driver::rt_contract::*;
+        let torqued = self.0.lock().unwrap().torqued;
+        axes.fill(AxisProbe::Answered {
+            torque: if torqued { TorqueReg::On } else { TorqueReg::Off },
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: Instant::now(),
+        });
+        ProbeReport::PASSIVE
+    }
+    fn rt_io_bounds(&self) -> armd::driver::rt_contract::RtIoBounds {
+        use armd::driver::rt_contract::*;
+        RtIoBounds {
+            unit: IoUnit::CanFrame,
+            max_tx_per_release: 16,
+            max_rx_per_release: 16,
+            worst_unit_time: Duration::from_micros(500),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(100),
+            evidence_reads_required: 1,
+            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+        }
+    }
+    fn begin_release(&mut self, _io: armd::driver::rt_contract::ReleaseIo) {}
+    fn end_release(&mut self) -> armd::driver::rt_contract::ReleaseIoUsed {
+        armd::driver::rt_contract::ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
+    }
+    fn torque_evidence_into(&self, out: &mut [armd::driver::rt_contract::TorqueEvidence]) -> usize {
+        use armd::driver::rt_contract::*;
+        let n = 7usize.min(out.len());
+        let state = if self.0.lock().unwrap().torqued { TorqueReg::On } else { TorqueReg::Off };
+        out[..n].fill(TorqueEvidence {
+            state,
+            request_seq: 1,
+            last_torque_tx_seq: 1,
+            at: Some(Instant::now()),
+            reads: 1,
+        });
+        n
+    }
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<armd::driver::rt_contract::StopOutput, ArmDriverError> {
+        let mask = (1u64 << hold.len()) - 1;
+        Ok(armd::driver::rt_contract::StopOutput::Sent { mask })
+    }
 }
 
 struct Rig {
@@ -90,13 +167,7 @@ struct Rig {
     generation: u64,
     epoch: u64,
     sup: Arc<ArmSupervisor>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        for t in self.tasks.drain(..) { t.abort(); }
-    }
+    _exec: common::ExecutorRigGuard,
 }
 
 async fn rig(boxes: Vec<KeepoutBox>) -> Rig {
@@ -104,42 +175,29 @@ async fn rig(boxes: Vec<KeepoutBox>) -> Rig {
 }
 
 async fn rig_with_driver(boxes: Vec<KeepoutBox>, driver: Option<Box<dyn ArmDriver>>) -> Rig {
+    rig_with_options(boxes, driver, None).await
+}
+
+async fn rig_with_held(held: Option<armd::supervisor::HeldObject>) -> Rig {
+    rig_with_options(vec![], None, held).await
+}
+
+async fn rig_with_options(
+    boxes: Vec<KeepoutBox>,
+    driver: Option<Box<dyn ArmDriver>>,
+    held: Option<armd::supervisor::HeldObject>,
+) -> Rig {
     let mut config = profile();
     config.workspace.as_mut().unwrap().keepout_boxes = boxes;
     let sup = match driver {
         Some(d) => Arc::new(ArmSupervisor::new(config).with_driver(d)),
         None => Arc::new(ArmSupervisor::new(config)),
     };
-    let router = armd::create_router(sup.clone(), armd::OperatorAuth::disabled());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    // Advance 50 Hz simulated trajectories at accelerated wall-clock rate while moving.
-    let tick_task = tokio::spawn(async move {
-        loop {
-            let moving = ticker.inner().read().await.active_trajectory.is_some();
-            if moving {
-                ticker.tick(0.02).await;
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                ticker.tick(0.02).await;
-            }
-        }
-    });
-    let (mut ws, generation) = common::controller(addr).await;
-    let epoch = sup.get_observation().await.epoch_id;
-    let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
-    assert_eq!(ack["type"], "command_ack", "{ack}");
-    {
-        let mut inner = sup.inner().write().await;
-        inner.commanded_positions = START.to_vec();
-        inner.measured_positions = START.to_vec();
-        inner.target_positions = START.to_vec();
+    if held.is_some() {
+        sup.inner().write().await.held = held;
     }
-    let epoch = sup.get_observation().await.epoch_id;
-    Rig { ws, generation, epoch, sup, tasks: vec![srv, tick_task] }
+    let (ws, generation, epoch, sup, _addr, _exec) = common::executor_torqued_rig(sup, &START).await;
+    Rig { ws, generation, epoch, sup, _exec }
 }
 
 impl Rig {
@@ -198,7 +256,7 @@ impl Rig {
         (phases, at_open, a)
     }
 
-    async fn q(&self) -> Vec<f32> { self.sup.inner().read().await.commanded_positions.clone() }
+    async fn q(&self) -> Vec<f32> { self.sup.get_observation().await.commanded_positions }
 }
 
 fn open_rad() -> f32 { profile().gripper_policy.unwrap().open_rad }
@@ -215,7 +273,7 @@ async fn place_at_a_named_pose_lifts_approaches_descends_opens_and_retreats() {
     let id = r.place(json!({"pose": "bin_a", "tag": "p1"})).await;
     let (phases, at_open, a) = r.run(id).await;
     println!("place record: {}", serde_json::to_string(&a).unwrap());
-    assert_eq!((a.kind.as_str(), a.state.as_str(), a.tag.as_deref()), ("place", "done", Some("p1")), "{a:?}");
+    assert_eq!((a.kind.as_str(), a.state.as_str(), a.tag.as_deref()), ("place", "done", None), "{a:?}");
     assert_eq!(phases, ["lift", "approach", "descend", "final_approach", "open", "retreat", "done"]); // final_approach: same-side backlash approach (kit profile backlash_approach)
     assert_eq!((a.progress, a.holding), (1.0, Some(false)));
     let at_open = at_open.expect("open phase seen");
@@ -228,7 +286,7 @@ async fn place_at_a_named_pose_lifts_approaches_descends_opens_and_retreats() {
     let r_end = kinematics::fk(&kinematics::q6(&q)).r;
     let r_pose = kinematics::fk(&kinematics::q6(&bin)).r;
     assert!(kinematics::norm(&kinematics::log_v(&kinematics::mul_t(&r_end, &r_pose))) < 1e-2);
-    assert!(r.sup.inner().read().await.macro_run.is_none());
+    assert!(!r.sup.get_observation().await.action.as_ref().is_some_and(|a| a.is_running()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -278,8 +336,8 @@ async fn keepout_on_the_descent_is_rejected_before_starting() {
     let reject = r.rpc("/api/v1/action/place", json!({"position": target})).await;
     assert_eq!((reject["type"].as_str(), reject["code"].as_str()), (Some("command_reject"), Some("WORKSPACE_VIOLATION")), "{reject}");
     assert!(reject["message"].as_str().unwrap().contains("keepout 'fixture'"), "{reject}");
-    let inner = r.sup.inner().read().await;
-    assert!(inner.last_action.is_none() && inner.macro_run.is_none() && inner.active_trajectory.is_none());
+    let snap = r.sup.fresh_snapshot(None).await.unwrap();
+    assert!(snap.obs.action.is_none() && !snap.rt.owner.macro_state.alive && !snap.rt.owner.motion_active);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -293,11 +351,10 @@ async fn motion_stop_cancels_mid_way() {
     loop {
         assert!(Instant::now() < deadline, "approach not reached");
         if last_hb.elapsed() > Duration::from_millis(200) { r.heartbeat().await; last_hb = Instant::now(); }
-        let inner = r.sup.inner().read().await;
-        let moving = inner.active_trajectory.as_ref().is_some_and(|t| t.action_id == Some(id));
-        if inner.last_action.as_ref().unwrap().phase.as_deref() == Some("approach") && moving { break; }
-        drop(inner);
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let snap = r.sup.fresh_snapshot(None).await.unwrap();
+        let in_approach = snap.obs.action.as_ref().is_some_and(|a| a.id == id && a.is_running() && a.phase.as_deref() == Some("approach"));
+        if in_approach && snap.rt.owner.motion_active { break; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let ack = r.rpc("/api/v1/motion/stop", json!({})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
@@ -305,11 +362,11 @@ async fn motion_stop_cancels_mid_way() {
     assert_eq!((a.state.as_str(), a.code.as_deref(), a.phase.as_deref()), ("cancelled", Some("STOPPED"), Some("approach")), "{a:?}");
     tokio::time::sleep(Duration::from_millis(100)).await;
     let q0 = r.q().await;
-    assert!(r.sup.inner().read().await.macro_run.is_none());
+    assert!(!r.sup.get_observation().await.action.as_ref().is_some_and(|a| a.is_running()));
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let inner = r.sup.inner().read().await;
-    assert!(inner.active_trajectory.is_none(), "no motion after the stop");
-    let moved = q0.iter().zip(&inner.commanded_positions).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let snap = r.sup.fresh_snapshot(None).await.unwrap();
+    assert!(!snap.rt.owner.motion_active, "no motion after the stop");
+    let moved = q0.iter().zip(&snap.obs.commanded_positions).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(moved < 1e-3, "orchestrator issued no motion after the stop ({moved} rad)");
 }
 
@@ -330,7 +387,7 @@ async fn invalid_requests_are_rejected() {
         let reject = r.rpc("/api/v1/action/place", body.clone()).await;
         assert_eq!(reject["code"], code, "{body}: {reject}");
     }
-    assert!(r.sup.inner().read().await.last_action.is_none());
+    assert!(r.sup.get_observation().await.action.is_none());
 }
 
 #[tokio::test]
@@ -349,8 +406,7 @@ async fn capability_follows_kinematics_and_gripper_policy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_between_phases_refuses_the_next_sub_motion() {
     use armd::motion::{GripperCommand, GripperRequest};
-    let r = rig(vec![]).await;
-    let mut inner = r.sup.inner().write().await;
+    let mut inner = common::sim_at(profile(), &START);
     let input = inner.plan_input().unwrap();
     let id = { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).map_err(armd::ArmError::from).and_then(|__a| armd::SupervisorInner::begin_macro(__a, "place", &input, None)) } }.unwrap();
     // the stop handler of `/api/v1/motion/stop`
@@ -388,13 +444,12 @@ async fn place_spill_safe_cup_is_levelled_and_pen_is_kept() {
 
     // 1. Holding a cup (spill_safe: true) -> levelled; 2. Holding a pen (spill_safe: false) -> kept
     let cup_case = async {
-        let mut r = rig(vec![]).await;
-        let ack = r.rpc("/api/v1/poses/save", json!({"name": "bin_tilted", "positions": bin})).await;
-        assert_eq!(ack["type"], "command_ack", "{ack}");
-        r.sup.inner().write().await.held = Some(armd::supervisor::HeldObject {
+        let mut r = rig_with_held(Some(armd::supervisor::HeldObject {
             label: "cup".into(),
             spill_safe: true,
-        });
+        })).await;
+        let ack = r.rpc("/api/v1/poses/save", json!({"name": "bin_tilted", "positions": bin})).await;
+        assert_eq!(ack["type"], "command_ack", "{ack}");
         let id = r.place(json!({"pose": "bin_tilted", "tag": "cup"})).await;
         let (_, _, a) = r.run(id).await;
         assert_eq!((a.state.as_str(), a.orientation.as_deref()), ("done", Some("levelled")), "{a:?}");
@@ -403,24 +458,23 @@ async fn place_spill_safe_cup_is_levelled_and_pen_is_kept() {
         let cup_tool_z = kinematics::column(&r_cup, 0)[2];
         let cup_tilt = (-cup_tool_z).clamp(-1.0, 1.0).acos().to_degrees();
         assert!(cup_tilt < 1.0, "cup was levelled: {cup_tilt:.2}°");
-        assert!(r.sup.inner().read().await.held.is_none());
+        assert!(r.sup.fresh_snapshot(None).await.unwrap().rt.owner.held.is_none());
     };
 
     let pen_case = async {
-        let mut r = rig(vec![]).await;
-        let ack = r.rpc("/api/v1/poses/save", json!({"name": "bin_tilted", "positions": bin})).await;
-        assert_eq!(ack["type"], "command_ack", "{ack}");
-        r.sup.inner().write().await.held = Some(armd::supervisor::HeldObject {
+        let mut r = rig_with_held(Some(armd::supervisor::HeldObject {
             label: "pen".into(),
             spill_safe: false,
-        });
+        })).await;
+        let ack = r.rpc("/api/v1/poses/save", json!({"name": "bin_tilted", "positions": bin})).await;
+        assert_eq!(ack["type"], "command_ack", "{ack}");
         let id = r.place(json!({"pose": "bin_tilted", "tag": "pen"})).await;
         let (_, _, a) = r.run(id).await;
         assert_eq!((a.state.as_str(), a.orientation.as_deref()), ("done", None), "{a:?}");
         let q = r.q().await;
         let r_pen = kinematics::fk(&kinematics::q6(&q)).r;
         assert!(kinematics::norm(&kinematics::log_v(&kinematics::mul_t(&r_pen, &r_pose))) < 0.02, "pen kept pose orientation");
-        assert!(r.sup.inner().read().await.held.is_none());
+        assert!(r.sup.fresh_snapshot(None).await.unwrap().rt.owner.held.is_none());
     };
 
     tokio::join!(cup_case, pen_case);

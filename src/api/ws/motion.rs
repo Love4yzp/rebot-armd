@@ -8,7 +8,7 @@ use std::time::Instant;
 use super::*;
 use super::dispatch::{
     AdmissionClass, AuthRequirement, DispatchEntry, DispatchHandler, DispatchKey, ExecutorWsRoute,
-    FrameKind, LeaseRequirement, OwnerDispatchCtx, OwnerReply, ReplyPolicy,
+    FrameKind, LeaseRequirement, ReplyPolicy,
 };
 use crate::api::routes::{FaultAvailability, RouteOwnership};
 use crate::rt_core::requests::motion as req;
@@ -19,8 +19,8 @@ const MAX_LIVE_BRIDGE_ATTEMPTS: usize = 3;
 pub(super) const ENTRIES: &[DispatchEntry] = &[
     DispatchEntry {
         key: DispatchKey::frame(FrameKind::Preset),
-        handler: DispatchHandler::Owner(dispatch_preset),
-        handler_name: "ws::motion::dispatch_preset",
+        handler: DispatchHandler::ExecutorOnly,
+        handler_name: "ws::motion::handle_executor_ws_motion",
         admission: AdmissionClass::Ordinary,
         lease: LeaseRequirement::Required,
         auth: AuthRequirement::None,
@@ -31,8 +31,8 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
     },
     DispatchEntry {
         key: DispatchKey::command("/api/v1/motion/jog"),
-        handler: DispatchHandler::Owner(dispatch_motion_command),
-        handler_name: "ws::motion::dispatch_motion_command",
+        handler: DispatchHandler::ExecutorOnly,
+        handler_name: "ws::motion::handle_executor_ws_motion",
         admission: AdmissionClass::Ordinary,
         lease: LeaseRequirement::Required,
         auth: AuthRequirement::None,
@@ -43,8 +43,8 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
     },
     DispatchEntry {
         key: DispatchKey::command("/api/v1/motion/home"),
-        handler: DispatchHandler::Owner(dispatch_motion_command),
-        handler_name: "ws::motion::dispatch_motion_command",
+        handler: DispatchHandler::ExecutorOnly,
+        handler_name: "ws::motion::handle_executor_ws_motion",
         admission: AdmissionClass::Ordinary,
         lease: LeaseRequirement::Required,
         auth: AuthRequirement::None,
@@ -55,8 +55,8 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
     },
     DispatchEntry {
         key: DispatchKey::command("/api/v1/motion/unload"),
-        handler: DispatchHandler::Owner(dispatch_motion_command),
-        handler_name: "ws::motion::dispatch_motion_command",
+        handler: DispatchHandler::ExecutorOnly,
+        handler_name: "ws::motion::handle_executor_ws_motion",
         admission: AdmissionClass::Ordinary,
         lease: LeaseRequirement::Required,
         auth: AuthRequirement::None,
@@ -82,62 +82,6 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
 pub(super) enum MotionReplyKind {
     Command { request_id: Value },
     Preset { name: String },
-}
-
-pub(super) struct PendingMotion {
-    command_path: &'static str,
-    reply_kind: MotionReplyKind,
-    request: req::MotionRequest,
-    snapshot: req::MotionPlanSnapshot,
-    cache_hit: bool,
-    epoch: u64,
-    generation: u64,
-}
-
-/// Off-lock parsed motion / preset request carried into Lock #1 so WS JSON parsing and
-/// target vector allocation never execute under `SupervisorLock::write()`.
-pub(super) enum PreparsedMotion {
-    Command(Result<req::MotionRequest, ApiError>),
-    Preset {
-        name: String,
-        parsed: Result<req::MotionRequest, ApiError>,
-    },
-}
-
-/// Parse jog/home/unload/preset frames strictly off `SupervisorLock`.
-pub(super) fn preparse_motion_frame(
-    frame_kind: FrameKind,
-    path: Option<&str>,
-    value: &Value,
-) -> Option<PreparsedMotion> {
-    match frame_kind {
-        FrameKind::Command => {
-            let p = path?;
-            if matches!(p, "/api/v1/motion/jog" | "/api/v1/motion/home" | "/api/v1/motion/unload") {
-                Some(PreparsedMotion::Command(parse_motion_command(p, &value["body"])))
-            } else {
-                None
-            }
-        }
-        FrameKind::Preset => {
-            let name = value.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let parsed = parse_preset_request(name.as_str(), value);
-            Some(PreparsedMotion::Preset { name, parsed })
-        }
-        _ => None,
-    }
-}
-
-fn parse_preset_request(name: &str, value: &Value) -> Result<req::MotionRequest, ApiError> {
-    match name {
-        "home" => Ok(req::MotionRequest::home(None)),
-        "park" | "unload" => Ok(req::MotionRequest::park()),
-        _ => {
-            let speed_scale = crate::motion::num(value, "speed_scale").map_err(ArmError::from)?;
-            let target = positions(value.get("positions"))?;
-            Ok(req::MotionRequest::jog(target, None, speed_scale))
-        }
-    }
 }
 
 fn format_motion_ack_from_snap(snap: &AckSnapshot, kind: &MotionReplyKind, started: Started) -> Value {
@@ -187,66 +131,6 @@ fn parse_motion_command(path: &str, body: &Value) -> Result<req::MotionRequest, 
         "/api/v1/motion/home" => Ok(req::MotionRequest::home(body.get("duration_secs").and_then(Value::as_f64))),
         "/api/v1/motion/unload" => Ok(req::MotionRequest::park()),
         _ => Err(invalid_command("Unknown actuator command")),
-    }
-}
-
-fn dispatch_preset(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {
-    if ctx.inner.calibration_busy {
-        return Some(OwnerReply::PresetCalibrationBusy { epoch: ctx.epoch });
-    }
-    // Borrow `Ok(request)` during preflight so any rejected target vector stays owned outside
-    // `SupervisorLock::write()` and is never freed inside the guard.
-    match ctx.preparsed_motion.as_ref() {
-        Some(PreparsedMotion::Preset { name, parsed: Ok(request) }) => {
-            match req::preflight_motion_request_at_with_config(
-                ctx.inner,
-                ctx.stamp,
-                request,
-                Some(ctx.epoch),
-                ctx.received_at,
-                ctx.cached_motion_cfg,
-            ) {
-                Ok((snapshot, cache_hit)) => {
-                    let Some(PreparsedMotion::Preset { name, parsed: Ok(request) }) = ctx.preparsed_motion.take() else {
-                        unreachable!("preparsed preset request validated above");
-                    };
-                    let reply_kind = MotionReplyKind::Preset { name };
-                    *ctx.pending_motion = Some(PendingMotion {
-                        command_path: "preset",
-                        reply_kind,
-                        request,
-                        snapshot,
-                        cache_hit,
-                        epoch: ctx.epoch,
-                        generation: ctx.local_generation,
-                    });
-                    None
-                }
-                Err(e) => Some(OwnerReply::PresetReject {
-                    epoch: ctx.inner.safety.epoch_id(),
-                    name: name.clone(),
-                    error: e.into(),
-                }),
-            }
-        }
-        Some(PreparsedMotion::Preset { parsed: Err(_), .. }) => {
-            let Some(PreparsedMotion::Preset { name, parsed: Err(error) }) = ctx.preparsed_motion.take() else {
-                unreachable!("preparsed preset error matched above");
-            };
-            Some(OwnerReply::PresetReject {
-                epoch: ctx.inner.safety.epoch_id(),
-                name,
-                error,
-            })
-        }
-        _ => {
-            let name = ctx.value.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            Some(OwnerReply::PresetReject {
-                epoch: ctx.inner.safety.epoch_id(),
-                name,
-                error: invalid_command("Missing preparsed preset request"),
-            })
-        }
     }
 }
 
@@ -362,363 +246,6 @@ fn dispatch_gravity_comp_async<'a>(
             }
         }
     })
-}
-
-fn dispatch_motion_command(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {
-    let command_path: &'static str = match ctx.path {
-        "/api/v1/motion/jog" => "/api/v1/motion/jog",
-        "/api/v1/motion/home" => "/api/v1/motion/home",
-        "/api/v1/motion/unload" => "/api/v1/motion/unload",
-        _ => "command",
-    };
-    // Borrow `Ok(request)` during preflight so any rejected target vector stays owned outside
-    // `SupervisorLock::write()` and is never freed inside the guard.
-    match ctx.preparsed_motion.as_ref() {
-        Some(PreparsedMotion::Command(Ok(request))) => {
-            match req::preflight_motion_request_at_with_config(
-                ctx.inner,
-                ctx.stamp,
-                request,
-                Some(ctx.epoch),
-                ctx.received_at,
-                ctx.cached_motion_cfg,
-            ) {
-                Ok((snapshot, cache_hit)) => {
-                    let Some(PreparsedMotion::Command(Ok(request))) = ctx.preparsed_motion.take() else {
-                        unreachable!("preparsed motion request validated above");
-                    };
-                    let reply_kind = MotionReplyKind::Command { request_id: ctx.value["request_id"].clone() };
-                    *ctx.pending_motion = Some(PendingMotion {
-                        command_path,
-                        reply_kind,
-                        request,
-                        snapshot,
-                        cache_hit,
-                        epoch: ctx.epoch,
-                        generation: ctx.local_generation,
-                    });
-                    None
-                }
-                Err(e) => Some(OwnerReply::CommandReject {
-                    epoch: ctx.inner.safety.epoch_id(),
-                    error: e.into(),
-                }),
-            }
-        }
-        Some(PreparsedMotion::Command(Err(_))) => {
-            let Some(PreparsedMotion::Command(Err(error))) = ctx.preparsed_motion.take() else {
-                unreachable!("preparsed motion error matched above");
-            };
-            Some(OwnerReply::CommandReject {
-                epoch: ctx.inner.safety.epoch_id(),
-                error,
-            })
-        }
-        _ => Some(OwnerReply::CommandReject {
-            epoch: ctx.inner.safety.epoch_id(),
-            error: invalid_command("Missing preparsed motion request"),
-        }),
-    }
-}
-
-/// Complete an off-lock jog/home/park/preset preparation and install under a short write lock.
-/// Retries off-lock on `StartDrifted` only (bounded), with zero in-lock planning fallback.
-/// Releases the write guard BEFORE formatting any JSON reply while keeping [`CommandReplyGateGuard`]
-/// active until the caller enqueues the reply on `ordinary_tx` so terminals cannot overtake ACK.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn complete_pending_motion(
-    pending: PendingMotion,
-    stamp: crate::supervisor::AdmissionStamp,
-    recv_supervisor: &Arc<ArmSupervisor>,
-    recv_connection: &str,
-    recv_generation: &AtomicU64,
-    worker_closing: &Arc<AtomicBool>,
-    command_reply_pending: &Arc<AtomicBool>,
-    worker_tasks: &ConnectionTasks,
-) -> Option<(Option<Value>, Option<CommandReplyGateGuard>)> {
-    enum InstallStep {
-        Closed,
-        Detached,
-        LeaseLost { epoch: u64 },
-        Reject { epoch: u64, error: ApiError },
-        Ack { snap: AckSnapshot, started: Started },
-        DeferredParkAck {
-            snap: AckSnapshot,
-            started: Started,
-            action_id: u64,
-            deadline: Instant,
-            notify: Arc<tokio::sync::Notify>,
-        },
-        RetryDrift(req::MotionPlanSnapshot),
-    }
-
-    let PendingMotion { command_path, reply_kind, request, mut snapshot, cache_hit, epoch, generation } = pending;
-    if !cache_hit {
-        recv_supervisor.hub().set_legacy_motion_config_if_newer(Arc::clone(&snapshot.config));
-    }
-    for attempt in 0..MAX_START_DRIFT_RETRIES {
-        let snap_for_plan = snapshot.clone();
-        let req_for_plan = request.clone();
-        let cancel = worker_closing.clone();
-        #[cfg(any(test, feature = "testing"))]
-        let plan_conn = recv_connection.to_string();
-        let planned = tokio::task::spawn_blocking(move || {
-            #[cfg(any(test, feature = "testing"))]
-            maybe_pause_blocking_plan(&plan_conn);
-            if cancel.load(Ordering::Acquire) { return None; }
-            let res = req::prepare_motion(&snap_for_plan, &req_for_plan);
-            if cancel.load(Ordering::Acquire) { return None; }
-            Some(res)
-        })
-        .await;
-        if worker_closing.load(Ordering::SeqCst) { return None; }
-        let prepared = match planned {
-            Ok(None) => return None,
-            Ok(Some(res)) => res,
-            Err(e) => {
-                let epoch_id = recv_supervisor.inner().read().await.safety.epoch_id();
-                let reply = format_motion_reject_at(epoch_id, &reply_kind, ArmError::Internal(format!("motion planner failed: {e}")).into());
-                return Some((Some(reply), None));
-            }
-        };
-
-        // Keep per-connection reply gate closed from BEFORE acquiring the install lock until
-        // the caller enqueues the ACK/reply on `ordinary_tx` so no terminal can overtake ACK.
-        let gate = CommandReplyGateGuard::enter(command_reply_pending, recv_supervisor.hub());
-        let step = {
-            let mut inner = recv_supervisor.inner().write().await;
-            inner.set_command(command_path);
-            if worker_closing.load(Ordering::SeqCst) {
-                InstallStep::Closed
-            } else if inner.detached {
-                InstallStep::Detached
-            } else {
-                #[cfg(any(test, feature = "testing"))]
-                if let Some(hook) = inner.before_install_hook.take() { hook(&mut inner); }
-                if recv_generation.load(Ordering::SeqCst) != generation || !inner.validate_servo_lease(recv_connection, generation) {
-                    InstallStep::LeaseLost { epoch: inner.safety.epoch_id() }
-                } else {
-                    match prepared {
-                        Err(e) => {
-                            let epoch_id = inner.safety.epoch_id();
-                            let err = if Instant::now() > snapshot.authority.deadline {
-                                req::MotionInstallError::DeadlineExpired.into_arm_error(&inner, request.action_kind, Some(epoch))
-                            } else if let Err(err) = inner.preflight_admission(stamp) {
-                                ArmError::from(err)
-                            } else {
-                                e
-                            };
-                            InstallStep::Reject { epoch: epoch_id, error: err.into() }
-                        }
-                        Ok(plan) => {
-                            let installed = match request.kind {
-                                req::MotionKind::Jog => req::install_jog(&mut inner, stamp, &plan.slot, plan.heap_traj, Some(epoch), false),
-                                req::MotionKind::Home => req::install_home(&mut inner, stamp, &plan.slot, plan.heap_traj, Some(epoch), false),
-                                req::MotionKind::Park => req::install_park(&mut inner, stamp, &plan.slot, plan.heap_traj, Some(epoch), false),
-                            };
-                            match installed {
-                                Ok(req::MotionInstalled::Started { action_id, expected_duration_s, .. }) => {
-                                    inner.set_action_id(action_id);
-                                    InstallStep::Ack {
-                                        snap: AckSnapshot::from_inner(&inner),
-                                        started: Some((action_id, expected_duration_s)),
-                                    }
-                                }
-                                Ok(req::MotionInstalled::DeferredContinuation { action_id, expected_duration_s, .. }) => {
-                                    inner.set_action_id(action_id);
-                                    let notify = Arc::clone(&inner.park_continuation_notify);
-                                    let deadline = inner.park_continuation.map_or(snapshot.authority.deadline, |c| c.deadline);
-                                    InstallStep::DeferredParkAck {
-                                        snap: AckSnapshot::from_inner(&inner),
-                                        started: Some((action_id, expected_duration_s)),
-                                        action_id,
-                                        deadline,
-                                        notify,
-                                    }
-                                }
-                                Err(req::MotionInstallError::StartDrifted) if attempt + 1 < MAX_START_DRIFT_RETRIES => {
-                                    if Instant::now() > snapshot.authority.deadline {
-                                        InstallStep::Reject {
-                                            epoch: inner.safety.epoch_id(),
-                                            error: req::MotionInstallError::DeadlineExpired.into_arm_error(&inner, request.action_kind, Some(epoch)).into(),
-                                        }
-                                    } else if let Some(next) = req::MotionPlanSnapshot::refresh_for_drift_retry(&inner, &snapshot) {
-                                        InstallStep::RetryDrift(next)
-                                    } else {
-                                        InstallStep::Reject {
-                                            epoch: inner.safety.epoch_id(),
-                                            error: req::MotionInstallError::PlanStale.into_arm_error(&inner, request.action_kind, Some(epoch)).into(),
-                                        }
-                                    }
-                                }
-                                Err(err) => InstallStep::Reject {
-                                    epoch: inner.safety.epoch_id(),
-                                    error: err.into_arm_error(&inner, request.action_kind, Some(epoch)).into(),
-                                },
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        // Write guard is now released; build every JSON reply strictly off-lock.
-        match step {
-            InstallStep::Closed => return None,
-            InstallStep::Detached => {
-                drop(gate);
-                let ep = recv_supervisor.hub().latest().map(|s| s.obs.epoch_id);
-                let reply = format_status_reject(&reply_kind, 503, "OWNER_TRANSFERRED", "Ownership transferred to RT executor while planning", ep);
-                return Some((Some(reply), None));
-            }
-            InstallStep::LeaseLost { epoch: epoch_id } => {
-                drop(gate);
-                let reply = format_status_reject(&reply_kind, 409, "LEASE_LOST", "This connection lost the lease while planning", Some(epoch_id));
-                return Some((Some(reply), None));
-            }
-            InstallStep::Reject { epoch: epoch_id, error } => {
-                drop(gate);
-                let reply = format_motion_reject_at(epoch_id, &reply_kind, error);
-                return Some((Some(reply), None));
-            }
-            InstallStep::Ack { snap, started } => {
-                let ack = format_motion_ack_from_snap(&snap, &reply_kind, started);
-                return Some((Some(ack), Some(gate)));
-            }
-            InstallStep::DeferredParkAck { snap, started, action_id, deadline, notify } => {
-                spawn_park_continuation(
-                    action_id, epoch, stamp.stop_gen, deadline, recv_connection.to_string(), notify, recv_supervisor.clone(), worker_closing.clone(), worker_tasks,
-                );
-                let ack = format_motion_ack_from_snap(&snap, &reply_kind, started);
-                return Some((Some(ack), Some(gate)));
-            }
-            InstallStep::RetryDrift(next) => {
-                drop(gate);
-                snapshot = next;
-                continue;
-            }
-        }
-    }
-    let (epoch_id, err) = {
-        let inner = recv_supervisor.inner().read().await;
-        (inner.safety.epoch_id(), req::MotionInstallError::PlanStale.into_arm_error(&inner, request.action_kind, Some(epoch)))
-    };
-    Some((Some(format_motion_reject_at(epoch_id, &reply_kind, err.into())), None))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_park_continuation(
-    action_id: u64,
-    epoch: u64,
-    request_stop_gen: u64,
-    deadline: Instant,
-    #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
-    connection_id: String,
-    notify: Arc<tokio::sync::Notify>,
-    supervisor: Arc<ArmSupervisor>,
-    closing: Arc<AtomicBool>,
-    worker_tasks: &ConnectionTasks,
-) {
-    worker_tasks.spawn(async move {
-        let mut retries = 0usize;
-        loop {
-            let disconnected = closing.load(Ordering::Acquire);
-            let expired = Instant::now() > deadline;
-            if disconnected || expired {
-                let mut inner = supervisor.inner().write().await;
-                inner.set_command("/api/v1/motion/unload");
-                inner.set_action_id(action_id);
-                if !inner.detached {
-                    let (code, text) = if expired {
-                        ("DEADLINE_EXPIRED", "Park continuation exceeded original request deadline")
-                    } else {
-                        ("UNLOAD_FAILED", "Park continuation disconnected")
-                    };
-                    req::fail_park_continuation(&mut inner, action_id, code, text);
-                }
-                return;
-            }
-            let notified = notify.notified();
-            let cached_cfg = supervisor.get_fresh_legacy_motion_config().await;
-            let ready_snapshot = {
-                let inner = supervisor.inner().read().await;
-                if inner.detached || inner.current_stop_gen() != request_stop_gen { return; }
-                let Some(cont) = inner.park_continuation.filter(|c| c.action_id == action_id) else { return; };
-                if cont.phase == crate::supervisor::ParkContinuationPhase::ReadyForPlan {
-                    let (mut snap, cache_hit) = req::MotionPlanSnapshot::from_supervisor_with_cached_config(
-                        &inner,
-                        cached_cfg.as_ref(),
-                    );
-                    snap.authority.stop_generation = request_stop_gen;
-                    snap.authority.deadline = cont.deadline;
-                    Some((snap, cache_hit))
-                } else {
-                    None
-                }
-            };
-            drop(cached_cfg);
-            let Some((snap, cache_hit)) = ready_snapshot else {
-                let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(50));
-                if !wait.is_zero() {
-                    let _ = tokio::time::timeout(wait, notified).await;
-                }
-                continue;
-            };
-            if !cache_hit {
-                supervisor.hub().set_legacy_motion_config_if_newer(Arc::clone(&snap.config));
-            }
-            let cancel = closing.clone();
-            #[cfg(any(test, feature = "testing"))]
-            let plan_conn = connection_id.clone();
-            let planned = tokio::task::spawn_blocking(move || {
-                #[cfg(any(test, feature = "testing"))]
-                maybe_pause_blocking_plan(&plan_conn);
-                if cancel.load(Ordering::Acquire) { return None; }
-                Some(req::prepare_motion(&snap, &req::MotionRequest::park()))
-            }).await;
-            let mut inner = supervisor.inner().write().await;
-            inner.set_command("/api/v1/motion/unload");
-            inner.set_action_id(action_id);
-            if inner.detached { return; }
-            if inner.current_stop_gen() != request_stop_gen
-                || !inner.park_continuation.is_some_and(|c| c.action_id == action_id)
-            {
-                return;
-            }
-            let disconnected = closing.load(Ordering::Acquire);
-            let expired = Instant::now() > deadline;
-            if disconnected || expired {
-                let (code, text) = if expired {
-                    ("DEADLINE_EXPIRED", "Park continuation exceeded original request deadline before install")
-                } else {
-                    ("UNLOAD_FAILED", "Park continuation disconnected before install")
-                };
-                req::fail_park_continuation(&mut inner, action_id, code, text);
-                return;
-            }
-            let plan = match planned {
-                Ok(Some(Ok(p))) => p,
-                Ok(Some(Err(e))) => {
-                    req::fail_park_continuation(&mut inner, action_id, crate::rt_core::ops::static_code(e), "Park planning failed after continuation");
-                    return;
-                }
-                _ => {
-                    req::fail_park_continuation(&mut inner, action_id, "UNLOAD_FAILED", "Park continuation planner aborted");
-                    return;
-                }
-            };
-            match req::install_park_continuation(&mut inner, action_id, &plan.slot, plan.heap_traj, Some(epoch), false) {
-                Ok(_) => return,
-                Err(req::MotionInstallError::StartDrifted) if retries + 1 < MAX_START_DRIFT_RETRIES => {
-                    retries += 1;
-                    continue;
-                }
-                Err(e) => {
-                    req::fail_park_continuation(&mut inner, action_id, e.code(), "Park continuation failed validation");
-                    return;
-                }
-            }
-        }
-    });
 }
 
 /// `scale` (number) and `damping_kd` (number for all six arm joints, or six numbers).

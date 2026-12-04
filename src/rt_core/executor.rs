@@ -25,7 +25,7 @@ use super::{
     requests, rt_gate, safe_hold, sched, session, stream, urgent,
 };
 use super::broker::{BootId, Broker, Capacities, ClientId};
-use super::config_iface::{ConfigAuthority, ConfigDomain, ConfigProposal, Reservation};
+use super::config_iface::{ConfigDomain, ConfigProposal, Reservation};
 use super::ids::ArmId;
 use super::mailbox::TargetWriter;
 use super::ops::{

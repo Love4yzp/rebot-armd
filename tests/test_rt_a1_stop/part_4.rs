@@ -9,23 +9,26 @@ async fn stop_never_cancels_or_blocks_queued_torque_disable_on_ws_and_rt_broker(
         cfg.lease_timeout_ms = 30_000;
         let sup = Arc::new(ArmSupervisor::new(cfg));
         let addr = serve(sup.clone()).await;
+        let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+        wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
         let (mut ws, gen) = controller(addr).await;
-        let ep0 = sup.get_observation().await.epoch_id;
+        let ep0 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
         assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-        assert!(sup.inner().read().await.is_torqued);
-        let ep = sup.get_observation().await.epoch_id;
-        let conn_id = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
+        assert!(sup.fresh_snapshot(None).await.unwrap().obs.is_torqued);
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+        let conn_id = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
+        let _plan_guard = BlockingPlanHookGuard(conn_id.clone());
         let base_req = 8500 + (idx as u64) * 100;
 
-        // Hold worker on a first jog so a queued jog AND a queued torque-off sit in `ordinary_queue`.
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, true);
+        // Hold worker in off-lock jog planning so a queued jog AND a queued torque-off sit in `ordinary_queue`.
+        armd::api::ws::set_test_ws_blocking_plan_paused(&conn_id, true);
         send(&mut ws, json!({
             "type": "command", "request_id": base_req + 1, "generation": gen, "epoch_id": ep,
             "path": "/api/v1/motion/jog",
             "body": {"target_positions": [0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 0.5}
         })).await;
         wait_until(Duration::from_secs(1), || {
-            armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn_id) >= 1
+            armd::api::ws::test_ws_blocking_plan_blocked_count(&conn_id) >= 1
         }).await;
         send(&mut ws, json!({
             "type": "command", "request_id": base_req + 2, "generation": gen, "epoch_id": ep,
@@ -54,7 +57,7 @@ async fn stop_never_cancels_or_blocks_queued_torque_disable_on_ws_and_rt_broker(
             }
         }
         assert_eq!(replies.get(&(base_req + 4)).and_then(|v| v["type"].as_str()), Some("command_ack"));
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, false);
+        armd::api::ws::set_test_ws_blocking_plan_paused(&conn_id, false);
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while replies.len() < 4 && Instant::now() < deadline {
@@ -68,7 +71,8 @@ async fn stop_never_cancels_or_blocks_queued_torque_disable_on_ws_and_rt_broker(
         assert_eq!(replies[&(base_req + 2)]["type"], "command_reject", "{disable_path}: jog2 {:?}", replies[&(base_req + 2)]);
         assert_eq!(replies[&(base_req + 2)]["code"], "STOPPED");
         assert_eq!(replies[&(base_req + 3)]["type"], "command_ack", "{disable_path}: queued disable must execute after Stop: {:?}", replies[&(base_req + 3)]);
-        assert!(!sup.inner().read().await.is_torqued, "{disable_path}: torque must be disabled");
+        assert!(!sup.fresh_snapshot(None).await.unwrap().obs.is_torqued, "{disable_path}: torque must be disabled");
+        handle.stop_and_join();
     }
 
     // (b) RT broker ImmediateOp::TorqueOff (driverless) and TransitionOp::TorqueOff (with driver)

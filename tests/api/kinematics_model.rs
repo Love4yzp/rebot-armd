@@ -368,17 +368,11 @@ async fn legacy_ws_token_frames_are_rejected_without_mutating_target() {
     assert_eq!(next(&mut ws, "servo_reject").await["reason"], "not_rt_executor");
     assert_eq!(sup.inner().read().await.target_positions, baseline);
 
-    // Rejections do not consume a sequence number or disable the untagged route.
+    // Untagged legacy WS servo frames are also refused (`not_rt_executor`) without mutating target.
     let plain = json!({ "type":"servo", "sequence_id":1, "positions":q, "epoch_id":epoch, "generation":generation });
     ws.send(Message::Text(plain.to_string().into())).await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if sup.inner().read().await.target_positions == q {
-            break;
-        }
-        assert!(Instant::now() < deadline, "untagged frame did not install");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    assert_eq!(next(&mut ws, "servo_reject").await["reason"], "not_rt_executor");
+    assert_eq!(sup.inner().read().await.target_positions, baseline);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

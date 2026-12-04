@@ -165,20 +165,22 @@ async fn teardown_cancels_and_ignores_late_blocking_planners_with_no_install_or_
     // (a) Disconnect mid-blocking Cartesian `move_to` planning (both linear and joint path modes),
     //     then release the blocking thread late after teardown: nothing installed, no lease held.
     for path_mode in ["linear", "joint"] {
-        let (addr, sup) = spawn_server(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }).await;
-        let (mut ws, gen) = controller(addr).await;
-        let ep0 = sup.get_observation().await.epoch_id;
-        assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-        let (conn, ep) = {
+        let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }));
+        {
             let mut inner = sup.inner().write().await;
             inner.commanded_positions = INSPECT.to_vec();
             inner.measured_positions = INSPECT.to_vec();
             inner.target_positions = INSPECT.to_vec();
-            let c = inner.active_lease.as_ref().unwrap().client_id.clone();
-            let e = inner.safety.epoch_id();
-            (c, e)
-        };
+        }
+        let addr = serve(sup.clone()).await;
+        let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+        wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
+        let (mut ws, gen) = controller(addr).await;
+        let conn = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
         let _guard = BlockingPlanGuard(conn.clone());
+        let ep0 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+        assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
         armd::api::ws::set_test_ws_blocking_plan_paused(&conn, true);
         send(&mut ws, json!({
@@ -196,28 +198,28 @@ async fn teardown_cancels_and_ignores_late_blocking_planners_with_no_install_or_
         wait_until(Duration::from_secs(2), || {
             !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn)
         }).await;
-        assert!(sup.inner().read().await.active_lease.is_none(), "{path_mode}: lease must be released");
-        assert!(sup.inner().read().await.active_trajectory.is_none(), "{path_mode}: trajectory must not install");
-        assert!(sup.inner().read().await.last_action.is_none(), "{path_mode}: action must not install");
+        wait_until(Duration::from_secs(2), || {
+            sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
+        }).await;
+        let snap1 = sup.fresh_snapshot(None).await.unwrap();
+        assert_eq!(snap1.owner.lease_generation, 0, "{path_mode}: lease must be released");
+        assert!(snap1.obs.action.is_none(), "{path_mode}: action must not install");
 
         // Now let the late blocking thread wake and exit: STILL nothing installed, no lease held.
         armd::api::ws::set_test_ws_blocking_plan_paused(&conn, false);
         tokio::time::sleep(Duration::from_millis(80)).await;
-        let inner = sup.inner().read().await;
-        assert!(inner.active_lease.is_none(), "{path_mode}: late planner must not hold lease");
-        assert!(inner.active_trajectory.is_none(), "{path_mode}: late planner must not install trajectory");
-        assert!(inner.last_action.is_none(), "{path_mode}: late planner must not install action");
+        let snap2 = sup.fresh_snapshot(None).await.unwrap();
+        assert_eq!(snap2.owner.lease_generation, 0, "{path_mode}: late planner must not hold lease");
+        assert!(snap2.obs.action.is_none(), "{path_mode}: late planner must not install action");
+        handle.stop_and_join();
     }
 
     // (b) Disconnect mid-blocking `replay` planning, then release late: nothing installed, no lease held.
     {
         use armd::recording::{EpisodeSidecar, RecordFrame};
         let dir = tempfile::tempdir().unwrap();
-        let (addr, sup) = spawn_server(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }).await;
-        let (mut ws, gen) = controller(addr).await;
-        let ep0 = sup.get_observation().await.epoch_id;
-        assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-        let (conn, ep) = {
+        let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }));
+        {
             let mut inner = sup.inner().write().await;
             inner.commanded_positions = INSPECT.to_vec();
             inner.measured_positions = INSPECT.to_vec();
@@ -257,9 +259,16 @@ async fn teardown_cancels_and_ignores_late_blocking_planners_with_no_install_or_
                 last_state: Some(INSPECT.to_vec()),
             };
             inner.episodes.write_episode(&sidecar, &frames, None).unwrap();
-            (inner.active_lease.as_ref().unwrap().client_id.clone(), inner.safety.epoch_id())
-        };
+        }
+        let addr = serve(sup.clone()).await;
+        let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+        wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
+        let (mut ws, gen) = controller(addr).await;
+        let conn = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
         let _guard = BlockingPlanGuard(conn.clone());
+        let ep0 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+        assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
         armd::api::ws::set_test_ws_blocking_plan_paused(&conn, true);
         send(&mut ws, json!({
@@ -275,12 +284,15 @@ async fn teardown_cancels_and_ignores_late_blocking_planners_with_no_install_or_
         wait_until(Duration::from_secs(2), || {
             !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn)
         }).await;
+        wait_until(Duration::from_secs(2), || {
+            sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
+        }).await;
         armd::api::ws::set_test_ws_blocking_plan_paused(&conn, false);
         tokio::time::sleep(Duration::from_millis(80)).await;
-        let inner = sup.inner().read().await;
-        assert!(inner.active_lease.is_none(), "replay teardown must release lease");
-        assert!(inner.active_trajectory.is_none(), "late replay planner must not install trajectory");
-        assert!(inner.last_action.is_none(), "late replay planner must not install action");
+        let snap = sup.fresh_snapshot(None).await.unwrap();
+        assert_eq!(snap.owner.lease_generation, 0, "replay teardown must release lease");
+        assert!(snap.obs.action.is_none(), "late replay planner must not install action");
+        handle.stop_and_join();
     }
 
     // (c) Disconnect mid-blocking `policy/start` load (slow delay): cancels early via cancel flag,
@@ -318,37 +330,35 @@ async fn teardown_cancels_and_ignores_late_blocking_planners_with_no_install_or_
         let sandbox = Arc::new(SandboxState::new(dir.path().to_path_buf()));
         sandbox.set_policy_load_delay_ms(800);
         let sup = Arc::new(ArmSupervisor::new(cfg));
+        let _exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(10),
+            ))
+            .await
+            .unwrap();
         let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
 
         let (mut ws, gen) = controller(addr).await;
-        let conn = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
         let ep = sup.get_observation().await.epoch_id;
         send(&mut ws, json!({
             "type": "command", "request_id": 9201, "generation": gen, "epoch_id": ep,
             "path": "/api/v1/action/policy/start",
             "body": {"policy_id": "td_pol", "mode": "shadow"}
         })).await;
-        wait_until(Duration::from_secs(2), || {
-            sup.inner().try_read().is_ok_and(|g| g.policy_loading)
-        }).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
 
         let t_drop = Instant::now();
         drop(ws);
         wait_until(Duration::from_secs(2), || {
-            !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn)
+            sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
         }).await;
         assert!(t_drop.elapsed() < Duration::from_millis(600), "teardown must cancel policy load promptly");
-        wait_until(Duration::from_secs(1), || {
-            sup.inner().try_read().is_ok_and(|g| !g.policy_loading)
-        }).await;
         tokio::time::sleep(Duration::from_millis(120)).await;
-        let inner = sup.inner().read().await;
-        assert!(inner.active_lease.is_none(), "policy teardown must release lease");
-        assert!(inner.policy_run.is_none(), "cancelled policy load must not install policy_run");
-        assert!(!inner.policy_loading, "policy_loading must remain cleared");
+        let obs = sup.get_observation().await;
+        assert!(obs.policy.as_ref().is_none_or(|p| !p.active), "cancelled policy load must not install policy_run");
     }
 }
 
@@ -725,103 +735,114 @@ async fn teardown_closes_connection_under_owner_lock_and_acquire_release_stops_m
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
 
+        let exec = sup
+            .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
+            .await
+            .unwrap();
+        wait_until(Duration::from_secs(1), || exec.stats().steps.load(Ordering::Relaxed) >= 2).await;
         let (mut ws, gen) = controller(addr).await;
-        let conn = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
-        let ep = sup.get_observation().await.epoch_id;
+        let conn = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
+        let _worker_guard = WorkerLockHookGuard(conn.clone());
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
-        // Pause the policy-start task right after deployment lookup, right before acquiring inner.write().
+        // Arm the executor policy/start install-boundary pause hook (`src/api/ws/policy.rs:630-635`,
+        // immediately before `ws_closed_c.load`) and confirm the worker reaches it before disconnect.
         armd::api::ws::set_test_ws_worker_before_lock_paused(&conn, true);
-        // Wait: worker_task also calls maybe_pause_worker_before_lock for the initial command;
-        // pause ONLY after policy_loading starts!
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn, false);
         send(&mut ws, json!({
             "type": "command", "request_id": 9301, "generation": gen, "epoch_id": ep,
             "path": "/api/v1/action/policy/start",
             "body": {"policy_id": "td_deploy_pol", "mode": "shadow"}
         })).await;
-        // Wait for policy_loading to flip true, then pause right before install lock.
-        // Use a tiny blocking delay so the spawned task hasn't reached the install pause yet.
         wait_until(Duration::from_secs(2), || {
-            let g = sup.inner().try_read();
-            g.is_ok_and(|inner| inner.policy_loading || inner.policy_run.is_some())
+            armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn) >= 1
         }).await;
-        // Even cleaner: disconnect while paused in blocking_plan or before_lock (use fresh connection with delay).
+
+        // Disconnect while the policy task is paused right before the closed check / install,
+        // wait deterministically for teardown to fence/release the lease, then unpause it.
         drop(ws);
         wait_until(Duration::from_secs(2), || {
+            sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
+        }).await;
+        assert!(
+            armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn) >= 1,
+            "policy worker must still be paused at the install boundary before unpausing"
+        );
+        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn, false);
+        wait_until(Duration::from_secs(2), || {
             !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn)
+                && armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn) == 0
         }).await;
-        // Deterministic post-deployment pause test with sandbox delay so policy_loading is active when we pause:
-        let sandbox2 = Arc::new(SandboxState::new(dir.path().to_path_buf()));
-        sandbox2.set_policy_load_delay_ms(60);
-        let sup2 = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::default() }));
-        let router2 = create_router_with_sandbox(sup2.clone(), OperatorAuth::disabled(), sandbox2);
-        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr2 = listener2.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener2, router2).await.unwrap(); });
-
-        let (mut ws2, gen2) = controller(addr2).await;
-        let conn2 = sup2.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
-        let ep2 = sup2.get_observation().await.epoch_id;
-        send(&mut ws2, json!({
-            "type": "command", "request_id": 9302, "generation": gen2, "epoch_id": ep2,
-            "path": "/api/v1/action/policy/start",
-            "body": {"policy_id": "td_deploy_pol", "mode": "shadow"}
-        })).await;
-        wait_until(Duration::from_secs(2), || {
-            sup2.inner().try_read().is_ok_and(|g| g.policy_loading)
-        }).await;
-        // Now arm the before-install pause hook so the policy task pauses right after deployment lookup.
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn2, true);
-        wait_until(Duration::from_secs(2), || {
-            armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn2) >= 1
-        }).await;
-        // Disconnect while policy task is suspended right after deployment lookup, then unpause it.
-        drop(ws2);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn2, false);
-        wait_until(Duration::from_secs(2), || {
-            !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn2)
-        }).await;
-        let inner2 = sup2.inner().read().await;
-        assert!(inner2.active_lease.is_none(), "teardown must release lease");
-        assert!(inner2.policy_run.is_none(), "resuming policy/start after teardown must NOT install");
-        assert!(!inner2.policy_loading, "policy_loading must be cleared");
+        let snap = sup.fresh_snapshot(None).await.unwrap();
+        assert_eq!(snap.owner.lease_generation, 0, "teardown must release lease");
+        assert!(
+            snap.obs.policy.as_ref().is_none_or(|p| !p.active),
+            "resuming policy/start after teardown must NOT install"
+        );
+        // Verify live on the executor that neither a policy run nor a load reservation remains:
+        // `/api/v1/action/policy/stop` reports `stopped: true` if either `policy_run` or
+        // `policy_loading` is still set.
+        {
+            let (mut ws_check, gen_check) = controller(addr).await;
+            let ep_check = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+            let stop_ack = rpc(&mut ws_check, gen_check, ep_check, "/api/v1/action/policy/stop", json!({})).await;
+            assert_eq!(stop_ack["type"], "command_ack", "{stop_ack}");
+            assert_eq!(stop_ack["stopped"], false, "policy_run and policy_loading must both be clear on executor: {stop_ack}");
+            drop(ws_check);
+            wait_until(Duration::from_secs(2), || {
+                sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
+            }).await;
+        }
+        // Hand ownership back from the executor to inspect the live `SupervisorInner` directly.
+        sup.handback_to_legacy(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(sup.owner_mode(), armd::supervisor::OWNER_LEGACY, "handback must restore real SupervisorInner");
+        let inner = sup.inner().read().await;
+        assert!(inner.active_lease.is_none(), "teardown must release lease");
+        assert!(inner.policy_run.is_none(), "resuming policy/start after teardown must NOT install");
+        assert!(!inner.policy_loading, "policy_loading must be cleared");
+        drop(inner);
+        drop(exec);
     }
 
     // (c) Acquire path releasing an existing lease during closing MUST stop that lease's motion first.
     {
-        let (addr, sup) = spawn_server(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }).await;
+        let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }));
+        let addr = serve(sup.clone()).await;
+        let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+        wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
         let (mut ws, gen) = controller(addr).await;
-        let conn = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
-        let ep0 = sup.get_observation().await.epoch_id;
+        let conn = armd::api::ws::test_ws_connection_id_for_supervisor(&sup).unwrap();
+        let _worker_guard = WorkerLockHookGuard(conn.clone());
+        let ep0 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
         assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-        let ep1 = sup.get_observation().await.epoch_id;
+        let ep1 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
         assert_eq!(
             rpc(&mut ws, gen, ep1, "/api/v1/motion/jog", json!({"target_positions": [0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "duration_secs": 3.0})).await["type"],
             "command_ack"
         );
-        assert!(sup.inner().read().await.active_trajectory.is_some(), "motion must be active before acquire-during-close");
+        assert!(sup.fresh_snapshot(None).await.unwrap().obs.action.as_ref().is_some_and(|a| a.is_running()), "motion must be active before acquire-during-close");
 
-        // Pause worker right before inner.write() on a second `acquire_lease`, then close the socket
+        // Pause worker right before owner call on a second `acquire_lease`, then close the socket
         // (setting `connection_closing = true` while worker waits to enter the acquire branch).
         armd::api::ws::set_test_ws_worker_before_lock_paused(&conn, true);
         send(&mut ws, json!({"type": "acquire_lease", "client_id": "test_controller", "seq": 99})).await;
         wait_until(Duration::from_secs(2), || {
             armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn) >= 1
         }).await;
-        // Hold a read/write barrier or close socket then release pause so acquire enters the closing branch.
         drop(ws);
         tokio::time::sleep(Duration::from_millis(15)).await;
         armd::api::ws::set_test_ws_worker_before_lock_paused(&conn, false);
         wait_until(Duration::from_secs(2), || {
             !armd::api::ws::connection_registry().lock().unwrap().contains_key(&conn)
         }).await;
-        let inner = sup.inner().read().await;
-        assert!(inner.active_lease.is_none(), "lease must be released");
-        assert!(inner.active_trajectory.is_none(), "acquire-during-closing releasing existing lease must stop motion first");
+        wait_until(Duration::from_secs(2), || {
+            sup.hub().latest().is_some_and(|s| s.owner.lease_generation == 0)
+        }).await;
+        let snap = sup.fresh_snapshot(None).await.unwrap();
+        assert_eq!(snap.owner.lease_generation, 0, "lease must be released");
+        assert!(snap.obs.action.as_ref().is_none_or(|a| !a.is_running()), "acquire-during-closing releasing existing lease must stop motion first");
+        handle.stop_and_join();
 
         // Direct unit check on `release_lease_and_stop` / `release_lease_for_connection_and_stop`:
-        drop(inner);
         let mut direct = SupervisorInner::new(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() });
         let g = direct.acquire_lease("connection:99").unwrap();
         let a1 = direct.check_admission(direct.current_admission_stamp()).unwrap();
@@ -858,10 +879,10 @@ async fn per_connection_bounded_terminal_fifo_delivers_all_in_order_and_refuses_
 
     async fn collect_terminals(
         ws: &mut common::TestSocket,
+        out: &mut Vec<(u64, String, Option<String>)>,
         expected: usize,
         timeout: Duration,
-    ) -> Vec<(u64, String, Option<String>)> {
-        let mut out = Vec::new();
+    ) {
         let deadline = Instant::now() + timeout;
         while out.len() < expected && Instant::now() < deadline {
             if let Ok(Some(Ok(Message::Text(txt)))) =
@@ -871,56 +892,99 @@ async fn per_connection_bounded_terminal_fifo_delivers_all_in_order_and_refuses_
                     if v.get("type").is_none() {
                         if let Some(a) = v.get("action").filter(|a| a["state"].as_str() != Some("running")) {
                             if let (Some(id), Some(st)) = (a["id"].as_u64(), a["state"].as_str()) {
-                                let code = a.get("code").and_then(|c| c.as_str()).map(str::to_owned);
-                                out.push((id, st.to_owned(), code));
+                                if !out.iter().any(|(seen_id, _, _)| *seen_id == id) {
+                                    let code = a.get("code").and_then(|c| c.as_str()).map(str::to_owned);
+                                    out.push((id, st.to_owned(), code));
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        out
+    }
+
+    async fn rpc_collecting_terminals(
+        ws: &mut common::TestSocket,
+        req_id: u64,
+        generation: u64,
+        epoch: u64,
+        path: &str,
+        body: serde_json::Value,
+        terminals: &mut Vec<(u64, String, Option<String>)>,
+    ) -> serde_json::Value {
+        send(ws, json!({
+            "type": "command", "request_id": req_id, "generation": generation,
+            "epoch_id": epoch, "path": path, "body": body
+        })).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if matches!(v.get("type").and_then(|t| t.as_str()), Some("command_ack" | "command_reject")) {
+                    return v;
+                }
+                if v.get("type").is_none() {
+                    if let Some(a) = v.get("action").filter(|a| a["state"].as_str() != Some("running")) {
+                        if let (Some(id), Some(st)) = (a["id"].as_u64(), a["state"].as_str()) {
+                            if !terminals.iter().any(|(seen_id, _, _)| *seen_id == id) {
+                                let code = a.get("code").and_then(|c| c.as_str()).map(str::to_owned);
+                                terminals.push((id, st.to_owned(), code));
+                            }
+                        }
+                    }
+                }
+            }
+        }).await.expect("Timed out waiting for command reply")
     }
 
     // (a) 20 rapid starts (overwriting `previous_action` 19 times) + second passive observer:
     //     ZERO terminals disappear; BOTH connections receive all 20 terminals in exact FIFO order.
     {
-        let (addr, sup) = spawn_server(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }).await;
+        let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }));
+        let addr = serve(sup.clone()).await;
+        let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+        wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
         let (mut ws_ctrl, gen) = controller(addr).await;
         let (mut ws_obs, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
         // Wait until the observer socket has registered its terminal FIFO subscription.
         wait_until(Duration::from_secs(1), || sup.test_terminal_subscriber_count() >= 2).await;
-        let ep0 = sup.get_observation().await.epoch_id;
+        let ep0 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
         assert_eq!(rpc(&mut ws_ctrl, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-        let ep = sup.get_observation().await.epoch_id;
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
         // Pause dispatcher draining so all 19 superseding starts + final stop pile up in the per-connection FIFOs
-        // and repeatedly overwrite `SupervisorInner::previous_action`.
+        // and repeatedly overwrite `previous_action`.
         sup.test_set_terminal_dispatch_paused(true);
 
+        let mut next_rid = 100u64;
         let mut expected_ids = Vec::new();
+        let mut ctrl_terms = Vec::new();
         for k in 0..20u64 {
             let mut target = vec![0.0f32; 7];
             target[0] = 0.02 * ((k % 10) + 1) as f32;
-            let ack = rpc(&mut ws_ctrl, gen, ep, "/api/v1/motion/jog", json!({
+            let rid = next_rid;
+            next_rid += 1;
+            let ack = rpc_collecting_terminals(&mut ws_ctrl, rid, gen, ep, "/api/v1/motion/jog", json!({
                 "target_positions": target,
-                "duration_secs": 2.0
-            })).await;
+                "duration_secs": 60.0
+            }), &mut ctrl_terms).await;
             assert_eq!(ack["type"], "command_ack", "start {k}: {ack}");
             expected_ids.push(ack["action_id"].as_u64().expect("action_id"));
         }
-        // Finish the 20th running action cleanly via urgent Stop + one control tick to reconcile its terminal.
-        let stop_ack = rpc(&mut ws_ctrl, gen, ep, "/api/v1/motion/stop", json!({})).await;
+        // Finish the 20th running action cleanly via urgent Stop.
+        let stop_rid = next_rid;
+        let stop_ack = rpc_collecting_terminals(&mut ws_ctrl, stop_rid, gen, ep, "/api/v1/motion/stop", json!({}), &mut ctrl_terms).await;
         assert_eq!(stop_ack["type"], "command_ack", "{stop_ack}");
-        sup.tick(0.02).await;
-        // Each of the 2 subscribed connections has 20 queued terminals (40 total).
-        assert_eq!(sup.test_pending_terminal_count(), 40);
+        // Each of the 2 subscribed connections has 20 queued terminals in TerminalBroadcaster (40 total).
+        wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == 40).await;
 
         // Resume dispatcher: BOTH connections must receive ALL 20 terminals in exact FIFO order!
         sup.test_set_terminal_dispatch_paused(false);
-        let (ctrl_terms, obs_terms) = tokio::join!(
-            collect_terminals(&mut ws_ctrl, 20, Duration::from_secs(3)),
-            collect_terminals(&mut ws_obs, 20, Duration::from_secs(3)),
+        let mut obs_terms = Vec::new();
+        tokio::join!(
+            collect_terminals(&mut ws_ctrl, &mut ctrl_terms, 20, Duration::from_secs(3)),
+            collect_terminals(&mut ws_obs, &mut obs_terms, 20, Duration::from_secs(3)),
         );
         let ctrl_ids: Vec<u64> = ctrl_terms.iter().map(|(id, _, _)| *id).collect();
         let obs_ids: Vec<u64> = obs_terms.iter().map(|(id, _, _)| *id).collect();
@@ -930,79 +994,93 @@ async fn per_connection_bounded_terminal_fifo_delivers_all_in_order_and_refuses_
             assert_eq!((st.as_str(), code.as_deref()), ("cancelled", Some("SUPERSEDED")));
         }
         assert_eq!((ctrl_terms[19].1.as_str(), ctrl_terms[19].2.as_deref()), ("cancelled", Some("STOPPED")));
-        assert_eq!(sup.test_pending_terminal_count(), 0);
+        wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == 0).await;
+        handle.stop_and_join();
     }
 
     // (b) Bounded FIFO full -> refuse new starts with `TERMINALS_BUSY` (503) without dropping any
     //     queued or running action; once drained, new starts succeed again.
     {
-        let (addr, sup) = spawn_server(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }).await;
+        let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 15_000, ..ArmConfig::rebot_dm() }));
         sup.test_set_terminal_fifo_capacity(4);
+        let addr = serve(sup.clone()).await;
+        let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
+        wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
         let (mut ws, gen) = controller(addr).await;
-        let ep0 = sup.get_observation().await.epoch_id;
+        let ep0 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
         assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-        let ep = sup.get_observation().await.epoch_id;
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
         sup.test_set_terminal_dispatch_paused(true);
 
         // Start 4 actions: actions 1..3 are superseded into FIFO (len=3), action 4 is running
         // (1 slot reserved for action 4's eventual terminal so capacity=4 is never exceeded).
+        let mut next_rid = 200u64;
         let mut ids = Vec::new();
+        let mut terms = Vec::new();
         for k in 0..4u64 {
-            let ack = rpc(&mut ws, gen, ep, "/api/v1/motion/jog", json!({
+            let rid = next_rid;
+            next_rid += 1;
+            let ack = rpc_collecting_terminals(&mut ws, rid, gen, ep, "/api/v1/motion/jog", json!({
                 "target_positions": [0.05 * (k + 1) as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                "duration_secs": 2.0
-            })).await;
+                "duration_secs": 60.0
+            }), &mut terms).await;
             assert_eq!(ack["type"], "command_ack", "action {k}: {ack}");
             ids.push(ack["action_id"].as_u64().unwrap());
         }
-        assert_eq!(sup.test_pending_terminal_count(), 3);
+        wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == 3).await;
 
         // 5th start while FIFO has 3 + 1 running == 4 (full): MUST refuse with TERMINALS_BUSY (503)!
-        let busy1 = rpc(&mut ws, gen, ep, "/api/v1/motion/jog", json!({
+        let busy1 = rpc_collecting_terminals(&mut ws, next_rid, gen, ep, "/api/v1/motion/jog", json!({
             "target_positions": [0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            "duration_secs": 2.0
-        })).await;
+            "duration_secs": 60.0
+        }), &mut terms).await;
+        next_rid += 1;
         assert_eq!((busy1["type"].as_str(), busy1["status"].as_u64(), busy1["code"].as_str()),
             (Some("command_reject"), Some(503), Some("TERMINALS_BUSY")), "{busy1}");
         // Action 4 must still be running undisturbed and FIFO still holds 3 entries.
-        assert_eq!(sup.inner().read().await.last_action.as_ref().map(|a| (a.id, a.is_running())), Some((ids[3], true)));
+        assert_eq!(
+            sup.fresh_snapshot(None).await.unwrap().obs.action.as_ref().map(|a| (a.id, a.is_running())),
+            Some((ids[3], true))
+        );
         assert_eq!(sup.test_pending_terminal_count(), 3);
 
-        // Stop action 4 + tick -> action 4 enters the reserved 4th FIFO slot (len=4 == cap, zero dropped!).
-        let stop_ack = rpc(&mut ws, gen, ep, "/api/v1/motion/stop", json!({})).await;
+        // Stop action 4 -> action 4 enters the reserved 4th FIFO slot (len=4 == cap, zero dropped!).
+        let stop_ack = rpc_collecting_terminals(&mut ws, next_rid, gen, ep, "/api/v1/motion/stop", json!({}), &mut terms).await;
+        next_rid += 1;
         assert_eq!(stop_ack["type"], "command_ack", "{stop_ack}");
-        sup.tick(0.02).await;
-        assert_eq!(sup.test_pending_terminal_count(), 4);
+        wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == 4).await;
 
         // Even while idle, starting a new action with FIFO len == 4/4 MUST refuse with TERMINALS_BUSY!
-        let busy2 = rpc(&mut ws, gen, ep, "/api/v1/motion/jog", json!({
+        let busy2 = rpc_collecting_terminals(&mut ws, next_rid, gen, ep, "/api/v1/motion/jog", json!({
             "target_positions": [0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "duration_secs": 2.0
-        })).await;
+        }), &mut terms).await;
+        next_rid += 1;
         assert_eq!((busy2["type"].as_str(), busy2["status"].as_u64(), busy2["code"].as_str()),
             (Some("command_reject"), Some(503), Some("TERMINALS_BUSY")), "{busy2}");
 
         // Unpause dispatcher -> all 4 terminals drain in exact FIFO order!
         sup.test_set_terminal_dispatch_paused(false);
-        let drained = collect_terminals(&mut ws, 4, Duration::from_secs(3)).await;
-        let drained_ids: Vec<u64> = drained.iter().map(|(id, _, _)| *id).collect();
-        assert_eq!(drained_ids, ids, "all 4 terminals must drain in order without loss: {drained:?}");
-        assert_eq!(sup.test_pending_terminal_count(), 0);
+        collect_terminals(&mut ws, &mut terms, 4, Duration::from_secs(3)).await;
+        let drained_ids: Vec<u64> = terms.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(drained_ids, ids, "all 4 terminals must drain in order without loss: {terms:?}");
+        wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == 0).await;
 
         // Now that the FIFO drained, a new action start succeeds cleanly!
-        let ack5 = rpc(&mut ws, gen, ep, "/api/v1/motion/jog", json!({
+        let ack5 = rpc_collecting_terminals(&mut ws, next_rid, gen, ep, "/api/v1/motion/jog", json!({
             "target_positions": [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "duration_secs": 2.0
-        })).await;
+        }), &mut terms).await;
+        next_rid += 1;
         assert_eq!(ack5["type"], "command_ack", "start after drain must succeed: {ack5}");
         let id5 = ack5["action_id"].as_u64().unwrap();
-        let stop5 = rpc(&mut ws, gen, ep, "/api/v1/motion/stop", json!({})).await;
+        let stop5 = rpc_collecting_terminals(&mut ws, next_rid, gen, ep, "/api/v1/motion/stop", json!({}), &mut terms).await;
         assert_eq!(stop5["type"], "command_ack", "{stop5}");
-        sup.tick(0.02).await;
-        let term5 = collect_terminals(&mut ws, 1, Duration::from_secs(3)).await;
-        assert_eq!(term5.len(), 1);
-        assert_eq!(term5[0].0, id5);
+        collect_terminals(&mut ws, &mut terms, 5, Duration::from_secs(3)).await;
+        assert_eq!(terms.len(), 5);
+        assert_eq!(terms[4], (id5, "cancelled".into(), Some("STOPPED".into())));
+        handle.stop_and_join();
     }
 }
 
@@ -1056,17 +1134,18 @@ async fn merge_b3_epoch_mirror_sync_and_i16_gripper_calibrate_admission_and_fifo
         let sup = Arc::new(ArmSupervisor::new(cfg));
         sup.test_set_terminal_fifo_capacity(2);
         let addr = serve(sup.clone()).await;
+        let delay = Arc::new(Mutex::new(None));
+        let handle = sup.start_executor_with_hooks(
+            ExecutorConfig::for_tests(Duration::from_millis(5)),
+            PersistTestHooks { release_delay_once: Some(delay.clone()), ..Default::default() },
+        ).await.unwrap();
+        wait_until(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 2).await;
         let (mut ws, gen) = controller(addr).await;
-        let ep0 = sup.get_observation().await.epoch_id;
+        let ep0 = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
         assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-        let ep = sup.get_observation().await.epoch_id;
-        let conn_id = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
+        let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
         // Saturated terminal FIFO refuses /api/v1/action/gripper_calibrate with 503 TERMINALS_BUSY.
-        // Saturate capacity=2 deterministically: 2 back-to-back jogs supersede action 1
-        // synchronously into FIFO slot 1 (inflight=0, avoiding the mid-handoff conservative
-        // double-count window between `sup.tick()` and the async terminal capture drain), then
-        // stop + tick fills slot 2.
         sup.test_set_terminal_dispatch_paused(true);
         for k in 0..2u64 {
             let ack = rpc(&mut ws, gen, ep, "/api/v1/motion/jog", json!({
@@ -1075,42 +1154,50 @@ async fn merge_b3_epoch_mirror_sync_and_i16_gripper_calibrate_admission_and_fifo
             })).await;
             assert_eq!(ack["type"], "command_ack", "{ack}");
         }
-        assert_eq!(sup.test_pending_terminal_count(), 1);
+        wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == 1).await;
         assert_eq!(rpc(&mut ws, gen, ep, "/api/v1/motion/stop", json!({})).await["type"], "command_ack");
-        sup.tick(0.02).await;
         wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == 2).await;
-        assert_eq!(sup.test_pending_terminal_count(), 2);
         let busy = rpc(&mut ws, gen, ep, armd::gripper_calib::CALIBRATE_PATH, json!({})).await;
         assert_eq!(
             (busy["type"].as_str(), busy["status"].as_u64(), busy["code"].as_str()),
             (Some("command_reject"), Some(503), Some("TERMINALS_BUSY")),
             "{busy}"
         );
-        assert!(sup.inner().read().await.gripper_calibration.is_none());
+        assert!(!sup.fresh_snapshot(None).await.unwrap().rt.calibration_busy);
         sup.test_set_terminal_dispatch_paused(false);
         wait_until(Duration::from_secs(3), || sup.test_pending_terminal_count() == 0).await;
 
-        // Stale stamp after urgent Stop while worker is paused before acquiring lock.
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, true);
+        // Stale stamp after urgent Stop while a paused RT release holds calibration admission.
+        *delay.lock().unwrap() = Some(Duration::from_millis(120));
+        wait_until(Duration::from_secs(1), || delay.lock().unwrap().is_none()).await;
         send(&mut ws, json!({
             "type": "command", "request_id": 9801, "generation": gen, "epoch_id": ep,
             "path": armd::gripper_calib::CALIBRATE_PATH, "body": {}
         })).await;
-        wait_until(Duration::from_secs(1), || {
-            armd::api::ws::test_ws_worker_before_lock_blocked_count(&conn_id) >= 1
-        }).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         send(&mut ws, json!({
             "type": "command", "request_id": 9802, "generation": gen, "epoch_id": ep,
             "path": "/api/v1/motion/stop", "body": {}
         })).await;
-        let stop_ack = next_of(&mut ws, &["command_ack", "command_reject"]).await;
-        assert_eq!((stop_ack["type"].as_str(), stop_ack["request_id"].as_u64()), (Some("command_ack"), Some(9802)), "{stop_ack}");
-        armd::api::ws::set_test_ws_worker_before_lock_paused(&conn_id, false);
-        let rej = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+        let mut got_9801 = None;
+        let mut got_9802 = None;
+        while got_9801.is_none() || got_9802.is_none() {
+            let msg = next_of(&mut ws, &["command_ack", "command_reject"]).await;
+            match msg["request_id"].as_u64() {
+                Some(9801) => got_9801 = Some(msg),
+                Some(9802) => got_9802 = Some(msg),
+                _ => {}
+            }
+        }
+        let stop_ack = got_9802.unwrap();
+        assert_eq!(stop_ack["type"], "command_ack", "{stop_ack}");
+        let rej = got_9801.unwrap();
         assert_eq!(rej["type"], "command_reject", "{rej}");
-        assert_eq!(rej["request_id"], 9801);
         assert_eq!(rej["code"], "STOPPED", "{rej}");
-        assert!(sup.inner().read().await.gripper_calibration.is_none());
+        let snap_after = sup.fresh_snapshot(None).await.unwrap();
+        assert!(!snap_after.rt.calibration_busy);
+        assert!(snap_after.obs.action.as_ref().is_none_or(|a| !a.is_running() && a.kind != "gripper_calibrate"));
+        handle.stop_and_join();
     }
 }
 

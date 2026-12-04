@@ -245,103 +245,8 @@ async fn reservation_guard_drop_before_and_after_rename_executor() {
 }
 
 // ============================================================================
-// 6. Legacy calibration apply/restore + motor zero (pre-PR-C eb101bb parity)
-//    and Executor fail-closed 409 EXECUTOR_UNSUPPORTED per-op refusal tests
+// 6. Executor fail-closed per-op refusal tests
 // ============================================================================
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn calibration_apply_restore_and_motor_zero_legacy() {
-    let (vision_addr, _vision_state, vision_jh) = spawn_mock_vision().await;
-    let rig = Rig::new(RtOwner::Legacy, |_| {}).await;
-    let (base, server_jh) = spawn_http_router(&rig, Some(vision_addr), OperatorAuth::disabled()).await;
-    let client = reqwest::Client::new();
-
-    let det_up = armd::api::proxy::DetectorUpstream::parse(&format!("http://{vision_addr}")).unwrap();
-    let cal_deps = CalibrationDeps::new(
-        rig.calib_path.clone(),
-        Some(rig.setup_path.clone()),
-        det_up,
-    );
-
-    let valid_q = armd::kinematics::r_to_quat(
-        &armd::chain::ArmModel::REBOT_DEV_ARM.cam_mount(false, 0.0, -25.0),
-    );
-    let apply_body = json!({
-        "dry_run": false,
-        "camera_mount": {
-            "offset_m": [0.01, -0.02, 0.05],
-            "q_end_cam": valid_q
-        },
-        "intrinsics": {
-            "fx": 831.5, "fy": 830.0, "cx": 321.0, "cy": 179.0,
-            "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0, "k3": 0.0,
-            "width": 640, "height": 360
-        },
-        "table_z_m": 0.012
-    });
-    let req: ApplyRequest = armd::calibration::parse_apply(&apply_body).expect("parse apply");
-    let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
-
-    let applied = armd::calibration::apply(&rig.sup, &cal_deps, req, &check)
-        .await
-        .expect("legacy calibration apply");
-    let backup_path = applied["backup"].as_str().unwrap().to_string();
-    let backup_name = Path::new(&backup_path)
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-    assert!(rig.calib_path.exists());
-
-    let cal_v: Value = client
-        .get(format!("{base}/api/v1/calibration"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(cal_v["calibrated"], true);
-    let gs_v: Value = client
-        .get(format!("{base}/api/v1/grasp/setup"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!((gs_v["setup"]["table_z_m"].as_f64().unwrap() - 0.012).abs() < 1e-6);
-
-    let restored = armd::calibration::restore(&rig.sup, &cal_deps, &json!({ "backup": backup_name }), &check)
-        .await
-        .expect("legacy calibration restore");
-    assert!(restored["backup"].is_string());
-    let cal_after: Value = client
-        .get(format!("{base}/api/v1/calibration"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(cal_after["calibrated"], false);
-
-    let mz_req = MotorZeroRequest {
-        joints: vec![0],
-        dry_run: false,
-        force: false,
-        method: Some("motor".into()),
-    };
-    let mz_res = motor_zero::run(&rig.sup, &cal_deps, mz_req, &check)
-        .await
-        .expect("legacy mock motor zero");
-    assert_eq!(mz_res["zero_method"], "motor");
-    assert_eq!(mz_res["joints"][0]["verified"], true);
-
-    server_jh.abort();
-    vision_jh.abort();
-    rig.shutdown().await;
-}
 
 /// Shared harness for per-op Executor capability refusal tests: seeds on-disk calibration/grasp/
 /// poses/gripper files, runs one excluded operation via WS and via direct Rust API, and proves
@@ -481,19 +386,7 @@ async fn executor_routes_in_scope_calibration_paths_through_lease_gate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_refuses_hardware_motor_zero_without_side_effects() {
     let body = json!({ "joints": [1], "method": "motor", "dry_run": false });
-    let req = MotorZeroRequest {
-        joints: vec![0],
-        dry_run: false,
-        force: false,
-        method: Some("motor".into()),
-    };
-    assert_executor_refuses_op_cleanly(motor_zero::PATH, body, move |sup, deps| {
-        Box::pin(async move {
-            let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
-            Some(motor_zero::run(sup, deps, req, &check).await)
-        })
-    })
-    .await;
+    assert_executor_refuses_op_cleanly(motor_zero::PATH, body, |_, _| Box::pin(async { None })).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -518,7 +411,6 @@ async fn executor_refuses_driver_backed_software_zero_and_restore_without_side_e
     let grasp_deps = GraspDeps::http(det_up.clone(), Some(setup_path.clone()));
     let calib_path_chk = calib_path.clone();
     let cal_deps = CalibrationDeps::new(calib_path, Some(setup_path), det_up.clone());
-    let cal_deps_direct = cal_deps.clone();
     let router = armd::api::create_router_calibration(
         sup.clone(),
         det_up,
@@ -559,34 +451,6 @@ async fn executor_refuses_driver_backed_software_zero_and_restore_without_side_e
         assert_eq!(rej["code"], "LEASE_LOST", "{path}: {rej}");
     }
 
-    // Direct legacy Rust APIs still fail closed with 409 EXECUTOR_UNSUPPORTED on Executor.
-    let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
-    let direct_run_err = motor_zero::run(
-        &sup,
-        &cal_deps_direct,
-        MotorZeroRequest {
-            joints: vec![0],
-            dry_run: false,
-            force: false,
-            method: Some("software".into()),
-        },
-        &check,
-    )
-    .await
-    .expect_err("legacy motor_zero::run must fail closed on executor");
-    assert_eq!(direct_run_err.status, 409);
-    assert_eq!(direct_run_err.code, "EXECUTOR_UNSUPPORTED");
-    let direct_restore_err = motor_zero::restore(
-        &sup,
-        &cal_deps_direct,
-        "2026-01-01T00-00-00Z".into(),
-        &check,
-    )
-    .await
-    .expect_err("legacy motor_zero::restore must fail closed on executor");
-    assert_eq!(direct_restore_err.status, 409);
-    assert_eq!(direct_restore_err.code, "EXECUTOR_UNSUPPORTED");
-
     assert!(!calib_path_chk.exists(), "refused driver-backed zero must not touch disk");
     assert_eq!(
         sup.published_config().await.unwrap().joint_zero_offsets,
@@ -612,16 +476,9 @@ async fn executor_refuses_mit_timeout_without_side_effects() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_refuses_mit_qualification_without_side_effects() {
-    assert_executor_refuses_op_cleanly(
-        armd::mit::QUALIFICATION_PATH,
-        json!({ "joints": [1] }),
-        |sup, deps| {
-            Box::pin(async move {
-                let check: armd::calibration::LeaseCheck = Box::new(|_| Ok(()));
-                Some(armd::mit::store_qualification(sup, deps, CalibrationFile::default(), &check).await)
-            })
-        },
-    )
+    assert_executor_refuses_op_cleanly(armd::mit::QUALIFICATION_PATH, json!({ "joints": [1] }), |_, _| {
+        Box::pin(async { None })
+    })
     .await;
 }
 
@@ -894,24 +751,7 @@ async fn ws_executor_routes_pr_c_paths_and_leaves_unmigrated_paths_pending() {
 
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
 
-    // 1. Unmigrated path (`LEGACY_ONLY_WS_PROBE`) MUST still return 503 EXECUTOR_ROUTING_PENDING,
-    // while migrated `/api/v1/torque` without lease returns 409 LEASE_LOST.
-    let unmig_rej = ws_send_recv(
-        &mut ws,
-        json!({
-            "type": "command",
-            "request_id": 1,
-            "generation": 1,
-            "epoch_id": 1,
-            "path": armd::api::routes::LEGACY_ONLY_WS_PROBE,
-            "body": {}
-        }),
-    )
-    .await;
-    assert_eq!(unmig_rej["type"], "command_reject");
-    assert_eq!(unmig_rej["status"], 503);
-    assert_eq!(unmig_rej["code"], "EXECUTOR_ROUTING_PENDING");
-
+    // 1. Migrated `/api/v1/torque` without lease returns 409 LEASE_LOST.
     let torque_rej = ws_send_recv(
         &mut ws,
         json!({

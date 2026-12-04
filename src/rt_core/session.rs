@@ -618,23 +618,6 @@ impl SessionDriver {
         true
     }
 
-    pub fn arm_child_deadline(
-        &mut self,
-        slot: SessionSlot,
-        id: SessionId,
-        child_deadline: Option<Instant>,
-        timeout_code: &'static str,
-    ) -> bool {
-        let Some(active) = self.slots[slot.index()].as_mut() else { return false };
-        if active.id != id || !active.is_live() { return false; }
-        active.child_deadline = match (active.deadline, child_deadline) {
-            (Some(s), Some(c)) => Some(s.min(c)),
-            (_, c) => c,
-        };
-        if !timeout_code.is_empty() { active.child_timeout_code = timeout_code; }
-        true
-    }
-
     /// Transitions a live `Running` session directly into `AwaitingWorker(ticket)` with an
     /// optional updated `child_deadline` and returns its unique [`WorkerTicket`].
     pub fn enter_await_worker(
@@ -881,19 +864,6 @@ impl SessionDriver {
             }
         }
         out
-    }
-
-    pub fn revoke_live_sessions(
-        &mut self,
-        reason: SessionTerminalReason,
-        is_ordinary_stop: bool,
-    ) -> [Option<SessionOutcome>; 2] {
-        let scope = if is_ordinary_stop {
-            RevocationScope::MotionStop
-        } else {
-            RevocationScope::FatalOrTeardown
-        };
-        self.revoke_live_sessions_by_scope(reason, scope)
     }
 
     pub fn revoke_for_connection(

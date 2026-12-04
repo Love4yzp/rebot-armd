@@ -328,7 +328,7 @@ async fn best_refusal_and_margin_reach_http_and_ws_replies() {
     let body = request(&sc, &bar([0.30, 0.0], 0.08, open - 2.0 * he, 0.0), 0.035);
     let q: Vec<f32> = sc.sup.inner().read().await.commanded_positions.clone();
     let expected = dry(&sc, &body).await;
-    let (mut ws, generation, epoch, _sup, addr) = common::torqued_rig(sc.sup.clone(), &q).await;
+    let (mut ws, generation, epoch, _sup, addr, _guard) = common::executor_torqued_rig(sc.sup.clone(), &q).await;
     let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/action/grasp", body.clone()).await;
     assert_eq!(ack["reachable"], false, "{ack}");
     for k in ["phase", "code", "bound"] { assert_eq!(ack["best_refusal"][k], expected["best_refusal"][k], "{k}: {ack}"); }
@@ -679,7 +679,7 @@ async fn live_ws_refusal_carries_best_refusal_and_error_margin_both_strategies()
     let (open, _, he) = jaw_numbers(&sc).await;
     let body = request(&sc, &bar([0.30, 0.0], 0.08, open - 2.0 * he + 0.002, 0.0), 0.035);
     let q: Vec<f32> = sc.sup.inner().read().await.commanded_positions.clone();
-    let (mut ws, generation, epoch, _sup, _addr) = common::torqued_rig(sc.sup.clone(), &q).await;
+    let (mut ws, generation, epoch, _sup, _addr, _guard) = common::executor_torqued_rig(sc.sup.clone(), &q).await;
     for strategy in ["adaptive", "legacy"] {
         let mut live = body.clone();
         live["strategy"] = json!(strategy);

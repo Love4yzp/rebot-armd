@@ -210,26 +210,6 @@ pub enum Released {
     NotHeld,
 }
 
-/// The RT's side of versioned configuration.
-pub trait ConfigAuthority {
-    /// The active revision of `domain`.
-    fn revision(&self, domain: ConfigDomain) -> u64;
-    /// Reserves at the executor's clock and stop generation (`ctx`): stamp check first
-    /// ([`ConfigProposal::check`]), then the revision, then the hold.
-    fn reserve(&mut self, proposal: &ConfigProposal, ctx: &super::ops::CommitCtx) -> Reserved;
-    /// The candidate of `reservation` was renamed into place (`Durable` or
-    /// `DurableUnconfirmed`): the hold moves to `PersistedAwaitingActivation`.
-    fn persisted(&mut self, reservation: &Reservation, durability: Durability) -> Result<(), &'static str>;
-    fn activate(&mut self, reservation: Reservation) -> Activated;
-    /// Gives a reservation up (staging or persistence failed).
-    fn release(&mut self, reservation: Reservation) -> Released;
-    /// At start, when disk and active revisions of `domain` may differ: inhibit motion until
-    /// [`Self::finish_reconcile`].
-    fn begin_reconcile(&mut self, domain: ConfigDomain) -> bool;
-    /// Active and durable revisions of `domain` agree again; false when it was not reconciling.
-    fn finish_reconcile(&mut self, domain: ConfigDomain) -> bool;
-}
-
 /// The hold state machine of one core (one hold at a time), allocation free.
 #[derive(Debug, Default)]
 pub struct ConfigHold {

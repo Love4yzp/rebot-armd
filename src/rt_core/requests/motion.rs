@@ -369,7 +369,7 @@ impl MotionInstallError {
             Self::ConfigBusy => "CONFIG_BUSY",
             Self::MotionBusy => "MOTION_BUSY",
             Self::CollisionHold => "COLLISION_HOLD",
-            Self::HandoverSettling => "REJECTED",
+            Self::HandoverSettling => "HANDOVER_SETTLING",
             Self::EStopActive => "ESTOP_ACTIVE",
             Self::FaultActive => "FAULT_ACTIVE",
             Self::NotArmed => "NOT_ARMED",

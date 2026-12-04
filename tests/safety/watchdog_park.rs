@@ -351,14 +351,20 @@ async fn ws_heartbeats_renew_lease_across_jog_unload_torque_cycles() {
     use tokio_tungstenite::tungstenite::Message;
     let lease_ms = 300u64;
     let supervisor = Arc::new(ArmSupervisor::new({ let mut c = sim_config(true); c.lease_timeout_ms = lease_ms; c }));
+    let exec = supervisor
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .unwrap();
     let addr = serve(supervisor.clone()).await;
     let mut ws = ws_lease(addr).await;
     let mut request_id = 0u64;
-    let generation = supervisor.inner().read().await.active_lease.as_ref().unwrap().generation;
+    let generation = supervisor.fresh_snapshot(None).await.unwrap().owner.lease_generation;
     let mut command = async |ws: &mut _, path: &str, body: serde_json::Value| {
         let ws: &mut tokio_tungstenite::WebSocketStream<_> = ws;
         request_id += 1;
-        let epoch = supervisor.inner().read().await.safety.epoch_id();
+        let epoch = supervisor.fresh_snapshot(None).await.unwrap().obs.epoch_id;
         let msg = serde_json::json!({"type":"command", "request_id":request_id, "path":path, "body":body,
             "generation":generation, "epoch_id":epoch, "client_id":"sdk"});
         ws.send(Message::Text(msg.to_string().into())).await.unwrap();
@@ -371,36 +377,35 @@ async fn ws_heartbeats_renew_lease_across_jog_unload_torque_cycles() {
             }
         }
     };
-    // Heartbeat + tick for `secs` of wall time (lease timeout is real time).
+    // Heartbeat for `secs` of wall time (lease timeout is real time).
     async fn run(ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, supervisor: &ArmSupervisor, generation: u64, secs: f64) {
         use futures_util::SinkExt;
         let end = Instant::now() + Duration::from_secs_f64(secs);
         while Instant::now() < end {
-            let epoch = supervisor.inner().read().await.safety.epoch_id();
+            let epoch = supervisor.fresh_snapshot(None).await.unwrap().obs.epoch_id;
             let hb = serde_json::json!({"type":"heartbeat", "client_id":"sdk", "generation":generation, "epoch_id":epoch});
             ws.send(tokio_tungstenite::tungstenite::Message::Text(hb.to_string().into())).await.unwrap();
-            for _ in 0..3 {
-                supervisor.tick(0.05).await;
-                // Keep reading telemetry like a real client; an unread socket backs up
-                // and delays the next command reply past the 300 ms lease.
-                let until = tokio::time::Instant::now() + Duration::from_millis(16);
-                while let Ok(Some(_)) = tokio::time::timeout_at(until, futures_util::StreamExt::next(ws)).await {}
-            }
-            let inner = supervisor.inner().read().await;
-            assert!(inner.watchdog_park.is_none() && !inner.safety.state().is_stopped(),
-                "lease watchdog fired: {:?}", inner.safety.state());
+            let until = tokio::time::Instant::now() + Duration::from_millis(45);
+            while let Ok(Some(_)) = tokio::time::timeout_at(until, futures_util::StreamExt::next(ws)).await {}
+            let snap = supervisor.fresh_snapshot(None).await.unwrap();
+            assert!(!snap.obs.safety_state.is_stopped(),
+                "lease watchdog fired: {:?}", snap.obs.safety_state);
         }
     }
     for _ in 0..2 {
         command(&mut ws, "/api/v1/torque", serde_json::json!({"enable":true})).await;
         command(&mut ws, "/api/v1/motion/jog", serde_json::json!({"target_positions":[1.0, 0.5], "duration_secs":0.5})).await;
-        run(&mut ws, &supervisor, generation, 1.0).await;
+        run(&mut ws, &supervisor, generation, 0.8).await;
         command(&mut ws, "/api/v1/motion/unload", serde_json::json!({})).await;
-        run(&mut ws, &supervisor, generation, 2.0).await;
+        let unload_deadline = Instant::now() + Duration::from_secs(6);
+        while supervisor.get_observation().await.is_torqued && Instant::now() < unload_deadline {
+            run(&mut ws, &supervisor, generation, 0.2).await;
+        }
         assert!(!supervisor.get_observation().await.is_torqued, "unload ends with torque off");
     }
     command(&mut ws, "/api/v1/torque", serde_json::json!({"enable":true})).await;
     command(&mut ws, "/api/v1/motion/jog", serde_json::json!({"target_positions":[1.0, 0.5], "duration_secs":0.5})).await;
     run(&mut ws, &supervisor, generation, 1.5).await;
-    assert!(supervisor.inner().read().await.is_lease_active());
+    assert!(supervisor.fresh_snapshot(None).await.unwrap().owner.is_lease_active_at(Instant::now()));
+    exec.stop_and_join();
 }
