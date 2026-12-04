@@ -485,6 +485,8 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
             let slot = &mut snapshot.joints[axis];
             slot.motor_id = Some(u16::from(self.motor_ids[axis]));
             slot.model_name = Some(self.models[axis].name());
+            // doc_based_unqualified: RobStride has no hardware-verified causal torque evidence yet.
+            slot.torque_state = MotorScanTorqueState::Unknown;
 
             let now = self.now();
             if now >= effective_deadline {
@@ -513,8 +515,16 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
                         });
                     }
                     Err(_) => {
-                        slot.responded = false;
-                        slot.error = Some("transport_error");
+                        snapshot.aborted_on_rx_error = true;
+                        for rem in axis..dof {
+                            let rem_slot = &mut snapshot.joints[rem];
+                            rem_slot.motor_id = Some(u16::from(self.motor_ids[rem]));
+                            rem_slot.model_name = Some(self.models[rem].name());
+                            rem_slot.torque_state = MotorScanTorqueState::Unknown;
+                            rem_slot.responded = false;
+                            rem_slot.error = Some("transport_error");
+                        }
+                        break;
                     }
                 }
             }

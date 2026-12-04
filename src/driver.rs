@@ -46,7 +46,8 @@ use can_servo::{
 pub use handshake::{TorqueOutcome, TorqueProgress};
 pub use ext::{
     BoundedTxExt, BusRecoveryExt, CommissioningExt, JointModeExt, JointZeroExt, MitExt, ModeSwitchExt,
-    MotorScanJointSlot, MotorScanKind, MotorScanSnapshot, MotorScanVendor, NoExt, PosForceExt,
+    MotorScanJointSlot, MotorScanKind, MotorScanSnapshot, MotorScanTorqueState, MotorScanVendor,
+    NoExt, PosForceExt,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use ext::ShadowExt;

@@ -592,6 +592,13 @@ impl<T: Transport> FeetechArmDriver<T> {
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64;
             slot.feedback_age_ms = Some(age_ms);
+            slot.torque_state = match self.reported_enable.get(idx).copied().flatten() {
+                Some(0) => MotorScanTorqueState::Off,
+                Some(1) => MotorScanTorqueState::On,
+                _ => MotorScanTorqueState::Unknown,
+            };
+        } else {
+            slot.torque_state = MotorScanTorqueState::Unknown;
         }
     }
 }

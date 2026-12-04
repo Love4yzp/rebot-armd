@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::driver::{MotorScanKind, MotorScanSnapshot, MotorScanVendor};
+use crate::driver::{MotorScanKind, MotorScanSnapshot, MotorScanTorqueState, MotorScanVendor};
 use crate::rt_core::requests::config::MotorScanRefusal;
 use crate::SupervisorInner;
 
@@ -72,9 +72,16 @@ impl SupervisorInner {
                 Some("WATCHDOG_RESTORE_MOCK_MODE"),
                 Some("No hardware motor driver attached (mock mode)."),
             );
+            snapshot.daemon_torque_intent = self.is_torqued;
+            let mock_torque = if self.is_torqued {
+                MotorScanTorqueState::On
+            } else {
+                MotorScanTorqueState::Off
+            };
             for (i, slot) in snapshot.joints[..dof].iter_mut().enumerate() {
                 slot.motor_id = None;
                 slot.responded = true;
+                slot.torque_state = mock_torque;
                 slot.model_name = Some("mock");
                 slot.position_rad = self
                     .measured_positions
@@ -86,6 +93,8 @@ impl SupervisorInner {
                 slot.voltage_v = None;
                 slot.error = None;
             }
+            self.core.set_scan_admission_blocked(false);
+            snapshot.motion_admission_blocked = false;
             return Ok(snapshot);
         };
 
@@ -103,7 +112,13 @@ impl SupervisorInner {
         });
 
         match scan_res {
-            Ok(Ok(snapshot)) => Ok(snapshot),
+            Ok(Ok(mut snapshot)) => {
+                snapshot.daemon_torque_intent = self.is_torqued;
+                let blocked = snapshot.requires_admission_interlock();
+                self.core.set_scan_admission_blocked(blocked);
+                snapshot.motion_admission_blocked = blocked;
+                Ok(snapshot)
+            }
             Ok(Err("MOTOR_SCAN_ARMED")) => Err(MotorScanRefusal::Armed),
             Ok(Err("UNSUPPORTED")) => Err(MotorScanRefusal::UnsupportedDriver),
             Ok(Err(code)) => Err(MotorScanRefusal::DriverError(code)),

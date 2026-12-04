@@ -678,7 +678,7 @@ function msScanRow(row) {
   tvCell.appendChild(msEl('span', 'ms-primary', tempTxt));
   tvCell.appendChild(msEl('small', 'ms-sub ms-volt', voltTxt));
 
-  // 5. Status
+  // 5. Status (with honest per-axis torque state)
   const stCell = msEl('td');
   if (row.responded === false) {
     const errText = msJointErrText(row.error);
@@ -696,6 +696,13 @@ function msScanRow(row) {
     stCell.appendChild(bd);
   } else {
     stCell.appendChild(msEl('span', 'sc-status-badge plain is-ok', t('ms.scan.status.ok')));
+  }
+  if (row.torque_state === 'unknown' || row.torque_state === 'on') {
+    stCell.appendChild(msEl(
+      'small',
+      'ms-row-err',
+      t(row.torque_state === 'on' ? 'ms.scan.torque.on' : 'ms.scan.torque.unknown'),
+    ));
   }
   tr.append(jCell, modelCell, posCell, tvCell, stCell);
   return tr;
@@ -718,13 +725,19 @@ function renderMotorScanResults() {
   if (key === MS_SCAN.tableKey && MS_SCAN.renderedEl === tbody) return;
   if (meta) {
     meta.textContent = '';
+    const tq = d.torque_state === 'off' ? 'off' : d.torque_state === 'on' ? 'on' : 'unknown';
+    const tqCls = tq === 'off' ? 'is-ok' : tq === 'on' ? 'is-danger' : 'is-warn';
     meta.append(
       msEl('span', 'ms-meta-chip mono', t('ms.scan.meta.vendor', { v: d.vendor || '--' })),
       msEl('span', 'ms-meta-chip mono', t('ms.scan.meta.kind', { v: d.scan_kind || '--' })),
       msEl('span', 'ms-meta-chip mono', t('ms.scan.meta.profile', { v: d.profile_id || '--' })),
       msEl('span', 'sc-status-badge plain ' + (d.read_only !== false ? 'is-ok' : 'is-warn'),
         t(d.read_only !== false ? 'ms.scan.meta.readonly' : 'ms.scan.meta.writable')),
+      msEl('span', 'sc-status-badge plain ' + tqCls, t('ms.scan.torque.' + tq)),
     );
+    if (d.motion_admission_blocked === true) {
+      meta.appendChild(msEl('span', 'sc-status-badge plain is-danger', t('ms.scan.interlock.blocked')));
+    }
   }
   if (tbody) {
     tbody.textContent = '';

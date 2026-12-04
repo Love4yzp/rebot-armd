@@ -29,6 +29,13 @@ struct DiscoveryParser {
     stale_or_corrupt: u16,
 }
 
+enum ParseOutcome {
+    Matched(usize),
+    Echo,
+    LateOrUnexpectedResponse,
+    Corrupt,
+}
+
 impl DiscoveryParser {
     fn new(max_rx_packets: u16) -> Self {
         Self {
@@ -51,8 +58,9 @@ impl DiscoveryParser {
 
     /// Parse buffered bytes for an optional expected reply `(cmd, id, exact_content_len)` into
     /// caller-provided stack storage (zero heap allocations).
-    /// Local echoes (`[0x12, 0x4C]`) are silently skipped; corrupt bytes or unexpected/stale
-    /// responses are discarded and counted.
+    /// Replies are matched ONLY inside an explicit `valid_window = Some((tx_at, deadline))` with
+    /// `now >= tx_at && now < deadline`. Local echoes (`[0x12, 0x4C]`) are skipped; corrupt bytes
+    /// and late/unexpected responses are classified separately.
     fn parse_step_into(
         &mut self,
         expected: Option<(u8, u8, Option<usize>)>,
@@ -60,7 +68,7 @@ impl DiscoveryParser {
         valid_window: Option<(Instant, Instant)>,
         diagnostics: &mut fashionstar::FashionStarDiagnostics,
         out_content: &mut [u8; 256],
-    ) -> Option<Result<usize, ()>> {
+    ) -> Option<ParseOutcome> {
         if self.rx_packets >= self.max_rx_packets {
             return None;
         }
@@ -75,7 +83,7 @@ impl DiscoveryParser {
             self.consume(1);
             self.stale_or_corrupt = self.stale_or_corrupt.saturating_add(1);
             diagnostics.framing_noise_bytes += 1;
-            return Some(Err(()));
+            return Some(ParseOutcome::Corrupt);
         }
         if buf.len() < 4 {
             return None;
@@ -86,7 +94,7 @@ impl DiscoveryParser {
             self.consume(1);
             self.stale_or_corrupt = self.stale_or_corrupt.saturating_add(1);
             diagnostics.checksum_errors += 1;
-            return Some(Err(()));
+            return Some(ParseOutcome::Corrupt);
         }
         if buf.len() < size {
             return None;
@@ -99,33 +107,35 @@ impl DiscoveryParser {
             self.consume(1);
             self.stale_or_corrupt = self.stale_or_corrupt.saturating_add(1);
             diagnostics.checksum_errors += 1;
-            return Some(Err(()));
+            return Some(ParseOutcome::Corrupt);
         }
 
         if header == fashionstar::FASHIONSTAR_REQUEST_HEADER {
             // Local TX echo on single-wire half-duplex bus.
             self.consume(size);
-            return Some(Err(()));
+            return Some(ParseOutcome::Echo);
         }
 
         let content_len = usize::from(length) - 1;
-        let is_match = expected.is_some_and(|(exp_cmd, exp_id, exp_len)| {
-            let in_window = valid_window
-                .is_none_or(|(tx_at, deadline)| now >= tx_at && now < deadline);
-            in_window
-                && cmd == exp_cmd
-                && id == exp_id
-                && exp_len.is_none_or(|l| l == content_len)
-        });
+        let is_match = match (expected, valid_window) {
+            (Some((exp_cmd, exp_id, exp_len)), Some((tx_at, deadline))) => {
+                now >= tx_at
+                    && now < deadline
+                    && cmd == exp_cmd
+                    && id == exp_id
+                    && exp_len.is_none_or(|l| l == content_len)
+            }
+            _ => false,
+        };
         if is_match {
             out_content[..content_len].copy_from_slice(&self.buf[5..size - 1]);
             self.consume(size);
-            Some(Ok(content_len))
+            Some(ParseOutcome::Matched(content_len))
         } else {
             self.consume(size);
             self.stale_or_corrupt = self.stale_or_corrupt.saturating_add(1);
             diagnostics.stale_or_unexpected_replies += 1;
-            Some(Err(()))
+            Some(ParseOutcome::LateOrUnexpectedResponse)
         }
     }
 
@@ -141,7 +151,12 @@ impl DiscoveryParser {
     ) -> Option<Result<Vec<u8>, ()>> {
         let mut out = [0u8; 256];
         self.parse_step_into(expected, now, valid_window, diagnostics, &mut out)
-            .map(|res| res.map(|len| out[..len].to_vec()))
+            .map(|res| match res {
+                ParseOutcome::Matched(len) => Ok(out[..len].to_vec()),
+                ParseOutcome::Echo
+                | ParseOutcome::LateOrUnexpectedResponse
+                | ParseOutcome::Corrupt => Err(()),
+            })
     }
 }
 
@@ -656,8 +671,10 @@ impl<T: Transport> FashionStarArmDriver<T> {
         &mut self,
         parser: &mut DiscoveryParser,
         deadline: Instant,
-    ) -> Result<bool, ()> {
+    ) -> Result<IdleDrainReport, ()> {
         let mut saw_stray = false;
+        let mut saw_response = false;
+        let mut quiet_reached = false;
         let mut scratch = [0u8; 256];
         for _ in 0..DISCOVERY_MAX_READS_PER_STEP {
             if self.now() >= deadline || parser.rx_packets >= parser.max_rx_packets {
@@ -670,16 +687,26 @@ impl<T: Transport> FashionStarArmDriver<T> {
             }
             let start = parser.len;
             match self.scan_read_chunk(&mut parser.buf[start..]) {
-                Ok(0) => break,
+                Ok(0) => {
+                    quiet_reached = true;
+                    break;
+                }
                 Ok(n) if start + n <= DISCOVERY_RX_BUF_CAP => {
                     parser.len += n;
                     saw_stray = true;
                     let now = self.now();
                     let prev_rx = parser.rx_packets;
-                    while parser
-                        .parse_step_into(None, now, None, &mut self.diagnostics, &mut scratch)
-                        .is_some()
-                    {}
+                    while let Some(step) = parser.parse_step_into(
+                        None,
+                        now,
+                        None,
+                        &mut self.diagnostics,
+                        &mut scratch,
+                    ) {
+                        if matches!(step, ParseOutcome::LateOrUnexpectedResponse) {
+                            saw_response = true;
+                        }
+                    }
                     if self.rt.io.is_some() {
                         let delta = parser.rx_packets.saturating_sub(prev_rx);
                         self.rt.used.rx = self.rt.used.rx.saturating_add(delta);
@@ -688,14 +715,29 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 Ok(_) | Err(_) => return Err(()),
             }
         }
-        if parser.len > 0 {
+        if !quiet_reached || parser.len > 0 {
             parser.clear();
             saw_stray = true;
         }
         if saw_stray {
             self.poison_line(self.now());
         }
-        Ok(saw_stray)
+        Ok(IdleDrainReport {
+            saw_stray,
+            saw_response,
+        })
+    }
+
+    fn abort_scan_on_rx_error(&mut self, snapshot: &mut MotorScanSnapshot, start_axis: usize, dof: usize) {
+        self.poison_line(self.now());
+        snapshot.aborted_on_rx_error = true;
+        for rem in start_axis..dof {
+            snapshot.joints[rem].motor_id = Some(u16::from(self.servo_ids[rem]));
+            snapshot.joints[rem].torque_state = MotorScanTorqueState::Unknown;
+            self.fill_scan_cached_telemetry(rem, &mut snapshot.joints[rem]);
+            snapshot.joints[rem].responded = false;
+            snapshot.joints[rem].error = Some("transport_error");
+        }
     }
 
     fn scan_run_fence(
@@ -814,6 +856,62 @@ impl<T: Transport> FashionStarArmDriver<T> {
         }
     }
 
+    fn scan_parse_window(
+        &mut self,
+        parser: &mut DiscoveryParser,
+        expected: (u8, u8, Option<usize>),
+        tx_at: Instant,
+        rx_now: Instant,
+        deadline: Instant,
+        out_content: &mut [u8; 256],
+    ) -> Option<ScanRxEvent> {
+        let mut matched_len: Option<usize> = None;
+        let mut scratch = [0u8; 256];
+        loop {
+            let prev_rx = parser.rx_packets;
+            let dst = if matched_len.is_none() {
+                &mut *out_content
+            } else {
+                &mut scratch
+            };
+            let Some(res) = parser.parse_step_into(
+                Some(expected),
+                rx_now,
+                Some((tx_at, deadline)),
+                &mut self.diagnostics,
+                dst,
+            ) else {
+                break;
+            };
+            if self.rt.io.is_some() {
+                let delta = parser.rx_packets.saturating_sub(prev_rx);
+                self.rt.used.rx = self.rt.used.rx.saturating_add(delta);
+            }
+            match res {
+                ParseOutcome::Matched(len) => {
+                    if matched_len.is_some() {
+                        return Some(ScanRxEvent::Ambiguous);
+                    }
+                    matched_len = Some(len);
+                }
+                ParseOutcome::LateOrUnexpectedResponse => {
+                    if rx_now >= deadline && matched_len.is_none() {
+                        return Some(ScanRxEvent::Late);
+                    }
+                    return Some(ScanRxEvent::Ambiguous);
+                }
+                ParseOutcome::Echo | ParseOutcome::Corrupt => {}
+            }
+            if parser.rx_packets >= parser.max_rx_packets {
+                return Some(match matched_len {
+                    Some(len) => ScanRxEvent::Matched { len },
+                    None => ScanRxEvent::BudgetExhausted,
+                });
+            }
+        }
+        matched_len.map(|len| ScanRxEvent::Matched { len })
+    }
+
     fn scan_wait_reply_into(
         &mut self,
         parser: &mut DiscoveryParser,
@@ -830,27 +928,10 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 return Ok(ScanRxEvent::BudgetExhausted);
             }
             let now = self.now();
-            loop {
-                let prev_rx = parser.rx_packets;
-                let Some(res) = parser.parse_step_into(
-                    Some(expected),
-                    now,
-                    Some((tx_at, deadline)),
-                    &mut self.diagnostics,
-                    out_content,
-                ) else {
-                    break;
-                };
-                if self.rt.io.is_some() {
-                    let delta = parser.rx_packets.saturating_sub(prev_rx);
-                    self.rt.used.rx = self.rt.used.rx.saturating_add(delta);
-                }
-                if let Ok(len) = res {
-                    return Ok(ScanRxEvent::Matched { len });
-                }
-                if parser.rx_packets >= parser.max_rx_packets {
-                    return Ok(ScanRxEvent::BudgetExhausted);
-                }
+            if let Some(ev) =
+                self.scan_parse_window(parser, expected, tx_at, now, deadline, out_content)
+            {
+                return Ok(ev);
             }
             let mut got_bytes = false;
             for _ in 0..DISCOVERY_MAX_READS_PER_STEP {
@@ -866,27 +947,15 @@ impl<T: Transport> FashionStarArmDriver<T> {
                         parser.len += n;
                         got_bytes = true;
                         let rx_now = self.now();
-                        loop {
-                            let prev_rx = parser.rx_packets;
-                            let Some(res) = parser.parse_step_into(
-                                Some(expected),
-                                rx_now,
-                                Some((tx_at, deadline)),
-                                &mut self.diagnostics,
-                                out_content,
-                            ) else {
-                                break;
-                            };
-                            if self.rt.io.is_some() {
-                                let delta = parser.rx_packets.saturating_sub(prev_rx);
-                                self.rt.used.rx = self.rt.used.rx.saturating_add(delta);
-                            }
-                            if let Ok(len) = res {
-                                return Ok(ScanRxEvent::Matched { len });
-                            }
-                            if parser.rx_packets >= parser.max_rx_packets {
-                                return Ok(ScanRxEvent::BudgetExhausted);
-                            }
+                        if let Some(ev) = self.scan_parse_window(
+                            parser,
+                            expected,
+                            tx_at,
+                            rx_now,
+                            deadline,
+                            out_content,
+                        ) {
+                            return Ok(ev);
                         }
                     }
                     Ok(_) | Err(_) => return Err(()),
@@ -907,6 +976,11 @@ impl<T: Transport> FashionStarArmDriver<T> {
     }
 }
 
+struct IdleDrainReport {
+    saw_stray: bool,
+    saw_response: bool,
+}
+
 enum ScanSendOutcome {
     Sent(Instant),
     TxBudgetExhausted,
@@ -917,6 +991,8 @@ enum ScanSendOutcome {
 enum ScanRxEvent {
     Matched { len: usize },
     Drained,
+    Ambiguous,
+    Late,
     BudgetExhausted,
     Stopped,
 }
@@ -992,9 +1068,18 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
             || self.rt.angle_issued != 0
             || self.rt.status_issued != 0;
 
-        if let Ok(saw_stray) = self.scan_drain_idle(&mut parser, effective_deadline) {
-            if saw_stray {
-                need_fence = true;
+        match self.scan_drain_idle(&mut parser, effective_deadline) {
+            Ok(report) => {
+                if report.saw_stray {
+                    need_fence = true;
+                }
+            }
+            Err(_) => {
+                // Fail closed: hard RX error before any TX aborts the scan with 0 TX.
+                self.abort_scan_on_rx_error(&mut snapshot, 0, dof);
+                self.rt.input_len = 0;
+                self.rt.pending_query = None;
+                return Ok(snapshot);
             }
         }
 
@@ -1006,6 +1091,7 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
         for axis in 0..dof {
             let id = self.servo_ids[axis];
             snapshot.joints[axis].motor_id = Some(u16::from(id));
+            snapshot.joints[axis].torque_state = MotorScanTorqueState::Unknown;
             self.fill_scan_cached_telemetry(axis, &mut snapshot.joints[axis]);
 
             if self.scan_is_stopped() {
@@ -1035,6 +1121,25 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                 effective_deadline.saturating_duration_since(now) / remaining_axes.max(1);
             let axis_deadline = effective_deadline.min(now + axis_slice.min(MAX_AXIS_SCAN));
 
+            // Quiet-drain between axes so any late reply from a prior axis is caught & fenced before TX.
+            if axis > 0 {
+                match self.scan_drain_idle(&mut parser, axis_deadline) {
+                    Ok(report) => {
+                        if report.saw_stray {
+                            need_fence = true;
+                        }
+                        if report.saw_response {
+                            snapshot.late_or_ambiguous_reply = true;
+                            need_fence = true;
+                        }
+                    }
+                    Err(_) => {
+                        self.abort_scan_on_rx_error(&mut snapshot, axis, dof);
+                        break;
+                    }
+                }
+            }
+
             if need_fence {
                 match self.scan_run_fence(&mut parser, axis_deadline) {
                     Ok(true) => need_fence = false,
@@ -1048,12 +1153,12 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                         continue;
                     }
                     Err(_) => {
-                        snapshot.joints[axis].responded = false;
-                        snapshot.joints[axis].error = Some("transport_error");
-                        continue;
+                        self.abort_scan_on_rx_error(&mut snapshot, axis, dof);
+                        break;
                     }
                 }
             }
+            parser.clear();
 
             let ping_pkt = fashionstar::encode_request(&mut ping_buf, id, fashionstar::CMD_PING, &[]);
             let tx_at = match self.scan_send_frame(ping_pkt, axis_deadline) {
@@ -1099,6 +1204,22 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                     snapshot.joints[axis].error = Some("no_reply");
                     continue;
                 }
+                Ok(ScanRxEvent::Ambiguous) => {
+                    self.poison_line(self.now());
+                    need_fence = true;
+                    snapshot.late_or_ambiguous_reply = true;
+                    snapshot.joints[axis].responded = false;
+                    snapshot.joints[axis].error = Some("ambiguous_reply");
+                    continue;
+                }
+                Ok(ScanRxEvent::Late) => {
+                    self.poison_line(self.now());
+                    need_fence = true;
+                    snapshot.late_or_ambiguous_reply = true;
+                    snapshot.joints[axis].responded = false;
+                    snapshot.joints[axis].error = Some("late_reply");
+                    continue;
+                }
                 Ok(ScanRxEvent::BudgetExhausted) => {
                     self.poison_line(self.now());
                     snapshot.joints[axis].responded = false;
@@ -1111,9 +1232,8 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                     continue;
                 }
                 Err(_) => {
-                    snapshot.joints[axis].responded = false;
-                    snapshot.joints[axis].error = Some("transport_error");
-                    continue;
+                    self.abort_scan_on_rx_error(&mut snapshot, axis, dof);
+                    break;
                 }
             }
 
@@ -1143,9 +1263,19 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                 snapshot.joints[axis].error = Some("invalid_model_check");
                 continue;
             };
-            if let Ok(saw_stray) = self.scan_drain_idle(&mut parser, axis_deadline) {
-                if saw_stray {
-                    need_fence = true;
+            match self.scan_drain_idle(&mut parser, axis_deadline) {
+                Ok(report) => {
+                    if report.saw_stray {
+                        need_fence = true;
+                    }
+                    if report.saw_response {
+                        snapshot.late_or_ambiguous_reply = true;
+                        need_fence = true;
+                    }
+                }
+                Err(_) => {
+                    self.abort_scan_on_rx_error(&mut snapshot, axis, dof);
+                    break;
                 }
             }
             if need_fence {
@@ -1156,11 +1286,12 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                         continue;
                     }
                     Err(_) => {
-                        snapshot.joints[axis].error = Some("transport_error");
-                        continue;
+                        self.abort_scan_on_rx_error(&mut snapshot, axis, dof);
+                        break;
                     }
                 }
             }
+            parser.clear();
             let mc_tx_at = match self.scan_send_frame(mc_pkt, axis_deadline) {
                 Ok(ScanSendOutcome::Sent(t)) => t,
                 Ok(ScanSendOutcome::TxBudgetExhausted) => {
@@ -1201,6 +1332,18 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                     need_fence = true;
                     snapshot.joints[axis].error = Some("model_check_no_reply");
                 }
+                Ok(ScanRxEvent::Ambiguous) => {
+                    self.poison_line(self.now());
+                    need_fence = true;
+                    snapshot.late_or_ambiguous_reply = true;
+                    snapshot.joints[axis].error = Some("ambiguous_reply");
+                }
+                Ok(ScanRxEvent::Late) => {
+                    self.poison_line(self.now());
+                    need_fence = true;
+                    snapshot.late_or_ambiguous_reply = true;
+                    snapshot.joints[axis].error = Some("late_reply");
+                }
                 Ok(ScanRxEvent::BudgetExhausted) => {
                     self.poison_line(self.now());
                     snapshot.joints[axis].error = Some("rx_budget_exhausted");
@@ -1209,7 +1352,8 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                     snapshot.joints[axis].error = Some("stop_inhibited");
                 }
                 Err(_) => {
-                    snapshot.joints[axis].error = Some("transport_error");
+                    self.abort_scan_on_rx_error(&mut snapshot, axis, dof);
+                    break;
                 }
             }
         }

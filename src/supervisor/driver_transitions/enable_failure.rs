@@ -49,6 +49,12 @@ pub(super) fn torque_error_code(e: &SafetyError) -> &'static str {
         SafetyError::ClearFaultRejected(msg) if msg.starts_with("WATCHDOG_BUDGET_INSUFFICIENT") => {
             "WATCHDOG_BUDGET_INSUFFICIENT"
         }
+        SafetyError::ClearFaultRejected(msg) if msg.starts_with("MOTION_ADMISSION_BLOCKED") => {
+            "MOTION_ADMISSION_BLOCKED"
+        }
+        SafetyError::ClearFaultRejected(msg) if msg.starts_with("ADAPTER_UNQUALIFIED") => {
+            "ADAPTER_UNQUALIFIED"
+        }
         _ => "ENABLE_FAILED",
     }
 }

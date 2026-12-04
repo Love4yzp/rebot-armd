@@ -432,11 +432,31 @@ impl MotorScanKind {
     }
 }
 
+/// Per-axis torque state derived strictly from hardware evidence during motor identity scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MotorScanTorqueState {
+    On,
+    Off,
+    #[default]
+    Unknown,
+}
+
+impl MotorScanTorqueState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Fixed-size, zero-allocation per-joint identity and telemetry slot.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MotorScanJointSlot {
     pub motor_id: Option<u16>,
     pub responded: bool,
+    pub torque_state: MotorScanTorqueState,
     pub model_name: Option<&'static str>,
     pub firmware_u32: Option<u32>,
     pub firmware_ver: Option<(u8, u8)>,
@@ -452,6 +472,7 @@ impl MotorScanJointSlot {
     pub const EMPTY: Self = Self {
         motor_id: None,
         responded: false,
+        torque_state: MotorScanTorqueState::Unknown,
         model_name: None,
         firmware_u32: None,
         firmware_ver: None,
@@ -471,10 +492,14 @@ pub struct MotorScanSnapshot {
     pub scan_kind: MotorScanKind,
     pub dof: usize,
     pub read_only: bool,
+    pub daemon_torque_intent: bool,
     pub doc_based_unqualified: bool,
     pub watchdog_restore_supported: bool,
     pub watchdog_restore_reason_code: Option<&'static str>,
     pub watchdog_restore_reason: Option<&'static str>,
+    pub aborted_on_rx_error: bool,
+    pub late_or_ambiguous_reply: bool,
+    pub motion_admission_blocked: bool,
     pub joints: [MotorScanJointSlot; crate::rt_core::mailbox::MAX_DOF],
 }
 
@@ -493,12 +518,32 @@ impl MotorScanSnapshot {
             scan_kind,
             dof,
             read_only: true,
+            daemon_torque_intent: false,
             doc_based_unqualified,
             watchdog_restore_supported,
             watchdog_restore_reason_code,
             watchdog_restore_reason,
+            aborted_on_rx_error: false,
+            late_or_ambiguous_reply: false,
+            motion_admission_blocked: false,
             joints: [MotorScanJointSlot::EMPTY; crate::rt_core::mailbox::MAX_DOF],
         }
+    }
+
+    /// True when the scan observed a fail-closed integrity violation (wrong model, ambiguous/late
+    /// reply, invalid model-check config, or hard RX abort) that must interlock motion/enable
+    /// admission until a clean rescan passes.
+    pub fn requires_admission_interlock(&self) -> bool {
+        if self.aborted_on_rx_error || self.late_or_ambiguous_reply {
+            return true;
+        }
+        let n = self.dof.min(self.joints.len());
+        self.joints[..n].iter().any(|j| {
+            matches!(
+                j.error,
+                Some("model_mismatch" | "ambiguous_reply" | "late_reply" | "invalid_model_check")
+            )
+        })
     }
 }
 

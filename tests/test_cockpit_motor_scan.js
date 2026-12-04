@@ -241,6 +241,7 @@ const el = (id) => dom.byId.get(id);
     'ms.comm.title', 'ms.comm.unqualified',
     'ms.scan.btn', 'ms.scan.busy', 'ms.scan.hint', 'ms.scan.hint_armed', 'ms.scan.hint_moving',
     'ms.scan.meta.vendor', 'ms.scan.meta.kind', 'ms.scan.meta.profile', 'ms.scan.meta.readonly', 'ms.scan.meta.writable',
+    'ms.scan.torque.off', 'ms.scan.torque.on', 'ms.scan.torque.unknown', 'ms.scan.interlock.blocked',
     'ms.scan.th.joint', 'ms.scan.th.model', 'ms.scan.th.pos', 'ms.scan.th.tv', 'ms.scan.th.status',
     'ms.scan.status.ok', 'ms.scan.status.no_reply', 'ms.scan.empty',
     'ms.scan.err.network', 'ms.scan.err.generic',
@@ -339,7 +340,9 @@ const el = (id) => dom.byId.get(id);
     scan_kind: 'robstride_type0',
     profile_id: 'rebot_b601_rs',
     read_only: true,
-    torque_enabled: false,
+    torque_state: 'unknown',
+    daemon_torque_intent: false,
+    motion_admission_blocked: false,
     doc_based_unqualified: true,
     startup_notice: 'Motor adapter not tested on hardware; torque state cannot be confirmed',
     software_zero: { supported: true, reason_code: null, detail: null, reason: null },
@@ -358,17 +361,17 @@ const el = (id) => dom.byId.get(id);
     telemetry: { supported: true, reason_code: null, detail: null, reason: null },
     joints: [
       {
-        joint: 1, name: 'joint1', motor_id: 1, responded: true, model: 'RS04',
+        joint: 1, name: 'joint1', motor_id: 1, responded: true, torque_state: 'unknown', model: 'RS04',
         firmware: null, uid: '0102030405060708', position_rad: 0.0123,
         feedback_age_ms: 14, temperature_c: 29.5, voltage_v: 24.1, error: null,
       },
       {
-        joint: 2, name: 'joint2', motor_id: 2, responded: true, model: 'RS03',
+        joint: 2, name: 'joint2', motor_id: 2, responded: true, torque_state: 'unknown', model: 'RS03',
         firmware: '1.4.2', uid: null, position_rad: null,
         feedback_age_ms: 18, temperature_c: null, voltage_v: null, error: null,
       },
       {
-        joint: 3, name: 'joint3', motor_id: 3, responded: false, model: null,
+        joint: 3, name: 'joint3', motor_id: 3, responded: false, torque_state: 'unknown', model: null,
         firmware: null, uid: null, position_rad: null,
         feedback_age_ms: null, temperature_c: null, voltage_v: null, error: 'No reply from motor ID 3',
       },
@@ -386,7 +389,9 @@ const el = (id) => dom.byId.get(id);
   assert.match(el('ms-scan-meta').textContent, /robstride/);
   assert.match(el('ms-scan-meta').textContent, /robstride_type0/);
   assert.match(el('ms-scan-meta').textContent, /rebot_b601_rs/);
-  assert.match(el('ms-scan-meta').textContent, /Read-only/);
+  assert.match(el('ms-scan-meta').textContent, /Read-only scan/);
+  assert.doesNotMatch(el('ms-scan-meta').textContent, /no torque/i);
+  assert.match(el('ms-scan-meta').textContent, /Torque: Unknown/);
   assert.equal(el('ms-scan-table').hidden, false);
   const rows = el('ms-scan-tbody').children;
   assert.equal(rows.length, 3);
@@ -398,7 +403,7 @@ const el = (id) => dom.byId.get(id);
   assert.equal(r1[1].title, '0102030405060708');
   assert.match(r1[2].textContent, /0\.7°0\.012 rad · 14 ms/);
   assert.match(r1[3].textContent, /29\.5 °C24\.1 V/);
-  assert.equal(r1[4].textContent, 'OK');
+  assert.match(r1[4].textContent, /OK.*Torque: Unknown/);
   // Row 2 nulls -> '--'
   const r2 = rows[1].children;
   assert.match(r2[1].textContent, /RS031\.4\.2/);
@@ -411,13 +416,19 @@ const el = (id) => dom.byId.get(id);
   assert.equal(r3[2].textContent, '--');
   assert.equal(r3[3].textContent, '----');
   assert.match(r3[4].textContent, /No reply.*No reply from motor ID 3/);
-  // Verify zh toggle updates table status badges & meta immediately
+  // Verify zh toggle updates table status badges & meta honestly (no false '无力矩')
   run("setLang('zh')");
   const zhRows = el('ms-scan-tbody').children;
-  assert.equal(zhRows[0].children[4].textContent, '正常');
+  assert.match(zhRows[0].children[4].textContent, /正常.*力矩：未知/);
   assert.match(zhRows[2].children[4].textContent, /无应答/);
-  assert.match(el('ms-scan-meta').textContent, /只读/);
+  assert.match(el('ms-scan-meta').textContent, /只读扫描/);
+  assert.doesNotMatch(el('ms-scan-meta').textContent, /无力矩/);
+  assert.match(el('ms-scan-meta').textContent, /力矩：未知/);
+  // Interlock badge shows honestly in both en and zh when motion_admission_blocked === true
+  run('MS_SCAN.data = Object.assign({}, MS_SCAN.data, { motion_admission_blocked: true }); renderMotorSettings();');
+  assert.match(el('ms-scan-meta').textContent, /已禁止上电/);
   run("setLang('en')");
+  assert.match(el('ms-scan-meta').textContent, /Enable blocked/);
   console.log('PASS 3: GET /api/v1/commissioning/motor_scan populates metadata, compact 5-column wrapped layout, nulls as --, partial no-reply, and torqued/moving gating');
 
   // 4. Error states: 501 UNSUPPORTED (FashionStar), 409 MOTOR_SCAN_ARMED, 403 retry, network error

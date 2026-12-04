@@ -327,7 +327,10 @@ async fn robstride_type0_scan_over_mock_can_and_partial_no_reply() {
     assert_eq!(body["scan_kind"], "robstride_type0");
     assert_eq!(body["profile_id"], "rebot_b601_rs");
     assert_eq!(body["read_only"], true);
-    assert_eq!(body["torque_enabled"], false);
+    assert!(body.get("torque_enabled").is_none());
+    assert_eq!(body["torque_state"], "unknown");
+    assert_eq!(body["daemon_torque_intent"], false);
+    assert_eq!(body["motion_admission_blocked"], false);
     assert_eq!(body["doc_based_unqualified"], true);
     assert_eq!(
         body["startup_notice"],
@@ -360,6 +363,7 @@ async fn robstride_type0_scan_over_mock_can_and_partial_no_reply() {
     assert_eq!(joints[0]["name"], "joint_1");
     assert_eq!(joints[0]["motor_id"], 1);
     assert_eq!(joints[0]["responded"], true);
+    assert_eq!(joints[0]["torque_state"], "unknown");
     assert_eq!(joints[0]["model"], "rs-04");
     assert!(joints[0]["firmware"].is_null());
     assert_eq!(joints[0]["uid"], "0102030405060708");
@@ -451,7 +455,10 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
     assert_eq!(body["scan_kind"], "fashionstar_ping");
     assert_eq!(body["profile_id"], "star_arm102");
     assert_eq!(body["read_only"], true);
-    assert_eq!(body["torque_enabled"], false);
+    assert!(body.get("torque_enabled").is_none());
+    assert_eq!(body["torque_state"], "unknown");
+    assert_eq!(body["daemon_torque_intent"], false);
+    assert_eq!(body["motion_admission_blocked"], false);
     assert_eq!(body["doc_based_unqualified"], true);
     assert_eq!(body["hardware_zero"]["supported"], false);
     assert_eq!(body["hardware_zero"]["reason_code"], "HW_ZERO_UNSUPPORTED");
@@ -463,6 +470,7 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
     assert_eq!(joints.len(), 6);
     assert_eq!(joints[0]["motor_id"], 1);
     assert_eq!(joints[0]["responded"], true);
+    assert_eq!(joints[0]["torque_state"], "unknown");
     assert!(joints[0]["model"].is_null()); // unconfigured model_check stays null
     assert!((joints[0]["position_rad"].as_f64().unwrap() - fashionstar::tenth_deg_to_rad(100) as f64).abs() < 1e-2);
     let j0_age_ms = joints[0]["feedback_age_ms"].as_u64().unwrap();
@@ -517,6 +525,8 @@ async fn fashionstar_ping_scan_and_model_check_over_mock_serial() {
     let router_mc = create_router(sup_mc, OperatorAuth::disabled());
     let (status_mc, body_mc) = get_motor_scan(&router_mc, None).await;
     assert_eq!(status_mc, StatusCode::OK, "body={body_mc}");
+    assert_eq!(body_mc["motion_admission_blocked"], true);
+    assert_eq!(body_mc["torque_state"], "unknown");
     assert_eq!(body_mc["telemetry"]["supported"], false);
     assert_eq!(body_mc["telemetry"]["reason_code"], "TELEMETRY_UNAVAILABLE");
     assert!(body_mc["telemetry"]["detail"].is_string());
@@ -644,6 +654,9 @@ async fn damiao_and_feetech_identity_scan_mapping() {
     assert_eq!(body_dm["scan_kind"], "damiao_registers");
     assert_eq!(body_dm["profile_id"], "rebot_b601dm");
     assert_eq!(body_dm["doc_based_unqualified"], false);
+    assert_eq!(body_dm["torque_state"], "off");
+    assert_eq!(body_dm["daemon_torque_intent"], false);
+    assert_eq!(body_dm["motion_admission_blocked"], false);
     assert_eq!(body_dm["software_zero"]["supported"], true);
     assert_eq!(body_dm["hardware_zero"]["supported"], true);
     assert_eq!(body_dm["watchdog_restore"]["supported"], true);
@@ -652,6 +665,7 @@ async fn damiao_and_feetech_identity_scan_mapping() {
     let dm_joints = body_dm["joints"].as_array().unwrap();
     assert_eq!(dm_joints.len(), 7);
     assert_eq!(dm_joints[0]["responded"], true);
+    assert_eq!(dm_joints[0]["torque_state"], "off");
     assert_eq!(dm_joints[0]["model"], "Damiao");
     assert_eq!(dm_joints[0]["firmware"], "0x01020304");
     assert!(dm_joints[0]["voltage_v"].is_null());
@@ -963,4 +977,281 @@ fn motor_scan_reason_and_error_codes_have_bilingual_cockpit_coverage() {
         assert!(en.contains(&key), "missing {key} in src/api/cockpit/i18n/en.js");
         assert!(zh.contains(&key), "missing {key} in src/api/cockpit/i18n/zh.js");
     }
+}
+
+async fn try_enable_legacy_code(sup: &Arc<ArmSupervisor>) -> Result<(), Option<String>> {
+    match sup.enable_torque(sup.capture_admission_stamp()).await {
+        Ok(_) => Ok(()),
+        Err(err) => Err(armd::api::rest::ApiError::from(err).code),
+    }
+}
+
+async fn open_rt_lease(
+    sup: &Arc<ArmSupervisor>,
+    handle: &armd::rt_core::executor::RtExecutorHandle,
+    client_id: u64,
+) -> u64 {
+    use armd::model::HolderLabel;
+    use armd::rt_core::broker::{Authority, ClientId, Reply};
+    use armd::rt_core::requests::lease::{ConnectionHandle, LeaseAcquire, LeaseOutcome, LeaseRequest};
+    let conn = ConnectionHandle::try_new(client_id, "scan-test").unwrap();
+    let _ = handle.open_connection_async(client_id).await.unwrap();
+    let epoch = sup.hub().latest().map_or_else(|| sup.estop_epoch(), |s| s.obs.epoch_id);
+    let reply = handle
+        .submit_lease_async(
+            ClientId(client_id),
+            1,
+            Authority {
+                lease_generation: 0,
+                epoch,
+                stop_generation: sup.capture_admission_stamp().stop_gen,
+                config_revision: 0,
+                parent_generation: 0,
+            },
+            Instant::now() + Duration::from_secs(2),
+            LeaseRequest::Acquire(LeaseAcquire {
+                connection: conn,
+                label: HolderLabel::new("scan-test"),
+                has_label: true,
+            }),
+        )
+        .await
+        .unwrap();
+    match reply {
+        Reply::Lease {
+            outcome: LeaseOutcome::Granted { generation, .. },
+            ..
+        } => generation,
+        other => panic!("LeaseAcquire failed: {other:?}"),
+    }
+}
+
+async fn try_enable_rt_code(
+    sup: &Arc<ArmSupervisor>,
+    handle: &armd::rt_core::executor::RtExecutorHandle,
+    client_id: u64,
+    lease_generation: u64,
+    seq: u64,
+) -> Result<(), String> {
+    use armd::rt_core::broker::{Authority, ClientId, Outcome, Reply, TransitionOp};
+    let stamp = sup.capture_admission_stamp();
+    let epoch = sup.hub().latest().map_or_else(|| sup.estop_epoch(), |s| s.obs.epoch_id);
+    let authority = Authority {
+        epoch,
+        lease_generation,
+        stop_generation: stamp.stop_gen,
+        config_revision: 0,
+        parent_generation: 0,
+    };
+    let reply = handle
+        .submit_transition_async(
+            ClientId(client_id),
+            seq,
+            authority,
+            Instant::now() + Duration::from_secs(2),
+            TransitionOp::TorqueOn,
+        )
+        .await
+        .expect("submit TorqueOn to RT executor");
+    match reply {
+        Reply::Refused { code, .. } => Err(code.to_string()),
+        Reply::Terminal { outcome, .. } => match outcome {
+            Outcome::Completed => Ok(()),
+            Outcome::Failed(c) | Outcome::Cancelled(c) => Err(c.to_string()),
+            other => Err(format!("{other:?}")),
+        },
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[tokio::test]
+async fn fashionstar_idle_drain_hard_rx_error_aborts_tx_and_latches_interlock() {
+    #[derive(Clone)]
+    struct FaultySerial {
+        fail_rx: Arc<std::sync::atomic::AtomicBool>,
+        tx_count: Arc<std::sync::atomic::AtomicUsize>,
+        inner: SharedSerial,
+    }
+    impl Transport for FaultySerial {
+        fn clock(&self) -> Option<Arc<dyn DriverClock>> {
+            self.inner.clock()
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+            if self.fail_rx.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(TransportError::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+            }
+            self.inner.read(buf)
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
+            self.tx_count.fetch_add(buf.len(), std::sync::atomic::Ordering::SeqCst);
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> Result<(), TransportError> {
+            self.inner.flush()
+        }
+    }
+
+    let clock = MockClock::new();
+    let mut mock = MockTransport::new().with_clock(clock.clone());
+    mock.respond_to_write(&fashionstar::build_ping(1), &fashionstar_response(1, CMD_PING, &[]));
+    mock.respond_to_write(
+        &fashionstar::build_query_angle(1),
+        &fashionstar_response(1, CMD_QUERY_SERVO_ANGLE, &0i16.to_le_bytes()),
+    );
+    let fail_rx = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let tx_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let serial = FaultySerial {
+        fail_rx: fail_rx.clone(),
+        tx_count: tx_count.clone(),
+        inner: SharedSerial::with_mock(mock),
+    };
+    let drv = FashionStarArmDriver::new(serial, vec![1]);
+    let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+    let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+    // Hard RX error during initial idle drain MUST abort immediately with 0 TX bytes and latch interlock.
+    let (st, body) = get_motor_scan(&router, None).await;
+    assert_eq!(st, StatusCode::OK, "body={body}");
+    assert_eq!(tx_count.load(std::sync::atomic::Ordering::SeqCst), 0, "must abort TX on hard RX error");
+    assert_eq!(body["motion_admission_blocked"], true);
+    assert_eq!(body["joints"][0]["responded"], false);
+    assert_eq!(body["joints"][0]["error"], "transport_error");
+
+    // Enable is refused with MOTION_ADMISSION_BLOCKED while interlock is latched.
+    assert_eq!(
+        try_enable_legacy_code(&sup).await,
+        Err(Some("MOTION_ADMISSION_BLOCKED".to_string()))
+    );
+
+    // Clear RX fault and run clean rescan -> interlock clears.
+    fail_rx.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (st2, body2) = get_motor_scan(&router, None).await;
+    assert_eq!(st2, StatusCode::OK, "body={body2}");
+    assert_eq!(body2["motion_admission_blocked"], false);
+    assert_eq!(body2["joints"][0]["responded"], true);
+    assert!(body2["joints"][0]["error"].is_null());
+
+    // Enable is no longer blocked by MOTION_ADMISSION_BLOCKED.
+    assert_ne!(
+        try_enable_legacy_code(&sup).await,
+        Err(Some("MOTION_ADMISSION_BLOCKED".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn fashionstar_model_mismatch_and_ambiguous_reply_latch_interlock_until_clean_rescan() {
+    // 1. Model mismatch on RT Executor latches interlock -> RT enable refused with MOTION_ADMISSION_BLOCKED (0 allocs) -> clean rescan lifts it.
+    let model_cmd = fashionstar::CMD_QUERY_RAW_MAGNETIC;
+    let model_check = FashionStarModelCheckConfig {
+        cmd_id: model_cmd,
+        request_payload: vec![],
+        expected_response_content: vec![0xAA, 0x05],
+        measure_note: None,
+    };
+    let clock = MockClock::new();
+    let mut mock = MockTransport::new().with_clock(clock.clone());
+    mock.respond_to_write(
+        &fashionstar::build_packet(1, CMD_QUERY_STATUS, &[]),
+        &fashionstar_response(1, CMD_QUERY_STATUS, &fashionstar_status_content(12_000, 30, 100, 0)),
+    );
+    mock.respond_to_write(
+        &fashionstar::build_query_angle(1),
+        &fashionstar_response(1, CMD_QUERY_SERVO_ANGLE, &0i16.to_le_bytes()),
+    );
+    mock.respond_to_write(&fashionstar::build_ping(1), &fashionstar_response(1, CMD_PING, &[]));
+    mock.respond_to_write(
+        &fashionstar::build_packet(1, model_cmd, &[]),
+        &fashionstar_response(1, model_cmd, &[0xDE, 0xAD]), // wrong model!
+    );
+    let serial = SharedSerial::with_mock(mock);
+    let drv = FashionStarArmDriver::new(serial.clone(), vec![1])
+        .with_model_check(Some(model_check))
+        .unwrap()
+        .with_bounded_serial_io(
+            shared_serial_bounded_read,
+            shared_serial_bounded_write,
+            shared_serial_bounded_recover,
+        );
+    let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+    let handle = sup
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start RT executor");
+    let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+    let (st, body) = get_motor_scan(&router, None).await;
+    assert_eq!(st, StatusCode::OK, "body={body}");
+    assert_eq!(body["motion_admission_blocked"], true);
+    assert_eq!(body["joints"][0]["error"], "model_mismatch");
+
+    let lease_gen = open_rt_lease(&sup, &handle, 1).await;
+    let allocs_before = handle.stats().total_allocs();
+    let en_res = try_enable_rt_code(&sup, &handle, 1, lease_gen, 2).await;
+    let allocs_delta = handle.stats().total_allocs().delta_since(allocs_before);
+    assert_eq!(en_res, Err("MOTION_ADMISSION_BLOCKED".to_string()));
+    assert_eq!(allocs_delta, AllocCounts::ZERO);
+
+    // Fix model reply -> clean rescan clears interlock -> enable no longer blocked.
+    {
+        let mut fixed = MockTransport::new().with_clock(clock.clone());
+        fixed.respond_to_write(
+            &fashionstar::build_packet(1, CMD_QUERY_STATUS, &[]),
+            &fashionstar_response(1, CMD_QUERY_STATUS, &fashionstar_status_content(12_000, 30, 100, 0)),
+        );
+        fixed.respond_to_write(
+            &fashionstar::build_query_angle(1),
+            &fashionstar_response(1, CMD_QUERY_SERVO_ANGLE, &0i16.to_le_bytes()),
+        );
+        fixed.respond_to_write(&fashionstar::build_ping(1), &fashionstar_response(1, CMD_PING, &[]));
+        fixed.respond_to_write(
+            &fashionstar::build_packet(1, model_cmd, &[]),
+            &fashionstar_response(1, model_cmd, &[0xAA, 0x05]),
+        );
+        *serial.0.lock().unwrap() = fixed;
+    }
+    let (st2, body2) = get_motor_scan(&router, None).await;
+    assert_eq!(st2, StatusCode::OK, "body={body2}");
+    assert_eq!(body2["motion_admission_blocked"], false);
+    assert_eq!(body2["joints"][0]["model"], "fashionstar");
+    assert!(body2["joints"][0]["error"].is_null());
+
+    assert_ne!(
+        try_enable_rt_code(&sup, &handle, 1, lease_gen, 3).await,
+        Err("MOTION_ADMISSION_BLOCKED".to_string())
+    );
+    handle.stop_and_join();
+
+    // 2. Ambiguous / duplicate reply inside request window -> ambiguous_reply + interlock latched!
+    let mut mock_amb = MockTransport::new().with_clock(MockClock::new());
+    let mut dup_reply = fashionstar_response(1, CMD_PING, &[]);
+    dup_reply.extend_from_slice(&fashionstar_response(2, CMD_PING, &[])); // stray/conflicting reply!
+    mock_amb.respond_to_write(&fashionstar::build_ping(1), &dup_reply);
+    let serial_amb = SharedSerial::with_mock(mock_amb);
+    let drv_amb = FashionStarArmDriver::new(serial_amb.clone(), vec![1]);
+    let sup_amb = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv_amb)));
+    let router_amb = create_router(sup_amb.clone(), OperatorAuth::disabled());
+
+    let (st_a, body_a) = get_motor_scan(&router_amb, None).await;
+    assert_eq!(st_a, StatusCode::OK, "body={body_a}");
+    assert_eq!(body_a["motion_admission_blocked"], true);
+    assert_eq!(body_a["joints"][0]["responded"], false);
+    assert_eq!(body_a["joints"][0]["error"], "ambiguous_reply");
+
+    assert_eq!(
+        try_enable_legacy_code(&sup_amb).await,
+        Err(Some("MOTION_ADMISSION_BLOCKED".to_string()))
+    );
+
+    // 3. Pre-staged stale Ping reply sitting in RX before quiet drain MUST NOT be accepted as fresh reply!
+    let mut mock_stale = MockTransport::new().with_clock(MockClock::new());
+    mock_stale.provide_rx(&fashionstar_response(1, CMD_PING, &[])); // pre-TX stale reply; servo does NOT answer Ping
+    let serial_stale = SharedSerial::with_mock(mock_stale);
+    let drv_stale = FashionStarArmDriver::new(serial_stale, vec![1]);
+    let sup_stale = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv_stale)));
+    let router_stale = create_router(sup_stale, OperatorAuth::disabled());
+
+    let (st_s, body_s) = get_motor_scan(&router_stale, None).await;
+    assert_eq!(st_s, StatusCode::OK, "body={body_s}");
+    assert_eq!(body_s["joints"][0]["responded"], false);
+    assert_eq!(body_s["joints"][0]["error"], "no_reply");
 }

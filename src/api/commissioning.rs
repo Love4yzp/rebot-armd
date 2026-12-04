@@ -45,6 +45,7 @@ pub const MOTOR_SCAN_JOINT_ERROR_CODES: &[&str] = &[
     "transport_error",
     "stop_inhibited",
     "ambiguous_reply",
+    "late_reply",
     "line_busy",
     "rt_active_read_unavailable",
     "model_mismatch",
@@ -52,6 +53,21 @@ pub const MOTOR_SCAN_JOINT_ERROR_CODES: &[&str] = &[
     "invalid_model_check",
     "invalid_motor_id",
 ];
+
+/// Maps `SafetyError::ClearFaultRejected` messages with typed prefixes (`MOTION_ADMISSION_BLOCKED`,
+/// `ADAPTER_UNQUALIFIED`) onto their canonical API error code while preserving legacy behavior.
+pub(crate) fn map_clear_fault_rejected(msg: String) -> ApiError {
+    if msg.starts_with("MOTION_ADMISSION_BLOCKED") {
+        return ApiError(StatusCode::CONFLICT, msg, "MOTION_ADMISSION_BLOCKED".into());
+    }
+    if msg.starts_with("ADAPTER_UNQUALIFIED") {
+        return ApiError(StatusCode::CONFLICT, msg, "ADAPTER_UNQUALIFIED".into());
+    }
+    let mut err = ApiError(StatusCode::CONFLICT, msg, "CLEAR_FAULT_REJECTED".into());
+    err.error = "ClearFaultRejected".into();
+    err.safety_state = Some("Fault".into());
+    err
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScanSupportInfo {
@@ -88,6 +104,7 @@ pub struct MotorScanJoint {
     pub name: String,
     pub motor_id: Option<u16>,
     pub responded: bool,
+    pub torque_state: String,
     pub model: Option<String>,
     pub firmware: Option<String>,
     pub uid: Option<String>,
@@ -104,7 +121,9 @@ pub struct MotorScanResponse {
     pub scan_kind: String,
     pub profile_id: Option<String>,
     pub read_only: bool,
-    pub torque_enabled: bool,
+    pub torque_state: String,
+    pub daemon_torque_intent: bool,
+    pub motion_admission_blocked: bool,
     pub doc_based_unqualified: bool,
     pub startup_notice: Option<String>,
     pub software_zero: ScanSupportInfo,
@@ -226,6 +245,7 @@ fn build_response(
             name,
             motor_id: slot.motor_id,
             responded: slot.responded,
+            torque_state: slot.torque_state.as_str().to_string(),
             model: slot.model_name.map(str::to_string),
             firmware,
             uid: slot.mcu_uid.map(format_uid_hex),
@@ -236,6 +256,14 @@ fn build_response(
             error: slot.error.map(str::to_string),
         });
     }
+
+    let torque_state = if joints.iter().any(|j| j.torque_state == "on") {
+        "on"
+    } else if !joints.is_empty() && joints.iter().all(|j| j.torque_state == "off") {
+        "off"
+    } else {
+        "unknown"
+    };
 
     let has_telemetry = joints
         .iter()
@@ -254,7 +282,9 @@ fn build_response(
         scan_kind: snapshot.scan_kind.as_str().to_string(),
         profile_id: published.config.profile_id.clone(),
         read_only: snapshot.read_only,
-        torque_enabled: false,
+        torque_state: torque_state.to_string(),
+        daemon_torque_intent: snapshot.daemon_torque_intent,
+        motion_admission_blocked: snapshot.motion_admission_blocked,
         doc_based_unqualified: snapshot.doc_based_unqualified,
         startup_notice: notice,
         software_zero,
