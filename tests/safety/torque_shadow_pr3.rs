@@ -901,7 +901,6 @@ fn pr3_so_arm101_synthetic_scenario_and_coverage_table() {
         ShadowEventKind::WriteDisableRequested,
         ShadowEventKind::HandshakeResult,
         ShadowEventKind::EnableStart,
-        ShadowEventKind::DisableRequest,
         ShadowEventKind::Stop,
         ShadowEventKind::StopLeaseLoss,
         ShadowEventKind::SerialTimeout,
@@ -915,6 +914,15 @@ fn pr3_so_arm101_synthetic_scenario_and_coverage_table() {
             "SO-ARM101 synthetic scenario expected Agrees for {kind:?}, got {row:?}"
         );
     }
+    let disable_req_row = snap.comparisons_by_kind.get(ShadowEventKind::DisableRequest);
+    assert!(
+        disable_req_row.events >= 1
+            && disable_req_row.comparisons == 0
+            && disable_req_row.coverage_gaps >= 1
+            && disable_req_row.unexplained == 0
+            && disable_req_row.status == EventKindCoverageStatus::ObservedUnchecked,
+        "Feetech internal dispatch gate must report ObservedUnchecked/coverage gap for DisableRequest, got {disable_req_row:?}"
+    );
 
     if let Ok(path) = std::env::var("ARMD_DUMP_SO_SCENARIO_JSON") {
         let payload = serde_json::json!({

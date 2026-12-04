@@ -1,7 +1,12 @@
-/// Redesign Item 5: Shadow-OFF matches `e74b47cb` base wire bytes, live outcomes, and work
-/// counters (`evidence_checks`, `history_writes`, `tap_copies`, `clock_reads`, `lock_attempts`,
-/// `allocations`), including an actual Feetech disable dispatch, RobStride Future RX reject,
-/// and Supervisor `DriverLock` enable start.
+/// Redesign Item 5 + B2 base comparison: Shadow-OFF on this branch must match the exact
+/// shadow-free `e74b47cb` base wire bytes (FNV-1a 64-bit hash + packet/byte count), live
+/// outcomes, and work counters (`evidence_checks`, `history_writes`, `tap_copies`,
+/// `clock_reads`, `direct_now_reads`, `lock_attempts`, `release_end_atomic_loads`, `allocs`).
+///
+/// Base constants recorded directly from commit `e74b47cb` in a throwaway worktree
+/// (`tmp/pr3-basecount`) with ONLY `cfg(testing)` counters + this identical harness scenario
+/// (zero behavior change) via:
+/// `cargo test --features testing --test test_torque_off_rt_alloc record_base_e74b47cb_shadow_off_counters -- --nocapture`.
 #[test]
 fn shadow_off_matches_base_bytes_and_work() {
     use armd::driver::rt_contract::{ReleaseIo, RtDriverExt};
@@ -12,7 +17,9 @@ fn shadow_off_matches_base_bytes_and_work() {
     use armd::model::JointState;
     use armd::protocol::feetech as ft_wire;
     use armd::protocol::robstride as rs_wire;
+    use armd::rt_core::executor::testing_run_executor_release_end;
     use armd::rt_core::mailbox::MAX_DOF;
+    use armd::rt_core::ops::ReleaseEngine;
     use armd::torque::shadow::{ShadowInputKind, ShadowOwner, ShadowRuntime};
     use armd::torque::shadow_tap::shadow_work_counters;
     use armd::torque::{TorqueIntent, VendorKind, WriteKind};
@@ -22,6 +29,49 @@ fn shadow_off_matches_base_bytes_and_work() {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
+
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    // Recorded shadow-free base constants at commit `e74b47cb`:
+    const BASE_E74B47CB_FEETECH_TX_PKTS: usize = 5;
+    const BASE_E74B47CB_FEETECH_TX_LEN: usize = 76;
+    const BASE_E74B47CB_FEETECH_TX_FNV1A: u64 = 0x77bb574b7f9ed306;
+    const BASE_E74B47CB_FEETECH_MASK: u64 = 0x3f;
+    const BASE_E74B47CB_FEETECH_EVIDENCE_CHECKS: u64 = 27;
+    const BASE_E74B47CB_FEETECH_CLOCK_READS: u64 = 263;
+    const BASE_E74B47CB_FEETECH_DIRECT_NOW_READS: u64 = 0;
+    const BASE_E74B47CB_FEETECH_LOCK_ATTEMPTS: u64 = 0;
+    const BASE_E74B47CB_FEETECH_RELEASE_END_ATOMIC_LOADS: u64 = 0;
+
+    const BASE_E74B47CB_ROBSTRIDE_EVIDENCE_CHECKS: u64 = 3;
+    const BASE_E74B47CB_ROBSTRIDE_CLOCK_READS: u64 = 30;
+    const BASE_E74B47CB_ROBSTRIDE_DIRECT_NOW_READS: u64 = 0;
+    const BASE_E74B47CB_ROBSTRIDE_LOCK_ATTEMPTS: u64 = 0;
+    const BASE_E74B47CB_ROBSTRIDE_RELEASE_END_ATOMIC_LOADS: u64 = 0;
+
+    const BASE_E74B47CB_ENABLE_START_EVIDENCE_CHECKS: u64 = 1;
+    const BASE_E74B47CB_ENABLE_START_DIRECT_NOW_READS: u64 = 1;
+    const BASE_E74B47CB_ENABLE_START_LOCK_ATTEMPTS: u64 = 20;
+    const BASE_E74B47CB_ENABLE_START_RELEASE_END_ATOMIC_LOADS: u64 = 0;
+
+    const BASE_E74B47CB_RELEASE_END_NORMAL_EVIDENCE_CHECKS: u64 = 0;
+    const BASE_E74B47CB_RELEASE_END_NORMAL_CLOCK_READS: u64 = 4;
+    const BASE_E74B47CB_RELEASE_END_NORMAL_DIRECT_NOW_READS: u64 = 0;
+    const BASE_E74B47CB_RELEASE_END_NORMAL_LOCK_ATTEMPTS: u64 = 0;
+    const BASE_E74B47CB_RELEASE_END_NORMAL_ATOMIC_LOADS: u64 = 1;
+
+    const BASE_E74B47CB_RELEASE_END_STOPPED_EVIDENCE_CHECKS: u64 = 0;
+    const BASE_E74B47CB_RELEASE_END_STOPPED_CLOCK_READS: u64 = 4;
+    const BASE_E74B47CB_RELEASE_END_STOPPED_DIRECT_NOW_READS: u64 = 0;
+    const BASE_E74B47CB_RELEASE_END_STOPPED_LOCK_ATTEMPTS: u64 = 0;
+    const BASE_E74B47CB_RELEASE_END_STOPPED_ATOMIC_LOADS: u64 = 0;
 
     struct CountingClock {
         inner: Arc<MockClock>,
@@ -364,38 +414,51 @@ fn shadow_off_matches_base_bytes_and_work() {
 
     let ft_off = run_feetech_audit(false);
     let ft_on = run_feetech_audit(true);
+    let ft_off_hash = fnv1a64(&ft_off.tx_bytes);
     eprintln!(
-        "SHADOW_OFF_BASE_COUNTERS feetech: shadow_off={{tx_pkts={}, tx_bytes={}, mask={:#x}, evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, lock_attempts={}, allocs={:?}}} shadow_on={{evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, lock_attempts={}, allocs={:?}}}",
+        "SHADOW_OFF_VS_E74B47CB feetech: shadow_off={{tx_pkts={}, tx_len={}, tx_fnv1a={:#018x}, mask={:#x}, evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, direct_now_reads={}, lock_attempts={}, release_end_atomic_loads={}, allocs={:?}}} shadow_on={{evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, direct_now_reads={}, lock_attempts={}, allocs={:?}}}",
         ft_off.tx_pkts,
         ft_off.tx_bytes.len(),
+        ft_off_hash,
         ft_off.dispatched_mask,
         ft_off.work.evidence_checks,
         ft_off.work.history_writes,
         ft_off.work.tap_copies,
         ft_off.clock_reads,
+        ft_off.work.direct_now_reads,
         ft_off.work.lock_attempts,
+        ft_off.work.release_end_atomic_loads,
         ft_off.allocs,
         ft_on.work.evidence_checks,
         ft_on.work.history_writes,
         ft_on.work.tap_copies,
         ft_on.clock_reads,
+        ft_on.work.direct_now_reads,
         ft_on.work.lock_attempts,
         ft_on.allocs,
     );
     assert_eq!(ft_off.gate, RestPoseGateStatus::Confirmed);
-    assert_eq!(ft_off.dispatched_mask, 0x3f, "Feetech must dispatch all 6 axes off");
-    assert_eq!(ft_off.tx_bytes, ft_on.tx_bytes, "Feetech wire bytes must be identical shadow off vs on");
-    assert_eq!(ft_off.dispatched_mask, ft_on.dispatched_mask);
-    // Exact shadow-off == base (`e74b47cb`) invariants:
+    // Exact shadow-off == recorded `e74b47cb` base constants:
+    assert_eq!(ft_off.tx_pkts, BASE_E74B47CB_FEETECH_TX_PKTS);
+    assert_eq!(ft_off.tx_bytes.len(), BASE_E74B47CB_FEETECH_TX_LEN);
+    assert_eq!(ft_off_hash, BASE_E74B47CB_FEETECH_TX_FNV1A);
+    assert_eq!(ft_off.dispatched_mask, BASE_E74B47CB_FEETECH_MASK);
+    assert_eq!(ft_off.work.evidence_checks, BASE_E74B47CB_FEETECH_EVIDENCE_CHECKS);
     assert_eq!(ft_off.work.history_writes, 0, "shadow-off must perform 0 disable history writes");
     assert_eq!(ft_off.work.tap_copies, 0, "shadow-off must perform 0 tap copies");
-    assert_eq!(ft_off.work.lock_attempts, 0);
+    assert_eq!(ft_off.clock_reads, BASE_E74B47CB_FEETECH_CLOCK_READS);
+    assert_eq!(ft_off.work.direct_now_reads, BASE_E74B47CB_FEETECH_DIRECT_NOW_READS);
+    assert_eq!(ft_off.work.lock_attempts, BASE_E74B47CB_FEETECH_LOCK_ATTEMPTS);
+    assert_eq!(ft_off.work.release_end_atomic_loads, BASE_E74B47CB_FEETECH_RELEASE_END_ATOMIC_LOADS);
     assert_eq!(ft_off.allocs, (0, 0), "shadow-off RT path + disable dispatch must allocate 0");
     // Shadow-on positive control & zero overhead invariants:
+    assert_eq!(ft_off.tx_bytes, ft_on.tx_bytes, "Feetech wire bytes must be identical shadow off vs on");
+    assert_eq!(ft_off.dispatched_mask, ft_on.dispatched_mask);
     assert!(ft_on.work.history_writes >= 1, "shadow-on disable dispatch must record history write");
     assert!(ft_on.work.tap_copies >= 1, "shadow-on must execute post-call taps");
     assert_eq!(ft_on.work.evidence_checks, ft_off.work.evidence_checks, "shadow-on must add 0 evidence checks");
     assert_eq!(ft_on.clock_reads, ft_off.clock_reads, "shadow-on must add 0 clock reads");
+    assert_eq!(ft_on.work.direct_now_reads, ft_off.work.direct_now_reads, "shadow-on must add 0 direct Instant::now reads");
     assert_eq!(ft_on.work.lock_attempts, ft_off.work.lock_attempts, "shadow-on must add 0 locks");
     assert_eq!(ft_on.allocs, (0, 0), "shadow-on RT path + disable dispatch must allocate 0");
 
@@ -515,31 +578,42 @@ fn shadow_off_matches_base_bytes_and_work() {
     let (rs_w_off, rs_clk_off, rs_alloc_off) = run_rs_audit(false);
     let (rs_w_on, rs_clk_on, rs_alloc_on) = run_rs_audit(true);
     eprintln!(
-        "SHADOW_OFF_BASE_COUNTERS robstride: shadow_off={{evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, lock_attempts={}, allocs={:?}}} shadow_on={{evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, lock_attempts={}, allocs={:?}}}",
+        "SHADOW_OFF_VS_E74B47CB robstride: shadow_off={{evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, direct_now_reads={}, lock_attempts={}, release_end_atomic_loads={}, allocs={:?}}} shadow_on={{evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, direct_now_reads={}, lock_attempts={}, allocs={:?}}}",
         rs_w_off.evidence_checks,
         rs_w_off.history_writes,
         rs_w_off.tap_copies,
         rs_clk_off,
+        rs_w_off.direct_now_reads,
         rs_w_off.lock_attempts,
+        rs_w_off.release_end_atomic_loads,
         rs_alloc_off,
         rs_w_on.evidence_checks,
         rs_w_on.history_writes,
         rs_w_on.tap_copies,
         rs_clk_on,
+        rs_w_on.direct_now_reads,
         rs_w_on.lock_attempts,
         rs_alloc_on,
     );
+    // Exact shadow-off == recorded `e74b47cb` base constants:
+    assert_eq!(rs_w_off.evidence_checks, BASE_E74B47CB_ROBSTRIDE_EVIDENCE_CHECKS);
     assert_eq!(rs_w_off.history_writes, 0, "RobStride shadow-off must perform 0 rx-reject ring writes");
     assert_eq!(rs_w_off.tap_copies, 0);
+    assert_eq!(rs_clk_off, BASE_E74B47CB_ROBSTRIDE_CLOCK_READS);
+    assert_eq!(rs_w_off.direct_now_reads, BASE_E74B47CB_ROBSTRIDE_DIRECT_NOW_READS);
+    assert_eq!(rs_w_off.lock_attempts, BASE_E74B47CB_ROBSTRIDE_LOCK_ATTEMPTS);
+    assert_eq!(rs_w_off.release_end_atomic_loads, BASE_E74B47CB_ROBSTRIDE_RELEASE_END_ATOMIC_LOADS);
     assert_eq!(rs_alloc_off, (0, 0));
+    // Shadow-on positive control & zero overhead invariants:
     assert_eq!(rs_w_on.history_writes, 1, "RobStride shadow-on must record the 1 Future RX reject");
     assert!(rs_w_on.tap_copies >= 1);
     assert_eq!(rs_w_on.evidence_checks, rs_w_off.evidence_checks, "RobStride shadow-on must add 0 evidence checks");
     assert_eq!(rs_clk_on, rs_clk_off, "RobStride shadow-on must add 0 clock reads");
+    assert_eq!(rs_w_on.direct_now_reads, rs_w_off.direct_now_reads);
     assert_eq!(rs_alloc_on, (0, 0));
 
-    // --- 3. Supervisor DriverLock enable-start path: 0 extra lock attempts shadow off vs on ---
-    let run_enable_lock_audit = |shadow_on: bool| -> (u64, (u64, u64)) {
+    // --- 3. Supervisor DriverLock enable-start path: matches `e74b47cb` base ---
+    let run_enable_lock_audit = |shadow_on: bool| -> (shadow_work_counters::ShadowWorkCounts, (u64, u64)) {
         let clock = Arc::new(MockClock::new());
         let bus = ZeroAllocBus::new(clock.clone());
         let mut cfg = ArmConfig::rebot_dm();
@@ -590,19 +664,130 @@ fn shadow_off_matches_base_bytes_and_work() {
             bus.with(|s| s.push_all_feedback());
             fx.step();
         });
-        let locks = shadow_work_counters::diff(w0, shadow_work_counters::snapshot()).lock_attempts;
-        (locks, (a, f))
+        (shadow_work_counters::diff(w0, shadow_work_counters::snapshot()), (a, f))
     };
-    let (en_locks_off, en_alloc_off) = run_enable_lock_audit(false);
-    let (en_locks_on, en_alloc_on) = run_enable_lock_audit(true);
+    let (en_w_off, en_alloc_off) = run_enable_lock_audit(false);
+    let (en_w_on, en_alloc_on) = run_enable_lock_audit(true);
     eprintln!(
-        "SHADOW_OFF_BASE_COUNTERS enable_start_lock: shadow_off={{lock_attempts={}, allocs={:?}}} shadow_on={{lock_attempts={}, allocs={:?}}}",
-        en_locks_off, en_alloc_off, en_locks_on, en_alloc_on
+        "SHADOW_OFF_VS_E74B47CB enable_start: shadow_off={{evidence_checks={}, history_writes={}, tap_copies={}, direct_now_reads={}, lock_attempts={}, release_end_atomic_loads={}, allocs={:?}}} shadow_on={{evidence_checks={}, direct_now_reads={}, lock_attempts={}, allocs={:?}}}",
+        en_w_off.evidence_checks,
+        en_w_off.history_writes,
+        en_w_off.tap_copies,
+        en_w_off.direct_now_reads,
+        en_w_off.lock_attempts,
+        en_w_off.release_end_atomic_loads,
+        en_alloc_off,
+        en_w_on.evidence_checks,
+        en_w_on.direct_now_reads,
+        en_w_on.lock_attempts,
+        en_alloc_on,
     );
-    assert_eq!(
-        en_locks_on, en_locks_off,
-        "enable start with shadow=true must perform 0 extra DriverLock attempts (off={en_locks_off}, on={en_locks_on})"
-    );
+    assert_eq!(en_w_off.evidence_checks, BASE_E74B47CB_ENABLE_START_EVIDENCE_CHECKS);
+    assert_eq!(en_w_off.history_writes, 0);
+    assert_eq!(en_w_off.tap_copies, 0);
+    assert_eq!(en_w_off.direct_now_reads, BASE_E74B47CB_ENABLE_START_DIRECT_NOW_READS);
+    assert_eq!(en_w_off.lock_attempts, BASE_E74B47CB_ENABLE_START_LOCK_ATTEMPTS);
+    assert_eq!(en_w_off.release_end_atomic_loads, BASE_E74B47CB_ENABLE_START_RELEASE_END_ATOMIC_LOADS);
     assert_eq!(en_alloc_off, (0, 0));
+    assert_eq!(
+        en_w_on.lock_attempts, en_w_off.lock_attempts,
+        "enable start with shadow=true must perform 0 extra DriverLock attempts"
+    );
+    assert_eq!(en_w_on.direct_now_reads, en_w_off.direct_now_reads);
     assert_eq!(en_alloc_on, (0, 0));
+
+    // --- 4. Executor `end_executor_release` path: matches `e74b47cb` base (normal + stopped) ---
+    let run_release_end_audit = |shadow_on: bool, stopped_this_release: bool| -> (shadow_work_counters::ShadowWorkCounts, u64, (u64, u64)) {
+        let base = Arc::new(MockClock::new());
+        let cclock = Arc::new(CountingClock::new(base.clone()));
+        let mut cfg = ArmConfig::default();
+        cfg.profile_id = Some("ft_rel_end".into());
+        cfg.dof = 6;
+        cfg.joint_names = (1..=6).map(|i| format!("j{i}")).collect();
+        cfg.torque_shadow_enabled = shadow_on;
+        let mut drv = FeetechArmDriver::new(FeetechAuditBus::new(cclock.clone()), vec![1, 2, 3, 4, 5, 6])
+            .with_tx_echo(Some(false))
+            .with_calibrated(true);
+        drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        drv.set_abort_flag(Arc::new(AtomicBool::new(false)));
+        drv.set_rt_mode(true);
+        drv.set_shadow_enabled(shadow_on);
+        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+        inner.driver = Some(inner.driver.take().unwrap().into_exclusive().ok().unwrap());
+        let (mut engine, _broker, _tw, _stop) = ReleaseEngine::new(
+            BOOT,
+            Capacities {
+                commands: 4,
+                plans: 1,
+                replies: 4,
+            },
+        );
+        let control_stop = AtomicBool::new(false);
+        let mut now_fn = || base.now();
+        let w0 = shadow_work_counters::snapshot();
+        let clk0 = cclock.count();
+        let (res, a, f) = counted(|| {
+            testing_run_executor_release_end(
+                &mut inner,
+                &mut engine,
+                true,
+                stopped_this_release,
+                &control_stop,
+                &mut now_fn,
+            )
+        });
+        assert!(res.is_ok());
+        (shadow_work_counters::diff(w0, shadow_work_counters::snapshot()), cclock.count() - clk0, (a, f))
+    };
+
+    let (re_norm_off, re_norm_clk_off, re_norm_alloc_off) = run_release_end_audit(false, false);
+    let (re_stop_off, re_stop_clk_off, re_stop_alloc_off) = run_release_end_audit(false, true);
+    let (re_stop_on, re_stop_clk_on, re_stop_alloc_on) = run_release_end_audit(true, true);
+    eprintln!(
+        "SHADOW_OFF_VS_E74B47CB release_end(stopped=false): shadow_off={{evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, direct_now_reads={}, lock_attempts={}, release_end_atomic_loads={}, allocs={:?}}}",
+        re_norm_off.evidence_checks,
+        re_norm_off.history_writes,
+        re_norm_off.tap_copies,
+        re_norm_clk_off,
+        re_norm_off.direct_now_reads,
+        re_norm_off.lock_attempts,
+        re_norm_off.release_end_atomic_loads,
+        re_norm_alloc_off,
+    );
+    eprintln!(
+        "SHADOW_OFF_VS_E74B47CB release_end(stopped=true): shadow_off={{evidence_checks={}, history_writes={}, tap_copies={}, clock_reads={}, direct_now_reads={}, lock_attempts={}, release_end_atomic_loads={}, allocs={:?}}} shadow_on={{clock_reads={}, release_end_atomic_loads={}, allocs={:?}}}",
+        re_stop_off.evidence_checks,
+        re_stop_off.history_writes,
+        re_stop_off.tap_copies,
+        re_stop_clk_off,
+        re_stop_off.direct_now_reads,
+        re_stop_off.lock_attempts,
+        re_stop_off.release_end_atomic_loads,
+        re_stop_alloc_off,
+        re_stop_clk_on,
+        re_stop_on.release_end_atomic_loads,
+        re_stop_alloc_on,
+    );
+    assert_eq!(re_norm_off.evidence_checks, BASE_E74B47CB_RELEASE_END_NORMAL_EVIDENCE_CHECKS);
+    assert_eq!(re_norm_off.history_writes, 0);
+    assert_eq!(re_norm_off.tap_copies, 0);
+    assert_eq!(re_norm_clk_off, BASE_E74B47CB_RELEASE_END_NORMAL_CLOCK_READS);
+    assert_eq!(re_norm_off.direct_now_reads, BASE_E74B47CB_RELEASE_END_NORMAL_DIRECT_NOW_READS);
+    assert_eq!(re_norm_off.lock_attempts, BASE_E74B47CB_RELEASE_END_NORMAL_LOCK_ATTEMPTS);
+    assert_eq!(re_norm_off.release_end_atomic_loads, BASE_E74B47CB_RELEASE_END_NORMAL_ATOMIC_LOADS);
+    assert_eq!(re_norm_alloc_off, (0, 0));
+
+    assert_eq!(re_stop_off.evidence_checks, BASE_E74B47CB_RELEASE_END_STOPPED_EVIDENCE_CHECKS);
+    assert_eq!(re_stop_off.history_writes, 0);
+    assert_eq!(re_stop_off.tap_copies, 0);
+    assert_eq!(re_stop_clk_off, BASE_E74B47CB_RELEASE_END_STOPPED_CLOCK_READS);
+    assert_eq!(re_stop_off.direct_now_reads, BASE_E74B47CB_RELEASE_END_STOPPED_DIRECT_NOW_READS);
+    assert_eq!(re_stop_off.lock_attempts, BASE_E74B47CB_RELEASE_END_STOPPED_LOCK_ATTEMPTS);
+    assert_eq!(re_stop_off.release_end_atomic_loads, BASE_E74B47CB_RELEASE_END_STOPPED_ATOMIC_LOADS);
+    assert_eq!(re_stop_alloc_off, (0, 0));
+    assert_eq!(re_stop_on.release_end_atomic_loads, 1, "shadow-on still taps post-output on stopped releases");
+    assert_eq!(re_stop_alloc_on, (0, 0));
 }

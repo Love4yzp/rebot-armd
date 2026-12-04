@@ -668,40 +668,241 @@ fn rest_gate_observation_never_overstates_coverage() {
     );
     assert_eq!(hub.snapshot().unexplained_divergences_total, 0);
 
-    // 3. Feetech internal dispatch gate without external rest observation reports coverage gap.
-    let ft_cfg = build_feetech_6dof_config(true);
-    let ft_clock = Arc::new(MockClock::new());
-    let (mut ft_rt, ft_hub) =
-        ShadowRuntime::new_with_hub(&ft_cfg, true, VendorKind::Feetech, true, Some(ft_clock.clone()));
-    ft_rt.set_owner(ShadowOwner::Executor);
-    ft_rt.reinit_for_driver_synced(
-        &ft_cfg,
-        VendorKind::Feetech,
-        Some(ft_clock.clone()),
-        armd::torque::shadow::LiveBootSync {
+    // 3. Feetech internal dispatch gate: a stale earlier `Confirmed` endpoint sample MUST NOT
+    //    suppress the `rest_gate_unobserved` coverage gap when the internal gate (`disable_write.rs:177`)
+    //    defers on stale evidence; BOTH `DisableRequest` and `WriteDisableRequested` must report
+    //    `ObservedUnchecked` / coverage gap, NEVER `Agrees`.
+    {
+        use armd::driver::rt_contract::{ReleaseIo, RtDriverExt};
+        use armd::driver::{DisableKind, RestPoseEnvelope, StoppedDisableGate};
+        use armd::model::JointState;
+        use armd::protocol::feetech as ft_wire;
+        use armd::rt_core::mailbox::MAX_DOF;
+        use armd::torque::shadow::{EventKindCoverageStatus, ShadowEventKind};
+        use armd::torque::WriteKind;
+        use armd::transport::{BoundedIoError, DriverClock, Transport, TransportError};
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        struct StaleGateFeetechBus {
+            clock: Arc<MockClock>,
+            rx: VecDeque<u8>,
+        }
+        impl StaleGateFeetechBus {
+            fn handle_tx(&mut self, data: &[u8]) {
+                if data.len() >= 6 && data[0] == 0xFF && data[1] == 0xFF {
+                    let push_resp = |rx: &mut VecDeque<u8>, id: u8, params: &[u8]| {
+                        let len = (params.len() + 2) as u8;
+                        let mut pkt = vec![0xFF, 0xFF, id, len, 0x00];
+                        pkt.extend_from_slice(params);
+                        let sum: u8 = pkt[2..].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+                        pkt.push(!sum);
+                        rx.extend(pkt);
+                    };
+                    if data[4] == ft_wire::INST_READ && data.len() >= 7 {
+                        let mut p = vec![0u8; data[6] as usize];
+                        if p.len() >= 2 {
+                            p[0..2].copy_from_slice(&2048u16.to_le_bytes());
+                        }
+                        push_resp(&mut self.rx, data[2], &p);
+                    } else if data[4] == ft_wire::INST_SYNC_READ && data.len() >= 8 {
+                        let count = data[6] as usize;
+                        for &sid in &data[7..data.len() - 1] {
+                            let mut p = vec![0u8; count];
+                            if p.len() >= 2 {
+                                p[0..2].copy_from_slice(&2048u16.to_le_bytes());
+                            }
+                            push_resp(&mut self.rx, sid, &p);
+                        }
+                    }
+                }
+            }
+        }
+        impl Transport for StaleGateFeetechBus {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { self.handle_tx(d); Ok(d.len()) }
+            fn write_all(&mut self, d: &[u8]) -> Result<(), TransportError> { self.handle_tx(d); Ok(()) }
+            fn read(&mut self, b: &mut [u8]) -> Result<usize, TransportError> {
+                let n = b.len().min(self.rx.len());
+                if n == 0 { return Err(TransportError::WouldBlock); }
+                for x in b.iter_mut().take(n) { *x = self.rx.pop_front().unwrap(); }
+                Ok(n)
+            }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.clock.clone() as Arc<dyn DriverClock>) }
+            fn supports_bounded_io(&self) -> bool { true }
+            fn write_bounded(&mut self, d: &[u8], _: Instant) -> Result<(), BoundedIoError> { self.handle_tx(d); Ok(()) }
+            fn write_bounded_fenced(&mut self, d: &[u8], dl: Instant, check: &mut dyn FnMut() -> bool) -> Result<(), BoundedIoError> {
+                if !check() { return Err(BoundedIoError::Fenced); }
+                self.write_bounded(d, dl)
+            }
+            fn read_bounded(&mut self, b: &mut [u8], _: Instant) -> Result<usize, BoundedIoError> { self.try_read_nonblocking(b) }
+            fn read_bounded_fenced(&mut self, b: &mut [u8], dl: Instant, check: &mut dyn FnMut() -> bool) -> Result<usize, BoundedIoError> {
+                if !check() { return Err(BoundedIoError::Fenced); }
+                self.read_bounded(b, dl)
+            }
+            fn try_read_nonblocking(&mut self, b: &mut [u8]) -> Result<usize, BoundedIoError> {
+                let n = b.len().min(self.rx.len());
+                for x in b.iter_mut().take(n) { *x = self.rx.pop_front().unwrap(); }
+                Ok(n)
+            }
+            fn clear_input_nonblocking(&mut self) -> Result<(), BoundedIoError> { self.rx.clear(); Ok(()) }
+            fn tx_outq_bytes(&self) -> Option<usize> { Some(0) }
+        }
+
+        let ft_cfg = build_feetech_6dof_config(true);
+        let ft_clock = Arc::new(MockClock::new());
+        let mut drv = FeetechArmDriver::new(
+            StaleGateFeetechBus { clock: ft_clock.clone(), rx: VecDeque::new() },
+            vec![1, 2, 3, 4, 5, 6],
+        )
+        .with_tx_echo(Some(false))
+        .with_calibrated(true);
+        drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))));
+        drv.set_abort_flag(Arc::new(AtomicBool::new(false)));
+        let mut arm_joints = [0; MAX_DOF];
+        for (i, slot) in arm_joints.iter_mut().enumerate().take(6) { *slot = i; }
+        drv.set_stopped_disable_gate(StoppedDisableGate {
+            safety_stopped: Arc::new(AtomicBool::new(true)),
+            has_resting_pose: true,
+            arm_joints,
+            arm_joints_len: 6,
+            rest_positions: [0.0; MAX_DOF],
+            rest_pose_tolerance_rad: 0.05,
+        });
+        let mut env = RestPoseEnvelope::from_config(&ArmConfig::default());
+        env.has_resting_pose = true;
+        env.policy_valid = true;
+        env.arm_joints[..6].copy_from_slice(&[0, 1, 2, 3, 4, 5]);
+        env.arm_joints_len = 6;
+        env.rest_positions.fill(0.0);
+        env.position_tolerances.fill(0.05);
+        env.max_velocities.fill(0.5);
+        env.max_total_deviation = 0.2;
+        drv.set_rest_envelope(env);
+        drv.set_rt_mode(true);
+        drv.set_shadow_enabled(true);
+
+        let (mut ft_rt, ft_hub) =
+            ShadowRuntime::new_with_hub(&ft_cfg, true, VendorKind::Feetech, true, Some(ft_clock.clone()));
+        ft_rt.set_owner(ShadowOwner::Executor);
+        ft_rt.reinit_for_driver_synced(
+            &ft_cfg,
+            VendorKind::Feetech,
+            Some(ft_clock.clone()),
+            armd::torque::shadow::LiveBootSync {
+                live_is_torqued: true,
+                live_stopped: true,
+                ..Default::default()
+            },
+        );
+
+        let mut states = vec![JointState::default(); 6];
+        let mut scratch = Vec::with_capacity(6);
+        for seq in 1..=4u64 {
+            ft_clock.advance(Duration::from_millis(20));
+            let now = ft_clock.now();
+            let cutoff = now + Duration::from_millis(10);
+            ft_rt.enqueue_at(now, ShadowInputKind::Release {
+                release_seq: seq,
+                live_intent: TorqueIntent::On,
+                live_is_torqued: true,
+                live_stopped: true,
+            });
+            drv.begin_release(ReleaseIo { release_seq: seq, tx_cutoff: cutoff, rx_remaining: 64, tx_remaining: 16 });
+            let _ = drv.read_joint_states_budgeted(&mut states, cutoff, 64);
+            let _ = drv.service_post_output();
+            let _ = drv.read_cached_joint_states_into(&mut states);
+            ft_rt.tap_driver_read_post_call(&mut drv, &states, 6);
+            let _ = drv.end_release();
+        }
+        // Record a Confirmed endpoint sample into shadow before the evidence ages out.
+        let gate_at_t0 = drv.rest_pose_gate_status();
+        assert_eq!(gate_at_t0, RestPoseGateStatus::Confirmed);
+        ft_rt.observe_rest_pose_gate(ft_clock.now(), Some(gate_at_t0));
+        ft_rt.flush_and_drain_sync();
+        assert_eq!(
+            ft_rt.state().unwrap().groups[0].envelope_rest_verdict,
+            Some(RestEnvelopeVerdict::AtRest),
+            "shadow must hold the earlier Confirmed verdict before stale internal deferral"
+        );
+
+        // Advance past rest feedback_max_age WITHOUT refreshing observe_rest_pose_gate so
+        // shadow still holds stale `AtRest` while Feetech's internal gate defers on stale evidence.
+        ft_clock.advance(Duration::from_secs(2));
+        let started_at = ft_clock.now();
+        let cutoff = started_at + Duration::from_millis(12);
+        ft_rt.enqueue_at(started_at, ShadowInputKind::Release {
+            release_seq: 5,
+            live_intent: TorqueIntent::On,
             live_is_torqued: true,
             live_stopped: true,
-            ..Default::default()
-        },
-    );
-    ft_rt.enqueue_at(
-        ft_clock.now(),
-        ShadowInputKind::DisableRequest {
+        });
+        ft_rt.enqueue_at(started_at, ShadowInputKind::DisableRequest {
             live_op_id: 1,
             explicit_release_authorized: false,
             live_refusal: None,
             live_intent: TorqueIntent::On,
             live_is_torqued: true,
             live_stopped: true,
-        },
-    );
-    ft_rt.flush_and_drain_sync();
-    let ft_snap = ft_hub.snapshot();
-    assert_eq!(
-        ft_snap.coverage_gaps_by_kind.rest_gate_unobserved, 1,
-        "Feetech internal dispatch gate must report rest_gate_unobserved coverage gap: {ft_snap:?}"
-    );
-    assert_eq!(ft_snap.unexplained_divergences_total, 0);
+        });
+        drv.begin_release(ReleaseIo { release_seq: 5, tx_cutoff: cutoff, rx_remaining: 64, tx_remaining: 16 });
+        drv.tx_ext_mut().unwrap().set_disable_authority(None, None);
+        drv.tx_ext_mut().unwrap().set_requested_disable_context(Some(
+            armd::driver::ext::RequestedDisableContext {
+                key: armd::driver::ext::RequestedDisableOpKey { owner_generation: 1, op_seq: 1 },
+                attempt_id: 1,
+                logical_started_at: started_at,
+                attempt_started_at: started_at,
+                owner_epoch: 0,
+                lease_gen: None,
+                stop_gen: Some(0),
+                park: None,
+            },
+        ));
+        let prev = drv.disable_dispatched_mask();
+        let res = drv.begin_disable_torque_budgeted(DisableKind::DisableRequested { started_at }, 64);
+        assert!(matches!(res, Ok(armd::driver::TorqueProgress::Pending { .. })), "expected Pending on stale evidence: {res:?}");
+        ft_rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 6, started_at);
+        let _ = drv.service_post_output();
+        assert_eq!(drv.disable_dispatched_mask(), 0, "Feetech internal gate must defer without wire dispatch on stale evidence");
+        ft_rt.tap_driver_post_output_post_call(&drv, &mut scratch, 6, TorqueIntent::On, true, true);
+        let _ = drv.end_release();
+        ft_rt.flush_and_drain_sync();
+
+        let ft_snap = ft_hub.snapshot();
+        let req_row = ft_snap.comparisons_by_kind.get(ShadowEventKind::DisableRequest);
+        let wr_row = ft_snap.comparisons_by_kind.get(ShadowEventKind::WriteDisableRequested);
+        eprintln!(
+            "S1_FEETECH_STALE_GATE: rest_gate_unobserved={} disable_request={:?} write_disable_requested={:?} unexplained={}",
+            ft_snap.coverage_gaps_by_kind.rest_gate_unobserved,
+            req_row,
+            wr_row,
+            ft_snap.unexplained_divergences_total,
+        );
+        assert_eq!(
+            ft_rt.state().unwrap().groups[0].envelope_rest_verdict,
+            Some(RestEnvelopeVerdict::AtRest),
+            "stale earlier Confirmed verdict was still stored"
+        );
+        assert!(
+            ft_snap.coverage_gaps_by_kind.rest_gate_unobserved >= 2,
+            "stale Confirmed must NOT suppress Feetech internal-gate rest_gate_unobserved gap: {ft_snap:?}"
+        );
+        assert!(
+            req_row.events >= 1
+                && req_row.comparisons == 0
+                && req_row.coverage_gaps >= 1
+                && req_row.status == EventKindCoverageStatus::ObservedUnchecked,
+            "DisableRequest must be ObservedUnchecked (never Agrees) on Feetech internal gate: {req_row:?}"
+        );
+        assert!(
+            wr_row.events >= 1
+                && wr_row.comparisons == 0
+                && wr_row.coverage_gaps >= 1
+                && wr_row.status == EventKindCoverageStatus::ObservedUnchecked,
+            "WriteDisableRequested deferral must be ObservedUnchecked (never Agrees): {wr_row:?}"
+        );
+        assert_eq!(ft_snap.unexplained_divergences_total, 0);
+    }
 }
 
 /// Redesign Item 2: Copy active enable absolute expiry (`self.rt.transition.expires`) for new
