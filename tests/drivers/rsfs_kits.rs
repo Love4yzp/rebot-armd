@@ -195,4 +195,12 @@ fn single_actuator_bench_profiles_validate_and_match_transport_fields() {
     assert!(fs_b_cfg.model_check.is_none());
     assert_eq!(fs_b_cfg.joints.len(), 1);
     assert_eq!(fs_b_cfg.joints[0].servo_id, 1);
+
+    // 3. Packaging scripts stage and verify both single-actuator bench1 profiles in the deb.
+    let stage_sh = std::fs::read_to_string(repo_root().join("scripts/stage_model_assets.sh")).unwrap();
+    let build_sh = std::fs::read_to_string(repo_root().join("scripts/build_deb.sh")).unwrap();
+    for rel in ["rebot_b601_rs_bench1.json", "star_arm102_bench1.json"] {
+        assert!(stage_sh.contains(rel), "scripts/stage_model_assets.sh must stage {rel}");
+        assert!(build_sh.contains(rel), "scripts/build_deb.sh must verify {rel}");
+    }
 }

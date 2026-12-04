@@ -20,7 +20,9 @@ REQUIRED_ASSETS=(
     profile/rebot-b601dm.json
     profile/so_arm101.json
     profile/rebot_b601_rs.json
+    profile/rebot_b601_rs_bench1.json
     profile/star_arm102.json
+    profile/star_arm102_bench1.json
     assets/reBot-DevArm_gripper.urdf
     assets/meshes/manifest.json
     assets/meshes/arm.bin
@@ -47,7 +49,9 @@ done
 # Verify build_deb.sh's dpkg-deb -c content check lists every RS/FS kit asset.
 for rel in \
     profile/rebot_b601_rs.json \
+    profile/rebot_b601_rs_bench1.json \
     profile/star_arm102.json \
+    profile/star_arm102_bench1.json \
     assets/ReBot_Arm_RS.urdf \
     assets/b601rs_meshes/manifest.json \
     assets/b601rs_meshes/arm.bin \
@@ -65,9 +69,14 @@ import json, os, sys
 share = sys.argv[1]
 rs = json.load(open(os.path.join(share, "profile/rebot_b601_rs.json"), encoding="utf-8"))
 assert "robstride" in rs and rs["robstride"]["host_id"] == 253 and len(rs["robstride"]["joints"]) == 6
+rs_b1 = json.load(open(os.path.join(share, "profile/rebot_b601_rs_bench1.json"), encoding="utf-8"))
+assert rs_b1["dof"] == 1 and rs_b1["robstride"]["host_id"] == 253 and len(rs_b1["robstride"]["joints"]) == 1
 fs = json.load(open(os.path.join(share, "profile/star_arm102.json"), encoding="utf-8"))
 assert "fashionstar" in fs and fs["fashionstar"]["baud_rate"] == 115200 and len(fs["fashionstar"]["joints"]) == 6
 assert "half_duplex" in fs["fashionstar"]
+fs_b1 = json.load(open(os.path.join(share, "profile/star_arm102_bench1.json"), encoding="utf-8"))
+assert fs_b1["dof"] == 1 and fs_b1["fashionstar"]["baud_rate"] == 115200 and len(fs_b1["fashionstar"]["joints"]) == 1
+assert "half_duplex" in fs_b1["fashionstar"]
 PY
 
 echo "Staged deb inventory (${#REQUIRED_ASSETS[@]} assets verified):"

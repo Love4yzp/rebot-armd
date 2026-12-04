@@ -159,7 +159,7 @@ fn make_deb_fixture() -> DebFixture {
     // jog WASM build stub: writes the artifact build_deb.sh embeds (ARMD_JOG_WASM)
     write_executable(&repo.join("scripts/build_jog_wasm.sh"), "#!/bin/sh\nmkdir -p \"$(dirname \"$1\")\" && printf '\\0asm' > \"$1\"\n");
     std::fs::create_dir_all(repo.join("profiles")).unwrap();
-    for p in ["profiles/so_arm101.json", "profiles/rebot_b601_rs.json", "profiles/star_arm102.json", "assets/so101_new_calib.urdf", "assets/ReBot_Arm_RS.urdf", "kits/fashionstar/profile/star_arm102.placeholder.urdf"] {
+    for p in ["profiles/so_arm101.json", "profiles/rebot_b601_rs.json", "profiles/rebot_b601_rs_bench1.json", "profiles/star_arm102.json", "profiles/star_arm102_bench1.json", "assets/so101_new_calib.urdf", "assets/ReBot_Arm_RS.urdf", "kits/fashionstar/profile/star_arm102.placeholder.urdf"] {
         std::fs::create_dir_all(repo.join(p).parent().unwrap()).unwrap();
         std::fs::copy(manifest.join(p), repo.join(p)).unwrap();
     }

@@ -378,7 +378,7 @@ dpkg-deb -I "${OUTPUT_DEB}"
 echo "---------------------------------------------------------------------"
 dpkg-deb -c "${OUTPUT_DEB}"
 DEB_LIST="$(dpkg-deb -c "${OUTPUT_DEB}" | awk '{print $NF}')"
-for f in profile/rebot-b601dm.json profile/so_arm101.json profile/rebot_b601_rs.json profile/star_arm102.json \
+for f in profile/rebot-b601dm.json profile/so_arm101.json profile/rebot_b601_rs.json profile/rebot_b601_rs_bench1.json profile/star_arm102.json profile/star_arm102_bench1.json \
     assets/reBot-DevArm_gripper.urdf assets/meshes/manifest.json assets/meshes/arm.bin assets/meshes/NOTICE.md \
     assets/so101_new_calib.urdf assets/so101_meshes/manifest.json assets/so101_meshes/arm.bin assets/so101_meshes/NOTICE.md \
     assets/ReBot_Arm_RS.urdf assets/b601rs_meshes/manifest.json assets/b601rs_meshes/arm.bin assets/b601rs_meshes/NOTICE.md \

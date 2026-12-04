@@ -5,7 +5,7 @@
 # Usage: stage_model_assets.sh <repo root> <share dir>
 #
 # Copies into <share dir> (the package's /usr/share/rebot-teleop):
-#   profile/{rebot-b601dm,so_arm101,rebot_b601_rs,star_arm102}.json
+#   profile/{rebot-b601dm,so_arm101,rebot_b601_rs,rebot_b601_rs_bench1,star_arm102,star_arm102_bench1}.json
 #   assets/reBot-DevArm_gripper.urdf   + assets/meshes/          B601-DM
 #   assets/so101_new_calib.urdf        + assets/so101_meshes/    SO-ARM101
 #   assets/ReBot_Arm_RS.urdf           + assets/b601rs_meshes/   B601-RS
@@ -31,7 +31,9 @@ mkdir -p "${SHARE}/profile" "${SHARE}/assets"
 copy "${REPO_ROOT}/kits/recamera-b601dm/profile/rebot-b601dm.json" "${SHARE}/profile/rebot-b601dm.json"
 copy "${REPO_ROOT}/profiles/so_arm101.json" "${SHARE}/profile/so_arm101.json"
 copy "${REPO_ROOT}/profiles/rebot_b601_rs.json" "${SHARE}/profile/rebot_b601_rs.json"
+copy "${REPO_ROOT}/profiles/rebot_b601_rs_bench1.json" "${SHARE}/profile/rebot_b601_rs_bench1.json"
 copy "${REPO_ROOT}/profiles/star_arm102.json" "${SHARE}/profile/star_arm102.json"
+copy "${REPO_ROOT}/profiles/star_arm102_bench1.json" "${SHARE}/profile/star_arm102_bench1.json"
 copy "${REPO_ROOT}/kits/fashionstar/profile/star_arm102.placeholder.urdf" "${SHARE}/assets/star_arm102.placeholder.urdf"
 
 # <urdf> <mesh folder> <source of the urdf> <source of the mesh folder> <files of the mesh folder>
