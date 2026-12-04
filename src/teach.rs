@@ -2234,11 +2234,7 @@ async fn stop_recording(
                 return Err(e);
             }
         },
-        None => (
-            direct_frames,
-            direct_telemetry.into_iter().map(crate::recording::RawFrameTelemetry::into_frame_telemetry).collect(),
-            0,
-        ),
+        None => (direct_frames, direct_telemetry.into_iter().map(crate::recording::RawFrameTelemetry::into_frame_telemetry).collect(), 0),
     };
     if dropped > 0 {
         tracing::warn!(

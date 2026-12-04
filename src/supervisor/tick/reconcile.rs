@@ -341,8 +341,7 @@ impl SupervisorInner {
         let tele = || {
             let fb = self.core.feedback();
             crate::recording::RecorderSampleTelemetry::from_feedback(
-                self.driver.is_some(), self.config.dof, self.start_time,
-                fb.rx_instants(), fb.has_driver_seqs().then_some(fb.seqs()),
+                self.driver.is_some(), self.config.dof, self.start_time, fb.rx_instants(), fb.has_driver_seqs().then_some(fb.seqs()),
             )
         };
         if self.rt_executor_owned {
@@ -351,21 +350,15 @@ impl SupervisorInner {
                 let _ = self.rt_recorder.try_push_sample_with_telemetry(self.control_release_seq, timestamp, &self.measured_positions, &self.commanded_positions, tele());
             }
         } else if self.recording_frame_room() {
-            if self.core.recording_active() {
+            let pushed = if self.core.recording_active() {
                 let seq = self.core.published_seq() + 1;
-                if self.core.record_sample_with_telemetry(seq, self.control_release_seq, timestamp, &self.measured_positions, &self.commanded_positions, tele()) {
-                    let count = self.recording_frames();
-                    if let Some(r) = &self.recording { r.note_frame_count(count); }
-                }
+                self.core.record_sample_with_telemetry(seq, self.control_release_seq, timestamp, &self.measured_positions, &self.commanded_positions, tele())
             } else {
                 let dof = self.measured_positions.len().min(self.commanded_positions.len());
-                self.recorder.append_frame_with_rt_telemetry(
-                    RecordFrame { timestamp, observation_state: self.measured_positions.clone(), action: self.commanded_positions.clone() },
-                    self.control_release_seq, dof, tele(),
-                );
-                let count = self.recording_frames();
-                if let Some(r) = &self.recording { r.note_frame_count(count); }
-            }
+                self.recorder.append_frame_with_rt_telemetry(RecordFrame { timestamp, observation_state: self.measured_positions.clone(), action: self.commanded_positions.clone() }, self.control_release_seq, dof, tele());
+                true
+            };
+            if pushed { let count = self.recording_frames(); if let Some(r) = &self.recording { r.note_frame_count(count); } }
         }
     }
 }
