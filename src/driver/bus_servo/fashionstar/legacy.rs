@@ -13,9 +13,6 @@ use crate::transport::{Transport, TransportError};
 
 #[path = "rt.rs"]
 mod rt;
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "rt_shadow.rs"]
-mod rt_shadow;
 
 pub struct FashionStarArmDriver<T: Transport> {
     transport: T,
@@ -1099,5 +1096,9 @@ impl<T: Transport> ShadowExt for FashionStarArmDriver<T> {
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
     ) -> (usize, u64) {
         self.shadow_staging.drain_into(out)
+    }
+
+    fn uses_post_call_executor_tap(&self) -> bool {
+        true
     }
 }

@@ -19,7 +19,7 @@ const REPLY_WINDOW: Duration = Duration::from_millis(30);
 const TX_WINDOW: Duration = Duration::from_millis(3);
 pub(super) const MAX_PACKET: usize = 64;
 pub(super) const RX_CAPACITY: usize = 256;
-pub(in crate::driver::bus_servo) const LINE_QUARANTINE_QUEUE_CAP: usize = 32;
+pub(in crate::driver::bus_servo) const LINE_QUARANTINE_HISTORY_CAP: usize = 32;
 
 pub struct Line<T: Transport> {
     pub(super) transport: T,
@@ -41,10 +41,8 @@ pub struct Line<T: Transport> {
     pub(super) quarantine_attempt_since: Option<Instant>,
     pub(super) quarantine_quiet_since: Option<Instant>,
     pub(super) quarantine_reason: Option<QuarantineReason>,
-    quarantine_queue: [Option<Instant>; LINE_QUARANTINE_QUEUE_CAP],
-    quarantine_head: usize,
-    quarantine_len: usize,
-    quarantine_dropped: u64,
+    quarantine_history: [(Option<Instant>, u64); LINE_QUARANTINE_HISTORY_CAP],
+    quarantine_seq: u64,
     pub(super) last_tx_started_at: Option<Instant>,
     last_len_start: [Option<Instant>; 11],
     last_full_reply_start: [Option<Instant>; super::table::BROADCAST_ID as usize],
@@ -90,10 +88,8 @@ impl<T: Transport> Line<T> {
             quarantine_attempt_since: None,
             quarantine_quiet_since: None,
             quarantine_reason: None,
-            quarantine_queue: [None; LINE_QUARANTINE_QUEUE_CAP],
-            quarantine_head: 0,
-            quarantine_len: 0,
-            quarantine_dropped: 0,
+            quarantine_history: [(None, 0); LINE_QUARANTINE_HISTORY_CAP],
+            quarantine_seq: 0,
             last_tx_started_at: None,
             last_len_start: [None; 11],
             last_full_reply_start: [None; super::table::BROADCAST_ID as usize],
@@ -222,43 +218,12 @@ impl<T: Transport> Line<T> {
         self.quarantine_quiet_since = Some(now.max(self.wire_end_hi));
     }
 
-    pub(super) fn quarantine(&mut self, at: Instant, reason: QuarantineReason) {
+    pub(in crate::driver::bus_servo) fn quarantine(&mut self, at: Instant, reason: QuarantineReason) {
         let start = self.exchange.as_ref().map(|e| e.started_at).or(self.last_tx_started_at).unwrap_or(at);
         self.enter_quarantine(start, at, reason);
     }
 
-    pub(in crate::driver::bus_servo) fn drain_quarantines_up_to(
-        &mut self,
-        up_to: Option<Instant>,
-        mut f: impl FnMut(Instant),
-    ) -> u64 {
-        while self.quarantine_len > 0 {
-            let Some(at) = self.quarantine_queue[self.quarantine_head] else {
-                self.quarantine_head = (self.quarantine_head + 1) % LINE_QUARANTINE_QUEUE_CAP;
-                self.quarantine_len -= 1;
-                continue;
-            };
-            if let Some(limit) = up_to {
-                if at > limit {
-                    break;
-                }
-            }
-            self.quarantine_queue[self.quarantine_head] = None;
-            self.quarantine_head = (self.quarantine_head + 1) % LINE_QUARANTINE_QUEUE_CAP;
-            self.quarantine_len -= 1;
-            f(at);
-        }
-        std::mem::take(&mut self.quarantine_dropped)
-    }
-
     pub(super) fn enter_quarantine(&mut self, attempt_start: Instant, at: Instant, reason: QuarantineReason) {
-        if self.quarantine_len < LINE_QUARANTINE_QUEUE_CAP {
-            let slot = (self.quarantine_head + self.quarantine_len) % LINE_QUARANTINE_QUEUE_CAP;
-            self.quarantine_queue[slot] = Some(at);
-            self.quarantine_len += 1;
-        } else {
-            self.quarantine_dropped = self.quarantine_dropped.saturating_add(1);
-        }
         if let Some(ex) = self.exchange.take() { self.record_retired(&ex, at, reason); }
         self.pending_write_close = false;
         self.close_deadline = None;
@@ -272,6 +237,41 @@ impl<T: Transport> Line<T> {
         if self.quarantine_reason.is_none() || reason == QuarantineReason::Reopened {
             self.quarantine_reason = Some(reason);
         }
+        self.quarantine_seq = self.quarantine_seq.saturating_add(1);
+        let slot = ((self.quarantine_seq - 1) as usize) % LINE_QUARANTINE_HISTORY_CAP;
+        self.quarantine_history[slot] = (Some(at), self.quarantine_seq);
+    }
+
+    /// Pure read-only getter returning `(copied, new_seen_seq, dropped)` for quarantine entries
+    /// with monotonic sequence `> seen_seq`, in ascending sequence order.
+    pub(in crate::driver::bus_servo) fn copy_quarantines_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        let latest = self.quarantine_seq;
+        if latest <= seen_seq {
+            return (0, seen_seq, 0);
+        }
+        let oldest_kept = latest.saturating_sub(LINE_QUARANTINE_HISTORY_CAP as u64);
+        let dropped = oldest_kept.saturating_sub(seen_seq);
+        let start_seq = seen_seq.max(oldest_kept).saturating_add(1);
+        let mut copied = 0usize;
+        let mut cur_seen = seen_seq.max(oldest_kept);
+        for seq in start_seq..=latest {
+            if copied >= out.len() {
+                break;
+            }
+            let slot = ((seq - 1) as usize) % LINE_QUARANTINE_HISTORY_CAP;
+            if let (Some(at), stored_seq) = self.quarantine_history[slot] {
+                if stored_seq == seq {
+                    out[copied] = (Some(at), seq);
+                    copied += 1;
+                    cur_seen = seq;
+                }
+            }
+        }
+        (copied, cur_seen, dropped)
     }
 
     pub(super) fn note_foreign_activity(&mut self, at: Instant) {

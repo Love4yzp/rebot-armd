@@ -15,9 +15,6 @@ use crate::transport::{CanFrame, CanRxTime, CanTransport, TransportError};
 
 #[path = "rt.rs"]
 mod rt;
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "rt_shadow.rs"]
-mod rt_shadow;
 
 pub struct RobStrideArmDriver<C: CanTransport> {
     can: C,
@@ -301,7 +298,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                 self.feedback_continuity_epoch[idx] =
                                     self.feedback_continuity_epoch[idx].wrapping_add(1);
                                 #[cfg(not(target_arch = "wasm32"))]
-                                if self.shadow_staging.is_enabled()
+                                if !self.rt_active()
+                                    && self.shadow_staging.is_enabled()
                                     && idx < crate::torque::MAX_CHANNELS
                                 {
                                     let sample_id = self.shadow_staging.next_sample_id();
@@ -334,7 +332,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                         self.whole_arm_rest_window.reset();
                                     }
                                     #[cfg(not(target_arch = "wasm32"))]
-                                    if self.shadow_staging.is_enabled()
+                                    if !self.rt_active()
+                                        && self.shadow_staging.is_enabled()
                                         && idx < crate::torque::MAX_CHANNELS
                                     {
                                         let sample_id = self.shadow_staging.next_sample_id();
@@ -391,7 +390,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                     write_done_offset_ns: cur_off,
                                 });
                                 #[cfg(not(target_arch = "wasm32"))]
-                                if self.shadow_staging.is_enabled()
+                                if !self.rt_active()
+                                    && self.shadow_staging.is_enabled()
                                     && idx < crate::torque::MAX_CHANNELS
                                 {
                                     let sample_id = self.shadow_staging.next_sample_id();
@@ -511,7 +511,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                 }
                             }
                             #[cfg(not(target_arch = "wasm32"))]
-                            if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS
+                            if !self.rt_active()
+                                && self.shadow_staging.is_enabled()
+                                && idx < crate::torque::MAX_CHANNELS
                             {
                                 let sample_id = self.shadow_staging.next_sample_id();
                                 let stamp = if window_offset_drifted {
@@ -1425,5 +1427,9 @@ impl<C: CanTransport> ShadowExt for RobStrideArmDriver<C> {
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
     ) -> (usize, u64) {
         self.shadow_staging.drain_into(out)
+    }
+
+    fn uses_post_call_executor_tap(&self) -> bool {
+        true
     }
 }

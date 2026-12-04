@@ -226,11 +226,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             client_park_gens: park,
             current_lease_gen: None,
         };
-        let tx = self.line
-            .tx_rt(class, bytes, &fence, &sources, deadline, reply);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.flush_rt_line_quarantines_up_to(None);
-        tx
+        self.line
+            .tx_rt(class, bytes, &fence, &sources, deadline, reply)
     }
 
     fn rt_qualification_read_pending(&self) -> bool {
@@ -241,8 +238,6 @@ impl<T: Transport> FeetechArmDriver<T> {
         let qualification = self.rt.enable_survey.as_mut().is_some_and(EnableSurvey::cancel_read);
         if qualification || self.rt.read_active {
             self.line.finish_exchange(false);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.flush_rt_line_quarantines_up_to(None);
         }
         if self.rt.read_active {
             self.rt.sequence.abort();
@@ -302,12 +297,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.line.pump_rt(&mut frames)
         };
         for frame in frames.as_slice().iter().filter(|frame| frame.attributed) {
-            #[cfg(not(target_arch = "wasm32"))]
-            self.flush_rt_line_quarantines_up_to(Some(frame.rx_at));
             self.rt_apply_attributed_frame(frame);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        self.flush_rt_line_quarantines_up_to(None);
         let invalid = result.as_ref().map_or(true, |out| out.saw_surplus);
         if invalid || self.line.is_quarantined() {
             self.reset_rest_evidence();
@@ -1049,15 +1040,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             )),
         };
         self.hold_sync_pkt_buf = packet;
-        match tx.as_ref() {
-            Ok(Tx::Proven { at } | Tx::Unproven { at }) => {
-                self.rt_record_goal_write(class, positions, mask, *at, matches!(tx, Ok(Tx::Proven { .. })));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Ok(Tx::NotSent(reason)) => {
-                self.stage_rt_goal_not_sent(class, mask, *reason);
-            }
-            _ => {}
+        if let Ok(Tx::Proven { at } | Tx::Unproven { at }) = tx.as_ref() {
+            self.rt_record_goal_write(class, positions, mask, *at, matches!(tx, Ok(Tx::Proven { .. })));
         }
         tx
     }
@@ -1071,8 +1055,6 @@ impl<T: Transport> FeetechArmDriver<T> {
         proven: bool,
     ) {
         self.rt.sequence.invalidate(mask);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.stage_rt_goal_write(class, mask, at, proven);
         if !proven && matches!(class, TxClass::Hold | TxClass::Motion)
             && self.rt_enable_monitor_active(at)
         {

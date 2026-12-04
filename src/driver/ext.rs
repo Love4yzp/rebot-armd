@@ -819,6 +819,22 @@ pub trait ShadowExt {
     ) -> (usize, u64) {
         (0, 0)
     }
+
+    /// True when the driver does not stage RT shadow observations inline; the executor records
+    /// the driver's already-returned live outcomes and pure getters after each call returns.
+    fn uses_post_call_executor_tap(&self) -> bool {
+        false
+    }
+
+    /// Pure read-only getter returning `(copied, new_seen_seq, dropped_before_window)` for serial
+    /// line quarantine events recorded with monotonic sequence `> seen_seq`.
+    fn copy_line_quarantines_since(
+        &self,
+        seen_seq: u64,
+        _out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        (0, seen_seq, 0)
+    }
 }
 
 /// Joint zero offsets applied at the driver boundary (`ZeroOffsetDriver`).

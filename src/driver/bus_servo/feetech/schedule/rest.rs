@@ -117,25 +117,9 @@ impl StoppedDisable {
                 slot.write(line, write, expiry.min(slot.cutoff), sources)
             })
             .ok()??;
-        match result.tx.tx {
-            Tx::Proven { at } => {
-                driver.rt_commit_scheduled_disable(self.ctx, at, true);
-                self.phase = phase + 1;
-            }
-            Tx::Unproven { at } => {
-                driver.rt_commit_scheduled_disable(self.ctx, at, false);
-                self.phase = phase + 1;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Tx::NotSent(reason) => {
-                driver.stage_rt_disable_not_sent(
-                    false,
-                    mask,
-                    !matches!(reason, super::super::line_types::TxRefusal::Fence),
-                );
-            }
-            #[cfg(target_arch = "wasm32")]
-            Tx::NotSent(_) => {}
+        if let Tx::Proven { at } | Tx::Unproven { at } = result.tx.tx {
+            driver.rt_commit_scheduled_disable(self.ctx, at);
+            self.phase = phase + 1;
         }
         Some(result)
     }

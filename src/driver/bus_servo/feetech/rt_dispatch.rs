@@ -128,21 +128,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.feedback_seq[axis] = self.feedback_seq[axis].wrapping_add(1);
         self.record_rest_pose_only(axis, req_started_at.unwrap_or(rx_at), error == 0);
         self.rt_check_enable_drift(axis, raw_pos, req_started_at, rx_at);
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.shadow_staging.is_enabled() {
-            self.flush_rt_line_quarantines_up_to(Some(rx_at));
-            let after_motion = self.last_motion_write_at[axis].is_none_or(|w| {
-                rx_at >= w && req_started_at.is_none_or(|req_at| req_at >= w)
-            });
-            self.stage_feetech_causal_sample(axis, rx_at, rx_at, req_started_at, after_motion);
-        }
     }
 
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn testing_apply_attributed_frame(&mut self, frame: &RxFrame) { self.rt_apply_attributed_frame(frame); }
-
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn testing_enter_line_quarantine(&mut self) { self.line.mark_reopened(); }
 }

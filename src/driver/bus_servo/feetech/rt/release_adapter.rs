@@ -230,10 +230,7 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         self.rt.schedule.stage(None);
         self.tx_release_deadline = None;
         self.rt.disable_keys.clear_installed();
-        let used = self.line.end_release();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.flush_rt_line_quarantines_up_to(None);
-        used
+        self.line.end_release()
     }
 
     fn metered_release_usage(&self) -> Option<(u16, u16)> {

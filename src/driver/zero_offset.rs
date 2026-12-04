@@ -659,6 +659,16 @@ impl ShadowExt for ZeroOffsetDriver {
         }
         (count, dropped)
     }
+    fn uses_post_call_executor_tap(&self) -> bool {
+        self.inner.shadow().uses_post_call_executor_tap()
+    }
+    fn copy_line_quarantines_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        self.inner.shadow().copy_line_quarantines_since(seen_seq, out)
+    }
 }
 
 impl JointZeroExt for ZeroOffsetDriver {
