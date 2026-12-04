@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
@@ -211,9 +212,23 @@ def verify_same_boot_identity(cur_diag: Dict[str, Any], base_diag: Dict[str, Any
 def subtract_baseline(
     cur: Dict[str, Dict[str, int]],
     base: Dict[str, Dict[str, int]],
+    cur_raw_keys: Optional[Iterable[str]] = None,
+    base_raw_keys: Optional[Iterable[str]] = None,
 ) -> Dict[str, Dict[str, int]]:
+    if cur_raw_keys is not None and base_raw_keys is not None:
+        base_only_raw = sorted(set(base_raw_keys) - set(cur_raw_keys))
+        if base_only_raw:
+            raise ValueError(
+                f"baseline-only event kinds missing from current snapshot: {base_only_raw}"
+            )
+    union_keys = list(dict.fromkeys(list(cur.keys()) + list(base.keys())))
     out: Dict[str, Dict[str, int]] = {}
-    for k, vals in cur.items():
+    for k in union_keys:
+        if k not in cur:
+            raise ValueError(
+                f"baseline-only event kind {k!r} missing from current snapshot"
+            )
+        vals = cur[k]
         bvals = base.get(k, {})
         row: Dict[str, int] = {}
         for f in COUNTER_FIELDS:
@@ -454,11 +469,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         boot_id, boot = extract_start_identity(diag)
         if args.save_baseline:
             save_path = Path(args.save_baseline)
-            if save_path.exists() and not args.force:
+            flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if args.force else os.O_EXCL)
+            try:
+                fd = os.open(str(save_path), flags, 0o644)
+            except FileExistsError:
                 raise ValueError(
                     f"baseline file already exists: {save_path} (pass --force to overwrite)"
-                )
-            save_path.write_text(json.dumps(diag, indent=2) + "\n", encoding="utf-8")
+                ) from None
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(diag, indent=2) + "\n")
         by_kind = normalize_kind_counts(ts)
         totals = (
             int(ts.get("events_processed", 0) or 0),
@@ -471,7 +490,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise ValueError(f"{args.baseline_file}: expected JSON object")
             verify_same_boot_identity(diag, base_diag)
             base_ts = extract_torque_shadow(base_diag)
-            by_kind = subtract_baseline(by_kind, normalize_kind_counts(base_ts))
+            cur_raw = ts.get("comparisons_by_kind") if isinstance(ts.get("comparisons_by_kind"), dict) else {}
+            base_raw = base_ts.get("comparisons_by_kind") if isinstance(base_ts.get("comparisons_by_kind"), dict) else {}
+            by_kind = subtract_baseline(
+                by_kind,
+                normalize_kind_counts(base_ts),
+                cur_raw_keys=cur_raw.keys(),
+                base_raw_keys=base_raw.keys(),
+            )
             totals = subtract_top_level(ts, base_ts)
         bb_records, bb_source = load_blackbox_records(args)
     except (OSError, ValueError, urllib.error.URLError) as exc:
