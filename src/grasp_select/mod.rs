@@ -915,7 +915,7 @@ fn select_adaptive_route_inner(
     let acq_res = td_out.acq;
     let acq_seed = acq_res.as_ref().ok().copied();
     let (legacy, top_route) = match td_out.route {
-        Ok(tr) => (admission::LegacyVerdict::from_ok(&tr), Some(tr)),
+        Ok(tr) => (admission::LegacyVerdict::from_ok(&tr), (!s.chord_only).then_some(tr)),
         Err(e) => (admission::LegacyVerdict::from_err(e), None),
     };
     if se.cancelled() {
@@ -938,7 +938,7 @@ fn select_adaptive_route_inner(
                     legacy,
                 };
             }
-            if let Some((r, path_stage)) = td_out.rejection {
+            if let Some((r, path_stage)) = (!s.chord_only).then_some(td_out.rejection).flatten() {
                 se.reject_bare(Some(admission::top_down_id(s)), admission::TOP_DOWN_INDEX, r, path_stage);
             } else {
                 se.reject_bare(
@@ -985,7 +985,7 @@ fn select_adaptive_route_inner(
         None => {
             // When acquisition itself failed, keep `acq_res` for the wholly-unreachable path so
             // `rejections.acquisition` is counted once rather than twice.
-            if acq_res.is_ok() {
+            if acq_res.is_ok() && !s.chord_only {
                 if let Some((r, path_stage)) = td_out.rejection {
                     se.reject_bare(Some(admission::top_down_id(s)), admission::TOP_DOWN_INDEX, r, path_stage);
                 }

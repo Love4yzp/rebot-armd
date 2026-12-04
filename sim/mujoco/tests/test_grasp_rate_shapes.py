@@ -132,3 +132,23 @@ def test_benchmark_shapes_render_detection_and_contour(kind: str):
         ys, xs = np.nonzero(np.isin(gids, scene.body_geom_ids[bid]))
         hull = _mask_hull(xs, ys, DETECTION_SIZE[0], DETECTION_SIZE[1])
         assert _poly_area(contour) < _poly_area(hull) * 0.96
+
+
+def test_scene_reset_explicit_poses_and_validation():
+    objs = parse_objects("bottle")
+    model = load_model(devarm_dir="", objects=objs)
+    data = mujoco.MjData(model)
+    scene = Scene(model, objs)
+    scene.reset(data, seed=42, poses=[(0.275, -0.045, 0.35)])
+    st = scene.state(data)[0]
+    assert st["pos"][0] == pytest.approx(0.275, abs=1e-4)
+    assert st["pos"][1] == pytest.approx(-0.045, abs=1e-4)
+    assert st["pos"][2] == pytest.approx(objs[0].rest_z, abs=1e-4)
+    assert scene.seed == 42
+
+    with pytest.raises(ValueError):
+        scene.reset(data, seed=0, poses=[])
+    with pytest.raises(ValueError):
+        scene.reset(data, seed=0, poses=[(0.25, 0.0, float("nan"))])
+    with pytest.raises(ValueError):
+        scene.reset(data, seed=0, poses=[(True, 0.0, 0.0)])

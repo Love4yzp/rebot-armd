@@ -211,6 +211,19 @@ pub struct Budget {
 
 pub const DEFAULT_BUDGET_MS: u64 = 2000;
 pub const MAX_BUDGET_MS: u64 = 10_000;
+/// Sim-only benchmark knob: when set to `"1"` on `--follower sim`, adaptive grasp planning
+/// skips the `-top` vertical route and admits only checked chord candidates through normal
+/// admission (no admissible chord fails). Ignored on real hardware and non-sim followers.
+pub const SIM_CHORD_ONLY_ENV: &str = "ARMD_SIM_CHORD_ONLY";
+
+pub(crate) fn sim_chord_only_from_val(is_sim_follower: bool, strict: bool, env_val: Option<&str>) -> bool {
+    is_sim_follower && strict && env_val == Some("1")
+}
+
+pub(crate) fn sim_chord_only_enabled(is_sim_follower: bool, strict: bool) -> bool {
+    let val = std::env::var(SIM_CHORD_ONLY_ENV).ok();
+    sim_chord_only_from_val(is_sim_follower, strict, val.as_deref())
+}
 
 /// Everything a selection reads, fixed at capture.
 #[derive(Debug, Clone)]
@@ -239,6 +252,8 @@ pub struct Snapshot {
     pub budget: Budget,
     /// Residuals of the calibration in effect (reported margin, [`super::margin`]).
     pub calib: super::margin::CalibQuality,
+    /// Sim-only chord-only benchmark mode (never enabled on non-sim followers).
+    pub chord_only: bool,
 }
 
 /// Request fields of the adaptive strategy (besides the legacy grasp fields).
@@ -273,6 +288,7 @@ pub fn capture_mode(inner: &SupervisorInner, pending: &PendingGrasp, body: &Valu
         body,
         &policy,
         inner.requires_real_jaw_curve(),
+        inner.follower.as_deref() == Some("sim"),
         inner.config.gravity_comp.as_ref(),
         inner.config.damiao_ranges.as_deref(),
         inner.calibration.as_ref(),
@@ -310,6 +326,7 @@ pub fn capture_from_env_mode(
         body,
         &policy,
         env.requires_real_jaw_curve,
+        env.follower.as_deref() == Some("sim"),
         env.config.gravity_comp.as_ref(),
         env.config.damiao_ranges.as_deref(),
         env.calibration.as_ref(),
@@ -324,6 +341,7 @@ fn capture_from_parts(
     body: &Value,
     policy: &crate::model::GripperPolicy,
     requires_real_jaw_curve: bool,
+    is_sim_follower: bool,
     gravity_comp: Option<&crate::model::GravityCompPolicy>,
     damiao_ranges: Option<&[crate::model::DamiaoRange]>,
     calibration: Option<&crate::calibration::CalibrationFile>,
@@ -369,6 +387,7 @@ fn capture_from_parts(
         tool: ToolVolumes::b601dm_assumed_with_cap(open_width, max_w, max_w_cap), torque_limits, prefs,
         budget: Budget { wall_ms, cancel: None },
         calib: super::margin::quality_for(calibration, Some(accept_ctx)),
+        chord_only: sim_chord_only_enabled(is_sim_follower, strict),
     };
     snap.id = snapshot_id(&snap);
     Ok(snap)
@@ -410,6 +429,9 @@ pub fn snapshot_id(s: &Snapshot) -> String {
     if let Some(ws) = &s.input.ws {
         eat(f64::from(ws.floor_z_m));
         for k in &ws.keepout_boxes { k.min_m.iter().chain(&k.max_m).for_each(|v| eat(f64::from(*v))); }
+    }
+    if s.chord_only {
+        eat(1.0);
     }
     format!("{h:016x}")
 }
@@ -595,5 +617,14 @@ mod tests {
         let w = g::norm2(g::sub2(r[2], r[1]));
         assert!((l - 100.0).abs() < 1e-6 && (w - 20.0).abs() < 1e-6, "{l} {w}");
         assert!(oriented_rect_px(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 45.0).is_none());
+    }
+
+    #[test]
+    fn sim_chord_only_requires_sim_follower_and_strict_adaptive() {
+        assert!(sim_chord_only_from_val(true, true, Some("1")));
+        assert!(!sim_chord_only_from_val(false, true, Some("1")));
+        assert!(!sim_chord_only_from_val(true, false, Some("1")));
+        assert!(!sim_chord_only_from_val(true, true, Some("0")));
+        assert!(!sim_chord_only_from_val(true, true, None));
     }
 }
