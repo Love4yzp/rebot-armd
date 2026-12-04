@@ -166,6 +166,7 @@ async fn insert_record(
         lease_generation: inner.active_lease.as_ref().map_or(0, |l| l.generation),
         workspace_revision: inner.workspace_revision,
         calibration_revision: inner.calibration_revision,
+        poses_revision: inner.poses.revision,
         grasp_setup_revision: inner.grasp_setup_revision,
         gripper_calib_revision: inner.gripper_calib_revision,
         power_budget_revision: inner.power_budget_revision,
@@ -195,6 +196,8 @@ async fn insert_record(
         n_top_band_points: 24,
         reproj_rms_px: 0.7,
         table_plane_fitted: true,
+        table_plane_z_at_object_m: Some(sc.setup.table_z_m),
+        table_plane_offset_mm: Some(0.0),
         table_mad_mm: Some(1.1),
         table_check_median_abs_mm: Some(1.2),
         footprint_source: "stereo_points".into(),
@@ -408,4 +411,401 @@ async fn weak_quality_gate_falls_back_to_single_view_with_reason() {
     assert_eq!(res2["evidence_from"], json!("single_view"));
     let reason2 = res2["multiview_fallback_reason"].as_str().expect("fallback reason reported");
     assert!(reason2.contains("table_fit_weak"), "got reason: {reason2}");
+}
+
+/// Configurable mock detection source returning a fresh frame on `trigger()` / `next_frame()`
+/// for end-to-end live orchestrator verification (Item B + Item M6).
+struct ScriptedSource {
+    instance_id: Option<String>,
+    detections: Value,
+    frame_id: u64,
+}
+
+impl DetectionSource for ScriptedSource {
+    fn inference_enabled(&self) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
+    fn set_inference(&self, _enabled: bool) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn next_frame(&self, _after: Option<u64>, _wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+        let dets = grasp::parse_detections(&self.detections, [640.0, 360.0]);
+        let fid = self.frame_id;
+        Box::pin(async move {
+            Ok(Some(DetectionFrame {
+                frame_id: fid,
+                captured_at: Instant::now(),
+                policy_captured_at: Some(Instant::now()),
+                image_size_px: [640.0, 360.0],
+                detections: dets,
+                depth: None,
+                model_generation: Some(0),
+            }))
+        })
+    }
+    fn trigger(
+        &self,
+        _pipelines: &'static [&'static str],
+        _wait_ms: u64,
+    ) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+        self.next_frame(None, 0)
+    }
+    fn tracking_trigger(
+        &self,
+        _pipelines: &'static [&'static str],
+        _wait_ms: u64,
+        _mask_focus: Option<&grasp::MaskFocus>,
+    ) -> BoxFuture<'_, Result<(Option<DetectionFrame>, Option<f64>), String>> {
+        let dets = grasp::parse_detections(&self.detections, [640.0, 360.0]);
+        let fid = self.frame_id;
+        Box::pin(async move {
+            Ok((
+                Some(DetectionFrame {
+                    frame_id: fid,
+                    captured_at: Instant::now(),
+                    policy_captured_at: Some(Instant::now()),
+                    image_size_px: [640.0, 360.0],
+                    detections: dets,
+                    depth: None,
+                    model_generation: Some(0),
+                }),
+                Some(1.0),
+            ))
+        })
+    }
+    fn mode_info(&self) -> BoxFuture<'_, Result<ModeInfo, String>> {
+        let inst = self.instance_id.clone();
+        Box::pin(async move {
+            let v = json!({
+                "api_version": 2,
+                "per_request_pipelines": true,
+                "instance_id": inst,
+                "models": {"generation": 0, "swap": {"state": "idle", "generation": 0}, "resident": {"detector": "seg", "depth": null}},
+            });
+            Ok(ModeInfo::parse(Some(&v)))
+        })
+    }
+}
+
+async fn wait_action_finished(sup: &Arc<ArmSupervisor>, id: u64) -> armd::motion::ActionStatus {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = sup.inner().read().await.last_action.clone();
+        if let Some(a) = cur.filter(|a| a.id == id && a.state != "running") {
+            return a;
+        }
+        assert!(Instant::now() < deadline, "action {id} did not finish within 5 s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn item_b_fresh_start_check_refuses_moved_or_replaced_before_any_motion() {
+    let (c, s) = mounted();
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.30]);
+    let sc = make_scene(q).await;
+    let poly = rect_poly([0.27, 0.0], 0.050, 0.050, 0.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &poly, 0.120);
+    let mref = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.120, 0.0, box_norm, |_| {}).await;
+
+    // 1) Object moved in fresh start frame (request box_norm is still the stale pre-move box).
+    let moved_src = Arc::new(ScriptedSource {
+        instance_id: Some("prov-1".into()),
+        detections: json!([{"name": "box", "score": 0.95, "box_norm": [0.02, 0.02, 0.12, 0.12]}]),
+        frame_id: 20,
+    });
+    let live_body = json!({
+        "label": "box",
+        "box_norm": box_norm,
+        "frame_id": 7,
+        "strategy": "legacy",
+        "measurement_ref": mref,
+        "evidence": {"contour": contour}
+    });
+    let stamp = sc.sup.inner().read().await.current_admission_stamp();
+    let (id, _) = grasp::start(&sc.sup, stamp, moved_src, &live_body).await.expect("admits then checks fresh frame");
+    let st = wait_action_finished(&sc.sup, id).await;
+    assert_eq!(st.state, "failed");
+    assert_eq!(st.code.as_deref(), Some("MEASUREMENT_REF_TARGET_MOVED"), "status={st:?}");
+    assert!(st.motions.is_empty(), "must refuse before any gripper open or arm motion: {:?}", st.motions);
+    assert_eq!(st.evidence_from.as_deref(), Some("multiview"));
+
+    // 2) Object replaced by another class (no relabel fallback allowed).
+    let replaced_src = Arc::new(ScriptedSource {
+        instance_id: Some("prov-1".into()),
+        detections: json!([{"name": "cup", "score": 0.95, "box_norm": box_norm}]),
+        frame_id: 21,
+    });
+    let stamp2 = sc.sup.inner().read().await.current_admission_stamp();
+    let (id2, _) = grasp::start(&sc.sup, stamp2, replaced_src, &live_body).await.expect("admits");
+    let st2 = wait_action_finished(&sc.sup, id2).await;
+    assert_eq!(st2.state, "failed");
+    assert_eq!(st2.code.as_deref(), Some("MEASUREMENT_REF_TARGET_MOVED"), "status={st2:?}");
+    assert!(st2.motions.is_empty(), "must refuse replaced object before any motion");
+}
+
+#[tokio::test]
+async fn item_m1_poses_revision_and_in_queue_expiry_refused_at_admission() {
+    let (c, s) = mounted();
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.30]);
+    let sc = make_scene(q).await;
+    let poly = rect_poly([0.27, 0.0], 0.050, 0.050, 0.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &poly, 0.120);
+    let mref = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.120, 0.0, box_norm, |_| {}).await;
+
+    // 1) Pose edit bumps poses_revision -> dry-run without lease refuses with MEASUREMENT_REF_STALE.
+    sc.sup.inner().write().await.poses.revision += 1;
+    let body = json!({
+        "label": "box", "box_norm": box_norm, "dry_run": true, "strategy": "adaptive",
+        "measurement_ref": mref, "evidence": {"contour": contour}
+    });
+    let r = dry(&sc, &body).await;
+    assert_eq!(r["reachable"], json!(false));
+    assert_eq!(r["code"], json!("MEASUREMENT_REF_STALE"));
+
+    // 2) Atomic BeginMacro commit fence catches ref expiring in the broker queue (`now > expires_at`)
+    // AND poses_revision bump in the exact same step that installs the macro.
+    let mref2 = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.120, 0.0, box_norm, |_| {}).await;
+    let stamp = sc.sup.inner().read().await.current_admission_stamp();
+    let pending = {
+        let inner = sc.sup.inner().read().await;
+        grasp::prepare_with_evidence(&inner, sc.sup.multiview_evidence(), &json!({
+            "label": "box", "box_norm": box_norm, "strategy": "legacy",
+            "measurement_ref": mref2, "evidence": {"contour": contour}
+        }), stamp.estop_epoch).unwrap()
+    };
+    let planned = grasp::plan(pending).unwrap();
+    let mut inner = sc.sup.inner().write().await;
+    let mut spec = grasp::begin_macro_spec(
+        &planned,
+        inner.boot_id(),
+        inner.config.dof,
+        inner.config.gripper_index(),
+        Instant::now() + Duration::from_secs(30),
+    ).unwrap();
+    spec.calibration_revision = Some(inner.calibration_revision);
+    spec.poses_revision = Some(inner.poses.revision);
+    spec.grasp_setup_revision = Some(inner.grasp_setup_revision);
+    spec.gripper_calib_revision = Some(inner.gripper_calib_revision);
+    spec.power_budget_revision = Some(inner.power_budget_revision);
+    // Simulate ref expiring while queued in the broker (expires_at < owner_ctx.now).
+    spec.measurement_ref_expires_at = Some(Instant::now() - Duration::from_millis(50));
+    let action_stamp = armd::rt_core::requests::actions::ActionStamp {
+        arm: inner.core.id(),
+        boot: inner.boot_id(),
+        admission: stamp,
+        config_revision: inner.workspace_revision,
+        calibration_revision: spec.calibration_revision,
+        poses_revision: spec.poses_revision,
+        sequences_revision: None,
+        grasp_setup_revision: spec.grasp_setup_revision,
+        gripper_calib_revision: spec.gripper_calib_revision,
+        power_budget_revision: spec.power_budget_revision,
+        parent_generation: 0,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    let owner_ctx = armd::rt_core::requests::actions::OwnerCheckCtx::for_legacy(&inner);
+    let refusal = armd::rt_core::requests::actions::install_begin_macro(
+        &mut inner, &action_stamp, &owner_ctx, &spec, None, None,
+    ).unwrap_err();
+    assert_eq!(refusal.code, "MEASUREMENT_REF_EXPIRED");
+    assert!(inner.last_action.is_none());
+
+    // Simulate poses_revision changing while queued in the broker.
+    spec.measurement_ref_expires_at = Some(Instant::now() + Duration::from_secs(30));
+    inner.poses.revision += 1;
+    let refusal2 = armd::rt_core::requests::actions::install_begin_macro(
+        &mut inner, &action_stamp, &owner_ctx, &spec, None, None,
+    ).unwrap_err();
+    assert_eq!(refusal2.code, "MEASUREMENT_REF_STALE");
+    assert!(inner.last_action.is_none());
+}
+
+#[tokio::test]
+async fn item_m2_provider_identity_uniform_across_views_and_required_at_grasp() {
+    use armd::measure_multiview::evidence_store::uniform_provider_instance_id;
+
+    // Uniform across all views -> Some; missing on any view or disagreeing -> None.
+    assert_eq!(uniform_provider_instance_id([Some("p1"), Some("p1"), Some("p1")]), Some("p1".into()));
+    assert_eq!(uniform_provider_instance_id([Some("p1"), None, Some("p1")]), None);
+    assert_eq!(uniform_provider_instance_id([Some("p1"), Some("p2"), Some("p1")]), None);
+    assert_eq!(uniform_provider_instance_id([None, None]), None);
+    assert_eq!(uniform_provider_instance_id(std::iter::empty::<Option<&str>>()), None);
+
+    let (c, s) = mounted();
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.30]);
+    let sc = make_scene(q).await;
+    let poly = rect_poly([0.27, 0.0], 0.050, 0.050, 0.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &poly, 0.120);
+    let mref = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.120, 0.0, box_norm, |_| {}).await;
+    let body = json!({
+        "label": "box", "box_norm": box_norm, "dry_run": true, "strategy": "adaptive",
+        "measurement_ref": mref, "evidence": {"contour": contour}
+    });
+
+    // Missing instance_id on live provider -> MEASUREMENT_REF_STALE (both dry-run and preflight).
+    let missing_prov = StaticModeSource { instance_id: None };
+    let r = grasp::dry_run_task(&sc.sup, &missing_prov, &body).await.fields();
+    assert_eq!(r["reachable"], json!(false));
+    assert_eq!(r["code"], json!("MEASUREMENT_REF_STALE"));
+
+    // Restarted provider (different instance_id) -> MEASUREMENT_REF_STALE.
+    let restarted_prov = StaticModeSource { instance_id: Some("prov-2".into()) };
+    let r2 = grasp::dry_run_task(&sc.sup, &restarted_prov, &body).await.fields();
+    assert_eq!(r2["reachable"], json!(false));
+    assert_eq!(r2["code"], json!("MEASUREMENT_REF_STALE"));
+}
+
+#[test]
+fn item_m3_union_sweep_catches_overhang_outside_measured_rectangle() {
+    use armd::grasp_select::candidates::{sweep_hits_union, CollisionPrism};
+    use armd::grasp_select::snapshot::ToolVolumes;
+
+    // Measured rectangle is 40x40 mm around (0.27, 0.0), while the single-view silhouette has a
+    // 35 mm overhang extending to y = +0.055 m (outside the measured rectangle).
+    let mv_rect = rect_poly([0.27, 0.0], 0.040, 0.040, 0.0);
+    let overhang_poly = vec![
+        [0.25, -0.020],
+        [0.29, -0.020],
+        [0.29, 0.055],
+        [0.25, 0.055],
+    ];
+    let narrowed_only = CollisionPrism::union(std::slice::from_ref(&mv_rect), 0.0, 0.08, 0.002);
+    let union_polys = [overhang_poly, mv_rect.clone()];
+    let union_prism = CollisionPrism::union(&union_polys, 0.0, 0.08, 0.002);
+
+    // Finger descending at y = +0.045 m (open width 0.08 m -> fingers at y = ±0.04 m around TCP).
+    let tool = ToolVolumes::b601dm_assumed(0.08, 0.075);
+    let r_down = grasp::look_down(&kinematics::IDENTITY);
+    let pre = Pose::new(r_down, [0.27, 0.0, 0.14]);
+    let grasp_p = Pose::new(r_down, [0.27, 0.0, 0.03]);
+    let mut t1 = 0usize;
+    let mut t2 = 0usize;
+    assert!(
+        sweep_hits_union(&tool, 0.08, &pre, &grasp_p, &narrowed_only, &mut t1).is_none(),
+        "narrowed-only prism misses the overhang"
+    );
+    assert!(
+        sweep_hits_union(&tool, 0.08, &pre, &grasp_p, &union_prism, &mut t2).is_some(),
+        "union prism MUST catch the overhang outside the measured rectangle"
+    );
+}
+
+#[tokio::test]
+async fn item_m4_and_m6_table_mismatch_fallback_published_on_dry_run_and_live_action() {
+    let (c, s) = mounted();
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.30]);
+    let sc = make_scene(q).await;
+    let poly = rect_poly([0.27, 0.0], 0.050, 0.050, 0.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &poly, 0.040);
+
+    // Fitted plane differs from configured table_z_m by +8 mm (> 5 mm) -> fallback `table_mismatch`.
+    let ref_tm = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.040, 0.0, box_norm, |rec| {
+        rec.table_plane_z_at_object_m = Some(rec.table_z_m + 0.008);
+        rec.table_plane_offset_mm = Some(8.0);
+    }).await;
+
+    let body = json!({
+        "label": "box",
+        "box_norm": box_norm,
+        "dry_run": true,
+        "strategy": "legacy",
+        "measurement_ref": ref_tm,
+        "evidence": {"contour": contour, "height_m": [0.035, 0.045]}
+    });
+    let res = dry(&sc, &body).await;
+    assert_eq!(res["reachable"], json!(true), "table_mismatch should fall back cleanly: {res:?}");
+    assert_eq!(res["evidence_from"], json!("single_view"));
+    let reason = res["multiview_fallback_reason"].as_str().expect("fallback reason");
+    assert!(reason.contains("table_mismatch"), "expected table_mismatch, got: {reason}");
+
+    // Live action publishes `evidence_from` and `multiview_fallback_reason` on ActionStatus (M6).
+    let live_src = Arc::new(ScriptedSource {
+        instance_id: Some("prov-1".into()),
+        detections: json!([]),
+        frame_id: 30,
+    });
+    let live_body = json!({
+        "label": "box",
+        "box_norm": box_norm,
+        "strategy": "legacy",
+        "measurement_ref": ref_tm,
+        "evidence": {"contour": contour, "height_m": [0.035, 0.045]}
+    });
+    let stamp = sc.sup.inner().read().await.current_admission_stamp();
+    let (id, _) = grasp::start(&sc.sup, stamp, live_src, &live_body).await.expect("live fallback starts");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let status = sc.sup.inner().read().await.last_action.clone().expect("action recorded");
+    assert_eq!(status.id, id);
+    assert_eq!(status.evidence_from.as_deref(), Some("single_view"));
+    assert!(
+        status.multiview_fallback_reason.as_deref().unwrap_or("").contains("table_mismatch"),
+        "live ActionStatus must publish multiview_fallback_reason: {:?}",
+        status.multiview_fallback_reason
+    );
+}
+
+#[test]
+fn item_m5_and_sim_a_b_untruncated_height_and_curved_banana_footprint_hit() {
+    use armd::grasp::HeightSpan;
+
+    // M5: HeightSpan::from_multiview preserves tall upper bound (0.21 m > 0.13 m) without truncation.
+    let span = HeightSpan::from_multiview(0.012, [0.195, 0.210]);
+    assert!((span.lo_z - 0.207).abs() < 1e-9);
+    assert!((span.hi_z - 0.222).abs() < 1e-9, "upper bound must not be truncated: {}", span.hi_z);
+    assert_eq!(span.source, "multiview");
+
+    // Sim (a): curved banana where partial stereo rectangle (length 0.10 m, width 0.036 m) has its
+    // centroid shifted 47 mm along the banana from the full 2D box centre -> box-centre ray hits
+    // the measured rectangle inflated by measured XY error (PASS), whereas a 90 mm shift FAILS.
+    let (c, s) = mounted();
+    let cam = CamModel::assumed(&c.arm_model, &s, &c.camera_mount);
+    let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.34]);
+    let pose = c.arm_model.fk(&q);
+    let z_mid = s.table_z_m + 0.015;
+    let p_curved = cam.to_norm(cam.project(&pose, &[0.27 + 0.047, 0.005, z_mid]).unwrap());
+    let banana_box = [
+        (p_curved[0] - 0.06).clamp(0.0, 1.0),
+        (p_curved[1] - 0.12).clamp(0.0, 1.0),
+        (p_curved[0] + 0.06).clamp(0.0, 1.0),
+        (p_curved[1] + 0.12).clamp(0.0, 1.0),
+    ];
+    let ok = grasp::multiview::check_box_against_footprint(
+        "banana",
+        &banana_box,
+        Some(&banana_box),
+        [0.27, 0.0],
+        0.100,
+        0.036,
+        0.0,
+        s.table_z_m,
+        0.030,
+        0.007,
+        &cam,
+        &pose,
+    );
+    assert!(ok.is_ok(), "curved banana partial stereo centroid offset must pass: {ok:?}");
+
+    let p_moved = cam.to_norm(cam.project(&pose, &[0.27 + 0.095, 0.040, z_mid]).unwrap());
+    let moved_box = [
+        (p_moved[0] - 0.05).clamp(0.0, 1.0),
+        (p_moved[1] - 0.05).clamp(0.0, 1.0),
+        (p_moved[0] + 0.05).clamp(0.0, 1.0),
+        (p_moved[1] + 0.05).clamp(0.0, 1.0),
+    ];
+    let err = grasp::multiview::check_box_against_footprint(
+        "banana",
+        &moved_box,
+        Some(&banana_box),
+        [0.27, 0.0],
+        0.100,
+        0.036,
+        0.0,
+        s.table_z_m,
+        0.030,
+        0.007,
+        &cam,
+        &pose,
+    );
+    assert!(err.is_err(), "genuinely moved banana must be rejected");
 }
