@@ -20,6 +20,8 @@ pub mod shadow_work_counters {
         pub history_writes: u64,
         pub tap_copies: u64,
         pub lock_attempts: u64,
+        pub release_end_atomic_loads: u64,
+        pub direct_now_reads: u64,
     }
 
     thread_local! {
@@ -28,6 +30,8 @@ pub mod shadow_work_counters {
             history_writes: 0,
             tap_copies: 0,
             lock_attempts: 0,
+            release_end_atomic_loads: 0,
+            direct_now_reads: 0,
         }) };
     }
 
@@ -63,6 +67,22 @@ pub mod shadow_work_counters {
             c.set(v);
         });
     }
+    #[inline]
+    pub fn inc_release_end_atomic_load() {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v.release_end_atomic_loads += 1;
+            c.set(v);
+        });
+    }
+    #[inline]
+    pub fn inc_direct_now_read() {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v.direct_now_reads += 1;
+            c.set(v);
+        });
+    }
     pub fn snapshot() -> ShadowWorkCounts {
         COUNTS.with(Cell::get)
     }
@@ -72,6 +92,10 @@ pub mod shadow_work_counters {
             history_writes: after.history_writes.saturating_sub(before.history_writes),
             tap_copies: after.tap_copies.saturating_sub(before.tap_copies),
             lock_attempts: after.lock_attempts.saturating_sub(before.lock_attempts),
+            release_end_atomic_loads: after
+                .release_end_atomic_loads
+                .saturating_sub(before.release_end_atomic_loads),
+            direct_now_reads: after.direct_now_reads.saturating_sub(before.direct_now_reads),
         }
     }
 }

@@ -358,38 +358,37 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                         self.whole_arm_rest_window.reset();
                                     }
                                     #[cfg(not(target_arch = "wasm32"))]
-                                    self.record_rx_reject(
-                                        idx,
-                                        match can_rx_reject_to_shadow_stamp(reject) {
-                                            crate::torque::shadow::RxStampKind::Future => {
-                                                crate::driver::ShadowRxRejectKind::Future
-                                            }
-                                            _ => crate::driver::ShadowRxRejectKind::Unmappable,
-                                        },
-                                        decode_now,
-                                    );
-                                    #[cfg(not(target_arch = "wasm32"))]
-                                    if !self.rt_active()
-                                        && self.shadow_staging.is_enabled()
-                                        && idx < crate::torque::MAX_CHANNELS
-                                    {
-                                        let sample_id = self.shadow_staging.next_sample_id();
-                                        self.shadow_staging.push(
-                                            crate::torque::shadow::ShadowDriverObs::CausalSample {
-                                                channel: idx as u8,
-                                                sample_id,
-                                                stamp: can_rx_reject_to_shadow_stamp(reject),
-                                                decode_now,
-                                                position_rad: feedback.position,
-                                                velocity_rad_s: Some(feedback.velocity),
-                                                temperature_c: Some(feedback.mos_temperature),
-                                                reported_enabled: None,
-                                                correlated_after_write_done: None,
-                                                poll_issued: None,
-                                                provenance:
-                                                    crate::torque::shadow::EvidenceProvenance::HardwareCausal,
+                                    if self.shadow_staging.is_enabled() {
+                                        let stamp = can_rx_reject_to_shadow_stamp(reject);
+                                        self.record_rx_reject(
+                                            idx,
+                                            match stamp {
+                                                crate::torque::shadow::RxStampKind::Future => {
+                                                    crate::driver::ShadowRxRejectKind::Future
+                                                }
+                                                _ => crate::driver::ShadowRxRejectKind::Unmappable,
                                             },
+                                            decode_now,
                                         );
+                                        if !self.rt_active() && idx < crate::torque::MAX_CHANNELS {
+                                            let sample_id = self.shadow_staging.next_sample_id();
+                                            self.shadow_staging.push(
+                                                crate::torque::shadow::ShadowDriverObs::CausalSample {
+                                                    channel: idx as u8,
+                                                    sample_id,
+                                                    stamp,
+                                                    decode_now,
+                                                    position_rad: feedback.position,
+                                                    velocity_rad_s: Some(feedback.velocity),
+                                                    temperature_c: Some(feedback.mos_temperature),
+                                                    reported_enabled: None,
+                                                    correlated_after_write_done: None,
+                                                    poll_issued: None,
+                                                    provenance:
+                                                        crate::torque::shadow::EvidenceProvenance::HardwareCausal,
+                                                },
+                                            );
+                                        }
                                     }
                                     continue;
                                 }
@@ -427,32 +426,30 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                     write_done_offset_ns: cur_off,
                                 });
                                 #[cfg(not(target_arch = "wasm32"))]
-                                self.record_rx_reject(idx, crate::driver::ShadowRxRejectKind::OffsetDrifted, decode_now);
-                                #[cfg(not(target_arch = "wasm32"))]
-                                if !self.rt_active()
-                                    && self.shadow_staging.is_enabled()
-                                    && idx < crate::torque::MAX_CHANNELS
-                                {
-                                    let sample_id = self.shadow_staging.next_sample_id();
-                                    self.shadow_staging.push(
-                                        crate::torque::shadow::ShadowDriverObs::CausalSample {
-                                            channel: idx as u8,
-                                            sample_id,
-                                            stamp:
-                                                crate::torque::shadow::RxStampKind::OffsetDrifted {
-                                                    rebased_settle: true,
-                                                },
-                                            decode_now,
-                                            position_rad: feedback.position,
-                                            velocity_rad_s: Some(feedback.velocity),
-                                            temperature_c: Some(feedback.mos_temperature),
-                                            reported_enabled: None,
-                                            correlated_after_write_done: None,
-                                            poll_issued: None,
-                                            provenance:
-                                                crate::torque::shadow::EvidenceProvenance::HardwareCausal,
-                                        },
-                                    );
+                                if self.shadow_staging.is_enabled() {
+                                    self.record_rx_reject(idx, crate::driver::ShadowRxRejectKind::OffsetDrifted, decode_now);
+                                    if !self.rt_active() && idx < crate::torque::MAX_CHANNELS {
+                                        let sample_id = self.shadow_staging.next_sample_id();
+                                        self.shadow_staging.push(
+                                            crate::torque::shadow::ShadowDriverObs::CausalSample {
+                                                channel: idx as u8,
+                                                sample_id,
+                                                stamp:
+                                                    crate::torque::shadow::RxStampKind::OffsetDrifted {
+                                                        rebased_settle: true,
+                                                    },
+                                                decode_now,
+                                                position_rad: feedback.position,
+                                                velocity_rad_s: Some(feedback.velocity),
+                                                temperature_c: Some(feedback.mos_temperature),
+                                                reported_enabled: None,
+                                                correlated_after_write_done: None,
+                                                poll_issued: None,
+                                                provenance:
+                                                    crate::torque::shadow::EvidenceProvenance::HardwareCausal,
+                                            },
+                                        );
+                                    }
                                 }
                                 continue;
                             }
@@ -544,7 +541,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                                 {
                                                     window_offset_drifted = true;
                                                     #[cfg(not(target_arch = "wasm32"))]
-                                                    self.record_rx_reject(idx, crate::driver::ShadowRxRejectKind::OffsetDrifted, decode_now);
+                                                    if self.shadow_staging.is_enabled() {
+                                                        self.record_rx_reject(idx, crate::driver::ShadowRxRejectKind::OffsetDrifted, decode_now);
+                                                    }
                                                     let (cur_rx, cur_off) =
                                                         self.capture_rx_clock_sample(decode_now);
                                                     self.rest_pose_boundary[idx] = Some(RestPoseBoundary {
