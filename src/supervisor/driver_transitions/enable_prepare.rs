@@ -617,6 +617,7 @@ impl SupervisorInner {
         self.enable_lifecycle = EnableLifecycle::Enabling;
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.sync_shadow_fault_latches();
             let live_op_id = self.torque_shadow.alloc_live_op_id();
             self.shadow_enable_op_id = live_op_id;
             self.torque_shadow

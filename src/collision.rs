@@ -512,6 +512,8 @@ impl SupervisorInner {
                     );
                 }),
             );
+        } else {
+            self.shadow_record_user_stop();
         }
         // Pure step has already installed the hold state.
     }

@@ -426,6 +426,21 @@ impl SupervisorInner {
                 driver.driver_clock(),
                 boot_sync,
             );
+            let default_force = driver
+                .pos_force()
+                .motor_current_cap()
+                .and_then(|cap| cap.current_raw)
+                .or_else(|| {
+                    self.config
+                        .damiao_gripper
+                        .as_ref()
+                        .filter(|g| g.mode == crate::model::DamiaoGripperMode::PosForce)
+                        .map(|g| g.current_ceiling_raw)
+                });
+            let tracker = self.torque_shadow.tap_tracker_mut();
+            tracker.default_gripper_force_raw = default_force;
+            tracker.reset_faults(self.safety.latched_fault_kinds());
+            tracker.clear_grasp_dedup();
             self.torque_shadow.drain_from_driver(&mut *driver);
             self.torque_shadow.flush_deferred_steps();
         }
@@ -446,7 +461,10 @@ impl SupervisorInner {
     #[inline]
     pub(crate) fn flush_torque_shadow(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.torque_shadow.flush_deferred_steps();
+        {
+            self.sync_shadow_fault_latches();
+            self.torque_shadow.flush_deferred_steps();
+        }
     }
 
     /// Flush deferred torque shadow steps immediately when `urgent`, when the staging FIFO is
@@ -464,6 +482,7 @@ impl SupervisorInner {
     ) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.sync_shadow_fault_latches();
             if !self.torque_shadow.has_pending_steps() {
                 return false;
             }
@@ -481,6 +500,342 @@ impl SupervisorInner {
             let _ = (urgent, now, release_deadline, margin);
             false
         }
+    }
+
+    /// Synchronize any newly latched `SafetyManager` fault bits into the shadow stream (single
+    /// zero-alloc, lock-free convergence point across executor and legacy fault sites).
+    #[inline]
+    pub(crate) fn sync_shadow_fault_latches(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.torque_shadow.is_enabled() {
+                return;
+            }
+            let cur = self.safety.latched_fault_kinds();
+            if cur == 0 {
+                self.torque_shadow.tap_tracker_mut().reset_faults(0);
+                return;
+            }
+            let newly = cur & !self.torque_shadow.tap_tracker().observed_fault_kinds;
+            if newly == 0 {
+                return;
+            }
+            self.torque_shadow.tap_tracker_mut().mark_fault_bit(newly);
+            self.torque_shadow.tap_tracker_mut().clear_grasp_dedup();
+            let live_intent = self.shadow_live_intent();
+            let live_is_torqued = self.is_torqued;
+            for idx in 0..=8u8 {
+                let Some(kind) = crate::safety::FaultKind::from_bit_index(idx) else {
+                    continue;
+                };
+                if (newly & kind.bit()) == 0 {
+                    continue;
+                }
+                match kind {
+                    crate::safety::FaultKind::Estop => {
+                        self.torque_shadow
+                            .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                                kind: crate::torque::StopKind::EStop,
+                                live_intent,
+                                live_is_torqued,
+                                live_stopped: true,
+                            });
+                    }
+                    crate::safety::FaultKind::WatchdogTimeout => {
+                        self.torque_shadow
+                            .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                                kind: crate::torque::StopKind::Watchdog,
+                                live_intent,
+                                live_is_torqued,
+                                live_stopped: true,
+                            });
+                    }
+                    crate::safety::FaultKind::BusLoss => {
+                        let multi_device_gap = self
+                            .torque_shadow
+                            .state()
+                            .is_some_and(|s| s.config.device_count > 1);
+                        self.torque_shadow
+                            .enqueue(crate::torque::shadow::ShadowInputKind::BusLoss {
+                                device: 0,
+                                multi_device_gap,
+                                live_intent,
+                                live_is_torqued,
+                                live_stopped: true,
+                            });
+                    }
+                    crate::safety::FaultKind::ThermalTrip => {
+                        self.torque_shadow
+                            .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                                kind: crate::torque::StopKind::Fault(
+                                    crate::torque::TorqueFaultKind::ThermalTrip,
+                                ),
+                                live_intent,
+                                live_is_torqued,
+                                live_stopped: true,
+                            });
+                    }
+                    crate::safety::FaultKind::CanTxStalled => {
+                        self.torque_shadow
+                            .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                                kind: crate::torque::StopKind::Fault(
+                                    crate::torque::TorqueFaultKind::DriverWriteFailed,
+                                ),
+                                live_intent,
+                                live_is_torqued,
+                                live_stopped: true,
+                            });
+                    }
+                    crate::safety::FaultKind::JointLimit
+                    | crate::safety::FaultKind::CollisionLatched
+                    | crate::safety::FaultKind::J7FeedbackStale => {
+                        self.torque_shadow
+                            .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                                kind: crate::torque::StopKind::Fault(
+                                    crate::torque::TorqueFaultKind::Other,
+                                ),
+                                live_intent,
+                                live_is_torqued,
+                                live_stopped: true,
+                            });
+                    }
+                    crate::safety::FaultKind::Other => {
+                        let code = self
+                            .safety
+                            .latched_fault_detail(crate::safety::FaultKind::Other)
+                            .map(|d| d.code);
+                        if matches!(code, Some(FaultCode::EnableFailed))
+                            && self.enable_lifecycle == driver_transitions::EnableLifecycle::FailedHold
+                        {
+                            continue;
+                        }
+                        let stop_kind = match code {
+                            Some(FaultCode::HardwareFault) => crate::torque::StopKind::Fault(
+                                crate::torque::TorqueFaultKind::HardwareFault,
+                            ),
+                            Some(FaultCode::DriverWriteFailed | FaultCode::CanTxStalled) => {
+                                crate::torque::StopKind::Fault(
+                                    crate::torque::TorqueFaultKind::DriverWriteFailed,
+                                )
+                            }
+                            Some(FaultCode::BusLoss) => crate::torque::StopKind::Fault(
+                                crate::torque::TorqueFaultKind::BusLoss,
+                            ),
+                            Some(FaultCode::WatchdogTimeout) => crate::torque::StopKind::Watchdog,
+                            Some(FaultCode::ThermalTrip) => crate::torque::StopKind::Fault(
+                                crate::torque::TorqueFaultKind::ThermalTrip,
+                            ),
+                            Some(FaultCode::Estop) => crate::torque::StopKind::EStop,
+                            Some(FaultCode::EnableFailed) => crate::torque::StopKind::Fault(
+                                crate::torque::TorqueFaultKind::EnableFailed,
+                            ),
+                            _ => crate::torque::StopKind::Fault(
+                                crate::torque::TorqueFaultKind::Other,
+                            ),
+                        };
+                        self.torque_shadow
+                            .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                                kind: stop_kind,
+                                live_intent,
+                                live_is_torqued,
+                                live_stopped: true,
+                            });
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shadow_record_user_stop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.torque_shadow.is_enabled() {
+            self.sync_shadow_fault_latches();
+            self.torque_shadow.tap_tracker_mut().clear_grasp_dedup();
+            self.torque_shadow
+                .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                    kind: crate::torque::StopKind::Stop,
+                    live_intent: self.shadow_live_intent(),
+                    live_is_torqued: self.is_torqued,
+                    live_stopped: self.safety.state().is_stopped(),
+                });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shadow_record_estop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.torque_shadow.is_enabled() {
+            let tracker = self.torque_shadow.tap_tracker_mut();
+            tracker.mark_fault_bit(crate::safety::FaultKind::Estop.bit());
+            tracker.clear_grasp_dedup();
+            self.torque_shadow
+                .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                    kind: crate::torque::StopKind::EStop,
+                    live_intent: self.shadow_live_intent(),
+                    live_is_torqued: self.is_torqued,
+                    live_stopped: true,
+                });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shadow_record_watchdog(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.torque_shadow.is_enabled() {
+            let tracker = self.torque_shadow.tap_tracker_mut();
+            tracker.mark_fault_bit(crate::safety::FaultKind::WatchdogTimeout.bit());
+            tracker.clear_grasp_dedup();
+            self.torque_shadow
+                .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                    kind: crate::torque::StopKind::Watchdog,
+                    live_intent: self.shadow_live_intent(),
+                    live_is_torqued: self.is_torqued,
+                    live_stopped: true,
+                });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shadow_record_lease_loss(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.torque_shadow.is_enabled() {
+            self.sync_shadow_fault_latches();
+            self.torque_shadow.tap_tracker_mut().clear_grasp_dedup();
+            self.torque_shadow
+                .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
+                    kind: crate::torque::StopKind::LeaseLoss,
+                    live_intent: self.shadow_live_intent(),
+                    live_is_torqued: self.is_torqued,
+                    live_stopped: self.safety.state().is_stopped(),
+                });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shadow_record_thermal(&mut self, joint_idx: usize, temperature: f32) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.torque_shadow.is_enabled() {
+            let tracker = self.torque_shadow.tap_tracker_mut();
+            tracker.mark_fault_bit(crate::safety::FaultKind::ThermalTrip.bit());
+            tracker.clear_grasp_dedup();
+            self.torque_shadow
+                .enqueue(crate::torque::shadow::ShadowInputKind::Thermal {
+                    channel: (joint_idx.min(crate::torque::MAX_CHANNELS - 1)) as u8,
+                    temperature_c: temperature,
+                    live_intent: self.shadow_live_intent(),
+                    live_is_torqued: self.is_torqued,
+                    live_stopped: true,
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (joint_idx, temperature);
+    }
+
+    #[inline]
+    pub(crate) fn shadow_record_bus_loss(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.torque_shadow.is_enabled() {
+            let tracker = self.torque_shadow.tap_tracker_mut();
+            tracker.mark_fault_bit(crate::safety::FaultKind::BusLoss.bit());
+            tracker.clear_grasp_dedup();
+            let multi_device_gap = self
+                .torque_shadow
+                .state()
+                .is_some_and(|s| s.config.device_count > 1);
+            self.torque_shadow
+                .enqueue(crate::torque::shadow::ShadowInputKind::BusLoss {
+                    device: 0,
+                    multi_device_gap,
+                    live_intent: self.shadow_live_intent(),
+                    live_is_torqued: self.is_torqued,
+                    live_stopped: true,
+                });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shadow_record_fault_clear(&mut self, live_refusal: Option<u8>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.torque_shadow.is_enabled() {
+            self.sync_shadow_fault_latches();
+            let refusal = match live_refusal {
+                Some(1) => Some(crate::torque::shadow::LiveRefusalKind::DisableInProgress),
+                Some(_) => Some(crate::torque::shadow::LiveRefusalKind::Other),
+                None => None,
+            };
+            self.torque_shadow
+                .enqueue(crate::torque::shadow::ShadowInputKind::FaultClear {
+                    live_refusal: refusal,
+                    live_intent: self.shadow_live_intent(),
+                    live_is_torqued: self.is_torqued,
+                    live_stopped: self.safety.state().is_stopped(),
+                });
+            if refusal.is_none() {
+                let latched = self.safety.latched_fault_kinds();
+                let tracker = self.torque_shadow.tap_tracker_mut();
+                tracker.reset_faults(latched);
+                tracker.clear_grasp_dedup();
+            }
+            if !self.rt_executor_owned {
+                self.flush_torque_shadow();
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = live_refusal;
+    }
+
+    #[inline]
+    pub(crate) fn shadow_record_grasp_intent(&mut self, intent: crate::driver::PosForceIntent) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.torque_shadow.is_enabled() {
+            let Some(g_idx) = self.config.gripper_index() else {
+                return;
+            };
+            if g_idx >= crate::torque::MAX_CHANNELS {
+                return;
+            }
+            let (setpoint_rad, explicit_cap) = match intent.kind {
+                crate::driver::PosForceIntentKind::Target {
+                    position,
+                    current_raw,
+                    ..
+                } => (position, current_raw),
+                crate::driver::PosForceIntentKind::Hold
+                | crate::driver::PosForceIntentKind::Stop => return,
+            };
+            let default_cap = self
+                .torque_shadow
+                .tap_tracker()
+                .default_gripper_force_raw
+                .or_else(|| {
+                    self.config
+                        .damiao_gripper
+                        .as_ref()
+                        .filter(|g| g.mode == crate::model::DamiaoGripperMode::PosForce)
+                        .map(|g| g.current_ceiling_raw)
+                });
+            let force_limit_raw = match (explicit_cap, default_cap) {
+                (Some(c), Some(d)) => Some(c.min(d)),
+                (Some(c), None) => Some(c),
+                (None, d) => d,
+            };
+            if self.torque_shadow.tap_tracker_mut().should_emit_grasp(
+                g_idx as u8,
+                setpoint_rad,
+                force_limit_raw,
+            ) {
+                self.torque_shadow.enqueue(
+                    crate::torque::shadow::ShadowInputKind::GraspStateUpdate {
+                        channel: g_idx as u8,
+                        setpoint_rad,
+                        force_limit_raw,
+                    },
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = intent;
     }
 
     #[cfg(not(target_arch = "wasm32"))]

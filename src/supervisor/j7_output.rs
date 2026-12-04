@@ -774,6 +774,7 @@ impl SupervisorInner {
         allow_output_accepted: &mut bool,
     ) {
         let cutoff = self.active_tx_cutoff;
+        self.shadow_record_grasp_intent(intent);
         let Some(d) = self.driver.as_mut() else {
             return;
         };

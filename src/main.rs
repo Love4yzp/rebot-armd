@@ -169,6 +169,10 @@ where
                         "Refused legacy final shutdown torque-off",
                         armd::supervisor::PANIC_DISABLE_TIMEOUT,
                     );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    supervisor
+                        .torque_shadow_hub()
+                        .stop_and_flush_bounded(Duration::from_millis(100));
                     return Err(format!(
                         "Final legacy shutdown recheck refused: hardware disable is not confirmed (torque-off: {outcome:?})"
                     ));

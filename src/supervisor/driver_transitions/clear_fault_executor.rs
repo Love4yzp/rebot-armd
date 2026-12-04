@@ -110,6 +110,9 @@ impl SupervisorInner {
                 if refusal == R::EStopActive {
                     return Err(apply_estop_refusal(self));
                 }
+                if refusal == R::DisablePending {
+                    self.shadow_record_fault_clear(Some(1));
+                }
                 return Err(ClearFaultWithAuthError::Clear(E::from(refusal)));
             }
             // Rule A′ rest-pose check BEFORE checking confirmation or issuing any CAN TX.
@@ -545,6 +548,9 @@ impl SupervisorInner {
                 if refusal == R::EStopActive {
                     return Err(apply_estop_refusal(self));
                 }
+                if refusal == R::DisablePending {
+                    self.shadow_record_fault_clear(Some(1));
+                }
                 return Err(ClearFaultWithAuthError::Clear(E::from(refusal)));
             }
             let has_motor_errors = self.has_startup_motor_fault() || self.has_reported_motor_errors()
@@ -564,11 +570,13 @@ impl SupervisorInner {
                 if let Some(ref cand) = candidate_limits {
                     self.commit_driver_limits_bounded(cand);
                 }
+                self.shadow_record_fault_clear(None);
                 return Ok(state);
             }
             if let Some(ref cand) = candidate_limits {
                 self.commit_driver_limits_bounded(cand);
             }
+            self.shadow_record_fault_clear(None);
             return Ok(self.safety.state().clone());
         }
 
@@ -904,6 +912,9 @@ impl SupervisorInner {
                     {
                         self.thermal_cooldown = next_cd;
                     }
+                    if refusal == R::DisablePending {
+                        self.shadow_record_fault_clear(Some(1));
+                    }
                     return Err(ClearFaultWithAuthError::Clear(E::from(refusal)));
                 }
             }
@@ -940,6 +951,9 @@ impl SupervisorInner {
                         || ctx.j7_feedback_fresh)
                 {
                     self.thermal_cooldown = next_cd;
+                }
+                if refusal == R::DisablePending {
+                    self.shadow_record_fault_clear(Some(1));
                 }
                 return Err(ClearFaultWithAuthError::Clear(E::from(refusal)));
             }

@@ -743,6 +743,8 @@ impl SupervisorInner {
             self.latch_watchdog_fault();
             crate::rt_core::scratch::copy_into(&mut self.target_positions, &hold[..n]);
             crate::rt_core::scratch::copy_into(&mut self.commanded_positions, &hold[..n]);
+        } else {
+            self.shadow_record_user_stop();
         }
     }
 

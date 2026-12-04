@@ -660,6 +660,7 @@ impl SupervisorInner {
                 }
                 if !self.lease_loss_preserves_park() {
                     self.stop_motion();
+                    self.shadow_record_lease_loss();
                 }
             } else {
                 let stop_client_motion = !self.lease_loss_preserves_park();
@@ -670,6 +671,7 @@ impl SupervisorInner {
         if self.pending_disconnect_hold.load(Ordering::SeqCst) > 0 {
             if !self.lease_loss_preserves_park() {
                 self.stop_motion();
+                self.shadow_record_lease_loss();
                 self.core.revoke_stream();
             }
             fenced_any = true;
@@ -1120,6 +1122,7 @@ impl SupervisorInner {
         }
         if stop_active_motion {
             self.stop_motion();
+            self.shadow_record_lease_loss();
         }
         self.abort_enable_transition_for_fenced_lease(displaced_gen);
     }

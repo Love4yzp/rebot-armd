@@ -919,11 +919,14 @@ fn install_end_policy(
                 let prev = next.saturating_sub(1);
                 if prev != stops.applied() {
                     inner.authorized_stop();
+                } else {
+                    inner.shadow_record_user_stop();
                 }
                 inner.sync_stop_generation(next);
                 stops.mark_applied(next);
             } else {
                 inner.advance_stop_generation();
+                inner.shadow_record_user_stop();
             }
             let had_loading = inner.policy_load_reservation.take().is_some() || inner.policy_loading;
             if had_loading {
