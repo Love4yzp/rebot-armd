@@ -308,7 +308,7 @@ impl SupervisorInner {
         cutoff: Option<EffectiveTxCutoff>,
         tick_output: &mut TickOutput,
         allow_output_accepted: &mut bool,
-    ) -> Option<(usize, crate::driver::JointHoldStatus)> {
+    ) -> (Option<(usize, crate::driver::JointHoldStatus)>, bool) {
         use crate::driver::{ArmDriverError, JointHoldStatus, PosForceEmitOutcome};
         // Reported `drv.enable_state()` is telemetry only (R10): never suppress J7 hold or
         // freeze frames based on feedback-claimed enable state.
@@ -341,7 +341,7 @@ impl SupervisorInner {
                         pf_status: crate::driver::PosForceTxStatus::Unobserved,
                     };
                 }
-                return None;
+                return (None, false);
             }
         }
         let now = drv.clock_now();
@@ -372,9 +372,10 @@ impl SupervisorInner {
                 drv_now: refused_now,
                 pf_status,
             };
-            return None;
+            return (None, false);
         }
         let mut hold_status_update: Option<(usize, JointHoldStatus)> = None;
+        let mut target_sent_accepted = false;
         match emit_res {
             Ok(PosForceEmitOutcome::NotApplicable) => {}
             Ok(PosForceEmitOutcome::AwaitingFirstFresh { joint, pf_status }) => {
@@ -401,6 +402,9 @@ impl SupervisorInner {
                 }
             }
             Ok(PosForceEmitOutcome::Sent { joint, freeze, pf_status }) => {
+                if !j7_is_hold && !freeze && *allow_output_accepted {
+                    target_sent_accepted = true;
+                }
                 let status = if matches!(pf_status, crate::driver::PosForceTxStatus::Stale { .. }) {
                     JointHoldStatus::HeldStaleTarget
                 } else {
@@ -760,7 +764,7 @@ impl SupervisorInner {
                 }
             }
         }
-        hold_status_update
+        (hold_status_update, target_sent_accepted)
     }
 
     /// Tick-epilogue wrapper invoking [`Self::emit_and_merge_pos_force_j7`] directly on an
@@ -774,13 +778,13 @@ impl SupervisorInner {
         allow_output_accepted: &mut bool,
     ) {
         let cutoff = self.active_tx_cutoff;
-        self.shadow_record_grasp_intent(intent);
         let Some(d) = self.driver.as_mut() else {
+            self.shadow_record_grasp_outcome(intent, false);
             return;
         };
         #[cfg(not(target_arch = "wasm32"))]
         let shadow_rt = &mut self.torque_shadow;
-        let Some(hold_update) = d.try_with_mut_recover(|drv| {
+        let Some((hold_update, target_sent_accepted)) = d.try_with_mut_recover(|drv| {
             let out = Self::emit_and_merge_pos_force_j7(
                 drv,
                 j7_is_hold,
@@ -794,8 +798,10 @@ impl SupervisorInner {
             shadow_rt.drain_from_driver(drv);
             out
         }) else {
+            self.shadow_record_grasp_outcome(intent, false);
             return;
         };
+        self.shadow_record_grasp_outcome(intent, target_sent_accepted);
         if j7_is_hold {
             if let Some((joint, status)) = hold_update {
                 if joint < self.measured_hold.joint_status.len() {

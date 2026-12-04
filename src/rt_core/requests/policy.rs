@@ -923,9 +923,10 @@ fn install_end_policy(
                 if prev != stops.applied() {
                     inner.authorized_stop();
                 } else if has_active_policy {
+                    let lg = inner.shadow_current_lease_gen();
                     inner.shadow_record_user_stop_for(
                         crate::torque::shadow::ShadowStopCause::PolicyStop,
-                        next,
+                        lg,
                     );
                 }
                 inner.sync_stop_generation(next);
@@ -933,10 +934,10 @@ fn install_end_policy(
             } else {
                 inner.advance_stop_generation();
                 if has_active_policy {
-                    let next = inner.current_stop_gen();
+                    let lg = inner.shadow_current_lease_gen();
                     inner.shadow_record_user_stop_for(
                         crate::torque::shadow::ShadowStopCause::PolicyStop,
-                        next,
+                        lg,
                     );
                 }
             }

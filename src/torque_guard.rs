@@ -746,10 +746,10 @@ impl SupervisorInner {
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let gen = self.current_stop_gen();
+                let lease_gen = self.shadow_current_lease_gen();
                 self.shadow_record_user_stop_for(
                     crate::torque::shadow::ShadowStopCause::TorqueGuard,
-                    gen,
+                    lease_gen,
                 );
             }
         }

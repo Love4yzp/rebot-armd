@@ -677,15 +677,16 @@ impl SupervisorInner {
             if !self.lease_loss_preserves_park() {
                 self.stop_motion();
                 #[cfg(not(target_arch = "wasm32"))]
-                self.shadow_record_lease_loss_for(
-                    crate::torque::shadow::ShadowLeaseLossCause::DisconnectHold,
-                    disconnect_hold,
-                );
+                {
+                    let lease_gen = self.shadow_current_lease_gen();
+                    self.shadow_record_lease_loss_for(
+                        crate::torque::shadow::ShadowLeaseLossCause::DisconnectHold,
+                        lease_gen,
+                    );
+                }
                 self.core.revoke_stream();
             }
             fenced_any = true;
-        } else {
-            self.shadow_clear_disconnect_hold_dedup();
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
         {
