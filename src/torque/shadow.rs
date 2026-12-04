@@ -522,6 +522,13 @@ impl ShadowDriverStaging {
     }
 
     #[inline]
+    pub fn record_dropped(&mut self, count: u64) {
+        if self.enabled {
+            self.dropped = self.dropped.saturating_add(count);
+        }
+    }
+
+    #[inline]
     pub fn push(&mut self, obs: ShadowDriverObs) {
         if !self.enabled {
             return;

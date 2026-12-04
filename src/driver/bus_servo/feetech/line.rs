@@ -19,6 +19,7 @@ const REPLY_WINDOW: Duration = Duration::from_millis(30);
 const TX_WINDOW: Duration = Duration::from_millis(3);
 pub(super) const MAX_PACKET: usize = 64;
 pub(super) const RX_CAPACITY: usize = 256;
+pub(in crate::driver::bus_servo) const LINE_QUARANTINE_QUEUE_CAP: usize = 32;
 
 pub struct Line<T: Transport> {
     pub(super) transport: T,
@@ -40,7 +41,10 @@ pub struct Line<T: Transport> {
     pub(super) quarantine_attempt_since: Option<Instant>,
     pub(super) quarantine_quiet_since: Option<Instant>,
     pub(super) quarantine_reason: Option<QuarantineReason>,
-    quarantine_events: u64,
+    quarantine_queue: [Option<Instant>; LINE_QUARANTINE_QUEUE_CAP],
+    quarantine_head: usize,
+    quarantine_len: usize,
+    quarantine_dropped: u64,
     pub(super) last_tx_started_at: Option<Instant>,
     last_len_start: [Option<Instant>; 11],
     last_full_reply_start: [Option<Instant>; super::table::BROADCAST_ID as usize],
@@ -86,7 +90,10 @@ impl<T: Transport> Line<T> {
             quarantine_attempt_since: None,
             quarantine_quiet_since: None,
             quarantine_reason: None,
-            quarantine_events: 0,
+            quarantine_queue: [None; LINE_QUARANTINE_QUEUE_CAP],
+            quarantine_head: 0,
+            quarantine_len: 0,
+            quarantine_dropped: 0,
             last_tx_started_at: None,
             last_len_start: [None; 11],
             last_full_reply_start: [None; super::table::BROADCAST_ID as usize],
@@ -220,12 +227,38 @@ impl<T: Transport> Line<T> {
         self.enter_quarantine(start, at, reason);
     }
 
-    pub(in crate::driver::bus_servo) fn quarantine_events(&self) -> u64 {
-        self.quarantine_events
+    pub(in crate::driver::bus_servo) fn drain_quarantines_up_to(
+        &mut self,
+        up_to: Option<Instant>,
+        mut f: impl FnMut(Instant),
+    ) -> u64 {
+        while self.quarantine_len > 0 {
+            let Some(at) = self.quarantine_queue[self.quarantine_head] else {
+                self.quarantine_head = (self.quarantine_head + 1) % LINE_QUARANTINE_QUEUE_CAP;
+                self.quarantine_len -= 1;
+                continue;
+            };
+            if let Some(limit) = up_to {
+                if at > limit {
+                    break;
+                }
+            }
+            self.quarantine_queue[self.quarantine_head] = None;
+            self.quarantine_head = (self.quarantine_head + 1) % LINE_QUARANTINE_QUEUE_CAP;
+            self.quarantine_len -= 1;
+            f(at);
+        }
+        std::mem::take(&mut self.quarantine_dropped)
     }
 
     pub(super) fn enter_quarantine(&mut self, attempt_start: Instant, at: Instant, reason: QuarantineReason) {
-        self.quarantine_events = self.quarantine_events.wrapping_add(1);
+        if self.quarantine_len < LINE_QUARANTINE_QUEUE_CAP {
+            let slot = (self.quarantine_head + self.quarantine_len) % LINE_QUARANTINE_QUEUE_CAP;
+            self.quarantine_queue[slot] = Some(at);
+            self.quarantine_len += 1;
+        } else {
+            self.quarantine_dropped = self.quarantine_dropped.saturating_add(1);
+        }
         if let Some(ex) = self.exchange.take() { self.record_retired(&ex, at, reason); }
         self.pending_write_close = false;
         self.close_deadline = None;

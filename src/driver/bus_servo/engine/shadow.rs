@@ -7,15 +7,22 @@ use crate::transport::Transport;
 
 impl<T: Transport> FeetechArmDriver<T> {
     #[inline]
-    pub(in crate::driver::bus_servo) fn stage_rt_line_quarantine_if_advanced(&mut self) {
-        let cur = self.line.quarantine_events();
-        if cur > self.rt.shadow_seen_quarantines {
-            self.rt.shadow_seen_quarantines = cur;
-            if self.shadow_staging.is_enabled() {
-                let now = self.clock_now();
-                self.shadow_staging
-                    .push(crate::torque::shadow::ShadowDriverObs::SerialTimeout { device: 0, now });
+    pub(in crate::driver::bus_servo) fn flush_rt_line_quarantines_up_to(
+        &mut self,
+        up_to: Option<Instant>,
+    ) {
+        let enabled = self.shadow_staging.is_enabled();
+        let staging = &mut self.shadow_staging;
+        let dropped = self.line.drain_quarantines_up_to(up_to, |at| {
+            if enabled {
+                staging.push(crate::torque::shadow::ShadowDriverObs::SerialTimeout {
+                    device: 0,
+                    now: at,
+                });
             }
+        });
+        if enabled && dropped > 0 {
+            staging.record_dropped(dropped);
         }
     }
 
@@ -54,13 +61,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         if target_mask.is_empty() {
             return;
         }
-        let now = self.clock_now();
         self.shadow_staging
             .push(crate::torque::shadow::ShadowDriverObs::WriteResult {
                 device: 0,
                 kind: wk,
                 write_done: at,
-                now,
+                now: at,
                 target_mask,
                 outcomes,
                 ambiguous_gap: false,
@@ -159,13 +165,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         if target_mask.is_empty() {
             return;
         }
-        let now = self.clock_now();
         self.shadow_staging
             .push(crate::torque::shadow::ShadowDriverObs::WriteResult {
                 device: 0,
                 kind: wk,
                 write_done: at,
-                now,
+                now: at,
                 target_mask,
                 outcomes,
                 ambiguous_gap: false,
@@ -236,7 +241,7 @@ impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
         &mut self,
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
     ) -> (usize, u64) {
-        self.stage_rt_line_quarantine_if_advanced();
+        self.flush_rt_line_quarantines_up_to(None);
         if self.pending_disable_shadow.is_some() {
             let now = self.clock_now();
             PendingDisableShadowBatch::flush_into(

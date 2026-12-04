@@ -125,7 +125,6 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     hold_wait_since: Option<Instant>,
     /// Start of the scheduled shutdown the decision record describes.
     pub(super) shutdown_diag_t0: Option<Instant>,
-    pub(in crate::driver::bus_servo) shadow_seen_quarantines: u64,
 }
 
 impl FeetechRt {
@@ -159,7 +158,6 @@ impl FeetechRt {
             motion_wait_since: None,
             hold_wait_since: None,
             shutdown_diag_t0: None,
-            shadow_seen_quarantines: 0,
         }
     }
 
@@ -228,8 +226,11 @@ impl<T: Transport> FeetechArmDriver<T> {
             client_park_gens: park,
             current_lease_gen: None,
         };
-        self.line
-            .tx_rt(class, bytes, &fence, &sources, deadline, reply)
+        let tx = self.line
+            .tx_rt(class, bytes, &fence, &sources, deadline, reply);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.flush_rt_line_quarantines_up_to(None);
+        tx
     }
 
     fn rt_qualification_read_pending(&self) -> bool {
@@ -240,6 +241,8 @@ impl<T: Transport> FeetechArmDriver<T> {
         let qualification = self.rt.enable_survey.as_mut().is_some_and(EnableSurvey::cancel_read);
         if qualification || self.rt.read_active {
             self.line.finish_exchange(false);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.flush_rt_line_quarantines_up_to(None);
         }
         if self.rt.read_active {
             self.rt.sequence.abort();
@@ -299,8 +302,12 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.line.pump_rt(&mut frames)
         };
         for frame in frames.as_slice().iter().filter(|frame| frame.attributed) {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.flush_rt_line_quarantines_up_to(Some(frame.rx_at));
             self.rt_apply_attributed_frame(frame);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.flush_rt_line_quarantines_up_to(None);
         let invalid = result.as_ref().map_or(true, |out| out.saw_surplus);
         if invalid || self.line.is_quarantined() {
             self.reset_rest_evidence();

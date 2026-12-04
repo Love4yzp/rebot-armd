@@ -126,16 +126,16 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.motor_status[axis] = error | self.rt.torque_status[axis];
         self.last_feedback_instant[axis] = Some(req_started_at.unwrap_or(rx_at));
         self.feedback_seq[axis] = self.feedback_seq[axis].wrapping_add(1);
+        self.record_rest_pose_only(axis, req_started_at.unwrap_or(rx_at), error == 0);
+        self.rt_check_enable_drift(axis, raw_pos, req_started_at, rx_at);
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if self.shadow_staging.is_enabled() {
+            self.flush_rt_line_quarantines_up_to(Some(rx_at));
             let after_motion = self.last_motion_write_at[axis].is_none_or(|w| {
                 rx_at >= w && req_started_at.is_none_or(|req_at| req_at >= w)
             });
-            let decode_now = self.clock_now();
-            self.stage_feetech_causal_sample(axis, rx_at, decode_now, req_started_at, after_motion);
+            self.stage_feetech_causal_sample(axis, rx_at, rx_at, req_started_at, after_motion);
         }
-        self.record_rest_pose_only(axis, req_started_at.unwrap_or(rx_at), error == 0);
-        self.rt_check_enable_drift(axis, raw_pos, req_started_at, rx_at);
     }
 
     #[cfg(feature = "testing")]
