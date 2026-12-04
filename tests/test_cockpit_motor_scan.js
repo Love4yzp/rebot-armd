@@ -114,8 +114,7 @@ function makeDomHarness() {
     ['ms-scan-hint', 'small'], ['ms-sw-zero-reason', 'small'],
     ['ms-scan-err', 'div'], ['ms-scan-meta', 'div'],
     ['ms-scan-table-wrap', 'div'], ['ms-scan-table', 'table'], ['ms-scan-tbody', 'tbody'],
-    ['ms-th-joint', 'th'], ['ms-th-id', 'th'], ['ms-th-model', 'th'], ['ms-th-fwuid', 'th'],
-    ['ms-th-pos', 'th'], ['ms-th-age', 'th'], ['ms-th-temp', 'th'], ['ms-th-volt', 'th'], ['ms-th-status', 'th'],
+    ['ms-th-joint', 'th'], ['ms-th-model', 'th'], ['ms-th-pos', 'th'], ['ms-th-tv', 'th'], ['ms-th-status', 'th'],
     ['ms-cap-why', 'div'], ['ms-cap-title', 'div'],
     ['ms-hw-zero-lbl', 'span'], ['ms-hw-zero-status', 'span'], ['ms-hw-zero-reason', 'small'],
     ['ms-wd-lbl', 'span'], ['ms-wd-status', 'span'], ['ms-wd-reason', 'small'],
@@ -242,8 +241,7 @@ const el = (id) => dom.byId.get(id);
     'ms.comm.title', 'ms.comm.unqualified',
     'ms.scan.btn', 'ms.scan.busy', 'ms.scan.hint', 'ms.scan.hint_armed', 'ms.scan.hint_moving',
     'ms.scan.meta.vendor', 'ms.scan.meta.kind', 'ms.scan.meta.profile', 'ms.scan.meta.readonly', 'ms.scan.meta.writable',
-    'ms.scan.th.joint', 'ms.scan.th.id', 'ms.scan.th.model', 'ms.scan.th.fwuid',
-    'ms.scan.th.pos', 'ms.scan.th.age', 'ms.scan.th.temp', 'ms.scan.th.volt', 'ms.scan.th.status',
+    'ms.scan.th.joint', 'ms.scan.th.model', 'ms.scan.th.pos', 'ms.scan.th.tv', 'ms.scan.th.status',
     'ms.scan.status.ok', 'ms.scan.status.no_reply', 'ms.scan.empty',
     'ms.scan.err.network', 'ms.scan.err.generic',
     'ms.sw_zero.btn', 'ms.sw_zero.unavail',
@@ -392,42 +390,35 @@ const el = (id) => dom.byId.get(id);
   assert.equal(el('ms-scan-table').hidden, false);
   const rows = el('ms-scan-tbody').children;
   assert.equal(rows.length, 3);
-  // Row 1 cells
+  // Row 1 cells (compact 5-column layout wrapping secondary values)
   const r1 = rows[0].children;
-  assert.match(r1[0].textContent, /J1.*joint1/);
-  assert.equal(r1[1].textContent, '1');
-  assert.equal(r1[2].textContent, 'RS04');
-  assert.equal(r1[3].textContent, '01020304…');
-  assert.equal(r1[3].title, '0102030405060708');
-  assert.match(r1[4].textContent, /0\.7°.*0\.012 rad/);
-  assert.equal(r1[5].textContent, '14 ms');
-  assert.equal(r1[6].textContent, '29.5 °C');
-  assert.equal(r1[7].textContent, '24.1 V');
-  assert.equal(r1[8].textContent, 'OK');
+  assert.equal(r1.length, 5);
+  assert.match(r1[0].textContent, /J1#1joint1/);
+  assert.match(r1[1].textContent, /RS0401020304…/);
+  assert.equal(r1[1].title, '0102030405060708');
+  assert.match(r1[2].textContent, /0\.7°0\.012 rad · 14 ms/);
+  assert.match(r1[3].textContent, /29\.5 °C24\.1 V/);
+  assert.equal(r1[4].textContent, 'OK');
   // Row 2 nulls -> '--'
   const r2 = rows[1].children;
-  assert.equal(r2[3].textContent, '1.4.2');
-  assert.equal(r2[4].textContent, '--');
-  assert.equal(r2[6].textContent, '--');
-  assert.equal(r2[7].textContent, '--');
+  assert.match(r2[1].textContent, /RS031\.4\.2/);
+  assert.match(r2[2].textContent, /^--18 ms$/);
+  assert.equal(r2[3].textContent, '----');
   // Row 3 partial no-reply
   const r3 = rows[2].children;
   assert.equal(rows[2].className, 'is-no-reply');
+  assert.equal(r3[1].textContent, '--');
   assert.equal(r3[2].textContent, '--');
-  assert.equal(r3[3].textContent, '--');
-  assert.equal(r3[4].textContent, '--');
-  assert.equal(r3[5].textContent, '--');
-  assert.equal(r3[6].textContent, '--');
-  assert.equal(r3[7].textContent, '--');
-  assert.match(r3[8].textContent, /No reply.*No reply from motor ID 3/);
+  assert.equal(r3[3].textContent, '----');
+  assert.match(r3[4].textContent, /No reply.*No reply from motor ID 3/);
   // Verify zh toggle updates table status badges & meta immediately
   run("setLang('zh')");
   const zhRows = el('ms-scan-tbody').children;
-  assert.equal(zhRows[0].children[8].textContent, '正常');
-  assert.match(zhRows[2].children[8].textContent, /无应答/);
+  assert.equal(zhRows[0].children[4].textContent, '正常');
+  assert.match(zhRows[2].children[4].textContent, /无应答/);
   assert.match(el('ms-scan-meta').textContent, /只读/);
   run("setLang('en')");
-  console.log('PASS 3: GET /api/v1/commissioning/motor_scan populates metadata, all 9 columns, nulls as --, partial no-reply, and torqued/moving gating');
+  console.log('PASS 3: GET /api/v1/commissioning/motor_scan populates metadata, compact 5-column wrapped layout, nulls as --, partial no-reply, and torqued/moving gating');
 
   // 4. Error states: 501 UNSUPPORTED (FashionStar), 409 MOTOR_SCAN_ARMED, 403 retry, network error
   opLockedFlag = false;

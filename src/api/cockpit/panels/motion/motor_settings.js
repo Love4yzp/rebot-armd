@@ -631,30 +631,54 @@ function msFormatPos(posRad) {
 function msScanRow(row) {
   const tr = document.createElement('tr');
   if (row.responded === false) tr.className = 'is-no-reply';
+
+  // 1. Joint / ID (primary: J1 #1, secondary: joint_1)
   const jCell = msEl('td');
+  const jTop = msEl('span', 'ms-primary');
   if (Number.isInteger(row.joint)) {
-    jCell.appendChild(msEl('b', '', 'J' + row.joint + (row.name ? ' ' : '')));
-    if (row.name) jCell.appendChild(msEl('small', 'ms-jname', row.name));
+    jTop.appendChild(msEl('b', '', 'J' + row.joint));
   } else {
-    jCell.textContent = row.name || '--';
+    jTop.appendChild(msEl('b', '', row.name || '--'));
   }
-  const idCell = msEl('td', 'mono', row.motor_id != null ? String(row.motor_id) : '--');
-  const modelCell = msEl('td', '', row.model != null && row.model !== '' ? String(row.model) : '--');
+  if (row.motor_id != null) jTop.appendChild(msEl('span', 'ms-id-tag mono', '#' + row.motor_id));
+  jCell.appendChild(jTop);
+  if (Number.isInteger(row.joint) && row.name) jCell.appendChild(msEl('small', 'ms-jname', row.name));
+
+  // 2. Model / FW·UID (primary: model, secondary: fw / short uid)
+  const modelCell = msEl('td');
+  const modelText = row.model != null && row.model !== '' ? String(row.model) : '--';
+  modelCell.appendChild(msEl('span', 'ms-primary', modelText));
   const fwUid = msFormatFwUid(row);
-  const fwCell = msEl('td', 'mono', fwUid.text);
-  if (fwUid.title) fwCell.title = fwUid.title;
-  const pos = msFormatPos(row.position_rad);
-  const posCell = msEl('td', 'mono');
-  if (pos.rad) {
-    posCell.appendChild(msEl('span', '', pos.deg + ' '));
-    posCell.appendChild(msEl('small', 'ms-pos-rad', pos.rad));
-    posCell.title = pos.title;
-  } else {
-    posCell.textContent = '--';
+  if (fwUid.text !== '--') {
+    const fwEl = msEl('small', 'ms-sub mono', fwUid.text);
+    if (fwUid.title) fwEl.title = fwUid.title;
+    modelCell.appendChild(fwEl);
+    if (fwUid.title) modelCell.title = fwUid.title;
   }
-  const ageCell = msEl('td', 'mono', Number.isFinite(row.feedback_age_ms) ? Math.round(row.feedback_age_ms) + ' ms' : '--');
-  const tempCell = msEl('td', 'mono', Number.isFinite(row.temperature_c) ? row.temperature_c.toFixed(1) + ' °C' : '--');
-  const voltCell = msEl('td', 'mono', Number.isFinite(row.voltage_v) ? row.voltage_v.toFixed(1) + ' V' : '--');
+
+  // 3. Pos / Age (primary: deg, secondary: rad · age_ms)
+  const pos = msFormatPos(row.position_rad);
+  const ageTxt = Number.isFinite(row.feedback_age_ms) ? Math.round(row.feedback_age_ms) + ' ms' : '';
+  const posCell = msEl('td', 'mono');
+  posCell.appendChild(msEl('span', 'ms-primary', pos.deg));
+  const posSubParts = [];
+  if (pos.rad) posSubParts.push(pos.rad);
+  if (ageTxt) posSubParts.push(ageTxt);
+  if (posSubParts.length) {
+    posCell.appendChild(msEl('small', 'ms-pos-rad', posSubParts.join(' · ')));
+  }
+  if (pos.title || ageTxt) {
+    posCell.title = [pos.title, ageTxt].filter(Boolean).join(' · ');
+  }
+
+  // 4. Temp / Voltage (primary: °C, secondary: V)
+  const tvCell = msEl('td', 'mono');
+  const tempTxt = Number.isFinite(row.temperature_c) ? row.temperature_c.toFixed(1) + ' °C' : '--';
+  const voltTxt = Number.isFinite(row.voltage_v) ? row.voltage_v.toFixed(1) + ' V' : '--';
+  tvCell.appendChild(msEl('span', 'ms-primary', tempTxt));
+  tvCell.appendChild(msEl('small', 'ms-sub ms-volt', voltTxt));
+
+  // 5. Status
   const stCell = msEl('td');
   if (row.responded === false) {
     const errText = msJointErrText(row.error);
@@ -673,7 +697,7 @@ function msScanRow(row) {
   } else {
     stCell.appendChild(msEl('span', 'sc-status-badge plain is-ok', t('ms.scan.status.ok')));
   }
-  tr.append(jCell, idCell, modelCell, fwCell, posCell, ageCell, tempCell, voltCell, stCell);
+  tr.append(jCell, modelCell, posCell, tvCell, stCell);
   return tr;
 }
 function renderMotorScanResults() {
@@ -707,7 +731,7 @@ function renderMotorScanResults() {
     const joints = Array.isArray(d.joints) ? d.joints : [];
     if (!joints.length) {
       const tr = document.createElement('tr'), td = msEl('td', '', t('ms.scan.empty'));
-      td.colSpan = 9;
+      td.colSpan = 5;
       tr.appendChild(td);
       tbody.appendChild(tr);
     } else {
@@ -726,9 +750,9 @@ function renderMotorCommissioning() {
   msSetText($('ms-wd-lbl'), t('ms.cap.wd.label'));
   msSetText($('ms-telem-lbl'), t('ms.cap.telem.label'));
   for (const [id, k] of [
-    ['ms-th-joint', 'ms.scan.th.joint'], ['ms-th-id', 'ms.scan.th.id'], ['ms-th-model', 'ms.scan.th.model'],
-    ['ms-th-fwuid', 'ms.scan.th.fwuid'], ['ms-th-pos', 'ms.scan.th.pos'], ['ms-th-age', 'ms.scan.th.age'],
-    ['ms-th-temp', 'ms.scan.th.temp'], ['ms-th-volt', 'ms.scan.th.volt'], ['ms-th-status', 'ms.scan.th.status'],
+    ['ms-th-joint', 'ms.scan.th.joint'], ['ms-th-model', 'ms.scan.th.model'],
+    ['ms-th-pos', 'ms.scan.th.pos'], ['ms-th-tv', 'ms.scan.th.tv'],
+    ['ms-th-status', 'ms.scan.th.status'],
   ]) msSetText($(id), t(k));
   const unq = $('ms-unqualified');
   if (unq) {
