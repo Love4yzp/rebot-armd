@@ -417,6 +417,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 return Ok(TorqueProgress::Pending { wake: self.now() });
             }
             self.disable_dispatched_mask &= !(1 << axis);
+            if axis < 64 {
+                self.reset_detected_mask &= !(1u64 << axis);
+            }
             self.rt_record_motion(axis);
         }
         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
@@ -722,7 +725,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             target.kp.unwrap_or(self.default_kp),
             target.kd.unwrap_or(self.default_kd),
             target.torque.unwrap_or(0.0),
-            &self.limits,
+            &self.limits[axis],
         )
     }
 
