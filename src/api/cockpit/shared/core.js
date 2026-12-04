@@ -161,6 +161,9 @@ CFG.view = {
   maxRot: 30 * Math.PI / 180, // anti-windup: goal orientation at most this far from the solved pose
   Rec: null,                  // R_end_cam, set once VIK is defined
 };
+CFG.simple = {
+  lr: QS.get('simple_lr') === 'strafe' ? 'strafe' : 'turn', // Simple WASM left/right: 'turn' (base J1 yaw, default) | 'strafe'
+};
 
 /* =================================================================
    State
