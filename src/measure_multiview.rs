@@ -93,10 +93,12 @@ pub const DEFAULT_SPEED_SCALE: f64 = 0.3;
 /// stillness rule on new feedback samples and the bracket check, 1.0 s gave no `MOVED` in 2 orbit
 /// runs on 1.5.0-rc4 (settle 2.8 s instead of 4.7 s per run, same sizes); default 1.0 s since then.
 pub const MIN_SETTLE_S: f64 = 1.0;
-/// Bounds of the request's `settle_min_s` (the wait above at the view poses; default
-/// [`MIN_SETTLE_S`]), for tuning it on the real arm. The still windows and the bracket check apply
-/// whatever its value; a shorter wait trades time for more `MOVED` retries.
+/// Bounds of the request's `settle_min_s` (legacy alias; default [`MIN_SETTLE_S`]).
 pub const SETTLE_MIN_S: [f64; 2] = [0.5, 3.0];
+/// Bounds of the request's `settle_dwell_s` (fixed post-motion dwell before the still windows;
+/// default [`MIN_SETTLE_S`] = 1.0 s; `0.0` = stillness gate only). The still windows and bracket
+/// check still apply whatever its value.
+pub const SETTLE_DWELL_S: [f64; 2] = [0.0, 3.0];
 /// After the trigger: a snapshot equal to the one before the trigger is polled again every
 /// [`REFRESH_POLL`], for at most [`REFRESH_MAX`] (real B601-DM, 2026-11-22: the snapshot changed
 /// 0.03-0.08 s after the trigger returned, and up to 1.1 s later when it was not the trigger's frame;
@@ -332,8 +334,10 @@ pub struct Request {
     /// Write a debug bundle ([`debug_dir`]).
     pub debug: bool,
     pub pose_refine: PoseRefine,
-    /// Minimum wait after a view motion before the still windows ([`SETTLE_MIN_S`]).
+    /// Minimum wait after a view motion before the still windows ([`SETTLE_MIN_S`] / [`SETTLE_DWELL_S`]).
     pub settle_min_s: f64,
+    /// Fixed dwell after a view motion before the still windows ([`SETTLE_DWELL_S`], default 1.0; 0 = stillness gate only).
+    pub settle_dwell_s: f64,
 }
 
 fn num(o: &Map<String, Value>, key: &str, default: f64, lo: f64, hi: f64) -> Result<f64, ArmError> {
@@ -347,7 +351,7 @@ fn num(o: &Map<String, Value>, key: &str, default: f64, lo: f64, hi: f64) -> Res
 pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
     let empty = Map::new();
     let o = match body { Value::Null => &empty, Value::Object(o) => o, _ => return Err(invalid("Command body must be an object")) };
-    const KEYS: [&str; 12] = ["label", "min_score", "target", "motion", "axes", "views", "baseline_m", "speed_scale", "return_to_start", "debug", "pose_refine", "settle_min_s"];
+    const KEYS: [&str; 13] = ["label", "min_score", "target", "motion", "axes", "views", "baseline_m", "speed_scale", "return_to_start", "debug", "pose_refine", "settle_min_s", "settle_dwell_s"];
     if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) { return Err(invalid(format!("unknown field {k} ({})", KEYS.join(", ")))); }
     let label = match o.get("label") {
         None | Some(Value::Null) => None,
@@ -404,6 +408,17 @@ pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
         Some(_) => return Err(invalid("pose_refine must be \"auto\", \"aruco\" or \"off\"")),
     };
 
+    let has_settle_min = matches!(o.get("settle_min_s"), Some(v) if !v.is_null());
+    let has_settle_dwell = matches!(o.get("settle_dwell_s"), Some(v) if !v.is_null());
+    if has_settle_min && has_settle_dwell {
+        return Err(invalid("specify settle_dwell_s or settle_min_s, not both"));
+    }
+    let settle_dwell_s = if has_settle_dwell {
+        num(o, "settle_dwell_s", MIN_SETTLE_S, SETTLE_DWELL_S[0], SETTLE_DWELL_S[1])?
+    } else {
+        num(o, "settle_min_s", MIN_SETTLE_S, SETTLE_MIN_S[0], SETTLE_MIN_S[1])?
+    };
+
     Ok(Request {
         label,
         min_score: num(o, "min_score", 0.3, 0.0, 1.0)?,
@@ -411,7 +426,8 @@ pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
         baseline_m: num(o, "baseline_m", DEFAULT_BASELINE_M, BASELINE_M[0], BASELINE_M[1])?,
         speed_scale: num(o, "speed_scale", DEFAULT_SPEED_SCALE, SPEED_SCALE[0], SPEED_SCALE[1])?,
         return_to_start, debug, pose_refine,
-        settle_min_s: num(o, "settle_min_s", MIN_SETTLE_S, SETTLE_MIN_S[0], SETTLE_MIN_S[1])?,
+        settle_min_s: settle_dwell_s,
+        settle_dwell_s,
     })
 }
 
@@ -1880,6 +1896,7 @@ fn measurement_value(plan: &Plan, frame_source: FrameSource, caps: &[Capture], t
         "table_z_m": plan.setup.table_z_m,
         "baseline_m": r4(span(&offsets)),
         "settle_min_s": plan.request.settle_min_s,
+        "settle_dwell_s": plan.request.settle_dwell_s,
         "fallbacks": fallbacks,
         "stats": st,
         "ncc_backend": ncc_backend,
@@ -2496,7 +2513,7 @@ fn bundle_doc(id: u64, plan: &Plan, frame_source: FrameSource, caps: &[Capture],
         "created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "request": {"motion": plan.request.motion.name(), "axes": plan.request.axes.name(), "views": plan.request.views,
             "baseline_m": plan.request.baseline_m, "speed_scale": plan.request.speed_scale, "label": plan.request.label, "min_score": plan.request.min_score,
-            "pose_refine": plan.request.pose_refine.name(), "settle_min_s": plan.request.settle_min_s},
+            "pose_refine": plan.request.pose_refine.name(), "settle_min_s": plan.request.settle_min_s, "settle_dwell_s": plan.request.settle_dwell_s},
         "intrinsics": {"fx": plan.cam.fx, "fy": plan.cam.fy, "cx": plan.cam.cx, "cy": plan.cam.cy, "size": plan.cam.size},
         "cam_mount": {"r_end_cam": mat_json(&plan.cam.rec), "offset_m": plan.cam.offset},
         "table_z_m": tz, "reference": reference, "ref_box_px": ref_box_px, "region_px": c.region_px,
@@ -2889,9 +2906,18 @@ mod tests {
         assert_eq!((r.views, r.baseline_m, r.speed_scale, r.return_to_start, r.min_score), (3, 0.08, 0.3, true, 0.3));
         assert_eq!((r.motion, r.axes), (Motion::Orbit, Axes::X));
         assert_eq!(r.settle_min_s, MIN_SETTLE_S);
+        assert_eq!(r.settle_dwell_s, MIN_SETTLE_S);
         assert_eq!(parse_request(&json!({"settle_min_s": 0.5})).unwrap().settle_min_s, 0.5);
         assert_eq!(parse_request(&json!({"settle_min_s": 3})).unwrap().settle_min_s, 3.0);
-        for bad in [json!({"settle_min_s": 0.4}), json!({"settle_min_s": 3.01}), json!({"settle_min_s": "1"}), json!({"settle_min_s": -1})] {
+        let r_zero = parse_request(&json!({"settle_dwell_s": 0.0})).unwrap();
+        assert_eq!((r_zero.settle_dwell_s, r_zero.settle_min_s), (0.0, 0.0));
+        assert_eq!(parse_request(&json!({"settle_dwell_s": 1.0})).unwrap().settle_dwell_s, 1.0);
+        assert_eq!(parse_request(&json!({"settle_dwell_s": 3.0})).unwrap().settle_dwell_s, 3.0);
+        for bad in [
+            json!({"settle_min_s": 0.4}), json!({"settle_min_s": 3.01}), json!({"settle_min_s": "1"}), json!({"settle_min_s": -1}),
+            json!({"settle_dwell_s": -0.01}), json!({"settle_dwell_s": 3.01}), json!({"settle_dwell_s": "0"}),
+            json!({"settle_min_s": 1.0, "settle_dwell_s": 0.0}),
+        ] {
             assert!(parse_request(&bad).is_err(), "{bad}");
         }
         let r = parse_request(&json!({"motion": "translate"})).unwrap();

@@ -1250,9 +1250,30 @@ async fn settle_min_s_sets_the_wait_at_the_view_poses() {
     assert!((m["objects"][0]["height_m"].as_f64().unwrap() - HEIGHT).abs() < 0.003, "{m}");
     let d = r.sup.inner().read().await.safety_describe();
     assert_eq!(d["limits"]["measure_multiview"]["settle_min_s"], json!([0.5, 3.0]));
+    assert_eq!(d["limits"]["measure_multiview"]["settle_dwell_s"], json!([0.0, 3.0]));
     // the longest settle deadline a request can get: settle_min_s 3 + the 2 s of still windows
     assert_eq!(d["limits"]["measure_multiview"]["max_settle_s"], json!(5.0));
-    assert_eq!((mm::max_settle_s(mm::MIN_SETTLE_S), mm::max_settle_s(0.5)), (mm::MAX_SETTLE_S, 2.5));
+    assert_eq!((mm::max_settle_s(mm::MIN_SETTLE_S), mm::max_settle_s(0.5), mm::max_settle_s(0.0)), (mm::MAX_SETTLE_S, 2.5, 2.0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settle_dwell_s_zero_uses_stillness_gate_only() {
+    let mut r = rig(ArmConfig::rebot_dm()).await;
+    r.vision.gray.store(true, Ordering::SeqCst);
+    let ack = r.start(json!({"label": "box", "speed_scale": 0.5, "settle_dwell_s": 0.0})).await;
+    let a = r.wait(ack["action_id"].as_u64().unwrap_or_else(|| panic!("{ack}")), 150.0).await;
+    assert_eq!(a["state"], "done", "{a}");
+    let m = &a["measurement"];
+    assert_eq!(m["settle_dwell_s"], 0.0);
+    assert_eq!(m["settle_min_s"], 0.0);
+    check_timing(m, 0.0, 0.0);
+    let views = m["views"].as_array().unwrap();
+    for (k, v) in views.iter().enumerate() {
+        let vt = &v["timing"];
+        assert!(vt["dwell_ms"].as_f64().unwrap() < 50.0, "view {k} dwell should be ~0: {vt}");
+        assert!(vt["stillness_gate_ms"].as_f64().unwrap() >= (mm::STILL_WINDOW as f64 - 1.0) * 18.0, "view {k}: {vt}");
+    }
+    assert!((m["objects"][0]["height_m"].as_f64().unwrap() - HEIGHT).abs() < 0.003, "{m}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
