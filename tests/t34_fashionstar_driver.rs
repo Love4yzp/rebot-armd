@@ -689,45 +689,40 @@ fn config_validation_fails_closed_on_invalid_inputs() {
         Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.expected_response_content")
     ));
 
-    // CMD_BATCH_QUERY_ANGLES requires 1..=64 unique unicast IDs and non-empty response.
+    // CMD_BATCH_QUERY_ANGLES (0x20): empty request_payload (per-axis builder sends
+    // build_batch_query(&[axis_id])) and exact 2-byte angle response shape.
     let mut cfg = make_config(&[1], 115_200);
+    cfg.model_check = Some(FashionStarModelCheckConfig {
+        cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
+        request_payload: vec![1, 2],
+        expected_response_content: vec![0x01, 0x02],
+        measure_note: None,
+    });
+    assert!(matches!(
+        cfg.validate(),
+        Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.request_payload")
+    ));
+    cfg.model_check = Some(FashionStarModelCheckConfig {
+        cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
+        request_payload: vec![],
+        expected_response_content: vec![0x01, 0x02, 0x03],
+        measure_note: None,
+    });
+    assert!(matches!(
+        cfg.validate(),
+        Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.expected_response_content")
+    ));
     cfg.model_check = Some(FashionStarModelCheckConfig {
         cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
         request_payload: vec![],
         expected_response_content: vec![0x01, 0x02],
         measure_note: None,
     });
-    assert!(matches!(
-        cfg.validate(),
-        Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.request_payload")
-    ));
-    cfg.model_check = Some(FashionStarModelCheckConfig {
-        cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
-        request_payload: vec![1, wire::BROADCAST_ID],
-        expected_response_content: vec![0x01, 0x02],
-        measure_note: None,
-    });
-    assert!(matches!(
-        cfg.validate(),
-        Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.request_payload")
-    ));
-    cfg.model_check = Some(FashionStarModelCheckConfig {
-        cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
-        request_payload: vec![1, 1],
-        expected_response_content: vec![0x01, 0x02],
-        measure_note: None,
-    });
-    assert!(matches!(
-        cfg.validate(),
-        Err(FashionStarConfigError::InvalidModelCheck(ref msg)) if msg.contains("model_check.request_payload")
-    ));
-    cfg.model_check = Some(FashionStarModelCheckConfig {
-        cmd_id: wire::CMD_BATCH_QUERY_ANGLES,
-        request_payload: vec![1, 2],
-        expected_response_content: vec![0x01, 0x02, 0x03, 0x04],
-        measure_note: None,
-    });
     assert!(cfg.validate().is_ok());
+    assert_eq!(
+        wire::build_model_check_request(5, cfg.model_check.as_ref().unwrap()),
+        wire::build_batch_query(&[5])
+    );
 
     // Profile-level ArmConfig::validate() rejects non-allowlisted model_check naming the field.
     let raw = std::fs::read_to_string(concat!(

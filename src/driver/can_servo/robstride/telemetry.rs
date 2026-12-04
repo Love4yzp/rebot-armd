@@ -428,10 +428,13 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 self.rt.used.rx_drained = drained;
             }
             remaining_rx = remaining_rx.saturating_sub(usize::from(processed));
+            if hit_err {
+                return Err(ArmDriverError::ProtocolStatic("CAN_RX_ERROR"));
+            }
             if let Some(found) = matched(self) {
                 return Ok(Some(found));
             }
-            if hit_err || remaining_rx == 0 || (!drained && processed == 0) || self.now() >= deadline {
+            if remaining_rx == 0 || (!drained && processed == 0) || self.now() >= deadline {
                 break;
             }
             if drained {
@@ -481,6 +484,49 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
         const MAX_AXIS_PROBE: Duration = Duration::from_millis(25);
         const MAX_AXIS_VBUS: Duration = Duration::from_millis(15);
 
+        let abort_scan_rx = |motor_ids: &[u8],
+                             models: &[robstride::RobStrideModel],
+                             snapshot: &mut MotorScanSnapshot,
+                             start_axis: usize,
+                             dof: usize| {
+            snapshot.aborted_on_rx_error = true;
+            for rem in start_axis..dof {
+                let rem_slot = &mut snapshot.joints[rem];
+                rem_slot.motor_id = Some(u16::from(motor_ids[rem]));
+                rem_slot.model_name = Some(models[rem].name());
+                rem_slot.torque_state = MotorScanTorqueState::Unknown;
+                rem_slot.responded = false;
+                rem_slot.error = Some("transport_error");
+            }
+        };
+
+        // Pre-scan non-blocking RX check: hard CAN RX error aborts immediately with 0 TX.
+        let pre_rx_cap = match self.rt.io {
+            Some(io) => usize::from(io.rx_remaining.saturating_sub(self.rt.used.rx)).min(16),
+            None => 16,
+        };
+        if pre_rx_cap > 0 {
+            #[cfg(target_os = "linux")]
+            let (processed, drained, hit_err) = if self.rt.io.is_some() {
+                crate::transport::socketcan::with_bounded_receive(|| {
+                    self.drain_rx_bounded(pre_rx_cap, Some(effective_deadline), Duration::ZERO)
+                })
+            } else {
+                self.drain_rx_bounded(pre_rx_cap, Some(effective_deadline), Duration::ZERO)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (processed, drained, hit_err) =
+                self.drain_rx_bounded(pre_rx_cap, Some(effective_deadline), Duration::ZERO);
+            if self.rt.io.is_some() {
+                self.rt.used.rx = self.rt.used.rx.saturating_add(processed);
+                self.rt.used.rx_drained = drained;
+            }
+            if hit_err {
+                abort_scan_rx(&self.motor_ids, &self.models, &mut snapshot, 0, dof);
+                return Ok(snapshot);
+            }
+        }
+
         for axis in 0..dof {
             let slot = &mut snapshot.joints[axis];
             slot.motor_id = Some(u16::from(self.motor_ids[axis]));
@@ -515,34 +561,35 @@ impl<C: CanTransport> CommissioningExt for RobStrideArmDriver<C> {
                         });
                     }
                     Err(_) => {
-                        snapshot.aborted_on_rx_error = true;
-                        for rem in axis..dof {
-                            let rem_slot = &mut snapshot.joints[rem];
-                            rem_slot.motor_id = Some(u16::from(self.motor_ids[rem]));
-                            rem_slot.model_name = Some(self.models[rem].name());
-                            rem_slot.torque_state = MotorScanTorqueState::Unknown;
-                            rem_slot.responded = false;
-                            rem_slot.error = Some("transport_error");
-                        }
+                        abort_scan_rx(&self.motor_ids, &self.models, &mut snapshot, axis, dof);
                         break;
                     }
                 }
             }
 
-            if slot.responded {
+            if snapshot.joints[axis].responded {
                 if let Some(v) = self.fresh_bus_voltage(axis, Duration::from_secs(5)) {
-                    slot.voltage_v = v.is_finite().then_some(v);
+                    snapshot.joints[axis].voltage_v = v.is_finite().then_some(v);
                 } else if self.supports_voltage(axis) && self.now() < effective_deadline {
                     let remaining_axes = (dof - axis) as u32;
                     let rem = effective_deadline.saturating_duration_since(self.now());
                     let v_slice = (rem / remaining_axes.max(1)).min(MAX_AXIS_VBUS);
                     if !v_slice.is_zero() {
-                        if let Ok(Some(v)) = self.poll_bus_voltage_scan(axis, self.now() + v_slice, 16) {
-                            slot.voltage_v = v.is_finite().then_some(v);
+                        match self.poll_bus_voltage_scan(axis, self.now() + v_slice, 16) {
+                            Ok(Some(v)) => {
+                                snapshot.joints[axis].voltage_v = v.is_finite().then_some(v);
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                abort_scan_rx(&self.motor_ids, &self.models, &mut snapshot, axis, dof);
+                                break;
+                            }
                         }
                     }
                 }
             }
+
+            let slot = &mut snapshot.joints[axis];
 
             if let Some(fb_at) = self.last_feedback_instant.get(axis).copied().flatten() {
                 if let Some(state) = self.cached_states.get(axis) {

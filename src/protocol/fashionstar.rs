@@ -184,6 +184,48 @@ pub fn build_batch_query(ids: &[u8]) -> Vec<u8> {
     build_packet(BROADCAST_ID, CMD_BATCH_QUERY_ANGLES, ids)
 }
 
+/// Exact expected response payload length (after servo ID) for an allowlisted read-only
+/// `model_check` command, or `None` if `cmd_id` is not allowlisted.
+pub const fn expected_model_check_response_len(cmd_id: u8) -> Option<usize> {
+    match cmd_id {
+        CMD_PING => Some(0),
+        CMD_QUERY_SERVO_ANGLE => Some(2),
+        CMD_QUERY_RAW_MAGNETIC => Some(2),
+        CMD_QUERY_STATUS => Some(6),
+        CMD_BATCH_QUERY_ANGLES => Some(2),
+        _ => None,
+    }
+}
+
+/// Encode a per-axis allowlisted read-only `model_check` request into caller-owned storage
+/// without heap allocation, keeping `CMD_BATCH_QUERY_ANGLES (0x20)` wire-consistent with
+/// [`build_batch_query`] (`BROADCAST_ID` header + single `[axis_id]` payload).
+pub(crate) fn encode_model_check_request_slice<'a>(
+    out: &'a mut [u8],
+    axis_id: u8,
+    cmd_id: u8,
+    request_payload: &[u8],
+) -> Option<&'a [u8]> {
+    if cmd_id == CMD_BATCH_QUERY_ANGLES {
+        if !request_payload.is_empty() || axis_id > MAX_SERVO_ID {
+            return None;
+        }
+        encode_request_slice(out, BROADCAST_ID, CMD_BATCH_QUERY_ANGLES, &[axis_id])
+    } else {
+        encode_request_slice(out, axis_id, cmd_id, request_payload)
+    }
+}
+
+/// Build a per-axis allowlisted read-only `model_check` request packet consistent with the
+/// protocol builders (`build_batch_query(&[axis_id])` for `0x20`, unicast `axis_id` otherwise).
+pub fn build_model_check_request(axis_id: u8, mc: &FashionStarModelCheckConfig) -> Vec<u8> {
+    if mc.cmd_id == CMD_BATCH_QUERY_ANGLES {
+        build_batch_query(&[axis_id])
+    } else {
+        build_packet(axis_id, mc.cmd_id, &mc.request_payload)
+    }
+}
+
 /// Build Set Angle packet (angle in 0.1 degrees, interval in ms, power)
 pub fn build_set_angle(id: u8, angle_tenth_deg: i16, interval_ms: u16, power: u16) -> Vec<u8> {
     build_packet(
@@ -673,21 +715,11 @@ pub fn validate_model_check_parts(
             }
         }
         CMD_BATCH_QUERY_ANGLES => {
-            if request_payload.is_empty() {
-                return Err("model_check.request_payload must list 1..=64 unique unicast servo IDs for CMD_BATCH_QUERY_ANGLES (0x20)");
+            if !request_payload.is_empty() {
+                return Err("model_check.request_payload must be empty for CMD_BATCH_QUERY_ANGLES (0x20); per-axis scan encodes build_batch_query(&[axis_id])");
             }
-            let mut seen = [false; 256];
-            for &id in request_payload {
-                if id > MAX_SERVO_ID {
-                    return Err("model_check.request_payload contains non-unicast servo ID (> 0xFD) for CMD_BATCH_QUERY_ANGLES (0x20)");
-                }
-                if seen[usize::from(id)] {
-                    return Err("model_check.request_payload contains duplicate servo ID for CMD_BATCH_QUERY_ANGLES (0x20)");
-                }
-                seen[usize::from(id)] = true;
-            }
-            if expected_response_content.is_empty() {
-                return Err("model_check.expected_response_content must be non-empty for CMD_BATCH_QUERY_ANGLES (0x20)");
+            if expected_response_content.len() != 2 {
+                return Err("model_check.expected_response_content must be 2 bytes (single-axis angle response) for CMD_BATCH_QUERY_ANGLES (0x20)");
             }
         }
         _ => {
@@ -965,7 +997,10 @@ impl FashionStarDriverConfig {
             joints,
             half_duplex: HalfDuplexProfile::fashionstar_unqualified(),
             status_poll: FashionStarStatusPollConfig::default(),
-            model_check: None,
+            model_check: profile
+                .fashionstar
+                .as_ref()
+                .and_then(|fs| fs.model_check.clone()),
         };
         let _ = config.validate()?;
         Ok(config)

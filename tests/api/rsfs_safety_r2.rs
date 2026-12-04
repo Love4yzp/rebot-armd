@@ -5,6 +5,7 @@
 //!    pre-first-request reply and split-read duplicate replies mark scan unclean; 0x20 batch
 //!    query uses broadcast builder and validates 2-byte angle response shape.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,12 +15,22 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use armd::diagnostics::alloc::AllocCounts;
-use armd::driver::{FashionStarArmDriver, FeetechArmDriver, UnqualifiedScanStatus};
+use armd::driver::{
+    FashionStarArmDriver, FeetechArmDriver, RobStrideArmDriver, UnqualifiedScanStatus,
+};
 use armd::protocol::fashionstar::{
-    self, CMD_PING, CMD_QUERY_SERVO_ANGLE, CMD_QUERY_STATUS, FASHIONSTAR_RESPONSE_HEADER,
+    self, FashionStarModelCheckConfig, CMD_BATCH_QUERY_ANGLES, CMD_PING, CMD_QUERY_SERVO_ANGLE,
+    CMD_QUERY_STATUS, FASHIONSTAR_RESPONSE_HEADER,
+};
+use armd::protocol::robstride::{
+    self, build_get_device_id_frame, build_get_device_id_reply_frame, RobStrideDriverConfig,
+    RobStrideJointConfig, RobStrideModel, PARAM_VBUS, TYPE_GET_DEVICE_ID, TYPE_PARAM_READ,
 };
 use armd::rt_core::executor::{ExecutorConfig, RtExecutorHandle};
-use armd::transport::{DriverClock, MockClock, MockTransport, Transport, TransportError};
+use armd::transport::{
+    CanFrame, CanRxTime, CanTransport, DriverClock, MockClock, MockTransport, Transport,
+    TransportError,
+};
 use armd::{create_router, ArmConfig, ArmSupervisor, OperatorAuth};
 
 #[derive(Clone, Default)]
@@ -360,4 +371,274 @@ async fn qualified_feetech_enable_ignores_scan_interlock_and_ambiguous_reply_as_
             .is_none_or(|c| c.as_deref().is_none_or(|s| !s.starts_with("SCAN_"))),
         "Feetech must NOT couple to unqualified scan interlock: {after_amb:?}"
     );
+}
+
+#[tokio::test]
+async fn robstride_scan_hard_rx_error_aborts_further_tx_on_probe_and_voltage_poll() {
+    #[derive(Clone)]
+    struct ScriptedFaultCan {
+        tx: Arc<Mutex<Vec<CanFrame>>>,
+        rx_actions: Arc<Mutex<VecDeque<Result<CanFrame, TransportError>>>>,
+        on_tx: Arc<Mutex<Vec<(CanFrame, Vec<Result<CanFrame, TransportError>>)>>>,
+    }
+    impl CanTransport for ScriptedFaultCan {
+        fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
+            self.tx.lock().unwrap().push(*frame);
+            let rules = self.on_tx.lock().unwrap();
+            for (pat, replies) in rules.iter() {
+                if pat.id == frame.id && pat.data == frame.data {
+                    let mut q = self.rx_actions.lock().unwrap();
+                    for r in replies {
+                        q.push_back(match r {
+                            Ok(f) => Ok(*f),
+                            Err(TransportError::WouldBlock) => Err(TransportError::WouldBlock),
+                            Err(_) => Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                                libc::EIO,
+                            ))),
+                        });
+                    }
+                    break;
+                }
+            }
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<CanFrame, TransportError> {
+            self.rx_actions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Err(TransportError::WouldBlock))
+        }
+        fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
+            self.receive()
+                .map(|f| (f, Some(CanRxTime::Monotonic(Instant::now()))))
+        }
+        fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    let make_rs_cfg = || RobStrideDriverConfig {
+        host_id: 0xFD,
+        default_kp: 40.0,
+        default_kd: 1.0,
+        joints: vec![
+            RobStrideJointConfig {
+                motor_id: 1,
+                model: RobStrideModel::Rs04,
+                control_mode: armd::motor_mode::ControlMode::Impedance,
+                limits: None,
+                supports_voltage: Some(true),
+                voltage_param_index: Some(PARAM_VBUS),
+                measure_note: None,
+            },
+            RobStrideJointConfig {
+                motor_id: 2,
+                model: RobStrideModel::Rs04,
+                control_mode: armd::motor_mode::ControlMode::Impedance,
+                limits: None,
+                supports_voltage: Some(true),
+                voltage_param_index: Some(PARAM_VBUS),
+                measure_note: None,
+            },
+        ],
+        watchdog: None,
+    };
+
+    // Case A: Hard RX error during axis 0 Type-0 probe MUST abort before axis 1 TX.
+    {
+        let tx = Arc::new(Mutex::new(Vec::new()));
+        let rx_actions = Arc::new(Mutex::new(VecDeque::new()));
+        let on_tx = Arc::new(Mutex::new(vec![(
+            build_get_device_id_frame(1, 0xFD),
+            vec![Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                libc::EIO,
+            )))],
+        )]));
+        let can = ScriptedFaultCan {
+            tx: tx.clone(),
+            rx_actions,
+            on_tx,
+        };
+        let drv = RobStrideArmDriver::from_config(can, make_rs_cfg()).unwrap();
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(2)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_RX_ERROR");
+        assert_eq!(body["joints"][0]["error"], "transport_error");
+        assert_eq!(body["joints"][1]["error"], "transport_error");
+        let sent = tx.lock().unwrap().clone();
+        assert_eq!(
+            sent.len(),
+            1,
+            "hard RX error on axis 0 probe must abort all further TX: {sent:?}"
+        );
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_RX_ERROR".to_string()))
+        );
+    }
+
+    // Case B: Axis 0 Type-0 probe succeeds, then hard RX error during axis 0 voltage poll
+    //         MUST abort immediately with 0 TX frames sent to axis 1!
+    {
+        let tx = Arc::new(Mutex::new(Vec::new()));
+        let rx_actions = Arc::new(Mutex::new(VecDeque::new()));
+        let vbus_req = robstride::build_param_read_frame(1, 0xFD, PARAM_VBUS);
+        let on_tx = Arc::new(Mutex::new(vec![
+            (
+                build_get_device_id_frame(1, 0xFD),
+                vec![Ok(build_get_device_id_reply_frame(
+                    1,
+                    robstride::BROADCAST_CAN_ID,
+                    [1, 2, 3, 4, 5, 6, 7, 8],
+                ))],
+            ),
+            (
+                vbus_req,
+                vec![Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                    libc::EIO,
+                )))],
+            ),
+        ]));
+        let can = ScriptedFaultCan {
+            tx: tx.clone(),
+            rx_actions,
+            on_tx,
+        };
+        let drv = RobStrideArmDriver::from_config(can, make_rs_cfg()).unwrap();
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(2)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_RX_ERROR");
+        let sent = tx.lock().unwrap().clone();
+        assert_eq!(
+            sent.len(),
+            2,
+            "expected only axis 0 Type-0 + Type-17 VBUS, 0 TX for axis 1: {sent:?}"
+        );
+        assert_eq!(((sent[0].id >> 24) & 0x1F) as u8, TYPE_GET_DEVICE_ID);
+        assert_eq!(((sent[1].id >> 24) & 0x1F) as u8, TYPE_PARAM_READ);
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_RX_ERROR".to_string()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn fashionstar_stale_before_first_request_split_duplicate_and_batch_0x20() {
+    // 1. Stale reply sitting on the bus BEFORE the first request makes the scan unclean
+    //    (SCAN_STALE_OR_DUPLICATE) even when the servo subsequently answers Ping cleanly!
+    {
+        let mut mock = MockTransport::new();
+        mock.provide_rx(&fs_resp(1, CMD_PING, &[])); // stale pre-first-request reply
+        mock.respond_to_write(&fashionstar::build_ping(1), &fs_resp(1, CMD_PING, &[]));
+        let drv = FashionStarArmDriver::new(SharedSerial::with_mock(mock), vec![1]);
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_STALE_OR_DUPLICATE");
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_STALE_OR_DUPLICATE".to_string()))
+        );
+    }
+
+    // 2. Duplicate Ping reply split across TWO separate read() calls MUST be caught as unclean!
+    {
+        #[derive(Clone)]
+        struct SplitChunkSerial {
+            chunks: Arc<Mutex<VecDeque<Vec<u8>>>>,
+            ping_req: Vec<u8>,
+            reply_chunks: Vec<Vec<u8>>,
+        }
+        impl Transport for SplitChunkSerial {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+                let mut q = self.chunks.lock().unwrap();
+                let Some(front) = q.pop_front() else {
+                    return Err(TransportError::WouldBlock);
+                };
+                let n = front.len().min(buf.len());
+                buf[..n].copy_from_slice(&front[..n]);
+                if n < front.len() {
+                    q.push_front(front[n..].to_vec());
+                }
+                Ok(n)
+            }
+            fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
+                if buf == self.ping_req.as_slice() {
+                    let mut q = self.chunks.lock().unwrap();
+                    for c in &self.reply_chunks {
+                        q.push_back(c.clone());
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> Result<(), TransportError> {
+                Ok(())
+            }
+        }
+
+        let serial = SplitChunkSerial {
+            chunks: Arc::new(Mutex::new(VecDeque::new())),
+            ping_req: fashionstar::build_ping(1),
+            reply_chunks: vec![
+                fs_resp(1, CMD_PING, &[]), // read #1 returns reply #1
+                fs_resp(1, CMD_PING, &[]), // read #2 returns duplicate reply #2!
+            ],
+        };
+        let drv = FashionStarArmDriver::new(serial, vec![1]);
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["motion_admission_blocked"], true);
+        assert_eq!(body["admission_block_reason"], "SCAN_STALE_OR_DUPLICATE");
+        assert_eq!(body["joints"][0]["error"], "ambiguous_reply");
+        assert_eq!(
+            try_enable_legacy_code(&sup).await,
+            Err(Some("SCAN_STALE_OR_DUPLICATE".to_string()))
+        );
+    }
+
+    // 3. CMD_BATCH_QUERY_ANGLES (0x20) model_check sends build_batch_query(&[axis_id])
+    //    (BROADCAST_ID 0xFE header + single axis_id payload) and expects exact 2-byte response.
+    {
+        let mut mock = MockTransport::new();
+        mock.respond_to_write(&fashionstar::build_ping(1), &fs_resp(1, CMD_PING, &[]));
+        mock.respond_to_write(
+            &fashionstar::build_batch_query(&[1]),
+            &fs_resp(1, CMD_BATCH_QUERY_ANGLES, &[0x34, 0x12]),
+        );
+        let serial = SharedSerial::with_mock(mock);
+        let drv = FashionStarArmDriver::new(serial.clone(), vec![1])
+            .with_model_check(Some(FashionStarModelCheckConfig {
+                cmd_id: CMD_BATCH_QUERY_ANGLES,
+                request_payload: vec![],
+                expected_response_content: vec![0x34, 0x12],
+                measure_note: None,
+            }))
+            .unwrap();
+        let sup = Arc::new(ArmSupervisor::new(default_config_dof(1)).with_driver(Box::new(drv)));
+        let router = create_router(sup.clone(), OperatorAuth::disabled());
+
+        let (st, body) = get_motor_scan(&router).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["motion_admission_blocked"], false);
+        assert!(body["admission_block_reason"].is_null());
+        assert_eq!(body["joints"][0]["responded"], true);
+        assert_eq!(body["joints"][0]["model"], "fashionstar");
+        assert!(body["joints"][0]["error"].is_null());
+    }
 }

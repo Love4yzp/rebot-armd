@@ -403,13 +403,14 @@ impl<T: Transport> FashionStarArmDriver<T> {
             }
             *need_fence = false;
         }
-        let pkt = fashionstar::build_packet(id, mc.cmd_id, &mc.request_payload);
+        let pkt = fashionstar::build_model_check_request(id, mc);
         let Some(tx_at) = self.discovery_send_frame(&pkt, total_deadline)? else {
             return Ok(None);
         };
         *tx_sent = tx_sent.saturating_add(1);
         let mc_deadline = (tx_at + per_id_timeout).min(total_deadline);
-        match self.discovery_wait_reply(parser, (mc.cmd_id, id, None), tx_at, mc_deadline)? {
+        let exp_len = fashionstar::expected_model_check_response_len(mc.cmd_id);
+        match self.discovery_wait_reply(parser, (mc.cmd_id, id, exp_len), tx_at, mc_deadline)? {
             DiscoveryRxEvent::Matched { content, .. } => {
                 if content == mc.expected_response_content {
                     Ok(Some(ModelCheckOutcome::Matched { observed: content }))
@@ -863,9 +864,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
         tx_at: Instant,
         rx_now: Instant,
         deadline: Instant,
+        matched_len: &mut Option<usize>,
         out_content: &mut [u8; 256],
     ) -> Option<ScanRxEvent> {
-        let mut matched_len: Option<usize> = None;
         let mut scratch = [0u8; 256];
         loop {
             let prev_rx = parser.rx_packets;
@@ -892,7 +893,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
                     if matched_len.is_some() {
                         return Some(ScanRxEvent::Ambiguous);
                     }
-                    matched_len = Some(len);
+                    *matched_len = Some(len);
                 }
                 ParseOutcome::LateOrUnexpectedResponse => {
                     if rx_now >= deadline && matched_len.is_none() {
@@ -903,13 +904,13 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 ParseOutcome::Echo | ParseOutcome::Corrupt => {}
             }
             if parser.rx_packets >= parser.max_rx_packets {
-                return Some(match matched_len {
+                return Some(match *matched_len {
                     Some(len) => ScanRxEvent::Matched { len },
                     None => ScanRxEvent::BudgetExhausted,
                 });
             }
         }
-        matched_len.map(|len| ScanRxEvent::Matched { len })
+        None
     }
 
     fn scan_wait_reply_into(
@@ -920,18 +921,34 @@ impl<T: Transport> FashionStarArmDriver<T> {
         deadline: Instant,
         out_content: &mut [u8; 256],
     ) -> Result<ScanRxEvent, ()> {
+        let mut matched_len: Option<usize> = None;
+        let mut quiet_until: Option<Instant> = None;
+        const POST_MATCH_QUIET: Duration = Duration::from_millis(1);
+        let post_match_quiet = POST_MATCH_QUIET;
         while self.now() < deadline {
             if self.scan_is_stopped() {
                 return Ok(ScanRxEvent::Stopped);
             }
             if parser.rx_packets >= parser.max_rx_packets {
-                return Ok(ScanRxEvent::BudgetExhausted);
+                return Ok(match matched_len {
+                    Some(len) => ScanRxEvent::Matched { len },
+                    None => ScanRxEvent::BudgetExhausted,
+                });
             }
             let now = self.now();
-            if let Some(ev) =
-                self.scan_parse_window(parser, expected, tx_at, now, deadline, out_content)
-            {
+            if let Some(ev) = self.scan_parse_window(
+                parser,
+                expected,
+                tx_at,
+                now,
+                deadline,
+                &mut matched_len,
+                out_content,
+            ) {
                 return Ok(ev);
+            }
+            if matched_len.is_some() && quiet_until.is_none() {
+                quiet_until = Some(deadline.min(now + post_match_quiet));
             }
             let mut got_bytes = false;
             for _ in 0..DISCOVERY_MAX_READS_PER_STEP {
@@ -953,9 +970,13 @@ impl<T: Transport> FashionStarArmDriver<T> {
                             tx_at,
                             rx_now,
                             deadline,
+                            &mut matched_len,
                             out_content,
                         ) {
                             return Ok(ev);
+                        }
+                        if matched_len.is_some() && quiet_until.is_none() {
+                            quiet_until = Some(deadline.min(rx_now + post_match_quiet));
                         }
                     }
                     Ok(_) | Err(_) => return Err(()),
@@ -965,6 +986,20 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 if self.rt.io.is_some() {
                     self.rt.used.rx_drained = true;
                 }
+                if let Some(len) = matched_len {
+                    let now_after = self.now();
+                    let wait_target = quiet_until.unwrap_or(now_after);
+                    if parser.len == 0 && now_after >= wait_target {
+                        return Ok(ScanRxEvent::Matched { len });
+                    }
+                    let cap = if parser.len > 0 { deadline } else { wait_target };
+                    let rem = cap.saturating_duration_since(now_after);
+                    if rem.is_zero() {
+                        return Ok(ScanRxEvent::Matched { len });
+                    }
+                    self.rt_sleep_step(rem.min(Duration::from_millis(1)));
+                    continue;
+                }
                 let rem = deadline.saturating_duration_since(self.now());
                 if rem.is_zero() {
                     break;
@@ -972,7 +1007,10 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 self.rt_sleep_step(rem.min(Duration::from_millis(1)));
             }
         }
-        Ok(ScanRxEvent::Drained)
+        Ok(match matched_len {
+            Some(len) => ScanRxEvent::Matched { len },
+            None => ScanRxEvent::Drained,
+        })
     }
 }
 
@@ -1057,6 +1095,7 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
         };
         let mut parser = DiscoveryParser::new(max_rx_packets);
         let model_check_configured = self.model_check.is_some();
+        snapshot.model_check_required = model_check_configured;
         let stack_model_check = self
             .model_check
             .as_ref()
@@ -1071,6 +1110,12 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
         match self.scan_drain_idle(&mut parser, effective_deadline) {
             Ok(report) => {
                 if report.saw_stray {
+                    need_fence = true;
+                }
+                if report.saw_response {
+                    // Fail closed: a stale reply sitting on the bus before the first request
+                    // makes this scan unclean so enable stays blocked until a clean rescan.
+                    snapshot.late_or_ambiguous_reply = true;
                     need_fence = true;
                 }
             }
@@ -1254,7 +1299,7 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                 snapshot.joints[axis].error = Some("invalid_model_check");
                 continue;
             }
-            let Some(mc_pkt) = fashionstar::encode_request_slice(
+            let Some(mc_pkt) = fashionstar::encode_model_check_request_slice(
                 &mut mc_buf,
                 id,
                 mc.cmd_id,
@@ -1313,7 +1358,11 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
             };
             match self.scan_wait_reply_into(
                 &mut parser,
-                (mc.cmd_id, id, None),
+                (
+                    mc.cmd_id,
+                    id,
+                    fashionstar::expected_model_check_response_len(mc.cmd_id),
+                ),
                 mc_tx_at,
                 axis_deadline,
                 &mut reply_buf,
@@ -1354,6 +1403,19 @@ impl<T: Transport> CommissioningExt for FashionStarArmDriver<T> {
                 Err(_) => {
                     self.abort_scan_on_rx_error(&mut snapshot, axis, dof);
                     break;
+                }
+            }
+        }
+
+        // Final idle drain after the last axis so any late/duplicate trailing reply is caught.
+        if !snapshot.aborted_on_rx_error && self.now() < effective_deadline {
+            match self.scan_drain_idle(&mut parser, effective_deadline) {
+                Ok(report) if report.saw_response => {
+                    snapshot.late_or_ambiguous_reply = true;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    snapshot.aborted_on_rx_error = true;
                 }
             }
         }
