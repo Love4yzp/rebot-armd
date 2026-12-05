@@ -562,6 +562,114 @@ fn pr4a_gap6_driver_staging_undrained_at_exit_and_interleaving() {
             "hub1 tail Stop must NOT be compared as verifiable even when hub2 reclaimed staging first: {snap1:?}"
         );
     }
+
+    // --- Interleaving 3 (R1 Major 1): foreign hub subtracts live counts and PAUSES before
+    // publishing cutoff; owner rt1 retires and hub1 drains DURING that pause window ---
+    {
+        let clock = Arc::new(MockClock::new());
+        let (mut rt1, hub1) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+        let (_rt2, hub2) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+
+        let mut staging = armd::torque::shadow::ShadowDriverStaging::new(true);
+        staging.attach_overflow(Some(Arc::clone(rt1.overflow_atomics())));
+        for ch in 0..3u8 {
+            staging.push(ShadowDriverObs::SerialTimeout {
+                device: ch,
+                now: clock.now(),
+            });
+        }
+        clock.advance(Duration::from_millis(5));
+        rt1.enqueue_at(
+            clock.now(),
+            ShadowInputKind::Stop {
+                kind: StopKind::Stop,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: true,
+            },
+        );
+
+        let paused_tx = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let resume_tx = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let paused_hook = Arc::clone(&paused_tx);
+        let resume_hook = Arc::clone(&resume_tx);
+        armd::torque::shadow_staging::set_test_foreign_reclaim_after_claim_hook(Some(Box::new(
+            move || {
+                {
+                    let mut p = paused_hook.0.lock().unwrap();
+                    *p = true;
+                    paused_hook.1.notify_all();
+                }
+                let mut r = resume_hook.0.lock().unwrap();
+                while !*r {
+                    r = resume_hook.1.wait(r).unwrap();
+                }
+            },
+        )));
+
+        drop(staging);
+        let hub2_t = Arc::clone(&hub2);
+        let foreign = std::thread::spawn(move || {
+            hub2_t.drain_now();
+        });
+
+        // Wait until foreign hub2 has subtracted live counts and is paused before publishing cutoff.
+        {
+            let mut p = paused_tx.0.lock().unwrap();
+            while !*p {
+                p = paused_tx.1.wait(p).unwrap();
+            }
+        }
+
+        // Owner retires and drains its tail DURING the foreign pause window!
+        drop(rt1);
+        hub1.drain_now();
+        let mid_snap = hub1.snapshot();
+
+        // Release foreign thread regardless of assertion result so it never leaks.
+        {
+            let mut r = resume_tx.0.lock().unwrap();
+            *r = true;
+            resume_tx.1.notify_all();
+        }
+        foreign.join().unwrap();
+        armd::torque::shadow_staging::set_test_foreign_reclaim_after_claim_hook(None);
+
+        assert!(
+            mid_snap.ring.tail_unverifiable,
+            "owner retirement during foreign post-claim pause must observe tail_unverifiable: {mid_snap:?}"
+        );
+        assert!(
+            mid_snap.ring.interval_unverifiable,
+            "owner retirement during foreign post-claim pause must latch interval_unverifiable: {mid_snap:?}"
+        );
+        assert_eq!(
+            mid_snap
+                .comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::Stop)
+                .comparisons,
+            0,
+            "owner tail Stop MUST NOT be credited during foreign post-claim pause: {mid_snap:?}"
+        );
+
+        hub1.drain_now();
+        let final_snap = hub1.snapshot();
+        assert_eq!(
+            final_snap.ring.driver_staging_undrained_at_exit, 3,
+            "final undrained count must match after foreign thread resumes: {final_snap:?}"
+        );
+        assert_eq!(final_snap.ring.staging_dropped_records, 3);
+        assert_eq!(
+            final_snap
+                .comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::Stop)
+                .comparisons,
+            0,
+            "tail Stop must stay uncredited after foreign thread resumes: {final_snap:?}"
+        );
+    }
 }
 
 /// Item 3: Short staging drain suffix must count discarded suffix records and mark the affected

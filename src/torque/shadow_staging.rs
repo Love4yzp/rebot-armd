@@ -272,6 +272,41 @@ fn retire_driver_staging_buf(boxed: Box<DriverStagingBuf>) {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+static TEST_FOREIGN_RECLAIM_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(test, feature = "testing"))]
+static TEST_FOREIGN_RECLAIM_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+/// Test-only hook invoked inside `reclaim_retired_driver_staging` right AFTER subtracting
+/// `staging_live_undrained`/`staging_live_dropped` and BEFORE publishing the cutoff/loss counts.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn set_test_foreign_reclaim_after_claim_hook(hook: Option<Box<dyn Fn() + Send + Sync>>) {
+    let armed = hook.is_some();
+    *TEST_FOREIGN_RECLAIM_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+    TEST_FOREIGN_RECLAIM_HOOK_ARMED.store(armed, Ordering::Release);
+}
+
+#[cfg(any(test, feature = "testing"))]
+#[inline]
+fn run_test_foreign_reclaim_after_claim_hook() {
+    if !TEST_FOREIGN_RECLAIM_HOOK_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    let hook = TEST_FOREIGN_RECLAIM_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    TEST_FOREIGN_RECLAIM_HOOK_ARMED.store(false, Ordering::Release);
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 /// Reclaim retired `DriverStagingBuf` boxes off-thread, attributing any unclaimed undrained or
 /// already-dropped records to their owning `ShadowOverflowAtomics` without replaying them.
 pub(super) fn reclaim_retired_driver_staging() {
@@ -282,8 +317,15 @@ pub(super) fn reclaim_retired_driver_staging() {
         cur = node.next_retired;
         if node.undrained_at_exit > 0 || node.dropped_at_exit > 0 {
             if let Some(ref ov) = node.owner_overflow {
+                // Publish owner loss BEFORE making live counts unavailable to retirement so an
+                // owner retiring during a post-claim pause never credits its pending tail.
+                ov.tail_unverifiable.store(true, Ordering::Release);
+                ov.interval_unverifiable_mirror
+                    .store(true, Ordering::Release);
                 let claimed_u = claim_up_to(&ov.staging_live_undrained, node.undrained_at_exit);
                 let claimed_d = claim_up_to(&ov.staging_live_dropped, node.dropped_at_exit);
+                #[cfg(any(test, feature = "testing"))]
+                run_test_foreign_reclaim_after_claim_hook();
                 if claimed_u > 0 || claimed_d > 0 {
                     ov.record_driver_staging_exit_loss(None, claimed_u, claimed_d);
                 }
