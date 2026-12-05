@@ -546,6 +546,7 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             })
         } else {
             self.disable_dispatched_mask = 0;
+            self.rt.shadow_enable_dispatched_mask = 0;
             let start_stamp = self.current_stop_stamp();
             for (idx, &id) in self.servo_ids.iter().enumerate() {
                 self.strict_stop_check(Some(start_stamp))?;
@@ -553,6 +554,9 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                 self.strict_stop_check(Some(start_stamp))?;
                 self.rest_pose_window[idx].reset();
                 self.transport.write_all(&pkt)?;
+                if idx < 64 {
+                    self.rt.shadow_enable_dispatched_mask |= 1u64 << idx;
+                }
             }
             self.strict_stop_check(Some(start_stamp))?;
             self.transport.flush()?;
@@ -1272,5 +1276,9 @@ impl<T: Transport> ShadowExt for FashionStarArmDriver<T> {
             };
         }
         count
+    }
+
+    fn enable_dispatched_mask(&self) -> u64 {
+        self.rt.shadow_enable_dispatched_mask
     }
 }

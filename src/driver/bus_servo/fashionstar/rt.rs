@@ -43,6 +43,7 @@ pub(super) struct ReleaseState {
     // A protective disable owns its targets even if the first submission is congested.
     pub(super) protective_mask: u64,
     pub(super) enable: Option<((u64, u64), usize)>,
+    pub(super) shadow_enable_dispatched_mask: u64,
     requested_disable: Option<DisableRequest>,
     angle_queries: u16,
     torque_tx_seq: u64,
@@ -118,6 +119,7 @@ impl ReleaseState {
             hold_pose_needed: 0,
             protective_mask: 0,
             enable: None,
+            shadow_enable_dispatched_mask: 0,
             requested_disable: None,
             angle_queries: 0,
             torque_tx_seq: 0,
@@ -511,6 +513,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         self.strict_stop_check(Some(stamp))?;
         self.rt.requested_disable = None;
         self.rt.enable = None;
+        self.rt.shadow_enable_dispatched_mask = 0;
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 {
             return Err(TransportError::WouldBlock.into());
         }
@@ -534,6 +537,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
             {
                 self.rt.enable = Some((stamp, axis));
                 return Ok(TorqueProgress::Pending { wake: self.now() });
+            }
+            if axis < 64 {
+                self.rt.shadow_enable_dispatched_mask |= 1u64 << axis;
             }
             self.disable_dispatched_mask &= !(1 << axis);
             self.rt.hold_pose[axis] = None;

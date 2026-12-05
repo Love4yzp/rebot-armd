@@ -212,6 +212,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             enable_tx_deadline: None,
             enable_lease_gen: None,
             enable_frames_sent_any: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            shadow_enable_dispatched_mask: 0,
             enable_timeout_restore_attempted: false,
             last_timeout_unset: None,
             enable_timeout_readbacks: [None; crate::rt_core::mailbox::MAX_DOF],
@@ -253,6 +255,16 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             release_recovery_tx_count: 0,
             recovery_cursor: 0,
             in_urgent_watchdog_hold: false,
+        }
+    }
+
+    /// Reset attempt-scoped enable dispatch markers at the start of a new enable attempt.
+    #[inline]
+    pub(in crate::driver::can_servo) fn reset_enable_attempt_dispatch(&mut self) {
+        self.enable_frames_sent_any = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.shadow_enable_dispatched_mask = 0;
         }
     }
 
@@ -1327,6 +1339,9 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) enable_lease_gen: Option<u64>,
     /// True once at least one `CMD_ENABLE` frame has been transmitted in the current enable attempt.
     pub(in crate::driver::can_servo) enable_frames_sent_any: bool,
+    /// Shadow-only per-attempt bitmask of axes whose `CMD_ENABLE` frame actually transmitted on CAN.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::can_servo) shadow_enable_dispatched_mask: u64,
     /// This enable attempt already wrote TIMEOUT to motors that read back unset.
     pub(in crate::driver::can_servo) enable_timeout_restore_attempted: bool,
     /// Attempt-scoped multi-joint `RID_TIMEOUT` mismatch recorded during enable preflight.

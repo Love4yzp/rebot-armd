@@ -106,7 +106,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         }
         self.refresh_scheduler.reset_sweep();
         self.enable_stop_stamp = None;
-        self.enable_frames_sent_any = false;
+        self.reset_enable_attempt_dispatch();
         self.last_timeout_unset = None;
         self.enable_timeout_readbacks.fill(None);
         self.enable_timeout_restore_attempted = false;

@@ -1132,4 +1132,8 @@ impl<C: CanTransport> ShadowExt for DamiaoArmDriver<C> {
     fn uses_post_call_write_tap(&self) -> bool {
         self.rt_no_sleep
     }
+
+    fn enable_dispatched_mask(&self) -> u64 {
+        self.shadow_enable_dispatched_mask
+    }
 }

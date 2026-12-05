@@ -40,6 +40,7 @@ pub(super) struct ReleaseState {
     pub(super) safe_hold_release_affected: u64,
     requested_disable: Option<RequestedDisable>,
     pub(super) enable: Option<((u64, u64), usize)>,
+    pub(super) shadow_enable_dispatched_mask: u64,
     torque_tx_seq: u64,
     evidence: Vec<TorqueEvidence>,
     pub(super) type0_rx_counts: [u16; crate::rt_core::mailbox::MAX_DOF],
@@ -63,6 +64,7 @@ impl ReleaseState {
             safe_hold_release_affected: 0,
             requested_disable: None,
             enable: None,
+            shadow_enable_dispatched_mask: 0,
             torque_tx_seq: 0,
             evidence: vec![TorqueEvidence::UNKNOWN; dof],
             type0_rx_counts: [0; crate::rt_core::mailbox::MAX_DOF],
@@ -307,6 +309,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
     ) -> Result<(StopOutput, HoldPassReport), ArmDriverError> {
         self.rt_check_targets(targets)?;
         self.rt.enable = None;
+        self.rt.shadow_enable_dispatched_mask = 0;
         let mut report = HoldPassReport::empty(targets.len());
         let stamp = self.current_stop_stamp();
         self.rt_authorize(Output::Hold(stamp))?;
@@ -403,6 +406,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
         self.rt.enable = None;
+        self.rt.shadow_enable_dispatched_mask = 0;
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 {
             return Err(TransportError::WouldBlock.into());
         }
@@ -423,6 +427,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             if self.now() >= deadline || !self.rt_submit(&frame, axis, Output::Motion(stamp))? {
                 self.rt.enable = Some((stamp, axis));
                 return Ok(TorqueProgress::Pending { wake: self.now() });
+            }
+            if axis < 64 {
+                self.rt.shadow_enable_dispatched_mask |= 1u64 << axis;
             }
             self.disable_dispatched_mask &= !(1 << axis);
             if axis < 64 {
@@ -450,6 +457,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         release: Option<&crate::rt_core::urgent::SafeHoldReleasePermit<'_>>,
     ) -> Result<TorqueProgress, ArmDriverError> {
         self.rt.enable = None;
+        self.rt.shadow_enable_dispatched_mask = 0;
         let (estop, current) = self.current_stop_stamp();
         let stamp = (estop, park.flatten().unwrap_or(current));
         let DisableKind::DisableRequested { started_at } = kind else {
@@ -910,6 +918,10 @@ impl<C: CanTransport> ShadowExt for RobStrideArmDriver<C> {
             }
         }
         (copied, cur_seen, dropped)
+    }
+
+    fn enable_dispatched_mask(&self) -> u64 {
+        self.rt.shadow_enable_dispatched_mask
     }
 }
 

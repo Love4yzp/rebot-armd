@@ -990,5 +990,287 @@ async fn pr4a_item4_provenance_diagnostics_and_report_script() {
     );
 }
 
+/// R1 Major 2 (Gap 5): Real Damiao, FashionStar, and RobStride drivers must record per-attempt
+/// enable transport progress so partial sends before `Pending` or a subsequent error emit `Sent`
+/// strictly for dispatched axes and attribute a later error to the first unsent axis (`PerAxis`)
+/// rather than a full-batch refusal.
+#[test]
+fn pr4a_gap5_real_drivers_partial_enable_pending_and_error() {
+    use armd::driver::rt_contract::{ReleaseIo, RtDriverExt};
+    use armd::driver::{ArmDriverError, FashionStarArmDriver, TorqueProgress};
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::ReleaseTapBuffer;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let summarize_enables =
+        |tap: &mut ReleaseTapBuffer, dof: usize| -> (Vec<u32>, Vec<u32>, Vec<DispatchAttribution>) {
+            let mut sent = vec![0u32; dof];
+            let mut refused = vec![0u32; dof];
+            let mut refused_attrs = Vec::new();
+            let _ = tap.sort_and_drain_records(|rec| {
+                if let ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
+                    kind: WriteKind::Enable,
+                    target_mask,
+                    outcomes,
+                    ..
+                }) = rec.kind
+                {
+                    let mut had_refusal = false;
+                    for ch in 0..dof {
+                        if target_mask.contains(ch as u8) {
+                            match outcomes[ch] {
+                                MotorWriteOutcome::Sent => sent[ch] += 1,
+                                MotorWriteOutcome::RejectedStale | MotorWriteOutcome::Failed => {
+                                    refused[ch] += 1;
+                                    had_refusal = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if had_refusal {
+                        refused_attrs.push(rec.attribution);
+                    }
+                }
+            });
+            (sent, refused, refused_attrs)
+        };
+
+    // --- 1. Real FashionStarArmDriver (3 axes): send axis 0 -> Pending -> E-stop error on axis 1 ---
+    {
+        struct PartialFs {
+            clock: Arc<MockClock>,
+            tx: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl PartialFs {
+            fn read_once(&mut self, _: &mut [u8]) -> Result<usize, TransportError> {
+                Ok(0)
+            }
+            fn submit(&mut self, bytes: &[u8]) -> Result<usize, TransportError> {
+                self.tx.lock().unwrap().push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn recover(&mut self) -> Result<bool, TransportError> {
+                Ok(true)
+            }
+        }
+        impl Transport for PartialFs {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { Ok(d.len()) }
+            fn write_all(&mut self, _: &[u8]) -> Result<(), TransportError> { Ok(()) }
+            fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> { Err(TransportError::WouldBlock) }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.clock.clone() as Arc<dyn DriverClock>) }
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let tx = Arc::new(Mutex::new(Vec::new()));
+        let estop_gen = Arc::new(AtomicU64::new(0));
+        let stop_gen = Arc::new(AtomicU64::new(0));
+        let mut drv = FashionStarArmDriver::new(
+            PartialFs { clock: clock.clone(), tx: tx.clone() },
+            vec![1, 2, 3],
+        )
+        .with_bounded_serial_io(PartialFs::read_once, PartialFs::submit, PartialFs::recover);
+        drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(
+            estop_gen.clone(),
+            stop_gen.clone(),
+        ));
+        drv.set_rt_mode(true);
+        drv.set_shadow_enabled(true);
+
+        let mut tap = ReleaseTapBuffer::new();
+
+        // Release 1: tx_remaining=1 -> sends axis 0 only, then returns Pending.
+        let t1 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: t1 + Duration::from_millis(10),
+            rx_remaining: 16,
+            tx_remaining: 1,
+        });
+        let r1 = drv.begin_torque_budgeted(true, 0);
+        assert!(matches!(r1, Ok(TorqueProgress::Pending { .. })), "FS must pause after axis 0: {r1:?}");
+        assert_eq!(
+            drv.enable_dispatched_mask(),
+            0b001,
+            "FS must expose per-attempt enable_dispatched_mask=0b001 after partial send"
+        );
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r1, 3, t1);
+        let _ = drv.end_release();
+
+        // Release 2: E-stop fires before remaining axes -> poll_torque returns Err(EstopInhibited).
+        estop_gen.fetch_add(1, Ordering::SeqCst);
+        clock.advance(Duration::from_millis(20));
+        let t2 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 2,
+            tx_cutoff: t2 + Duration::from_millis(10),
+            rx_remaining: 16,
+            tx_remaining: 8,
+        });
+        let r2 = drv.poll_torque_budgeted(t2 + Duration::from_millis(10), 0);
+        assert!(matches!(r2, Err(ArmDriverError::EstopInhibited)), "FS poll after E-stop: {r2:?}");
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r2, 3, t2);
+        let _ = drv.end_release();
+
+        let (sent, refused, attrs) = summarize_enables(&mut tap, 3);
+        assert_eq!(sent, vec![1, 0, 0], "FS must credit only dispatched axis 0 once");
+        assert_eq!(refused, vec![0, 1, 0], "FS must attribute poll error to first unsent axis 1, not full batch");
+        assert_eq!(attrs, vec![DispatchAttribution::PerAxis]);
+    }
+
+    // --- 2. Real RobStrideArmDriver (3 axes): send axis 0 -> Pending -> E-stop error on axis 1 ---
+    {
+        struct PartialRsCan {
+            clock: Arc<MockClock>,
+            tx: Arc<Mutex<Vec<CanFrame>>>,
+        }
+        impl CanTransport for PartialRsCan {
+            fn transmit(&mut self, f: &CanFrame) -> Result<(), TransportError> {
+                self.tx.lock().unwrap().push(*f);
+                Ok(())
+            }
+            fn receive(&mut self) -> Result<CanFrame, TransportError> { Err(TransportError::WouldBlock) }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.clock.clone() as Arc<dyn DriverClock>) }
+            fn supports_nonblocking_rt(&self) -> bool { true }
+            fn supports_bounded_flush(&self) -> bool { true }
+            fn flush_is_noop(&self) -> bool { true }
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let tx = Arc::new(Mutex::new(Vec::new()));
+        let estop_gen = Arc::new(AtomicU64::new(0));
+        let stop_gen = Arc::new(AtomicU64::new(0));
+        let mut drv = RobStrideArmDriver::new(
+            PartialRsCan { clock: clock.clone(), tx: tx.clone() },
+            vec![1, 2, 3],
+        );
+        drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(
+            estop_gen.clone(),
+            stop_gen.clone(),
+        ));
+        drv.set_rt_mode(true);
+        drv.set_shadow_enabled(true);
+
+        let mut tap = ReleaseTapBuffer::new();
+
+        let t1 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: t1 + Duration::from_millis(10),
+            rx_remaining: 16,
+            tx_remaining: 1,
+        });
+        let r1 = drv.begin_torque_budgeted(true, 0);
+        assert!(matches!(r1, Ok(TorqueProgress::Pending { .. })), "RS must pause after axis 0: {r1:?}");
+        assert_eq!(
+            drv.enable_dispatched_mask(),
+            0b001,
+            "RS must expose per-attempt enable_dispatched_mask=0b001 after partial send"
+        );
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r1, 3, t1);
+        let _ = drv.end_release();
+
+        estop_gen.fetch_add(1, Ordering::SeqCst);
+        clock.advance(Duration::from_millis(20));
+        let t2 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 2,
+            tx_cutoff: t2 + Duration::from_millis(10),
+            rx_remaining: 16,
+            tx_remaining: 8,
+        });
+        let r2 = drv.poll_torque_budgeted(t2 + Duration::from_millis(10), 0);
+        assert!(matches!(r2, Err(ArmDriverError::EstopInhibited)), "RS poll after E-stop: {r2:?}");
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r2, 3, t2);
+        let _ = drv.end_release();
+
+        let (sent, refused, attrs) = summarize_enables(&mut tap, 3);
+        assert_eq!(sent, vec![1, 0, 0], "RS must credit only dispatched axis 0 once");
+        assert_eq!(refused, vec![0, 1, 0], "RS must attribute poll error to first unsent axis 1, not full batch");
+        assert_eq!(attrs, vec![DispatchAttribution::PerAxis]);
+    }
+
+    // --- 3. Real DamiaoArmDriver (7 axes, RT mode): send axes 0..2 -> Pending -> E-stop error ---
+    {
+        let clock = Arc::new(MockClock::new());
+        let bus = FakeCan::new(clock.clone());
+        let mut cfg = build_dm_config(true);
+        cfg.damiao_gripper = None;
+        let estop_gen = Arc::new(AtomicU64::new(0));
+        let stop_gen = Arc::new(AtomicU64::new(0));
+        let mut drv = build_dm_driver(bus.clone(), &cfg);
+        drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(
+            estop_gen.clone(),
+            stop_gen.clone(),
+        ));
+        drv.set_shadow_enabled(true);
+
+        bus.with(|s| s.push_all_feedback());
+        let _ = drv.read_joint_states();
+        // Seed verified modes via normal blocking enable+disable so mode readback is cached.
+        drv.set_torque(true).expect("seed Damiao verified modes");
+        drv.set_stopped_disable_gate(pr4a_make_rest_gate(6));
+        for _ in 0..4 {
+            clock.advance(Duration::from_millis(25));
+            bus.with(|s| {
+                s.set_pose(&[0.0; 7]);
+                s.push_all_feedback();
+            });
+            let _ = drv.read_joint_states();
+        }
+        drv.disable_torque(armd::driver::DisableKind::DisableRequested {
+            started_at: clock.now(),
+        })
+        .expect("disarm after mode seed");
+        clock.advance(Duration::from_millis(25));
+        bus.with(|s| s.push_all_feedback());
+        let _ = drv.read_joint_states();
+        drv.set_rt_mode(true);
+
+        let mut tap = ReleaseTapBuffer::new();
+
+        // Limit TX budget to 2 frames on release 10 so axes 0 and 1 transmit CMD_ENABLE and
+        // begin_torque returns Pending cleanly before E-stop fires on release 11.
+        let t1 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 10,
+            tx_cutoff: t1 + Duration::from_millis(10),
+            rx_remaining: 16,
+            tx_remaining: 2,
+        });
+        let r1 = drv.begin_torque_budgeted(true, 0);
+        assert!(matches!(r1, Ok(TorqueProgress::Pending { .. })), "Damiao must pause after axes 0..1: {r1:?}");
+        assert_eq!(
+            drv.enable_dispatched_mask(),
+            0b000_0011,
+            "Damiao must expose per-attempt enable_dispatched_mask=0b000_0011 after partial send"
+        );
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r1, 7, t1);
+        let _ = drv.end_release();
+
+        // E-stop fires before remaining axes -> poll_torque returns Err(EstopInhibited).
+        estop_gen.fetch_add(1, Ordering::SeqCst);
+        clock.advance(Duration::from_millis(20));
+        let t2 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 11,
+            tx_cutoff: t2 + Duration::from_millis(10),
+            rx_remaining: 16,
+            tx_remaining: 16,
+        });
+        let r2 = drv.poll_torque_budgeted(t2 + Duration::from_millis(10), 0);
+        assert!(matches!(r2, Err(ArmDriverError::EstopInhibited)), "Damiao poll after E-stop: {r2:?}");
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r2, 7, t2);
+        let _ = drv.end_release();
+
+        let (sent, refused, attrs) = summarize_enables(&mut tap, 7);
+        assert_eq!(sent, vec![1, 1, 0, 0, 0, 0, 0], "Damiao must credit only dispatched axes 0..1 once");
+        assert_eq!(refused, vec![0, 0, 1, 0, 0, 0, 0], "Damiao must attribute poll error to first unsent axis 2, not full batch");
+        assert_eq!(attrs, vec![DispatchAttribution::PerAxis]);
+    }
+}
+
 
 
