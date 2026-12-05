@@ -110,7 +110,7 @@ impl ArmDriver for OffsetFollowDriver {
 
     fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
     fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities { velocity_feedback: true, enable_feedback: true, ..DriverCapabilities::default() }
+        DriverCapabilities { velocity_feedback: true, torque_feedback: true, enable_feedback: true, ..DriverCapabilities::default() }
     }
     fn enable_state(&self) -> EnableState {
         if self.enabled { EnableState::Enabled } else { EnableState::Disabled }
@@ -329,7 +329,8 @@ fn t2_outside_start_two_cands_fresh_feedback_lead_and_fallback_no_return_unverif
         cfg.joint_tracking = Some(jt);
         cfg.limits[1].max_acceleration = 25.0;
 
-        // Subcase A: cand 0 (with lead) enters ceiling keepout while cand 1 (zero lead) escapes floor_z.
+        // Subcase A: cand 0 enters the ceiling keep-out. The shared sweep must
+        // still have enough budget to admit the zero-lead floor retreat.
         {
             let mut cfg_a = cfg.clone();
             let ws = cfg_a.workspace.as_mut().unwrap();
@@ -369,6 +370,8 @@ fn t2_outside_start_two_cands_fresh_feedback_lead_and_fallback_no_return_unverif
             inner.begin_release_cert_budget();
             let obs = inner.tick(0.02);
             inner.end_release_cert_budget();
+            assert_eq!(inner.release_cert_cells_used(), 0, "T2({case}/A): lead uses legacy sweep");
+            assert_eq!(inner.release_raw_cert_cells_used(), 0, "T2({case}/A): evaluated cells");
             assert!(
                 !matches!(obs.safety_state, SafetyState::Fault(_)),
                 "T2({case}/A): cand 1 must be admitted without fault, got {:?} ({:?})",
@@ -377,14 +380,15 @@ fn t2_outside_start_two_cands_fresh_feedback_lead_and_fallback_no_return_unverif
             );
             assert_ne!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake), "T2({case}/A): {:?}", obs.fault);
             assert!(!obs.fault.as_ref().is_some_and(|f| f.message.contains("return_unverified")), "T2({case}/A): {:?}", obs.fault);
-            assert_eq!(inner.release_cert_cells_used(), 0, "T2({case}/A): lead uses legacy sweep");
-            assert_eq!(inner.release_raw_cert_cells_used(), 0, "T2({case}/A): evaluated cells");
             let frames = written.lock().unwrap();
             let issued = frames.chunks_exact(q0.len()).last().expect("tracking frame")[1].position;
             assert!((issued - q_nom_next[1]).abs() < 1e-3,
                 "T2({case}/A): zero-lead candidate expected {}, issued {issued}", q_nom_next[1]);
             assert!((issued - q_lead_est[1]).abs() > 5e-3,
                 "T2({case}/A): unsafe lead candidate was issued");
+            let bisections = inner.tracking.last_tick_sweep_evals;
+            assert!(bisections <= armd::chain::KEEPOUT_SWEEP_FK_CAP);
+            eprintln!("T2({case}/A): admitted zero-lead candidate after {bisections} bisections");
         }
 
         // Subcase B: both lead candidates blocked -> same-tick braking fallback MUST succeed without ServoNoBrake.
@@ -456,13 +460,11 @@ fn t2_outside_start_two_cands_fresh_feedback_lead_and_fallback_no_return_unverif
     }
 }
 
-/// V6 T3: compare tick admission against the 1.6.1 endpoint-uncharged sweep.
+/// T3: RT servo and PositionLead admit outside-start steps within the shared cap.
 #[test]
-fn t3_differential_rt_outside_start_reject_implies_161_sweep_reject() {
-    // R5 T3 (tick-path v1.6.1 differential): compare real `SupervisorInner::tick(0.02)` admission
-    // at 119x6 (K=0) and 135x6 (K=1) against the exact v1.6.1 rule (64 bisection FKs, endpoints
-    // uncharged!), including near-boundary fixtures needing 54-64 bisection FKs that MUST pass!
-    let count_v161_bisections = |eval: WorkspaceEvaluator<'_>, a: &[f32], b: &[f32], bufs: &mut EvalBufs| -> Option<usize> {
+fn t3_rt_outside_start_admits_steps_within_shared_sweep_cap() {
+    // Count the bisections independently of the production cap, excluding endpoint FKs.
+    let count_bisections = |eval: WorkspaceEvaluator<'_>, a: &[f32], b: &[f32], bufs: &mut EvalBufs| -> Option<usize> {
         let mut c0 = eval.alloc_buf();
         let ok = eval.eval_into(a, &mut c0, "t3_161").is_ok();
         let res = if ok {
@@ -507,47 +509,46 @@ fn t3_differential_rt_outside_start_reject_implies_161_sweep_reject() {
                 name: "t3_far_ko".into(), min_m: [2.0; 3], max_m: [2.1; 3],
             });
         }
-        let max_z_step = {
-            let mut probe = cfg.workspace.as_ref().unwrap().clone();
-            probe.box_max_m[2] = 2.0;
-            let ev_p = WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, &probe, &cfg.camera_mount, cfg.tcp_offset);
+        // J1 is tangent to the reach limit. Reach still uses the unsigned-travel
+        // sweep, so the calibrated steps exercise the same bisection counts.
+        let max_reach_step = {
+            let ws = cfg.workspace.as_ref().unwrap();
+            let ev_p = WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
             let mut c_p = ev_p.alloc_buf();
             ev_p.eval_into(&q_ext, &mut c_p, "t3_probe").unwrap();
-            (0..ev_p.num_geoms)
-                .filter_map(|gi| {
-                    let c = c_p.as_slice()[gi * ev_p.slots_per_geom + 6];
-                    (c > 0.01).then_some(2.0 - c)
-                })
+            (0..ev_p.total_slots)
+                .filter(|&slot| ev_p.is_reach_slot(slot))
+                .map(|slot| 2.0 - c_p.as_slice()[slot])
                 .fold(f64::NEG_INFINITY, f64::max)
         };
-        let mut cal_63 = None;
-        let mut cal_31 = None;
+        let mut servo_case = None;
+        let mut lead_case = None;
         for exp in 0..240 {
             let clr = 0.120 * 0.96f64.powi(exp);
             let mut ws_try = cfg.workspace.as_ref().unwrap().clone();
-            ws_try.box_max_m[2] = (max_z_step + clr) as f32;
+            ws_try.max_reach_m = Some((max_reach_step + clr) as f32);
             let mut bufs = EvalBufs::default();
             bufs.prepare_for(&cfg.arm_model, &ws_try, &cfg.camera_mount, cfg.tcp_offset);
             let ev = WorkspaceEvaluator::new_with_tcp_in(&cfg.arm_model, &ws_try, &cfg.camera_mount, cfg.tcp_offset, &mut bufs);
-            let bis = count_v161_bisections(ev, &q_ext, &q_step, &mut bufs);
+            let bis = count_bisections(ev, &q_ext, &q_step, &mut bufs);
             if let Some(b) = bis {
-                if cal_31.is_none() && (28..=32).contains(&b) { cal_31 = Some((clr, b)); }
-                if cal_63.is_none() && (55..=64).contains(&b) { cal_63 = Some((clr, b)); }
+                if lead_case.is_none() && (7..=8).contains(&b) { lead_case = Some((clr, b)); }
+                if servo_case.is_none() && (13..=16).contains(&b) { servo_case = Some((clr, b)); }
             }
-            if cal_31.is_some() && cal_63.is_some() { break; }
+            if lead_case.is_some() && servo_case.is_some() { break; }
         }
-        let (clr_63, bis_63) = cal_63.expect("calibrate 55..=64 FK step");
-        let (clr_31, bis_31) = cal_31.expect("calibrate 28..=32 FK half-step");
-        assert!((55..=64).contains(&bis_63) && (55..=64).contains(&(bis_31 * 2)));
+        let (servo_clearance, servo_bisections) = servo_case.expect("calibrate 13..=16 FK step");
+        let (lead_clearance, lead_bisections) = lead_case.expect("calibrate 7..=8 FK half-step");
+        assert!((13..=16).contains(&servo_bisections) && (13..=16).contains(&(lead_bisections * 2)));
 
-        // Servo tick path: 1.6.1 accepts (bis_63 <= 64, endpoints uncharged) => tick() MUST accept!
+        // Servo checks one step.
         {
             use armd::rt_core::broker::Authority;
             use armd::rt_core::ids::ArmId;
             use armd::rt_core::mailbox::{TargetFrame, MAX_DOF};
             use armd::rt_core::ops::{CommitCtx, CoreOps};
             let mut cfg_s = cfg.clone();
-            cfg_s.workspace.as_mut().unwrap().box_max_m[2] = (max_z_step + clr_63) as f32;
+            cfg_s.workspace.as_mut().unwrap().max_reach_m = Some((max_reach_step + servo_clearance) as f32);
             cfg_s.servo_max_velocity = Some(vec![Some(30.0); 7]);
             let mut inner = SupervisorInner::new(cfg_s);
             inner.rt_executor_owned = true;
@@ -586,24 +587,24 @@ fn t3_differential_rt_outside_start_reject_implies_161_sweep_reject() {
             inner.end_release_cert_budget();
             assert!(
                 !matches!(obs.safety_state, SafetyState::Fault(_)),
-                "T3(servo {label}, {bis_63} bisections <= 64): v1.6.1 passed, RT tick() MUST pass, got {:?}",
+                "T3(servo {label}, {servo_bisections} bisections): RT tick must pass, got {:?}",
                 obs.fault
             );
             assert!(
                 (inner.commanded_positions[0] - q_step[0]).abs() < 1e-4,
-                "T3(servo {label}, {bis_63} bisections): expected {}, issued {}, workspace={:?}",
+                "T3(servo {label}, {servo_bisections} bisections): expected {}, issued {}, workspace={:?}",
                 q_step[0], inner.commanded_positions[0], inner.workspace_violation
             );
-            assert_eq!(inner.tracking.last_tick_sweep_evals, bis_63, "servo must run the reference step");
-            assert_eq!(inner.release_fk_evals_used(), bis_63 + 2, "T3(servo {label}): point FKs plus bisections");
+            assert_eq!(inner.tracking.last_tick_sweep_evals, servo_bisections, "servo must run the reference step");
+            assert_eq!(inner.release_fk_evals_used(), servo_bisections + 2, "T3(servo {label}): point FKs plus bisections");
             assert_eq!(inner.release_cert_cells_used(), 0, "T3(servo {label}): certificate cells");
             assert_eq!(inner.release_raw_cert_cells_used(), 0, "T3(servo {label}): evaluated cells");
         }
 
-        // PositionLead tick path with fresh feedback (prev->q + meas->q = 2*bis_31 in 55..=64 bisections):
+        // PositionLead tick path with fresh feedback (prev->q + meas->q = 2*lead_bisections in 13..=16 bisections):
         {
             let mut cfg_l = cfg.clone();
-            cfg_l.workspace.as_mut().unwrap().box_max_m[2] = (max_z_step + clr_31) as f32;
+            cfg_l.workspace.as_mut().unwrap().max_reach_m = Some((max_reach_step + lead_clearance) as f32);
             let mut jt = JointTrackingConfig::rebot_dm();
             jt.enabled = true;
             for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
@@ -635,12 +636,12 @@ fn t3_differential_rt_outside_start_reject_implies_161_sweep_reject() {
             inner.end_release_cert_budget();
             assert!(
                 !matches!(obs.safety_state, SafetyState::Fault(_)),
-                "T3(PositionLead {label}, {} bisections <= 64 + 4 endpoints): v1.6.1 passed, RT tick() MUST pass, got {:?}",
-                bis_31 * 2,
+                "T3(PositionLead {label}, {} bisections + 4 endpoints): RT tick must pass, got {:?}",
+                lead_bisections * 2,
                 obs.fault
             );
-            assert_eq!(inner.tracking.last_tick_sweep_evals, bis_31 * 2, "lead must check both fresh-feedback steps");
-            assert_eq!(inner.release_fk_evals_used(), bis_31 * 2 + 4, "T3(lead {label}): point FKs plus bisections");
+            assert_eq!(inner.tracking.last_tick_sweep_evals, lead_bisections * 2, "lead must check both fresh-feedback steps");
+            assert_eq!(inner.release_fk_evals_used(), lead_bisections * 2 + 4, "T3(lead {label}): point FKs plus bisections");
             assert_eq!(inner.release_cert_cells_used(), 0, "T3(lead {label}): certificate cells");
             assert_eq!(inner.release_raw_cert_cells_used(), 0, "T3(lead {label}): evaluated cells");
         }
@@ -648,14 +649,15 @@ fn t3_differential_rt_outside_start_reject_implies_161_sweep_reject() {
 }
 
 #[test]
-fn r4_sweep_caps_preserve_64_bisections_for_each_workspace_size() {
-    for (slots, dof, reserve) in [
-        (14, 6, 7), (119, 6, 7), (135, 6, 6), (135, 8, 6), (183, 6, 6),
-        (256, 8, 6), (576, 6, 6), (1216, 8, 6),
+fn sweep_caps_use_same_shared_limit_on_small_chains_and_production_sizes() {
+    for (slots, dof, shared, reserve) in [
+        (15, 6, 16, 7), (16, 6, 16, 7), (17, 6, 16, 7), (16, 7, 16, 7),
+        (119, 6, 16, 7), (135, 6, 16, 6), (135, 8, 16, 6), (183, 6, 16, 6),
+        (256, 8, 16, 6), (576, 6, 16, 6), (1216, 8, 16, 6),
     ] {
         let caps = RtWorkspaceCaps::derive(slots, dof);
-        assert_eq!(caps.parity_sweep_fks, 64, "bisections at {slots}×{dof}");
-        assert_eq!(caps.lead_sweep_fks, 64, "shared sweep at {slots}×{dof}");
+        assert_eq!(caps.parity_sweep_fks, shared, "bisections at {slots}×{dof}");
+        assert_eq!(caps.lead_sweep_fks, shared, "shared sweep at {slots}×{dof}");
         assert_eq!(caps.fallback_sweep_fks, reserve, "braking reserve at {slots}×{dof}");
         assert_eq!(
             (caps.bridge_cells, caps.lead_cert_cells, caps.fallback_cert_cells),
@@ -790,7 +792,7 @@ fn t4_evaluator_calls_per_release_bounded_at_119_135_183_256_incl_endpoint_fks()
     for label in ["119x6", "135x6", "183x6", "256x6", "256x8"] {
         let (cfg, q0, p0, expected_slots, expected_dof) = t4_tracking_case(label);
         let caps = RtWorkspaceCaps::derive(expected_slots, expected_dof);
-        assert_eq!(caps.parity_sweep_fks, 64, "T4({label}): preserve the 1.6.1 bisection budget");
+        assert_eq!(caps.parity_sweep_fks, 16, "T4({label}): shared bisection cap");
         assert_eq!(caps.bridge_cells, 1, "T4({label}): bridge cap");
 
         // 1. Direct sweep_linear_step_rt check: with budget B, actual `eval_into_slice_rt` calls <= B (incl. endpoint FK!).

@@ -193,8 +193,7 @@ impl SupervisorInner {
     ) -> Result<Option<usize>, crate::chain::WorkspaceFailureRt> {
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let mut cert_budget = self.take_lead_cert_budget();
-        let (sweep_start, max_sweep) = self.take_lead_sweep_budget(crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK);
-        let mut sweep_rem = sweep_start;
+        let mut sweep_budget = self.take_sweep_budget(false);
         let mut updated_len = 0usize;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else {
@@ -248,7 +247,7 @@ impl SupervisorInner {
                             eval.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
                             eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
                             Self::rt_step_cert_or_sweep(
-                                &eval, m, &self.commanded_positions, &mut sweep_rem, max_sweep, &mut cert_budget, phase, &mut bufs,
+                                &eval, m, &self.commanded_positions, &mut sweep_budget, &mut cert_budget, phase, &mut bufs,
                             )?;
                             bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
                         } else {
@@ -263,7 +262,7 @@ impl SupervisorInner {
                     }
                 }
                 Self::rt_step_cert_or_sweep(
-                    &eval, &self.commanded_positions, next, &mut sweep_rem, max_sweep, &mut cert_budget, phase, &mut bufs,
+                    &eval, &self.commanded_positions, next, &mut sweep_budget, &mut cert_budget, phase, &mut bufs,
                 )?;
                 updated_len = n;
                 Ok(true)
@@ -273,7 +272,7 @@ impl SupervisorInner {
         })();
         self.ws_eval_bufs = bufs;
         self.put_lead_cert_budget(cert_budget);
-        self.record_sweep_bisections(sweep_start.saturating_sub(sweep_rem));
+        self.record_sweep_bisections(&sweep_budget, false);
         result.map(|updated| updated.then_some(updated_len))
     }
 
@@ -477,7 +476,7 @@ impl SupervisorInner {
             &self.config.arm_model, ws, cam, self.config.tcp_offset, bufs,
         );
         let checked = (|| {
-            let mut budget = MAX_KEEPOUT_EVALS_PER_TICK;
+            let mut budget = crate::chain::SweepBudget::release(0, 0, crate::chain::BASE_SWEEP_FK_CAP);
             let (c0, mut cand_min_d) = match &self.servo_ws_min_depths {
                 Some((rev, min_d)) if *rev == self.workspace_revision => {
                     let mut c0 = eval.alloc_buf();
@@ -494,9 +493,9 @@ impl SupervisorInner {
                         eval.eval_into(m, &mut cm, phase).map_err(SafetyError::from_workspace)?;
                         let mut md = eval.init_min_depths(&cm);
                         let c0 = eval
-                            .sweep_linear_step(
+                            .sweep_linear_step_budgeted(
                                 m, &self.commanded_positions, &cm, &mut md,
-                                &mut budget, MAX_KEEPOUT_EVALS_PER_TICK, phase, phase,
+                                &mut budget, phase, phase, None,
                             )
                             .map_err(|(_, f)| SafetyError::from_workspace(f))?;
                         (c0, md)
@@ -509,15 +508,15 @@ impl SupervisorInner {
                     }
                 }
             };
-            eval.sweep_linear_step(
+            eval.sweep_linear_step_budgeted(
                 &self.commanded_positions,
                 next,
                 &c0,
                 &mut cand_min_d,
                 &mut budget,
-                MAX_KEEPOUT_EVALS_PER_TICK,
                 phase,
                 phase,
+                None,
             )
             .map_err(|(_, f)| SafetyError::from_workspace(f))?;
             Ok(Some(cand_min_d))

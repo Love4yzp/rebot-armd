@@ -17,6 +17,9 @@ use super::*;
 /// leaves the endpoint deeper than the live start is refused (`WORKSPACE_VIOLATION`).
 pub const MEASURED_START_DRIFT_TOL_RAD: f32 = 0.020;
 
+#[cfg(test)]
+mod sweep_budget_tests;
+
 /// Outcome of install-time measured-start drift and terminal-progress verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeasuredStartFenceErr {
@@ -862,41 +865,45 @@ impl SupervisorInner {
         }
     }
 
-    #[inline]
-    pub(crate) fn take_lead_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
-        let (available, cap) = if self.tracking.release_cert_active {
-            let b = &self.tracking.release_cert_budget;
-            (usize::from(b.shared_sweep_rem), usize::from(b.parity_sweep_fks))
-        } else {
-            let cap = self.rt_workspace_caps().parity_sweep_fks;
-            (cap, cap)
-        };
-        (available.min(caller_budget), cap)
-    }
-
-    /// Braking draws from the same bisection pool, with a reserve available only to fallback.
-    #[inline]
-    pub(crate) fn take_fallback_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
+    /// Both owners share one bisection pool across the live control tick. Only
+    /// RT tracking fallback can draw from the separate braking reserve.
+    pub(crate) fn take_sweep_budget(&mut self, fallback: bool) -> crate::chain::SweepBudget {
         if self.tracking.release_cert_active {
-            let b = &self.tracking.release_cert_budget;
-            let cap = usize::from(b.parity_sweep_fks);
-            let available = usize::from(b.shared_sweep_rem) + usize::from(b.fallback_reserve_rem);
-            (available.min(cap), cap)
+            let b = self.tighten_release_sweep_budget();
+            let reserve = if fallback { usize::from(b.fallback_reserve_rem) } else { 0 };
+            crate::chain::SweepBudget::release(
+                crate::chain::KEEPOUT_SWEEP_FK_CAP - usize::from(b.shared_sweep_rem),
+                reserve, usize::from(b.parity_sweep_fks),
+            )
         } else {
-            let cap = self.rt_workspace_caps().parity_sweep_fks;
-            (caller_budget.min(cap), cap)
+            crate::chain::SweepBudget::release(
+                self.tracking.last_tick_sweep_evals, 0, crate::chain::BASE_SWEEP_FK_CAP,
+            )
         }
     }
 
     #[inline]
-    pub(crate) fn record_sweep_bisections(&mut self, used: usize) {
+    fn tighten_release_sweep_budget(&mut self) -> &crate::chain::RtReleaseWsBudget {
+        let caps = self.rt_workspace_caps();
+        let budget = &mut self.tracking.release_cert_budget;
+        budget.tighten_sweep_caps(caps);
+        budget
+    }
+
+    pub(crate) fn record_sweep_bisections(&mut self, budget: &crate::chain::SweepBudget, fallback: bool) {
+        let used = budget.charged();
         if self.tracking.release_cert_active {
             let b = &mut self.tracking.release_cert_budget;
-            let used = u16::try_from(used).unwrap_or(u16::MAX);
-            let from_shared = used.min(b.shared_sweep_rem);
-            b.shared_sweep_rem = b.shared_sweep_rem.saturating_sub(from_shared);
-            b.fallback_reserve_rem = b.fallback_reserve_rem.saturating_sub(used.saturating_sub(from_shared));
-            b.sweep_used = b.sweep_used.saturating_add(used);
+            let reserve_used = if fallback {
+                let remaining = budget.reserve_remaining() as u16;
+                let used = b.fallback_reserve_rem - remaining;
+                b.fallback_reserve_rem = remaining;
+                used
+            } else { 0 };
+            b.shared_sweep_rem -= used as u16 - reserve_used;
+            b.sweep_used += used as u16;
+        } else {
+            self.tracking.last_tick_sweep_evals += used;
         }
     }
 
@@ -915,8 +922,7 @@ impl SupervisorInner {
         eval: &crate::chain::WorkspaceEvaluator<'_>,
         a: &[f32],
         b: &[f32],
-        sweep_budget: &mut usize,
-        max_sweep_budget: usize,
+        sweep_budget: &mut crate::chain::SweepBudget,
         cert_budget: &mut crate::chain::RtCertBudget,
         phase: &'static str,
         bufs: &mut crate::chain::EvalBufs,
@@ -955,7 +961,6 @@ impl SupervisorInner {
             &bufs.scratch_c0,
             &mut bufs.scratch_cand_min_d,
             sweep_budget,
-            max_sweep_budget,
             phase,
             phase,
             reuse_c1,
@@ -988,7 +993,9 @@ impl SupervisorInner {
         let n = eval.total_slots;
         bufs.scratch_c0[..n].copy_from_slice(&c_a[..n]);
         bufs.scratch_cand_min_d[..n].copy_from_slice(&min_depths[..n]);
-        let r = Self::rt_step_cert_or_sweep(eval, a, b, sweep_budget, max_sweep_budget, cert_budget, phase, bufs);
+        let mut budget = crate::chain::SweepBudget::fixed(*sweep_budget, max_sweep_budget);
+        let r = Self::rt_step_cert_or_sweep(eval, a, b, &mut budget, cert_budget, phase, bufs);
+        *sweep_budget -= budget.charged();
         if r.is_ok() {
             min_depths[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
         }

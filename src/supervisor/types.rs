@@ -172,9 +172,8 @@ pub struct UnloadSettle {
 /// (rad) over `following_error.persistence_ms` is blocked.
 pub const SERVO_BLOCKED_PROGRESS_RAD: f32 = 0.01;
 
-/// Most FK evaluations the keep-out sweep check may add for one servo or braking step;
-/// a step that needs more is held like a step into a box.
-pub const MAX_KEEPOUT_EVALS_PER_TICK: usize = 64;
+/// Shared sweep ceiling when the active interval has an unresolved keep-out slot.
+pub const MAX_KEEPOUT_EVALS_PER_TICK: usize = crate::chain::KEEPOUT_SWEEP_FK_CAP;
 
 /// Most FK evaluations the keep-out sweep check may add for one joint-space trajectory;
 /// a path that needs more is WORKSPACE_VIOLATION.

@@ -457,7 +457,8 @@ fn t4_servo_release_exhausts_shared_sweep_without_heap_operations() {
     assert_eq!(targets.submit(frame), Submitted::Accepted);
     let (report, heap) = count_release_heap(|| fx.step());
     assert!(matches!(report.target, Some((1, Ok(())))), "{report:?}");
-    assert_eq!(fx.core.tracking.last_tick_sweep_evals, 64);
+    assert_eq!(fx.core.tracking.last_tick_sweep_evals, 16);
+    assert_eq!(fx.core.commanded_positions.as_slice(), &start);
     assert_eq!(fx.core.release_cert_cells_used(), 0);
     assert_eq!(
         fx.core

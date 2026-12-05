@@ -517,6 +517,7 @@ struct JitterFeedbackDriver {
     q: Arc<Mutex<Vec<f32>>>,
     enabled: Arc<Mutex<EnableState>>,
     jitter_rad: f32,
+    j1_lag_rad: Arc<Mutex<f32>>,
     arm_dof: usize,
     tick: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -527,6 +528,7 @@ impl JitterFeedbackDriver {
             q: Arc::new(Mutex::new(q0.to_vec())),
             enabled: Arc::new(Mutex::new(EnableState::Disabled)),
             jitter_rad,
+            j1_lag_rad: Arc::new(Mutex::new(0.0)),
             arm_dof,
             tick: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -538,8 +540,13 @@ impl JitterFeedbackDriver {
         out.clear();
         for (i, &pos) in q.iter().enumerate() {
             let jitter = if i < self.arm_dof { sign * self.jitter_rad } else { 0.0 };
+            let pos = self.lagged_position(i, pos);
             out.push(JointState { position: pos + jitter, velocity: 0.0, torque: 0.0, temperature: 30.0 });
         }
+    }
+
+    fn lagged_position(&self, joint: usize, position: f32) -> f32 {
+        if joint == 0 { position - *self.j1_lag_rad.lock().unwrap() } else { position }
     }
 }
 
@@ -605,7 +612,7 @@ impl ArmDriver for JitterFeedbackDriver {
         if out.len() < joints.len() { return false; }
         for (dst, &j) in out.iter_mut().zip(joints) {
             let Some(&v) = q.get(j) else { return false };
-            *dst = v;
+            *dst = self.lagged_position(j, v);
         }
         true
     }

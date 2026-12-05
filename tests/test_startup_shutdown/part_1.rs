@@ -608,8 +608,16 @@ iw() {{
         ch=$(cat "$T/sta_channel" 2>/dev/null)
         if [ "$3" = link ]; then
             if [ -n "$ch" ]; then echo "Connected to 11:22:33:44:55:66 (on wlan0)"; echo "	SSID: office"; else echo "Not connected."; fi
+        elif [ "$3" = set ] && [ "$4" = power_save ]; then
+            [ -f "$T/ps_set_fail" ] && return 1
+            echo "$5" > "$T/ps_actual"
+        elif [ "$3" = get ] && [ "$4" = power_save ]; then
+            [ -f "$T/ps_get_fail" ] && return 1
+            ps=$(cat "$T/ps_readback" 2>/dev/null || cat "$T/ps_actual" 2>/dev/null || echo off)
+            echo "Power save: $ps"
         else
             echo "Interface wlan0"
+            echo "	type ${{WLAN0_TYPE:-managed}}"
             [ -n "$ch" ] && echo "	channel $ch (2437 MHz), width: 20 MHz, center1: 2437 MHz"
         fi
         return 0
@@ -688,12 +696,85 @@ fn init_hotspot_off_starts_no_ap_guard_or_takeover() {
     assert!(env.p("run/dnsmasq.pid").exists(), "USB DHCP pidfile untouched");
     assert!(out.contains("hostapd now: 500 \n"), "{out}");
     assert!(!env.p("run/hostapd_arm.conf").exists(), "{out}");
+    // Turning STA Wi-Fi power save off and checking wlan0 managed/link state do not touch the AP stack.
+    let calls_ap = calls
+        .replace("iw dev wlan0 info", "")
+        .replace("iw dev wlan0 link", "")
+        .replace("iw dev wlan0 set power_save off", "")
+        .replace("iw dev wlan0 get power_save", "");
     for forbidden in ["hostapd ", "ap-guard", "ifconfig", "ssd ", "interface add", "dnsmasq", "killall", "iw "] {
-        assert!(!calls.contains(forbidden), "{forbidden}: {calls}");
+        assert!(!calls_ap.contains(forbidden), "{forbidden}: {calls}");
     }
     let log = env.read("log");
     assert!(log.contains("network.hotspot=off"), "{log}");
     assert!(!log.contains("takes effect after reboot"), "{log}");
+}
+
+/// Wi-Fi power_save off runs only when wlan0 exists and is a managed/station interface,
+/// re-runs and verifies via `iw dev wlan0 get power_save` after STA association completes,
+/// skips AP mode and wlan1-only devices, and logs failures without aborting startup.
+#[cfg(unix)]
+#[test]
+fn init_wifi_power_save_managed_only_post_assoc_verify_and_nonfatal_failure() {
+    // 1. Managed wlan0 + STA association completes after select_network -> set + get verified.
+    let env = ApEnv::new();
+    let body = r#"
+HOTSPOT=off; STA_SSID=office; STA_ASSOC_WAIT_TICKS=4; STA_ASSOC_WAIT_SECS=0
+wpa_supplicant() { echo wpa >> "$T/calls"; }
+wpa_cli() {
+    echo "wpa_cli $*" >> "$T/calls"
+    if [ "$3" = select_network ]; then
+        echo 6 > "$T/sta_channel"
+        echo on > "$T/ps_actual"
+    fi
+    echo 0
+}
+start_wifi
+"#;
+    env.run(body);
+    let calls = env.read("calls");
+    let lines: Vec<&str> = calls.lines().collect();
+    let sel_idx = lines.iter().position(|l| l.starts_with("wpa_cli -i wlan0 select_network")).unwrap();
+    let post_lines = &lines[sel_idx + 1..];
+    let link_idx = post_lines.iter().position(|l| *l == "iw dev wlan0 link")
+        .expect("must check association after select_network");
+    let set_idx = post_lines.iter().position(|l| *l == "iw dev wlan0 set power_save off")
+        .expect("must disable power_save after association");
+    let get_idx = post_lines.iter().position(|l| *l == "iw dev wlan0 get power_save")
+        .expect("must read back power_save after association");
+    assert!(link_idx < set_idx && set_idx < get_idx, "expected link -> set -> get after assoc: {post_lines:?}");
+    assert_eq!(env.read("ps_actual").trim(), "off");
+    assert!(!env.read("log").contains("power_save"), "verified off should not log failure: {}", env.read("log"));
+
+    // 2. wlan0 in AP mode -> never calls set/get power_save (even with STA_SSID set).
+    let env_ap = ApEnv::new();
+    std::fs::write(env_ap.p("sta_channel"), "6\n").unwrap();
+    env_ap.run("HOTSPOT=off; WLAN0_TYPE=AP; STA_SSID=office; wpa_supplicant() { :; }; wpa_cli() { echo 0; }; start_wifi");
+    let calls_ap = env_ap.read("calls");
+    assert!(!calls_ap.contains("power_save"), "AP mode wlan0 must not run power_save: {calls_ap}");
+
+    // 3. wlan0 absent (wlan1-only device) with STA_SSID set -> never invokes iw on wlan0.
+    let env_no_w0 = ApEnv::new();
+    std::fs::remove_dir_all(env_no_w0.p("sys/class/net/wlan0")).unwrap();
+    std::fs::create_dir_all(env_no_w0.p("sys/class/net/wlan1")).unwrap();
+    env_no_w0.run("HOTSPOT=off; STA_SSID=office; wpa_supplicant() { :; }; wpa_cli() { echo 0; }; start_wifi");
+    let calls_no_w0 = env_no_w0.read("calls");
+    assert!(!calls_no_w0.contains("iw dev wlan0"), "absent wlan0 must not run iw: {calls_no_w0}");
+
+    // 4. Readback still reports `Power save: on` -> logs failure and startup still succeeds.
+    let env_stuck = ApEnv::new();
+    std::fs::write(env_stuck.p("sta_channel"), "6\n").unwrap();
+    std::fs::write(env_stuck.p("ps_readback"), "on\n").unwrap();
+    env_stuck.run("HOTSPOT=off; STA_SSID=office; wpa_supplicant() { :; }; wpa_cli() { echo 0; }; start_wifi");
+    let log_stuck = env_stuck.read("log");
+    assert!(log_stuck.contains("power_save") && log_stuck.contains("Power save: on"), "expected readback failure log: {log_stuck}");
+
+    // 5. `iw dev wlan0 set power_save off` exits non-zero -> logs failure and startup still succeeds.
+    let env_fail = ApEnv::new();
+    std::fs::write(env_fail.p("ps_set_fail"), "1").unwrap();
+    env_fail.run("HOTSPOT=off; start_wifi");
+    let log_fail = env_fail.read("log");
+    assert!(log_fail.contains("power_save") && log_fail.contains("failed"), "expected set failure log: {log_fail}");
 }
 
 /// network.hotspot = off when the AP stack is already running: no runtime stop (nothing signalled,
@@ -719,8 +800,14 @@ fn init_hotspot_off_leaves_running_ap_stack_untouched_and_logs_reboot() {
     assert!(env.p("run/hostapd_arm.pid").exists(), "hostapd pidfile untouched");
     assert!(env.p("run/apguard.pid").exists(), "apguard pidfile untouched");
     let calls = env.read("calls");
+    // Turning STA Wi-Fi power save off and checking wlan0 managed state do not touch the AP stack.
+    let calls_ap = calls
+        .replace("iw dev wlan0 info", "")
+        .replace("iw dev wlan0 link", "")
+        .replace("iw dev wlan0 set power_save off", "")
+        .replace("iw dev wlan0 get power_save", "");
     for forbidden in ["hostapd ", "ap-guard", "ifconfig", "ssd ", "interface add", "dnsmasq", "killall", "iw "] {
-        assert!(!calls.contains(forbidden), "{forbidden}: {calls}");
+        assert!(!calls_ap.contains(forbidden), "{forbidden}: {calls}");
     }
     assert!(out_off.contains("hotspot off takes effect after reboot"), "{out_off}");
     assert!(env.read("log").contains("hotspot off takes effect after reboot"), "{}", env.read("log"));
