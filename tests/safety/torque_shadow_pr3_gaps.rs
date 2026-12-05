@@ -330,20 +330,17 @@ fn pr3_model_extensions_and_gaps_4_5_6() {
             })) if *target_mask == ChannelMask::from_count(3)
                 && outcomes[0] == MotorWriteOutcome::RejectedStale
         ));
+        // PR4a Major 3: terminal `Done` with `enable_dispatched_mask() == 0` must NOT fabricate
+        // `Sent` records; only axes actually dispatched on wire produce `Sent`.
         let done_res: Result<TorqueProgress, ArmDriverError> =
             Ok(TorqueProgress::Done(TorqueOutcome::Confirmed));
         tap.tap_torque_progress_post_call(&fdrv, WriteKind::Enable, 0, &done_res, 3, clock.now());
         drained.clear();
         let _ = tap.sort_and_drain(|_, k| drained.push(k));
-        assert!(matches!(
-            drained.first(),
-            Some(ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
-                kind: WriteKind::Enable,
-                target_mask,
-                outcomes,
-                ..
-            })) if *target_mask == ChannelMask::from_count(3) && outcomes[2] == MotorWriteOutcome::Sent
-        ));
+        assert!(
+            drained.is_empty(),
+            "terminal Done with zero dispatched axes must not fabricate Sent: {drained:?}"
+        );
     }
 
     // --- 4. Gap #6: Off-control final shadow tail drain when ShadowRuntime drops ---

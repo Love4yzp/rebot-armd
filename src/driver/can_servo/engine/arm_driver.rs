@@ -1136,4 +1136,8 @@ impl<C: CanTransport> ShadowExt for DamiaoArmDriver<C> {
     fn enable_dispatched_mask(&self) -> u64 {
         self.shadow_enable_dispatched_mask
     }
+
+    fn enable_unproven_mask(&self) -> u64 {
+        self.shadow_enable_unproven_mask
+    }
 }

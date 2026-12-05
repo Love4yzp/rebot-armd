@@ -82,9 +82,9 @@ fn pr4a_gap5_multi_tick_enable_dispatches_once_per_axis_and_feetech_batch() {
     clock.advance(Duration::from_millis(5));
     drv.en_mask = 0x3;
     tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &pending, 3, clock.now());
-    // Tick 4: Done (axis 2 finishes and ACK confirmed; driver clears active mask to 0)
+    // Tick 4: axis 2 dispatches and ACK confirms (`Done`); driver exposes all 3 dispatched axes.
     clock.advance(Duration::from_millis(5));
-    drv.en_mask = 0x0;
+    drv.en_mask = 0x7;
     tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &done, 3, clock.now());
 
     let mut records = Vec::new();
@@ -595,8 +595,10 @@ fn pr4a_gap6_driver_staging_undrained_at_exit_and_interleaving() {
         let resume_tx = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let paused_hook = Arc::clone(&paused_tx);
         let resume_hook = Arc::clone(&resume_tx);
-        armd::torque::shadow_staging::set_test_foreign_reclaim_after_claim_hook(Some(Box::new(
-            move || {
+        let ov1_ptr = Arc::as_ptr(rt1.overflow_atomics()) as usize;
+        armd::torque::shadow_staging::set_test_foreign_reclaim_after_claim_hook(
+            ov1_ptr,
+            Some(Box::new(move || {
                 {
                     let mut p = paused_hook.0.lock().unwrap();
                     *p = true;
@@ -606,8 +608,8 @@ fn pr4a_gap6_driver_staging_undrained_at_exit_and_interleaving() {
                 while !*r {
                     r = resume_hook.1.wait(r).unwrap();
                 }
-            },
-        )));
+            })),
+        );
 
         drop(staging);
         let hub2_t = Arc::clone(&hub2);
@@ -615,7 +617,7 @@ fn pr4a_gap6_driver_staging_undrained_at_exit_and_interleaving() {
             hub2_t.drain_now();
         });
 
-        // Wait until foreign hub2 has subtracted live counts and is paused before publishing cutoff.
+        // Wait until the foreign reclaim thread has subtracted ov1's live counts and paused.
         {
             let mut p = paused_tx.0.lock().unwrap();
             while !*p {
@@ -635,7 +637,7 @@ fn pr4a_gap6_driver_staging_undrained_at_exit_and_interleaving() {
             resume_tx.1.notify_all();
         }
         foreign.join().unwrap();
-        armd::torque::shadow_staging::set_test_foreign_reclaim_after_claim_hook(None);
+        armd::torque::shadow_staging::set_test_foreign_reclaim_after_claim_hook(0, None);
 
         assert!(
             mid_snap.ring.tail_unverifiable,
@@ -654,8 +656,14 @@ fn pr4a_gap6_driver_staging_undrained_at_exit_and_interleaving() {
             "owner tail Stop MUST NOT be credited during foreign post-claim pause: {mid_snap:?}"
         );
 
-        hub1.drain_now();
-        let final_snap = hub1.snapshot();
+        // Wait briefly in case a sibling parallel test thread reclaimed ov1 from the global stack.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut final_snap = hub1.snapshot();
+        while final_snap.ring.driver_staging_undrained_at_exit == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+            hub1.drain_now();
+            final_snap = hub1.snapshot();
+        }
         assert_eq!(
             final_snap.ring.driver_staging_undrained_at_exit, 3,
             "final undrained count must match after foreign thread resumes: {final_snap:?}"
@@ -1269,6 +1277,304 @@ fn pr4a_gap5_real_drivers_partial_enable_pending_and_error() {
         assert_eq!(sent, vec![1, 1, 0, 0, 0, 0, 0], "Damiao must credit only dispatched axes 0..1 once");
         assert_eq!(refused, vec![0, 0, 1, 0, 0, 0, 0], "Damiao must attribute poll error to first unsent axis 2, not full batch");
         assert_eq!(attrs, vec![DispatchAttribution::PerAxis]);
+    }
+}
+
+/// R1 Major 3 (Gap 5): Dispatch evidence must stay separate from handshake completion:
+/// 1. Real Damiao fast-path already-enabled `Done(Confirmed)` sends 0 frames -> 0 `Sent` records.
+/// 2. Real Feetech `Done(Unconfirmed)` expired before transmission -> 0 `Sent` records.
+/// 3. Real Feetech `Tx::Unproven` short write -> classified as `Ambiguous`, never `Sent`.
+#[test]
+fn pr4a_gap5_terminal_done_never_fabricates_sends_and_unproven_is_ambiguous() {
+    use armd::driver::rt_contract::{ReleaseIo, RtDriverExt};
+    use armd::driver::{TorqueOutcome, TorqueProgress};
+    use armd::model::JointState;
+    use armd::protocol::feetech as ft_wire;
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::ReleaseTapBuffer;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    let count_enable_outcomes = |tap: &mut ReleaseTapBuffer, dof: usize| -> (Vec<u32>, Vec<u32>, Vec<DispatchAttribution>) {
+        let mut sent = vec![0u32; dof];
+        let mut ambig = vec![0u32; dof];
+        let mut ambig_attrs = Vec::new();
+        let _ = tap.sort_and_drain_records(|rec| {
+            if let ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
+                kind: WriteKind::Enable,
+                target_mask,
+                outcomes,
+                ..
+            }) = rec.kind
+            {
+                let mut had_ambig = false;
+                for ch in 0..dof {
+                    if target_mask.contains(ch as u8) {
+                        match outcomes[ch] {
+                            MotorWriteOutcome::Sent => sent[ch] += 1,
+                            MotorWriteOutcome::Ambiguous => {
+                                ambig[ch] += 1;
+                                had_ambig = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if had_ambig {
+                    ambig_attrs.push(rec.attribution);
+                }
+            }
+        });
+        (sent, ambig, ambig_attrs)
+    };
+
+    // --- 1. Real Damiao already-enabled fast-path (`Done(Confirmed)` with 0 CMD_ENABLE TX) ---
+    {
+        let clock = Arc::new(MockClock::new());
+        let bus = FakeCan::new(clock.clone());
+        let mut cfg = build_dm_config(true);
+        cfg.damiao_gripper = None;
+        let mut drv = build_dm_driver(bus.clone(), &cfg);
+        drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        drv.set_shadow_enabled(true);
+        bus.with(|s| s.push_all_feedback());
+        let _ = drv.read_joint_states();
+        // Arm the driver cleanly so all motors are enabled & verified.
+        drv.set_torque(true).expect("initial Damiao enable");
+        clock.advance(Duration::from_millis(10));
+        bus.with(|s| s.push_all_feedback());
+        let _ = drv.read_joint_states();
+        drv.set_rt_mode(true);
+
+        let tx_before = bus.with(|s| s.tx_log.len());
+        let t = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: t + Duration::from_millis(10),
+            rx_remaining: 16,
+            tx_remaining: 16,
+        });
+        let res = drv.begin_torque_budgeted(true, 0);
+        assert!(
+            matches!(res, Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))),
+            "already-enabled Damiao must hit fast-path Done(Confirmed): {res:?}"
+        );
+        let enable_tx_sent = bus.with(|s| {
+            s.tx_log[tx_before..]
+                .iter()
+                .filter(|f| f.dlc == 8 && f.data == damiao::CMD_ENABLE)
+                .count()
+        });
+        assert_eq!(enable_tx_sent, 0, "Damiao fast-path must transmit 0 CMD_ENABLE frames");
+
+        let mut tap = ReleaseTapBuffer::new();
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &res, 7, t);
+        let _ = drv.end_release();
+        let (sent, ambig, _) = count_enable_outcomes(&mut tap, 7);
+        assert_eq!(
+            sent,
+            vec![0; 7],
+            "Damiao already-enabled fast-path must NOT fabricate Sent records: sent={sent:?}"
+        );
+        assert_eq!(ambig, vec![0; 7]);
+    }
+
+    // Shared Feetech transport supporting optional ShortWrite on SYNC_WRITE (TorqueOn).
+    struct FtTestTransport {
+        clock: Arc<MockClock>,
+        rx: VecDeque<u8>,
+        short_write_sync: bool,
+    }
+    impl FtTestTransport {
+        fn push_pos(rx: &mut VecDeque<u8>, id: u8, count: usize) {
+            let mut params = vec![0u8; count];
+            if count >= 2 {
+                params[0..2].copy_from_slice(&2048u16.to_le_bytes());
+            }
+            let len = (params.len() + 2) as u8;
+            let mut pkt = vec![0xFF, 0xFF, id, len, 0x00];
+            pkt.extend_from_slice(&params);
+            let sum: u8 = pkt[2..].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            pkt.push(!sum);
+            rx.extend(pkt);
+        }
+        fn handle_tx(&mut self, data: &[u8]) -> Result<(), armd::transport::BoundedIoError> {
+            if data.len() >= 6 && data[0] == 0xFF && data[1] == 0xFF {
+                if self.short_write_sync && data[4] == ft_wire::INST_SYNC_WRITE {
+                    return Err(armd::transport::BoundedIoError::ShortWrite { written: 3 });
+                }
+                if data[4] == ft_wire::INST_READ && data.len() >= 7 {
+                    Self::push_pos(&mut self.rx, data[2], data[6] as usize);
+                } else if data[4] == ft_wire::INST_SYNC_READ && data.len() >= 8 {
+                    let count = data[6] as usize;
+                    for &sid in &data[7..data.len() - 1] {
+                        Self::push_pos(&mut self.rx, sid, count);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+    impl Transport for FtTestTransport {
+        fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { let _ = self.handle_tx(d); Ok(d.len()) }
+        fn write_all(&mut self, d: &[u8]) -> Result<(), TransportError> { let _ = self.handle_tx(d); Ok(()) }
+        fn read(&mut self, b: &mut [u8]) -> Result<usize, TransportError> {
+            if self.rx.is_empty() { return Err(TransportError::WouldBlock); }
+            let n = b.len().min(self.rx.len());
+            for x in b.iter_mut().take(n) { *x = self.rx.pop_front().unwrap(); }
+            Ok(n)
+        }
+        fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+        fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.clock.clone() as Arc<dyn DriverClock>) }
+        fn supports_bounded_io(&self) -> bool { true }
+        fn write_bounded(&mut self, d: &[u8], _: Instant) -> Result<(), armd::transport::BoundedIoError> { self.handle_tx(d) }
+        fn write_bounded_fenced(&mut self, d: &[u8], dl: Instant, check: &mut dyn FnMut() -> bool) -> Result<(), armd::transport::BoundedIoError> {
+            if !check() { return Err(armd::transport::BoundedIoError::Fenced); }
+            self.write_bounded(d, dl)
+        }
+        fn read_bounded(&mut self, b: &mut [u8], _: Instant) -> Result<usize, armd::transport::BoundedIoError> { self.try_read_nonblocking(b) }
+        fn read_bounded_fenced(&mut self, b: &mut [u8], dl: Instant, check: &mut dyn FnMut() -> bool) -> Result<usize, armd::transport::BoundedIoError> {
+            if !check() { return Err(armd::transport::BoundedIoError::Fenced); }
+            self.read_bounded(b, dl)
+        }
+        fn try_read_nonblocking(&mut self, b: &mut [u8]) -> Result<usize, armd::transport::BoundedIoError> {
+            let n = b.len().min(self.rx.len());
+            for x in b.iter_mut().take(n) { *x = self.rx.pop_front().unwrap(); }
+            Ok(n)
+        }
+        fn clear_input_nonblocking(&mut self) -> Result<(), armd::transport::BoundedIoError> { self.rx.clear(); Ok(()) }
+        fn tx_outq_bytes(&self) -> Option<usize> { Some(0) }
+    }
+
+    let make_ft = |clock: Arc<MockClock>, short_write_sync: bool| -> FeetechArmDriver<FtTestTransport> {
+        let mut drv = FeetechArmDriver::new(
+            FtTestTransport { clock: clock.clone(), rx: VecDeque::new(), short_write_sync },
+            vec![1, 2],
+        )
+        .with_tx_echo(Some(false))
+        .with_calibrated(true);
+        drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        drv.set_abort_flag(Arc::new(AtomicBool::new(false)));
+        drv.set_rt_mode(true);
+        drv.set_shadow_enabled(true);
+        // Seed valid feedback across 2 releases (`read_joint_states_budgeted` + `service_post_output`).
+        let mut states = vec![JointState::default(); 2];
+        for seq in 1..=2u64 {
+            clock.advance(Duration::from_millis(20));
+            let now = clock.now();
+            let cutoff = now + Duration::from_millis(10);
+            drv.begin_release(ReleaseIo {
+                release_seq: seq,
+                tx_cutoff: cutoff,
+                rx_remaining: 64,
+                tx_remaining: 8,
+            });
+            let _ = drv.read_joint_states_budgeted(&mut states, cutoff, 64);
+            let _ = drv.service_post_output();
+            let _ = drv.read_cached_joint_states_into(&mut states);
+            let _ = drv.end_release();
+        }
+        assert!(drv.is_feedback_valid(), "Feetech feedback must be valid before enable");
+        drv
+    };
+
+    // --- 2. Real Feetech `Done(Unconfirmed)` expired BEFORE transmission ---
+    {
+        let clock = Arc::new(MockClock::new());
+        let mut drv = make_ft(clock.clone(), false);
+        let mut tap = ReleaseTapBuffer::new();
+
+        clock.advance(Duration::from_millis(20));
+        let t1 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 2,
+            tx_cutoff: t1 + Duration::from_millis(10),
+            rx_remaining: 64,
+            tx_remaining: 3,
+        });
+        let r1 = drv.begin_torque_budgeted(true, 0);
+        assert!(matches!(r1, Ok(TorqueProgress::Pending { .. })), "Feetech begin enable: {r1:?}");
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r1, 2, t1);
+        let _ = drv.end_release();
+
+        // Advance past TORQUE_WINDOW (500 ms) WITHOUT ever transmitting TorqueOn -> Done(Unconfirmed).
+        clock.advance(Duration::from_millis(600));
+        let t2 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 3,
+            tx_cutoff: t2 + Duration::from_millis(10),
+            rx_remaining: 64,
+            tx_remaining: 3,
+        });
+        let r2 = drv.poll_torque_budgeted(t2 + Duration::from_millis(10), 0);
+        assert!(
+            matches!(r2, Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))),
+            "expired Feetech enable before tx must return Done(Unconfirmed): {r2:?}"
+        );
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r2, 2, t2);
+        let _ = drv.end_release();
+
+        let (sent, ambig, _) = count_enable_outcomes(&mut tap, 2);
+        assert_eq!(
+            sent,
+            vec![0, 0],
+            "Feetech Done(Unconfirmed) without transmission must NOT fabricate Sent: sent={sent:?}"
+        );
+        assert_eq!(ambig, vec![0, 0]);
+    }
+
+    // --- 3. Real Feetech `Tx::Unproven` short write -> classified as Ambiguous, NEVER Sent ---
+    {
+        let clock = Arc::new(MockClock::new());
+        let mut drv = make_ft(clock.clone(), true);
+        let mut tap = ReleaseTapBuffer::new();
+
+        clock.advance(Duration::from_millis(20));
+        let t1 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 2,
+            tx_cutoff: t1 + Duration::from_millis(10),
+            rx_remaining: 64,
+            tx_remaining: 3,
+        });
+        let r1 = drv.begin_torque_budgeted(true, 0);
+        assert!(matches!(r1, Ok(TorqueProgress::Pending { .. })), "Feetech begin enable: {r1:?}");
+        // `service_post_output()` drives Feetech `Phase::Preseed` -> `rt_goal(TxClass::TorqueOn)` ->
+        // transport returns `ShortWrite` -> `Tx::Unproven`!
+        let _ = drv.service_post_output();
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r1, 2, t1);
+        let _ = drv.end_release();
+
+        // Next release poll must NOT duplicate the `Ambiguous` record or fabricate `Sent`.
+        clock.advance(Duration::from_millis(20));
+        let t2 = clock.now();
+        drv.begin_release(ReleaseIo {
+            release_seq: 3,
+            tx_cutoff: t2 + Duration::from_millis(10),
+            rx_remaining: 64,
+            tx_remaining: 3,
+        });
+        let r2 = drv.poll_torque_budgeted(t2 + Duration::from_millis(10), 0);
+        tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &r2, 2, t2);
+        let _ = drv.end_release();
+
+        let (sent, ambig, attrs) = count_enable_outcomes(&mut tap, 2);
+        assert_eq!(
+            sent,
+            vec![0, 0],
+            "Feetech Tx::Unproven short write must NOT be classified as Sent: sent={sent:?}"
+        );
+        assert_eq!(
+            ambig,
+            vec![1, 1],
+            "Feetech Tx::Unproven short write must be classified as Ambiguous across batch: ambig={ambig:?}"
+        );
+        assert_eq!(attrs, vec![DispatchAttribution::Batch]);
     }
 }
 

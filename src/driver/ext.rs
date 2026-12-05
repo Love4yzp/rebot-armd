@@ -1235,6 +1235,12 @@ pub trait ShadowExt {
         0
     }
 
+    /// Pure read-only bitmask of axes for which an enable write suffered an ambiguous/unproven
+    /// short write or hard transport error in the current enable sequence (`Ambiguous`, never `Sent`).
+    fn enable_unproven_mask(&self) -> u64 {
+        0
+    }
+
     /// Copy-only read of the driver's stored absolute expiry for the currently active enable
     /// transition (`None` when terminal or when the backend does not store a transition expiry).
     fn active_enable_expires(&self) -> Option<Instant> {

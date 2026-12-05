@@ -214,6 +214,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             enable_frames_sent_any: false,
             #[cfg(not(target_arch = "wasm32"))]
             shadow_enable_dispatched_mask: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            shadow_enable_unproven_mask: 0,
             enable_timeout_restore_attempted: false,
             last_timeout_unset: None,
             enable_timeout_readbacks: [None; crate::rt_core::mailbox::MAX_DOF],
@@ -265,6 +267,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.shadow_enable_dispatched_mask = 0;
+            self.shadow_enable_unproven_mask = 0;
         }
     }
 
@@ -1342,6 +1345,9 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     /// Shadow-only per-attempt bitmask of axes whose `CMD_ENABLE` frame actually transmitted on CAN.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::driver::can_servo) shadow_enable_dispatched_mask: u64,
+    /// Shadow-only per-attempt bitmask of axes whose `CMD_ENABLE` had ambiguous hard-error delivery.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::can_servo) shadow_enable_unproven_mask: u64,
     /// This enable attempt already wrote TIMEOUT to motors that read back unset.
     pub(in crate::driver::can_servo) enable_timeout_restore_attempted: bool,
     /// Attempt-scoped multi-joint `RID_TIMEOUT` mismatch recorded during enable preflight.

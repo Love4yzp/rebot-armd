@@ -129,6 +129,12 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pub(in crate::driver::bus_servo) disable_dispatch_history: [Option<crate::driver::ShadowDisableDispatch>; 8],
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::driver::bus_servo) disable_dispatch_seq: u64,
+    /// Shadow-only distinction between `Tx::Proven` and `Tx::Unproven` enable writes in the
+    /// active enable attempt (never alters live `enable_dispatched` semantics).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::bus_servo) shadow_enable_proven: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::bus_servo) shadow_enable_unproven: bool,
 }
 
 impl FeetechRt {
@@ -166,6 +172,10 @@ impl FeetechRt {
             disable_dispatch_history: [None; 8],
             #[cfg(not(target_arch = "wasm32"))]
             disable_dispatch_seq: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            shadow_enable_proven: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            shadow_enable_unproven: false,
         }
     }
 
@@ -546,6 +556,11 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.rt.finished = None;
         self.rt.goal_monitor_until = None;
         self.rt.enable_survey = (self.feetech_qualification && disable.is_none()).then(EnableSurvey::new);
+        #[cfg(not(target_arch = "wasm32"))]
+        if disable.is_none() {
+            self.rt.shadow_enable_proven = false;
+            self.rt.shadow_enable_unproven = false;
+        }
         if let Some(ctx) = requested_ctx {
             self.rt.disable_keys.commit_started(ctx);
         } else {
@@ -999,6 +1014,14 @@ impl<T: Transport> FeetechArmDriver<T> {
                     .legacy_goal_proof
                     .fill(LegacyGoalProof::Unverified);
                 self.rt.enable_dispatched = true;
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(tx, Tx::Proven { .. }) {
+                    self.rt.shadow_enable_proven = true;
+                    self.rt.shadow_enable_unproven = false;
+                } else {
+                    self.rt.shadow_enable_proven = false;
+                    self.rt.shadow_enable_unproven = true;
+                }
                 self.torque_enable_commanded = true;
                 self.disable_dispatched_mask = 0;
                 if let Some(survey) = &mut self.rt.enable_survey {

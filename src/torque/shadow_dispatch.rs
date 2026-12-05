@@ -38,10 +38,10 @@ pub struct EnableTapWrite {
     pub attribution: DispatchAttribution,
 }
 
-/// Fixed-size zero-allocation plan of 0..=2 write observations for a single enable start/poll tap.
+/// Fixed-size zero-allocation plan of 0..=3 write observations for a single enable start/poll tap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnableTapPlan {
-    pub writes: [Option<EnableTapWrite>; 2],
+    pub writes: [Option<EnableTapWrite>; 3],
 }
 
 impl EnableTapPlan {
@@ -53,18 +53,23 @@ impl EnableTapPlan {
 
 /// Compute the exact write observation(s) for one post-call `WriteKind::Enable` progress tap.
 ///
-/// Updates `*seen_mask` in place so each dispatched axis is emitted at most once across the
-/// enable attempt, and resets `*seen_mask = 0` on terminal `Done` or `Err`.
+/// Separates actual wire dispatch outcomes (`cur_proven` -> `Sent`, `cur_unproven` -> `Ambiguous`)
+/// from handshake completion (`Done`), so terminal `Done` never fabricates sends for axes that
+/// were not transmitted (e.g. Damiao already-enabled fast-path or Feetech `Done(Unconfirmed)`
+/// expired before transmission). Updates `*seen_mask` in place so each axis is emitted at most
+/// once per attempt, and resets `*seen_mask = 0` on terminal `Done` or `Err`.
 pub fn plan_enable_progress_tap(
     seen_mask: &mut u64,
-    cur_en: u64,
+    cur_proven: u64,
+    cur_unproven: u64,
     full_mask: u64,
     driver_attr: DispatchAttribution,
     stages_own: bool,
     res: &Result<TorqueProgress, ArmDriverError>,
 ) -> EnableTapPlan {
     if stages_own {
-        let already_dispatched = (cur_en & full_mask) != 0 || (*seen_mask & full_mask) != 0;
+        let already_dispatched =
+            ((cur_proven | cur_unproven) & full_mask) != 0 || (*seen_mask & full_mask) != 0;
         *seen_mask = 0;
         return match res {
             Ok(_) => EnableTapPlan::default(),
@@ -81,6 +86,7 @@ pub fn plan_enable_progress_tap(
                                 attribution: DispatchAttribution::Batch,
                             }),
                             None,
+                            None,
                         ],
                     }
                 }
@@ -89,63 +95,47 @@ pub fn plan_enable_progress_tap(
     }
 
     let prev_seen = *seen_mask & full_mask;
-    let cur = cur_en & full_mask;
-    let new_en = cur & !prev_seen;
+    let cur_sent = cur_proven & full_mask;
+    let cur_ambig = (cur_unproven & !cur_sent) & full_mask;
+    let new_sent = cur_sent & !prev_seen;
+    let new_ambig = cur_ambig & !prev_seen;
+
+    let mut writes = [None; 3];
+    let mut idx = 0usize;
+    if new_sent != 0 {
+        writes[idx] = Some(EnableTapWrite {
+            target_mask: new_sent,
+            sent_mask: new_sent,
+            unsent_outcome: MotorWriteOutcome::NotTargeted,
+            attribution: driver_attr,
+        });
+        idx += 1;
+    }
+    if new_ambig != 0 {
+        writes[idx] = Some(EnableTapWrite {
+            target_mask: new_ambig,
+            sent_mask: 0,
+            unsent_outcome: MotorWriteOutcome::Ambiguous,
+            attribution: driver_attr,
+        });
+        idx += 1;
+    }
 
     match res {
         Ok(TorqueProgress::Pending { .. }) => {
-            *seen_mask = prev_seen | new_en;
-            if new_en != 0 {
-                EnableTapPlan {
-                    writes: [
-                        Some(EnableTapWrite {
-                            target_mask: new_en,
-                            sent_mask: new_en,
-                            unsent_outcome: MotorWriteOutcome::NotTargeted,
-                            attribution: driver_attr,
-                        }),
-                        None,
-                    ],
-                }
-            } else {
-                EnableTapPlan::default()
-            }
+            *seen_mask = prev_seen | new_sent | new_ambig;
+            EnableTapPlan { writes }
         }
         Ok(TorqueProgress::Done(_)) => {
-            let remaining = full_mask & !prev_seen;
+            // Never fabricate `Sent` for axes that were not actually transmitted on wire.
             *seen_mask = 0;
-            if remaining != 0 {
-                EnableTapPlan {
-                    writes: [
-                        Some(EnableTapWrite {
-                            target_mask: remaining,
-                            sent_mask: remaining,
-                            unsent_outcome: MotorWriteOutcome::NotTargeted,
-                            attribution: driver_attr,
-                        }),
-                        None,
-                    ],
-                }
-            } else {
-                EnableTapPlan::default()
-            }
+            EnableTapPlan { writes }
         }
         Err(err) => {
-            let dispatched = prev_seen | cur;
+            let dispatched = prev_seen | cur_sent | cur_ambig;
             let unsent = full_mask & !dispatched;
             *seen_mask = 0;
-            let mut writes = [None; 2];
-            let mut idx = 0usize;
-            if new_en != 0 {
-                writes[idx] = Some(EnableTapWrite {
-                    target_mask: new_en,
-                    sent_mask: new_en,
-                    unsent_outcome: MotorWriteOutcome::NotTargeted,
-                    attribution: driver_attr,
-                });
-                idx += 1;
-            }
-            if unsent != 0 {
+            if unsent != 0 && idx < writes.len() {
                 let (tgt, attr) = if dispatched != 0 && driver_attr == DispatchAttribution::PerAxis
                 {
                     (1u64 << unsent.trailing_zeros(), DispatchAttribution::PerAxis)

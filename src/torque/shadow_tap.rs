@@ -771,6 +771,7 @@ impl ReleaseTapBuffer {
                 let plan = plan_enable_progress_tap(
                     &mut self.seen_enable_dispatched_mask,
                     sh.enable_dispatched_mask(),
+                    sh.enable_unproven_mask(),
                     full_mask,
                     sh.enable_dispatch_attribution(),
                     sh.stages_own_write_results(),

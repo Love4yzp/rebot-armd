@@ -105,7 +105,15 @@ impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
     }
 
     fn enable_dispatched_mask(&self) -> u64 {
-        if self.rt.active && self.rt.enable_dispatched {
+        if self.rt.active && self.rt.shadow_enable_proven {
+            self.axis_mask()
+        } else {
+            0
+        }
+    }
+
+    fn enable_unproven_mask(&self) -> u64 {
+        if self.rt.active && self.rt.shadow_enable_unproven {
             self.axis_mask()
         } else {
             0

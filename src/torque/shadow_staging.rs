@@ -273,35 +273,40 @@ fn retire_driver_staging_buf(boxed: Box<DriverStagingBuf>) {
 }
 
 #[cfg(any(test, feature = "testing"))]
-static TEST_FOREIGN_RECLAIM_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+static TEST_FOREIGN_RECLAIM_HOOK_TARGET: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(any(test, feature = "testing"))]
 static TEST_FOREIGN_RECLAIM_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
     std::sync::Mutex::new(None);
 
 /// Test-only hook invoked inside `reclaim_retired_driver_staging` right AFTER subtracting
-/// `staging_live_undrained`/`staging_live_dropped` and BEFORE publishing the cutoff/loss counts.
+/// `staging_live_undrained`/`staging_live_dropped` and BEFORE publishing the cutoff/loss counts,
+/// scoped strictly to the specified `ShadowOverflowAtomics` address (`target_ptr`).
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub fn set_test_foreign_reclaim_after_claim_hook(hook: Option<Box<dyn Fn() + Send + Sync>>) {
-    let armed = hook.is_some();
+pub fn set_test_foreign_reclaim_after_claim_hook(
+    target_ptr: usize,
+    hook: Option<Box<dyn Fn() + Send + Sync>>,
+) {
+    let target = if hook.is_some() { target_ptr as u64 } else { 0 };
     *TEST_FOREIGN_RECLAIM_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = hook;
-    TEST_FOREIGN_RECLAIM_HOOK_ARMED.store(armed, Ordering::Release);
+    TEST_FOREIGN_RECLAIM_HOOK_TARGET.store(target, Ordering::Release);
 }
 
 #[cfg(any(test, feature = "testing"))]
 #[inline]
-fn run_test_foreign_reclaim_after_claim_hook() {
-    if !TEST_FOREIGN_RECLAIM_HOOK_ARMED.load(Ordering::Acquire) {
+fn run_test_foreign_reclaim_after_claim_hook(ov: &Arc<ShadowOverflowAtomics>) {
+    let target = TEST_FOREIGN_RECLAIM_HOOK_TARGET.load(Ordering::Acquire);
+    if target == 0 || target != (Arc::as_ptr(ov) as usize as u64) {
         return;
     }
     let hook = TEST_FOREIGN_RECLAIM_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    TEST_FOREIGN_RECLAIM_HOOK_ARMED.store(false, Ordering::Release);
+    TEST_FOREIGN_RECLAIM_HOOK_TARGET.store(0, Ordering::Release);
     if let Some(f) = hook {
         f();
     }
@@ -325,7 +330,7 @@ pub(super) fn reclaim_retired_driver_staging() {
                 let claimed_u = claim_up_to(&ov.staging_live_undrained, node.undrained_at_exit);
                 let claimed_d = claim_up_to(&ov.staging_live_dropped, node.dropped_at_exit);
                 #[cfg(any(test, feature = "testing"))]
-                run_test_foreign_reclaim_after_claim_hook();
+                run_test_foreign_reclaim_after_claim_hook(ov);
                 if claimed_u > 0 || claimed_d > 0 {
                     ov.record_driver_staging_exit_loss(None, claimed_u, claimed_d);
                 }
