@@ -234,7 +234,8 @@ def test_depth_off_keeps_mode_and_trigger_bodies():
                  "detector_mode"}  # sim-only: which detector backend serves yolo (2853959)
     result_keys = {"api_version", "success", "mode", "frame_id", "ts_ms", "mono", "physics_time", "physics_step",
                    "inference_time_ms", "width", "height", "pipelines", "detections", "count", "family",
-                   "undistorted", "rejected", "markers", "model_generation"}
+                   "undistorted", "rejected", "markers", "model_generation",
+                   "instance_id"}  # provider instance id on trigger bodies (cf4ffeac)
     for depth in (None, DepthModel("off")):
         srv, base = _api(depth)
         try:
