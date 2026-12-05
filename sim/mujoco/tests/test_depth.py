@@ -230,10 +230,12 @@ def test_depth_off_keeps_mode_and_trigger_bodies():
     mode_keys = {"api_version", "mode", "modes", "pipelines", "last_active_mode", "enabled", "processing", "fps",
                  "active_fps", "idle_fps", "fps_range", "camera_fps", "measured", "trigger", "per_request_pipelines",
                  "subscriptions", "max_fps", "continuous", "available", "model", "family", "mask_focus", "models", "ion",
-                 "intrinsics"}  # /api/calibration/intrinsics body (calibration wizard)
+                 "intrinsics",  # /api/calibration/intrinsics body (calibration wizard)
+                 "detector_mode"}  # sim-only: which detector backend serves yolo (2853959)
     result_keys = {"api_version", "success", "mode", "frame_id", "ts_ms", "mono", "physics_time", "physics_step",
                    "inference_time_ms", "width", "height", "pipelines", "detections", "count", "family",
-                   "undistorted", "rejected", "markers", "model_generation"}
+                   "undistorted", "rejected", "markers", "model_generation",
+                   "instance_id"}  # provider instance id on trigger bodies (cf4ffeac)
     for depth in (None, DepthModel("off")):
         srv, base = _api(depth)
         try:
