@@ -6,7 +6,6 @@
     "sim/mujoco/src/rebot_sim/perception.py": 3656,
     "src/api/sandbox.rs": 8656,
     "src/diagnostics/tick.rs": 3337,
-    "src/measure_multiview.rs": 3315,
     "src/mit.rs": 7042,
     "src/model.rs": 4624,
     "src/motion.rs": 3577,
