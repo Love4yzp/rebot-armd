@@ -4,7 +4,7 @@
 
 `rebot-armd` for the Seeed reCamera (SG2002), shipped in the `rebot-teleop` package. Follows 1.6.4. 1.6.5 was not released separately; this release contains everything after `v1.6.4`.
 
-Released 2026-12-05. Tag `v1.6.6` on commit `83bd397d` (version bump `9b2fd4cf`).
+Released 2026-12-05 as tag `v1.6.6`. The code, the gate run and the assets are from commit `83bd397d` (version bump `9b2fd4cf`); the tagged commit adds only these notes.
 
 Hardware results are from the SO-ARM101 only. The B601-DM (Damiao) was not available on 2026-12-04 and 2026-12-05 and was **not tested on the final build**. The last B601-DM runs used `1.6.5~dev4` (legacy-deletion step 1 and jog changes). See "Tested". Unless a line says "measured on the SO-ARM101" or "measured on the B601-DM", results are host, mock or simulation results.
 
