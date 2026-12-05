@@ -1971,6 +1971,7 @@ impl SupervisorInner {
         );
         let gravity_output_enabled = self.gravity_output_enabled();
         self.tick_phase(1);
+        let cmd_submit_s = self.start_time.elapsed().as_secs_f64();
         // Hold only while torque may be active and fresh valid feedback permits output.
         // Pending disable and invalid feedback suppress ordinary commands; reconnect resynchronizes first.
         let mut tick_output = TickOutput::None;
@@ -2405,9 +2406,7 @@ impl SupervisorInner {
         );
         self.tick_phase(3);
         let timestamp = self.start_time.elapsed().as_secs_f64();
-
-        // 5. Record frame (and read-only timing telemetry) if episode recording is active.
-        self.push_recorder_sample(timestamp);
+        self.push_recorder_sample(timestamp, cmd_submit_s);
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mut leg_budget) = legacy_ledger {

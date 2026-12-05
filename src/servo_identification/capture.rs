@@ -3,7 +3,12 @@
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::recorder::RecorderSample;
 
+use super::fit::resolve_command_times;
 use super::types::TrialSegment;
+
+/// Default maximum per-axis RX age allowed during capture completeness audit (matches
+/// `admission::DEFAULT_MAX_FEEDBACK_AGE_MS`).
+pub const DEFAULT_CAPTURE_MAX_RX_AGE_S: f64 = 0.25;
 
 /// Per-axis capture integrity and feedback refresh interval statistics.
 #[derive(Debug, Clone, PartialEq)]
@@ -12,6 +17,7 @@ pub struct AxisCaptureStats {
     pub fresh_samples: usize,
     pub coalesced_events: usize,
     pub non_monotonic_events: usize,
+    pub stale_rx_events: usize,
     pub period_p50_s: Option<f64>,
     pub period_p95_s: Option<f64>,
     pub feedback_hold_ticks: u32,
@@ -26,6 +32,7 @@ pub struct CaptureAudit {
     pub dropped_samples: u64,
     pub release_gaps: usize,
     pub coalesced_axes: Vec<usize>,
+    pub stale_axes: Vec<usize>,
     pub per_axis: Vec<AxisCaptureStats>,
 }
 
@@ -46,14 +53,35 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
 
 /// Audit a captured stream of control-release samples for drops, release-sequence gaps,
 /// unverified per-frame sequence counters, per-axis coalesced feedback (`seq` jump > 1),
-/// and actual reply-receive feedback refresh intervals.
+/// per-axis RX staleness beyond [`DEFAULT_CAPTURE_MAX_RX_AGE_S`], and actual reply-receive
+/// feedback refresh intervals.
 pub fn audit_capture(
     samples: &[RecorderSample],
     dropped_samples: u64,
     axes: &[usize],
     tick_period_s: f64,
 ) -> CaptureAudit {
+    audit_capture_with_max_rx_age(
+        samples,
+        dropped_samples,
+        axes,
+        tick_period_s,
+        DEFAULT_CAPTURE_MAX_RX_AGE_S,
+    )
+}
+
+/// Same as [`audit_capture`], enforcing an explicit per-axis RX age budget (`max_rx_age_s`).
+/// Repeated `(feedback_seq, feedback_rx_s)` pairs are allowed while RX age stays within budget.
+pub fn audit_capture_with_max_rx_age(
+    samples: &[RecorderSample],
+    dropped_samples: u64,
+    axes: &[usize],
+    tick_period_s: f64,
+    max_rx_age_s: f64,
+) -> CaptureAudit {
     let sequence_unverified = samples.is_empty() || samples.iter().any(|s| !s.sequence_verified);
+    let cmd_times = resolve_command_times(samples, tick_period_s);
+    let budget_valid = max_rx_age_s.is_finite() && max_rx_age_s > 0.0;
 
     let mut release_gaps = 0usize;
     for pair in samples.windows(2) {
@@ -66,6 +94,7 @@ pub fn audit_capture(
 
     let mut per_axis = Vec::with_capacity(axes.len());
     let mut coalesced_axes = Vec::new();
+    let mut stale_axes = Vec::new();
     let mut any_non_monotonic = false;
 
     for &joint in axes {
@@ -78,12 +107,17 @@ pub fn audit_capture(
         let mut fresh_samples = 0usize;
         let mut coalesced_events = 0usize;
         let mut non_monotonic_events = 0usize;
+        let mut stale_rx_events = 0usize;
         let mut rx_intervals: Vec<f64> = Vec::new();
         let mut rel_intervals: Vec<f64> = Vec::new();
 
-        for s in samples {
+        for (k, s) in samples.iter().enumerate() {
             let seq = s.feedback_seq[joint];
             let rx_s = s.feedback_rx_s[joint];
+            let cmd_t = cmd_times[k];
+            if !budget_valid || !rx_s.is_finite() || (cmd_t - rx_s) > max_rx_age_s + 1e-6 {
+                stale_rx_events += 1;
+            }
             match prev_seq {
                 None => {
                     prev_seq = Some(seq);
@@ -147,6 +181,9 @@ pub fn audit_capture(
         if coalesced_events > 0 {
             coalesced_axes.push(joint);
         }
+        if stale_rx_events > 0 {
+            stale_axes.push(joint);
+        }
         if non_monotonic_events > 0 {
             any_non_monotonic = true;
         }
@@ -155,6 +192,7 @@ pub fn audit_capture(
             fresh_samples,
             coalesced_events,
             non_monotonic_events,
+            stale_rx_events,
             period_p50_s,
             period_p95_s,
             feedback_hold_ticks,
@@ -165,6 +203,7 @@ pub fn audit_capture(
         && dropped_samples == 0
         && release_gaps == 0
         && coalesced_axes.is_empty()
+        && stale_axes.is_empty()
         && !any_non_monotonic
         && !samples.is_empty();
 
@@ -174,6 +213,7 @@ pub fn audit_capture(
         dropped_samples,
         release_gaps,
         coalesced_axes,
+        stale_axes,
         per_axis,
     }
 }

@@ -1146,24 +1146,28 @@ async fn merge_b3_epoch_mirror_sync_and_i16_gripper_calibrate_admission_and_fifo
         let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
 
         // Saturated terminal FIFO refuses /api/v1/action/gripper_calibrate with 503 TERMINALS_BUSY.
+        // Seed the FIFO with two stationary actions and wait for each terminal while dispatch is
+        // paused so the arm never moves during planning and never races the start-state fence.
+        let hold_pos = sup.fresh_snapshot(None).await.unwrap().rt.commanded_positions.clone();
         sup.test_set_terminal_dispatch_paused(true);
-        for k in 0..2u64 {
+        for expected in 1..=2usize {
             let ack = rpc(&mut ws, gen, ep, "/api/v1/motion/jog", json!({
-                "target_positions": [0.1 * (k + 1) as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                "duration_secs": 2.0
+                "target_positions": hold_pos,
+                "duration_secs": 0.05
             })).await;
-            assert_eq!(ack["type"], "command_ack", "{ack}");
+            assert_eq!(ack["type"], "command_ack", "seed action {expected}: {ack}");
+            wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == expected).await;
+            assert_eq!(sup.test_pending_terminal_count(), expected);
         }
-        wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == 1).await;
-        assert_eq!(rpc(&mut ws, gen, ep, "/api/v1/motion/stop", json!({})).await["type"], "command_ack");
-        wait_until(Duration::from_secs(2), || sup.test_pending_terminal_count() == 2).await;
         let busy = rpc(&mut ws, gen, ep, armd::gripper_calib::CALIBRATE_PATH, json!({})).await;
         assert_eq!(
             (busy["type"].as_str(), busy["status"].as_u64(), busy["code"].as_str()),
             (Some("command_reject"), Some(503), Some("TERMINALS_BUSY")),
             "{busy}"
         );
-        assert!(!sup.fresh_snapshot(None).await.unwrap().rt.calibration_busy);
+        let snap_busy = sup.fresh_snapshot(None).await.unwrap();
+        assert!(!snap_busy.rt.calibration_busy);
+        assert!(snap_busy.obs.action.as_ref().is_none_or(|a| !a.is_running() && a.kind != "gripper_calibrate"));
         sup.test_set_terminal_dispatch_paused(false);
         wait_until(Duration::from_secs(3), || sup.test_pending_terminal_count() == 0).await;
 

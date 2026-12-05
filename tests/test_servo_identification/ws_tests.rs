@@ -206,13 +206,19 @@ async fn ws_e2e_through_real_recorder_and_tick_ordering_plus_raw_sample_gating()
     for s in &col_raw.samples {
         assert!(s.sequence_verified, "mock/driver sequence_verified must be true");
         assert!(s.capture_raw);
+        assert!(
+            s.telemetry.cmd_submit_valid && s.telemetry.cmd_submit_t <= s.timestamp + 1e-6,
+            "cmd_submit_t ({}) must be valid and <= timestamp ({})",
+            s.telemetry.cmd_submit_t,
+            s.timestamp
+        );
         for j in 0..6 {
             assert!(
-                s.feedback_rx_s[j].is_finite() && s.feedback_rx_s[j] <= s.command_release_s + 1e-6,
-                "poll-before-push violated on J{}: rx={} > release={}",
+                s.feedback_rx_s[j].is_finite() && s.feedback_rx_s[j] <= s.telemetry.cmd_submit_t + 1e-6,
+                "poll-before-push violated on J{}: rx={} > cmd_submit_t={}",
                 j + 1,
                 s.feedback_rx_s[j],
-                s.command_release_s
+                s.telemetry.cmd_submit_t
             );
         }
     }

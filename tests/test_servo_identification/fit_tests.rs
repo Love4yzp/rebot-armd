@@ -3,9 +3,9 @@
 use armd::jog::lag::JogLagPolicy;
 use armd::rt_core::recorder::DriverSubmitStatus;
 use armd::servo_identification::{
-    audit_capture, build_report_and_preview, fit_joint, JointFitInput, JointIdStatus,
-    ProposalIdentity, SegmentKind, CODE_FEEDBACK_CAPTURE_INCOMPLETE, CODE_INSUFFICIENT_EXCITATION,
-    CODE_NON_REPEATABLE, CODE_POOR_FIT, CODE_UNIDENTIFIABLE_DELAY,
+    audit_capture, audit_capture_with_max_rx_age, build_report_and_preview, fit_joint,
+    JointFitInput, JointIdStatus, ProposalIdentity, SegmentKind, CODE_FEEDBACK_CAPTURE_INCOMPLETE,
+    CODE_INSUFFICIENT_EXCITATION, CODE_NON_REPEATABLE, CODE_POOR_FIT, CODE_UNIDENTIFIABLE_DELAY,
 };
 use armd::supervisor::mock_servo::{MockServoModel, STS3215_QUANT_RAD};
 use armd::ArmConfig;
@@ -603,5 +603,95 @@ fn capture_audit_sequence_unverified_deferred_releases_partial_preview_and_susta
         r_short.max_sustained_ramp_vel_rad_s.is_none(),
         "ramp with < 5 samples must not report sustained velocity: {:?}",
         r_short.max_sustained_ramp_vel_rad_s
+    );
+}
+
+#[test]
+fn capture_audit_accepts_legal_hold_and_refuses_expired_hold_with_continuous_release_seq() {
+    let config = ArmConfig::rebot_dm();
+    let joints = vec![0usize];
+    let dt = 1.0 / f64::from(config.control_frequency_hz);
+    let (base_samples, segments) = run_deterministic_mock_capture(
+        &config,
+        "damiao_posvel",
+        &joints,
+        0.02,
+        0.02,
+        2,
+        0.1,
+        1.5,
+        0.0,
+        0.0,
+        31,
+    );
+
+    let with_hold = |hold_start: usize, hold_ticks: usize| {
+        let mut out = base_samples.clone();
+        let held_rx = out[hold_start].feedback_rx_s[0];
+        let held_seq = out[hold_start].feedback_seq[0];
+        let mut cur_seq = held_seq;
+        for (idx, s) in out.iter_mut().enumerate().skip(hold_start) {
+            if idx < hold_start + hold_ticks {
+                s.feedback_rx_s[0] = held_rx;
+                s.feedback_seq[0] = held_seq;
+            } else {
+                cur_seq += 1;
+                s.feedback_seq[0] = cur_seq;
+            }
+        }
+        out
+    };
+
+    // Legal 3-tick hold (~40.5 ms <= 250 ms budget) with continuous release_seq: passes audit.
+    let legal = with_hold(20, 3);
+    let audit_legal = audit_capture(&legal, 0, &joints, dt);
+    assert!(audit_legal.capture_complete, "legal hold rejected: {audit_legal:?}");
+    let r_legal = fit_joint(&JointFitInput {
+        joint_index: 0,
+        joint_name: "J1",
+        tick_period_s: dt,
+        following_error_budget_rad: 0.25,
+        is_damiao: true,
+        capture_complete: audit_legal.capture_complete,
+        axis_stats: audit_legal.axis(0),
+        samples: &legal,
+        segments: &segments,
+    });
+    assert!(
+        !r_legal.quality_codes.iter().any(|c| c == CODE_FEEDBACK_CAPTURE_INCOMPLETE),
+        "legal hold must not emit FEEDBACK_CAPTURE_INCOMPLETE: {:?}",
+        r_legal.quality_codes
+    );
+
+    // Expired 20-tick hold (~380.5 ms > 250 ms budget) with continuous release_seq and no seq jump > 1:
+    // must fail completeness and refuse fit with FEEDBACK_CAPTURE_INCOMPLETE.
+    let expired = with_hold(20, 20);
+    let audit_exp = audit_capture(&expired, 0, &joints, dt);
+    assert!(
+        !audit_exp.capture_complete,
+        "expired stale RX hold must fail capture audit: {audit_exp:?}"
+    );
+    assert_eq!(audit_exp.stale_axes, vec![0]);
+    assert!(audit_exp.axis(0).unwrap().stale_rx_events > 0);
+    // Explicit tighter budget (50 ms) rejects a 4-tick (~60.5 ms) hold while 100 ms accepts it.
+    let four_tick = with_hold(20, 4);
+    assert!(audit_capture_with_max_rx_age(&four_tick, 0, &joints, dt, 0.10).capture_complete);
+    assert!(!audit_capture_with_max_rx_age(&four_tick, 0, &joints, dt, 0.05).capture_complete);
+    let r_exp = fit_joint(&JointFitInput {
+        joint_index: 0,
+        joint_name: "J1",
+        tick_period_s: dt,
+        following_error_budget_rad: 0.25,
+        is_damiao: true,
+        capture_complete: audit_exp.capture_complete,
+        axis_stats: audit_exp.axis(0),
+        samples: &expired,
+        segments: &segments,
+    });
+    assert_eq!(r_exp.status, JointIdStatus::Refused);
+    assert!(
+        r_exp.quality_codes.iter().any(|c| c == CODE_FEEDBACK_CAPTURE_INCOMPLETE),
+        "expired hold must emit FEEDBACK_CAPTURE_INCOMPLETE: {:?}",
+        r_exp.quality_codes
     );
 }

@@ -1,6 +1,8 @@
-//! Recorder timing telemetry tests (Task A5-v2a cut):
-//! - 6-column Parquet schema (`timestamp`, `observation.state`, `action`, `release_seq`, `fb_rx_t`,
-//!   `fb_seq`), all 3 timing columns optional/nullable.
+//! Recorder timing telemetry tests (Task A5-v2a + FIX-SID F4):
+//! - 7-column Parquet schema (`timestamp`, `observation.state`, `action`, `release_seq`, `fb_rx_t`,
+//!   `fb_seq`, `cmd_submit_t`), all 4 timing columns optional/nullable.
+//! - `cmd_submit_t` records the pre-submit monotonic timestamp before driver output submission so
+//!   replies arriving before submit returns pair causally with the submitted command.
 //! - Mock recordings (legacy + RT executor): strictly increasing `release_seq`, `fb_rx_t` and
 //!   `fb_seq` null.
 //! - Real `DamiaoArmDriver` correlator fixture: real host `fb_rx_t` (same monotonic clock as
@@ -83,6 +85,7 @@ fn assert_exact_telemetry_schema(path: &std::path::Path) -> Arc<Schema> {
         ("release_seq", &DataType::UInt64, true),
         ("fb_rx_t", &f64_list, true),
         ("fb_seq", &u64_list, true),
+        ("cmd_submit_t", &DataType::Float64, true),
     ];
     assert_eq!(fields, expected, "unexpected Parquet schema: {schema:#?}");
     schema
@@ -138,6 +141,10 @@ async fn mock_recording_emits_schema_increasing_release_seq_and_null_fb() {
         assert!(w[1].release_seq.unwrap() > w[0].release_seq.unwrap());
     }
     assert!(telemetry.iter().all(|t| t.fb_rx_t.is_none() && t.fb_seq.is_none()));
+    for (f, t) in frames.iter().zip(telemetry.iter()) {
+        let cs = t.cmd_submit_t.expect("cmd_submit_t present");
+        assert!(cs.is_finite() && cs >= 0.0 && cs <= f.timestamp + 1e-9, "cmd_submit_t={cs} > ts={}", f.timestamp);
+    }
 
     eprintln!("=== MOCK PARQUET SCHEMA ===");
     for f in schema.fields() {
@@ -179,12 +186,17 @@ async fn mock_executor_recording_emits_telemetry_columns() {
 
     let pq_path = sup.episode_store().await.path_of(&sidecar.id).unwrap();
     assert_exact_telemetry_schema(&pq_path);
+    let frames = read_frames_from_parquet(&pq_path).unwrap();
     let telemetry = read_frame_telemetry_from_parquet(&pq_path).unwrap();
     assert!(telemetry.len() >= 6);
     for w in telemetry.windows(2) {
         assert!(w[1].release_seq.unwrap() > w[0].release_seq.unwrap());
     }
     assert!(telemetry.iter().all(|t| t.fb_rx_t.is_none() && t.fb_seq.is_none()));
+    for (f, t) in frames.iter().zip(telemetry.iter()) {
+        let cs = t.cmd_submit_t.expect("cmd_submit_t present");
+        assert!(cs.is_finite() && cs >= 0.0 && cs <= f.timestamp + 1e-9, "cmd_submit_t={cs} > ts={}", f.timestamp);
+    }
 }
 
 /// Minimal in-memory CAN bus answering Damiao refresh/command frames with real encoded feedback
@@ -373,12 +385,12 @@ fn old_three_column_episodes_and_older_readers_remain_compatible() {
     let report = store.load(&[0.0, 0.0], &["j1".into(), "j2".into()], Some("test"), 50.0).unwrap();
     assert_eq!(report.legacy_adopted, vec!["legacy_ep"]);
 
-    // New 6-column file read by a strict 3-column-only reader (`rebot-dataset` equivalent).
+    // New 7-column file read by a strict 3-column-only reader (`rebot-dataset` equivalent).
     let new_path = dir.path().join("new_ep.parquet");
     let new_tele = vec![
-        FrameTelemetry { release_seq: Some(10), fb_rx_t: Some(vec![Some(0.001), None]), fb_seq: Some(vec![Some(5), None]) },
-        FrameTelemetry { release_seq: Some(11), fb_rx_t: None, fb_seq: None },
-        FrameTelemetry { release_seq: Some(12), fb_rx_t: Some(vec![Some(0.041), Some(0.042)]), fb_seq: Some(vec![Some(6), Some(7)]) },
+        FrameTelemetry { release_seq: Some(10), fb_rx_t: Some(vec![Some(0.001), None]), fb_seq: Some(vec![Some(5), None]), cmd_submit_t: Some(0.000) },
+        FrameTelemetry { release_seq: Some(11), fb_rx_t: None, fb_seq: None, cmd_submit_t: None },
+        FrameTelemetry { release_seq: Some(12), fb_rx_t: Some(vec![Some(0.041), Some(0.042)]), fb_seq: Some(vec![Some(6), Some(7)]), cmd_submit_t: Some(0.039) },
     ];
     write_frames_to_parquet_with_telemetry(&new_path, &read_frames, Some(&new_tele), None).unwrap();
     assert_eq!(read_frame_telemetry_from_parquet(&new_path).unwrap(), new_tele);
@@ -476,4 +488,76 @@ fn telemetry_parquet_error_paths_fail_closed() {
     let mut rdr = ParquetRecordBatchReaderBuilder::try_new(File::open(&ok_path).unwrap()).unwrap().build().unwrap();
     let b = rdr.next().unwrap().unwrap();
     assert!(b.column_by_name("release_seq").unwrap().as_any().downcast_ref::<UInt64Array>().is_some());
+    assert!(b.column_by_name("cmd_submit_t").unwrap().as_any().downcast_ref::<Float64Array>().is_some());
+}
+
+/// Driver whose `write_joint_targets` blocks 6 ms while recording a reply RX instant 2 ms after
+/// write entry, matching a real bus where a motor reply arrives before the multi-motor write loop
+/// returns.
+struct SlowWriteDriver {
+    last_rx: Option<Instant>,
+    seq: u64,
+}
+
+impl ArmDriver for SlowWriteDriver {
+    fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
+    fn enable_state(&self) -> EnableState { EnableState::Enabled }
+    fn is_feedback_valid(&self) -> bool { true }
+    fn feedback_ages(&self) -> Vec<Option<Duration>> {
+        vec![self.last_rx.map(|t| t.elapsed()); 2]
+    }
+    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
+        vec![self.last_rx; 2]
+    }
+    fn feedback_seqs(&self) -> Vec<u64> {
+        vec![self.seq; 2]
+    }
+    fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
+        if self.last_rx.is_none() {
+            self.last_rx = Some(Instant::now());
+            self.seq = 1;
+        }
+        Ok(vec![JointState::default(); 2])
+    }
+    fn write_joint_targets(&mut self, _targets: &[JointTarget]) -> Result<(), ArmDriverError> {
+        std::thread::sleep(Duration::from_millis(2));
+        self.last_rx = Some(Instant::now());
+        self.seq += 1;
+        std::thread::sleep(Duration::from_millis(4));
+        Ok(())
+    }
+    fn set_torque(&mut self, _enabled: bool) -> Result<(), ArmDriverError> { Ok(()) }
+}
+
+#[tokio::test]
+async fn slow_driver_write_separates_pre_submit_cmd_submit_t_from_post_output_timestamp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sup = Arc::new(
+        ArmSupervisor::new(test_config(2))
+            .with_driver(Box::new(SlowWriteDriver { last_rx: None, seq: 0 })),
+    );
+    sup.set_episodes_dir(Some(tmp.path().to_path_buf())).await;
+    sup.tick(DT).await;
+    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
+
+    sup.start_recording(None, None).await.unwrap();
+    for _ in 0..3 {
+        sup.tick(DT).await;
+    }
+    let sidecar = save_legacy(&sup).await;
+    let pq_path = sup.episode_store().await.path_of(&sidecar.id).unwrap();
+
+    let frames = read_frames_from_parquet(&pq_path).unwrap();
+    let tele = read_frame_telemetry_from_parquet(&pq_path).unwrap();
+    assert_eq!((frames.len(), tele.len()), (3, 3));
+
+    // On row 1: pre-submit `cmd_submit_t` happened BEFORE the 6 ms write; row 2's `fb_rx_t`
+    // arrived 2 ms into row 1's write, BEFORE row 1's post-output `timestamp` (+6 ms).
+    let submit_1 = tele[1].cmd_submit_t.expect("row 1 cmd_submit_t");
+    let return_1 = frames[1].timestamp;
+    let rx_2 = tele[2].fb_rx_t.as_ref().unwrap()[0].expect("row 2 fb_rx_t");
+    assert!(
+        submit_1 < rx_2 && rx_2 < return_1,
+        "expected submit_1 ({submit_1:.6}) < rx_2 ({rx_2:.6}) < return_1 ({return_1:.6})"
+    );
 }

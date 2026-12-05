@@ -20,6 +20,12 @@ pub struct RecorderSampleTelemetry {
     pub fb_seq: [u64; MAX_DOF],
     /// Bitmask (`bit j` = axis `j`) of valid [`Self::fb_seq`] entries (`0` => Parquet row null).
     pub fb_seq_valid_mask: u8,
+    /// Pre-submit command timestamp (seconds on the `SupervisorInner::start_time` monotonic clock),
+    /// captured immediately before bus output submission (`cmd_submit_t` f64).
+    /// Valid iff [`Self::cmd_submit_valid`] is true (`false` => Parquet row null).
+    pub cmd_submit_t: f64,
+    /// True iff [`Self::cmd_submit_t`] carries a valid pre-submit command timestamp.
+    pub cmd_submit_valid: bool,
 }
 
 impl Default for RecorderSampleTelemetry {
@@ -29,21 +35,29 @@ impl Default for RecorderSampleTelemetry {
             fb_rx_valid_mask: 0,
             fb_seq: [0; MAX_DOF],
             fb_seq_valid_mask: 0,
+            cmd_submit_t: 0.0,
+            cmd_submit_valid: false,
         }
     }
 }
 
 impl RecorderSampleTelemetry {
-    /// Builds fixed-size telemetry from already-cached driver host RX instants and native driver
-    /// sequences (zero alloc, zero locks). Writes zero masks (`null` in Parquet) when absent.
+    /// Builds fixed-size telemetry from already-cached driver host RX instants, native driver
+    /// sequences, and the pre-submit command timestamp (zero alloc, zero locks). Writes zero
+    /// masks / invalid flags (`null` in Parquet) when absent.
     pub fn from_feedback(
         has_driver: bool,
         dof: usize,
         start_time: Instant,
         rx_instants: &[Option<Instant>],
         driver_seqs: Option<&[u64]>,
+        cmd_submit_s: Option<f64>,
     ) -> Self {
         let mut out = Self::default();
+        if let Some(t) = cmd_submit_s.filter(|t| t.is_finite()) {
+            out.cmd_submit_t = t;
+            out.cmd_submit_valid = true;
+        }
         if !has_driver {
             return out;
         }
@@ -82,6 +96,10 @@ pub struct FrameTelemetry {
     pub fb_rx_t: Option<Vec<Option<f64>>>,
     /// Per-axis native driver feedback frame sequence (`fb_seq` list<u64>).
     pub fb_seq: Option<Vec<Option<u64>>>,
+    /// Pre-submit command timestamp on the same monotonic clock as `timestamp` (`cmd_submit_t` f64),
+    /// captured before driver output submission so replies arriving before submit returns pair with
+    /// the submitted command.
+    pub cmd_submit_t: Option<f64>,
 }
 
 impl FrameTelemetry {
@@ -98,15 +116,20 @@ impl FrameTelemetry {
                 .map(|j| ((rt.fb_seq_valid_mask & (1u8 << j)) != 0).then_some(rt.fb_seq[j]))
                 .collect()
         });
+        let cmd_submit_t = (rt.cmd_submit_valid && rt.cmd_submit_t.is_finite()).then_some(rt.cmd_submit_t);
         Self {
             release_seq: Some(release_seq),
             fb_rx_t,
             fb_seq,
+            cmd_submit_t,
         }
     }
 
     /// True if any optional telemetry column carries a non-null value on this row.
     pub fn has_any(&self) -> bool {
-        self.release_seq.is_some() || self.fb_rx_t.is_some() || self.fb_seq.is_some()
+        self.release_seq.is_some()
+            || self.fb_rx_t.is_some()
+            || self.fb_seq.is_some()
+            || self.cmd_submit_t.is_some()
     }
 }
