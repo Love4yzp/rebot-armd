@@ -46,6 +46,8 @@ pub use backend::{
 pub use admission::{
     begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,
 };
+#[cfg(feature = "testing")]
+pub use admission::apply_measurement_ref_fence;
 pub(crate) use admission::begin_executor_ws;
 
 pub use depth::{

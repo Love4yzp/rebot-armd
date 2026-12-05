@@ -1433,3 +1433,67 @@ async fn fix3_item4_dry_run_and_live_with_ref_refuse_model_switch() {
     assert_eq!(dry_ok["reachable"], json!(true), "already-loaded model must stay reachable: {dry_ok:?}");
     assert!(dry_ok.get("needs_model_switch").is_none());
 }
+
+#[tokio::test]
+async fn measurement_ref_commit_fence_checks_recorded_return_pose() {
+    use armd::rt_core::requests::actions::{
+        install_begin_macro, ActionSnapshot, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
+    };
+    let (c, s) = mounted();
+    let q_rec = solve_camera_down(&c, &s, [0.27, 0.0, 0.30]);
+    let sc = make_scene(q_rec).await;
+    let poly = rect_poly([0.27, 0.0], 0.050, 0.050, 0.0);
+    let (box_norm, contour) = project_box_and_contour(&sc, &poly, 0.120);
+    let mref = insert_record(&sc, "box", [0.27, 0.0], 0.050, 0.050, 0.120, 0.0, box_norm, |_| {}).await;
+    let body = json!({
+        "label": "box", "box_norm": box_norm, "strategy": "legacy",
+        "measurement_ref": mref, "evidence": {"contour": contour}
+    });
+
+    // Helper: plan with q0 offset `q0_delta` from recorded return pose, wire the commit fence via
+    // `apply_measurement_ref_fence`, then apply `live_drift` in the same direction to live joints.
+    let run_case = |q0_delta: f32, live_drift: f32| {
+        let sc_sup = sc.sup.clone();
+        let body = body.clone();
+        async move {
+            let q_plan0 = q_rec[0] as f32 + q0_delta;
+            {
+                let mut inner = sc_sup.inner().write().await;
+                inner.measured_positions[0] = q_plan0;
+                inner.commanded_positions[0] = q_plan0;
+            }
+            let stamp = sc_sup.inner().read().await.current_admission_stamp();
+            let pending = {
+                let inner = sc_sup.inner().read().await;
+                let snap = ActionSnapshot::from_inner(&inner, stamp, Instant::now() + DEFAULT_ACTION_DEADLINE);
+                grasp::prepare_from_snapshot_with_evidence(&snap, sc_sup.multiview_evidence(), &body, stamp.estop_epoch).unwrap()
+            };
+            let planned = grasp::plan(pending).unwrap();
+            let mut inner = sc_sup.inner().write().await;
+            let mut spec = grasp::begin_macro_spec(
+                &planned, inner.boot_id(), inner.config.dof, inner.config.gripper_index(),
+                Instant::now() + Duration::from_secs(30),
+            ).unwrap();
+            let mut action_stamp = ActionStamp {
+                arm: inner.core.id(), boot: inner.boot_id(), admission: stamp,
+                config_revision: inner.workspace_revision, calibration_revision: None,
+                poses_revision: None, sequences_revision: None, grasp_setup_revision: None,
+                gripper_calib_revision: None, power_budget_revision: None,
+                parent_generation: 0, deadline: Instant::now() + DEFAULT_ACTION_DEADLINE,
+            };
+            grasp::apply_measurement_ref_fence(&sc_sup, &planned, &mut spec, Some(&mut action_stamp)).unwrap();
+            inner.measured_positions[0] = q_plan0 + live_drift;
+            let owner_ctx = OwnerCheckCtx::for_legacy(&inner);
+            install_begin_macro(&mut inner, &action_stamp, &owner_ctx, &spec, None, None)
+        }
+    };
+
+    // q0 +0.03 from recorded pose + live drift +0.02 same direction = 0.05 rad > 0.04 tol -> refuse.
+    let err = run_case(0.03, 0.02).await.unwrap_err();
+    assert_eq!(err.code, "MEASUREMENT_REF_STALE");
+    assert!(sc.sup.inner().read().await.last_action.is_none());
+
+    // q0 +0.01 from recorded pose + live drift +0.02 same direction = 0.03 rad <= 0.04 tol -> pass.
+    let action_id = run_case(0.01, 0.02).await.expect("0.01 + 0.02 = 0.03 rad must pass fence");
+    assert!(action_id > 0);
+}

@@ -30,6 +30,10 @@ pub struct BeginMacroSpec {
     /// `MEASUREMENT_REF_EXPIRED` and boot/epoch/lease/revision/return-pose drift refuses with
     /// `MEASUREMENT_REF_STALE`.
     pub measurement_ref_expires_at: Option<Instant>,
+    /// Recorded multiview `return_joints` (arm joints + valid count) carried into the atomic
+    /// `measurement_ref` commit fence so live `measured_positions` are compared against the
+    /// recorded return pose (within `RETURN_JOINT_TOL_RAD`) rather than against planner `start`.
+    pub measurement_ref_return_joints: Option<([f32; MAX_DOF], u8)>,
     pub timeout_code: BoundedText<48>,
     pub orientation_levelled: bool,
     /// Adaptive grasp owner-side invariant: requires all 5 revision checks + start freshness at
@@ -60,6 +64,7 @@ impl BeginMacroSpec {
             power_budget_revision: None,
             macro_deadline: None,
             measurement_ref_expires_at: None,
+            measurement_ref_return_joints: None,
             timeout_code: BoundedText::empty(),
             orientation_levelled: false,
             j7_intent_only: false,
@@ -79,6 +84,42 @@ impl BeginMacroSpec {
         self.start[..start.len()].copy_from_slice(start);
         Ok(self)
     }
+
+    pub fn set_measurement_ref_return_joints(&mut self, joints: &[f32]) -> Result<(), &'static str> {
+        if joints.is_empty() || joints.len() > MAX_DOF {
+            return Err("MEASUREMENT_REF_STALE");
+        }
+        let mut buf = [0.0f32; MAX_DOF];
+        buf[..joints.len()].copy_from_slice(joints);
+        self.measurement_ref_return_joints = Some((buf, joints.len() as u8));
+        Ok(())
+    }
+}
+
+fn check_measurement_ref_return_pose(
+    inner: &crate::SupervisorInner,
+    spec: &BeginMacroSpec,
+) -> Result<(), super::ActionRefusal> {
+    let arm_dof = inner.config.arm_dof();
+    let tol = crate::measure_multiview::evidence_store::RETURN_JOINT_TOL_RAD;
+    let Some((ref_joints, ref_len)) = spec.measurement_ref_return_joints else {
+        return Err(super::ActionRefusal::new("MEASUREMENT_REF_STALE"));
+    };
+    let ref_len = usize::from(ref_len);
+    if ref_len > MAX_DOF {
+        return Err(super::ActionRefusal::new("MEASUREMENT_REF_STALE"));
+    }
+    let Some(diff) = crate::measure_multiview::evidence_store::max_arm_joint_diff(
+        &inner.measured_positions,
+        &ref_joints[..ref_len],
+        arm_dof,
+    ) else {
+        return Err(super::ActionRefusal::new("MEASUREMENT_REF_STALE"));
+    };
+    if diff > tol {
+        return Err(super::ActionRefusal::new("MEASUREMENT_REF_STALE"));
+    }
+    Ok(())
 }
 
 /// Atomic owner-side fence for `BeginMacro` carrying a multiview `measurement_ref` (M1).
@@ -113,26 +154,12 @@ pub(super) fn check_measurement_ref_fence(
     {
         return Err(super::ActionRefusal::new("MEASUREMENT_REF_STALE"));
     }
-    if spec.check_start {
-        let dof = usize::from(spec.dof);
-        let arm_dof = inner.config.arm_dof().min(dof);
-        let tol = crate::measure_multiview::evidence_store::RETURN_JOINT_TOL_RAD;
-        if arm_dof == 0
-            || inner.measured_positions.len() < arm_dof
-            || (0..arm_dof).any(|i| {
-                let m = inner.measured_positions[i];
-                let s = spec.start[i];
-                !m.is_finite() || !s.is_finite() || (m - s).abs() > tol
-            })
-        {
-            return Err(super::ActionRefusal::new("MEASUREMENT_REF_STALE"));
-        }
-    }
+    check_measurement_ref_return_pose(inner, spec)?;
     Ok(())
 }
 
-/// Atomic proof-path fence (`install_begin_macro_with_proof`) for `measurement_ref` expiry and
-/// revisions (including `poses_revision`).
+/// Atomic proof-path fence (`install_begin_macro_with_proof`) for `measurement_ref` expiry,
+/// revisions (including `poses_revision`), and recorded return pose.
 pub(super) fn check_measurement_ref_proof(
     inner: &crate::SupervisorInner,
     expected_workspace_revision: Option<u64>,
@@ -154,6 +181,7 @@ pub(super) fn check_measurement_ref_proof(
     {
         return Err(super::ActionRefusal::new("MEASUREMENT_REF_STALE"));
     }
+    check_measurement_ref_return_pose(inner, spec)?;
     Ok(())
 }
 

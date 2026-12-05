@@ -104,10 +104,10 @@ pub fn begin_macro_spec(
     Ok(spec)
 }
 
-/// Populate atomic `measurement_ref` fence fields (expiry + all 6 revisions + boot/epoch/lease)
-/// on both `spec` and `action_stamp` so `armd-control` enforces them in the same commit step that
-/// installs the macro (M1).
-fn apply_measurement_ref_fence(
+/// Populate atomic `measurement_ref` fence fields (expiry + all 6 revisions + recorded return
+/// pose + boot/epoch/lease) on both `spec` and `action_stamp` so `armd-control` enforces them in
+/// the same commit step that installs the macro (M1).
+pub fn apply_measurement_ref_fence(
     supervisor: &ArmSupervisor,
     planned: &PlannedGrasp,
     spec: &mut crate::rt_core::requests::actions::BeginMacroSpec,
@@ -130,6 +130,13 @@ fn apply_measurement_ref_fence(
     spec.gripper_calib_revision = Some(rec.gripper_calib_revision);
     spec.power_budget_revision = Some(rec.power_budget_revision);
     spec.measurement_ref_expires_at = Some(rec.captured_at + rec.max_age);
+    if spec.set_measurement_ref_return_joints(&rec.return_joints).is_err() {
+        return Err(ArmError::Rejected {
+            status: 422,
+            code: "MEASUREMENT_REF_STALE".into(),
+            message: format!("measurement_ref '{ref_id}' has invalid return_joints"),
+        });
+    }
     if let Some(st) = action_stamp {
         st.config_revision = rec.workspace_revision;
         st.calibration_revision = Some(rec.calibration_revision);
