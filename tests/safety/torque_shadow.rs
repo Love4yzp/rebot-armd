@@ -10,3 +10,4 @@ include!("torque_shadow_pr2_fix.rs");
 include!("torque_shadow_pr3.rs");
 include!("torque_shadow_pr3_gaps.rs");
 include!("torque_shadow_pr3_fix.rs");
+include!("torque_shadow_pr4a_parity.rs");
