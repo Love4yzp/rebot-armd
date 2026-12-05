@@ -1330,7 +1330,7 @@ impl ShadowRuntime {
     ) {
         if !self.enabled { return; }
         let mut writes = 0usize;
-        self.drain_driver_staging_into_fifo_inner(drain_fn, &mut writes);
+        self.drain_driver_staging_into_fifo_inner(drain_fn, super::shadow_dispatch::DispatchAttribution::PerAxis, &mut writes);
     }
 
     /// Convenience wrapper draining staged observations directly from a locked `ArmDriver`.
@@ -1342,8 +1342,9 @@ impl ShadowRuntime {
     #[inline]
     pub(super) fn drain_from_driver_counting_writes(&mut self, drv: &mut dyn crate::driver::ArmDriver) -> usize {
         if !self.enabled { return 0; }
+        let attr = drv.shadow().enable_dispatch_attribution();
         let mut writes = 0usize;
-        self.drain_driver_staging_into_fifo_inner(|buf| drv.shadow_mut().drain_shadow_observations(buf), &mut writes);
+        self.drain_driver_staging_into_fifo_inner(|buf| drv.shadow_mut().drain_shadow_observations(buf), attr, &mut writes);
         writes
     }
 
@@ -1379,6 +1380,7 @@ impl ShadowRuntime {
     fn drain_driver_staging_into_fifo_inner(
         &mut self,
         drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64),
+        write_attr: super::shadow_dispatch::DispatchAttribution,
         write_count: &mut usize,
     ) {
         let Some(ref mut inner) = self.inner else { return; };
@@ -1387,17 +1389,14 @@ impl ShadowRuntime {
         for i in 0..count {
             let obs = self.inner.as_mut().and_then(|inner| inner.driver_scratch[i].take());
             if let Some(obs) = obs {
-                if matches!(obs, ShadowDriverObs::WriteResult { .. }) { *write_count += 1; }
+                let is_write = matches!(obs, ShadowDriverObs::WriteResult { .. });
+                if is_write { *write_count += 1; }
                 let edge_ts = driver_obs_edge_instant(&obs);
                 let order_seq = self.alloc_order_seq();
                 let key = (edge_ts, super::shadow_tap::ORDER_RANK_NORMAL, order_seq);
                 max_kept_key = Some(max_kept_key.map_or(key, |prev| prev.max(key)));
-                self.insert_ordered_input(
-                    edge_ts,
-                    super::shadow_tap::ORDER_RANK_NORMAL,
-                    order_seq,
-                    ShadowInputKind::DriverObs(obs),
-                );
+                let attr = if is_write { write_attr } else { super::shadow_dispatch::DispatchAttribution::PerAxis };
+                self.insert_ordered_input_attributed(edge_ts, super::shadow_tap::ORDER_RANK_NORMAL, order_seq, ShadowInputKind::DriverObs(obs), attr);
             }
         }
         if driver_dropped > 0 {

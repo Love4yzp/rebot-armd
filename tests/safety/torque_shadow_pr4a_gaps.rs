@@ -311,7 +311,7 @@ fn pr4a_gap5_sim_multi_tick_enable_early_error_and_poll_error() {
     let mut cfg = build_dm_config(true);
     cfg.dof = dof;
     cfg.joint_names = vec!["j1".into(), "j2".into(), "j3".into()];
-    let (mut rt, _hub) = ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, None);
+    let (mut rt, hub) = ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, None);
 
     // 3a. Early pre-send error before staging (E-Stop inhibited before send_ref stages WriteResult).
     estop_latched.store(1, Ordering::SeqCst);
@@ -331,6 +331,47 @@ fn pr4a_gap5_sim_multi_tick_enable_early_error_and_poll_error() {
         "Sim early error before staging must still produce one refusal record, got {early_kinds:?}"
     );
     rt.flush_and_drain_sync();
+
+    // 3a-deferred (R1 Major 4): release-cutoff `TxDeferred` before staging must classify as
+    // `MotorWriteOutcome::Deferred` (never `Failed`) with `DispatchAttribution::Batch`.
+    {
+        use armd::driver::rt_contract::{ReleaseIo, RtDriverExt};
+        use armd::torque::shadow_dispatch::DispatchAttribution;
+        estop_latched.store(0, Ordering::SeqCst);
+        let past_cutoff = Instant::now().checked_sub(Duration::from_millis(5)).unwrap_or_else(Instant::now);
+        sim_drv.begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: past_cutoff,
+            rx_remaining: 8,
+            tx_remaining: 1,
+        });
+        let res_def = sim_drv.begin_torque_budgeted(true, 0);
+        assert!(
+            matches!(res_def, Err(ArmDriverError::TxDeferred { .. })),
+            "expired release cutoff on Sim must return TxDeferred, got {res_def:?}"
+        );
+        rt.tap_driver_torque_progress_post_call(&mut sim_drv, WriteKind::Enable, 0, &res_def, dof, Instant::now());
+        let _ = sim_drv.end_release();
+        let pending_def = rt.test_commit_and_peek_pending();
+        let def_kinds: Vec<ShadowInputKind> = pending_def.into_iter().map(|x| x.4).collect();
+        let (dsent, ddef, dref) = pr4a_count_enable_sent_per_axis(&def_kinds, dof);
+        assert_eq!(dsent, vec![0, 0, 0]);
+        assert_eq!(
+            ddef,
+            vec![1, 1, 1],
+            "Sim release-cutoff TxDeferred must be classified as Deferred, not Failed: {def_kinds:?}"
+        );
+        assert_eq!(
+            dref,
+            vec![0, 0, 0],
+            "Sim release-cutoff TxDeferred must not be classified as Failed/RejectedStale: {def_kinds:?}"
+        );
+        rt.flush_and_drain_sync();
+        let (_, _, attr_def) = hub
+            .test_last_record_provenance()
+            .expect("TxDeferred record provenance");
+        assert_eq!(attr_def, DispatchAttribution::Batch);
+    }
 
     // Clear E-Stop for multi-tick enable.
     estop_latched.store(0, Ordering::SeqCst);
@@ -420,6 +461,19 @@ fn pr4a_gap5_sim_multi_tick_enable_early_error_and_poll_error() {
         vec![0, 0, 0],
         "Sim post-dispatch poll error must NOT fabricate a pre-send refusal: {post_kinds:?}"
     );
+    // 3b-batch (R1 Major 4): Sim's staged UDP batch WriteResult must preserve Batch provenance.
+    rt.flush_and_drain_sync();
+    {
+        use armd::torque::shadow_dispatch::DispatchAttribution;
+        let (_, _, attr_staged) = hub
+            .test_last_record_provenance()
+            .expect("Sim staged UDP batch record provenance");
+        assert_eq!(
+            attr_staged,
+            DispatchAttribution::Batch,
+            "Sim staged UDP batch WriteResult must preserve DispatchAttribution::Batch"
+        );
+    }
 }
 
 /// Gap 6: Undrained driver staging records (plus already-dropped records) at exit must mark

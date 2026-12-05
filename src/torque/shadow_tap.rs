@@ -891,7 +891,8 @@ pub fn map_driver_err_to_outcome(err: &ArmDriverError) -> MotorWriteOutcome {
         | ArmDriverError::LeaseFenced
         | ArmDriverError::DisableRequestExpired
         | ArmDriverError::TorqueOffWouldDrop => MotorWriteOutcome::RejectedStale,
-        ArmDriverError::Transport(TransportError::WouldBlock | TransportError::NoBufferSpace) => {
+        ArmDriverError::TxDeferred { .. }
+        | ArmDriverError::Transport(TransportError::WouldBlock | TransportError::NoBufferSpace) => {
             MotorWriteOutcome::Deferred
         }
         _ => MotorWriteOutcome::Failed,
