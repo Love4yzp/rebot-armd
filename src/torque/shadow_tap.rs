@@ -106,7 +106,7 @@ use crate::torque::shadow::{
     EvidenceProvenance, RxStampKind, ShadowDriverObs, ShadowInput, ShadowInputKind,
 };
 use crate::torque::shadow_dispatch::{
-    plan_enable_progress_tap, plan_staged_driver_early_error, DispatchAttribution,
+    plan_enable_progress_tap, plan_staged_driver_early_error, DispatchAttribution, ProgressTapPhase,
 };
 use crate::torque::{ChannelMask, MotorWriteOutcome, WriteKind, MAX_CHANNELS};
 use crate::transport::TransportError;
@@ -229,6 +229,11 @@ impl ReleaseTapBuffer {
     #[inline]
     pub fn seen_enable_dispatched_mask(&self) -> u64 {
         self.enable_tap_state.seen_mask
+    }
+
+    #[inline]
+    pub fn has_active_enable_attempt(&self) -> bool {
+        self.enable_tap_state.active_attempt_id != 0 || self.enable_tap_state.seen_mask != 0
     }
 
     #[inline]
@@ -772,6 +777,35 @@ impl ReleaseTapBuffer {
         dof: usize,
         now: Instant,
     ) {
+        let phase = if self.has_active_enable_attempt() {
+            ProgressTapPhase::Poll
+        } else {
+            ProgressTapPhase::Start
+        };
+        self.tap_torque_progress_post_call_in_phase(
+            drv,
+            kind,
+            prev_dispatched_mask,
+            res,
+            dof,
+            now,
+            phase,
+        );
+    }
+
+    /// Post-call tap with explicit [`ProgressTapPhase`] (`Start` vs `Poll`) so rejected enable
+    /// starts cannot reuse a still-pending attempt's stamp or masks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tap_torque_progress_post_call_in_phase(
+        &mut self,
+        drv: &dyn ArmDriver,
+        kind: WriteKind,
+        prev_dispatched_mask: u64,
+        res: &Result<TorqueProgress, ArmDriverError>,
+        dof: usize,
+        now: Instant,
+        phase: ProgressTapPhase,
+    ) {
         let mut local_seq = self.next_source_seq;
         self.tap_torque_progress_post_call_with_seq(
             drv,
@@ -780,6 +814,7 @@ impl ReleaseTapBuffer {
             res,
             dof,
             now,
+            phase,
             &mut local_seq,
         );
         self.next_source_seq = local_seq;
@@ -794,6 +829,7 @@ impl ReleaseTapBuffer {
         res: &Result<TorqueProgress, ArmDriverError>,
         dof: usize,
         now: Instant,
+        phase: ProgressTapPhase,
         order_seq: &mut u64,
     ) {
         let count = dof.min(MAX_CHANNELS);
@@ -805,6 +841,7 @@ impl ReleaseTapBuffer {
                 let sh = drv.shadow();
                 let plan = plan_enable_progress_tap(
                     &mut self.enable_tap_state,
+                    phase,
                     sh.enable_attempt_id(),
                     sh.enable_dispatched_mask(),
                     sh.enable_unproven_mask(),
@@ -1132,6 +1169,39 @@ impl crate::torque::shadow::ShadowRuntime {
         dof: usize,
         now: Instant,
     ) {
+        let phase = if self
+            .inner
+            .as_ref()
+            .is_some_and(|i| i.tap_buf.has_active_enable_attempt())
+        {
+            ProgressTapPhase::Poll
+        } else {
+            ProgressTapPhase::Start
+        };
+        self.tap_driver_torque_progress_post_call_in_phase(
+            drv,
+            kind,
+            prev_dispatched_mask,
+            res,
+            dof,
+            now,
+            phase,
+        );
+    }
+
+    /// Post-call executor tap with explicit [`ProgressTapPhase`] (`Start` vs `Poll`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn tap_driver_torque_progress_post_call_in_phase(
+        &mut self,
+        drv: &mut dyn ArmDriver,
+        kind: WriteKind,
+        prev_dispatched_mask: u64,
+        res: &Result<TorqueProgress, ArmDriverError>,
+        dof: usize,
+        now: Instant,
+        phase: ProgressTapPhase,
+    ) {
         if !self.is_enabled() {
             return;
         }
@@ -1147,10 +1217,13 @@ impl crate::torque::shadow::ShadowRuntime {
                 );
                 let count = dof.min(MAX_CHANNELS);
                 let full_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
-                let prev_seen = self
-                    .inner
-                    .as_ref()
-                    .map_or(0, |i| i.tap_buf.seen_enable_dispatched_mask());
+                let prev_seen = if phase == ProgressTapPhase::Start {
+                    0
+                } else {
+                    self.inner
+                        .as_ref()
+                        .map_or(0, |i| i.tap_buf.seen_enable_dispatched_mask())
+                };
                 if kind == WriteKind::Enable {
                     if let Some(ref mut inner) = self.inner {
                         if matches!(res, Ok(TorqueProgress::Pending { .. })) {
@@ -1199,6 +1272,7 @@ impl crate::torque::shadow::ShadowRuntime {
                 res,
                 dof,
                 now,
+                phase,
                 order_seq,
             );
         }

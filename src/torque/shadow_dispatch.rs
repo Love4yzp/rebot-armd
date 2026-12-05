@@ -32,13 +32,20 @@ pub enum DispatchAttribution {
     Batch,
 }
 
+/// Whether a post-call enable progress tap follows a `begin_*` (`Start`) or `poll_*` (`Poll`) call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressTapPhase {
+    Start,
+    Poll,
+}
+
 /// Per-tap attempt state tracking enable dispatch progress across multi-tick `Pending -> Done`
 /// progressions and detecting stale masks from prior attempts (zero alloc, `Copy`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnableTapState {
     pub seen_mask: u64,
     pub active_attempt_id: u64,
-    pub last_terminal_attempt_id: u64,
+    pub last_seen_attempt_id: u64,
 }
 
 /// One planned write observation emitted by [`plan_enable_progress_tap`].
@@ -85,13 +92,16 @@ pub fn record_has_unknown_write_outcome(rec: &crate::torque::shadow::ShadowRecor
 /// - `stages_own == true`: driver stages its own `WriteResult` at send and MUST NOT expose
 ///   post-call enable masks or attempt id (`debug_assert!`).
 /// - `stages_own == false`: `Sent` is emitted ONLY when `cur_attempt_id` proves this attempt
-///   started fresh (nonzero, and either continuing `active_attempt_id` or distinct from
-///   `last_terminal_attempt_id`). Missing/stale attempt ids and unproven/short writes record
-///   [`MotorWriteOutcome::Unknown`] (never `Sent`), causing the comparator to mark the interval
-///   unverifiable instead of comparing.
+///   started fresh:
+///   - `ProgressTapPhase::Start`: requires a nonzero `cur_attempt_id` strictly distinct from
+///     `last_seen_attempt_id` (which is updated as soon as any start begins, even while `Pending`).
+///   - `ProgressTapPhase::Poll`: requires a nonzero `cur_attempt_id` matching `active_attempt_id`.
+///   Missing/stale attempt ids and unproven/short writes record [`MotorWriteOutcome::Unknown`]
+///   (never `Sent`), causing the comparator to mark the interval unverifiable instead of comparing.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_enable_progress_tap(
     state: &mut EnableTapState,
+    phase: ProgressTapPhase,
     cur_attempt_id: u64,
     cur_proven: u64,
     cur_unproven: u64,
@@ -106,7 +116,8 @@ pub fn plan_enable_progress_tap(
             0,
             "driver with stages_own_write_results()==true must not also expose post-call enable masks or attempt id"
         );
-        let already_dispatched = (state.seen_mask & full_mask) != 0;
+        let already_dispatched =
+            phase == ProgressTapPhase::Poll && (state.seen_mask & full_mask) != 0;
         state.seen_mask = 0;
         state.active_attempt_id = 0;
         return match res {
@@ -132,13 +143,19 @@ pub fn plan_enable_progress_tap(
         };
     }
 
-    let attempt_fresh = cur_attempt_id != 0
-        && (cur_attempt_id == state.active_attempt_id
-            || cur_attempt_id != state.last_terminal_attempt_id);
+    let attempt_fresh = match phase {
+        ProgressTapPhase::Start => {
+            cur_attempt_id != 0 && cur_attempt_id != state.last_seen_attempt_id
+        }
+        ProgressTapPhase::Poll => {
+            cur_attempt_id != 0 && cur_attempt_id == state.active_attempt_id
+        }
+    };
 
     if !attempt_fresh {
-        // Stale attempt id (early rejection before reset) or driver lacking attempt-scoped proof:
-        // never trust stale masks as `Sent`; record `Unknown` so comparator marks interval unverifiable.
+        // Stale attempt id (early rejection before reset, including while a prior partial enable
+        // is still pending) or driver lacking attempt-scoped proof: never trust stale masks as
+        // `Sent`; record `Unknown` so comparator marks interval unverifiable.
         if !matches!(res, Ok(TorqueProgress::Pending { .. })) {
             state.active_attempt_id = 0;
             state.seen_mask = 0;
@@ -161,10 +178,9 @@ pub fn plan_enable_progress_tap(
         };
     }
 
-    let prev_seen = if cur_attempt_id == state.active_attempt_id {
-        state.seen_mask & full_mask
-    } else {
-        0
+    let prev_seen = match phase {
+        ProgressTapPhase::Start => 0,
+        ProgressTapPhase::Poll => state.seen_mask & full_mask,
     };
     let cur_sent = cur_proven & full_mask;
     let cur_unk = (cur_unproven & !cur_sent) & full_mask;
@@ -192,6 +208,7 @@ pub fn plan_enable_progress_tap(
         idx += 1;
     }
 
+    state.last_seen_attempt_id = cur_attempt_id;
     match res {
         Ok(TorqueProgress::Pending { .. }) => {
             state.active_attempt_id = cur_attempt_id;
@@ -200,7 +217,6 @@ pub fn plan_enable_progress_tap(
         }
         Ok(TorqueProgress::Done(_)) => {
             // Never fabricate `Sent` for axes that were not actually transmitted on wire.
-            state.last_terminal_attempt_id = cur_attempt_id;
             state.active_attempt_id = 0;
             state.seen_mask = 0;
             EnableTapPlan { writes }
@@ -208,7 +224,6 @@ pub fn plan_enable_progress_tap(
         Err(err) => {
             let dispatched = prev_seen | cur_sent | cur_unk;
             let unsent = full_mask & !dispatched;
-            state.last_terminal_attempt_id = cur_attempt_id;
             state.active_attempt_id = 0;
             state.seen_mask = 0;
             if unsent != 0 && idx < writes.len() {
