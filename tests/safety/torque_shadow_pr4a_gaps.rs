@@ -1176,6 +1176,184 @@ async fn pr4a_item4_provenance_diagnostics_and_report_script() {
     );
 }
 
+/// R1 Minor 2: `GET /api/v1/diagnostics/shadow-blackbox?prev=1` must scope counters strictly to
+/// the previous boot's records and never leak current-boot live counters into `?prev=1`.
+#[tokio::test]
+async fn pr4a_minor2_shadow_blackbox_prev_boot_scopes_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    // Seed boot 1 (previous boot) clean summary AND boot 1 dirty summary in two separate routers:
+    // Case A: boot 1 clean, boot 2 (current) dirty -> ?prev=1 must NOT leak boot 2's dirty counters.
+    let shadow_path = dir.path().join(SHADOW_BB_FILE);
+    std::fs::write(
+        &shadow_path,
+        concat!(
+            "{\"t_ms\":10,\"boot\":1,\"event\":\"summary\",\"owner\":\"legacy\",\"events\":5,",
+            "\"comparisons\":5,\"unexplained\":0,\"invariant_violations\":0,",
+            "\"interval_unverifiable\":false,\"tail_unverifiable\":false,",
+            "\"driver_staging_undrained_at_exit\":0,\"short_staging_drain_dropped\":0,",
+            "\"short_staging_drain_events\":0,\"ring_dropped\":0,\"staging_dropped\":0,",
+            "\"enforced\":false}\n"
+        ),
+    )
+    .unwrap();
+
+    let cfg = build_dm_config(true);
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    let diag_state = armd::diagnostics::DiagnosticsState {
+        blackbox_dir: Some(dir.path().to_path_buf()),
+        boot: 2,
+    };
+    let detector = armd::api::proxy::DetectorUpstream::from_env();
+    let grasp = armd::grasp::GraspDeps::http(detector.clone(), None);
+    let app = armd::api::create_router_full(
+        sup.clone(),
+        detector,
+        grasp,
+        diag_state,
+        OperatorAuth::disabled(),
+    );
+
+    // Dirty boot 2 (current boot) with exit undrained=3 and short drain=2.
+    let ov = Arc::clone(sup.torque_shadow_hub().overflow_atomics());
+    let mut st_exit = armd::torque::shadow::ShadowDriverStaging::new(true);
+    st_exit.attach_overflow(Some(Arc::clone(&ov)));
+    for ch in 0..3u8 {
+        st_exit.push(ShadowDriverObs::SerialTimeout { device: ch, now: Instant::now() });
+    }
+    drop(st_exit);
+    let mut st_short = armd::torque::shadow::ShadowDriverStaging::new(true);
+    st_short.attach_overflow(Some(Arc::clone(&ov)));
+    for ch in 0..3u8 {
+        st_short.push(ShadowDriverObs::SerialTimeout { device: ch, now: Instant::now() });
+    }
+    let mut small = [None; 1];
+    let _ = st_short.drain_into(&mut small);
+    sup.torque_shadow_hub().drain_now();
+
+    // Current boot (boot 2) reflects current dirty counters.
+    let cur_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/diagnostics/shadow-blackbox")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cur_resp.status(), StatusCode::OK);
+    let cur_bytes = axum::body::to_bytes(cur_resp.into_body(), usize::MAX).await.unwrap();
+    let cur_json: serde_json::Value = serde_json::from_slice(&cur_bytes).unwrap();
+    assert_eq!(cur_json["boot"].as_u64(), Some(2));
+    assert_eq!(cur_json["driver_staging_undrained_at_exit"].as_u64(), Some(3));
+    assert_eq!(cur_json["short_staging_drain_dropped"].as_u64(), Some(2));
+    assert_eq!(cur_json["tail_unverifiable"].as_bool(), Some(true));
+
+    // Previous boot (?prev=1, boot 1) MUST reflect boot 1's clean counters, NOT boot 2's dirty ones!
+    let prev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/diagnostics/shadow-blackbox?prev=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prev_resp.status(), StatusCode::OK);
+    let prev_bytes = axum::body::to_bytes(prev_resp.into_body(), usize::MAX).await.unwrap();
+    let prev_json: serde_json::Value = serde_json::from_slice(&prev_bytes).unwrap();
+    assert_eq!(prev_json["boot"].as_u64(), Some(1));
+    assert_eq!(prev_json["records"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!(
+        prev_json["driver_staging_undrained_at_exit"].as_u64(),
+        Some(0),
+        "?prev=1 must NOT leak current boot's undrained counter: {prev_json}"
+    );
+    assert_eq!(
+        prev_json["short_staging_drain_dropped"].as_u64(),
+        Some(0),
+        "?prev=1 must NOT leak current boot's short drain counter: {prev_json}"
+    );
+    assert_eq!(
+        prev_json["tail_unverifiable"].as_bool(),
+        Some(false),
+        "?prev=1 must NOT leak current boot's tail_unverifiable: {prev_json}"
+    );
+    assert_eq!(
+        prev_json["interval_unverifiable"].as_bool(),
+        Some(false),
+        "?prev=1 must NOT leak current boot's interval_unverifiable: {prev_json}"
+    );
+    assert!(
+        prev_json.get("comparisons_by_kind").is_none(),
+        "?prev=1 must NOT attach current boot's comparisons_by_kind: {prev_json}"
+    );
+
+    // Case B: boot 1 dirty (undrained=5, tail_unverifiable=true), boot 2 clean -> ?prev=1 reports boot 1's 5!
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir2.path().join(SHADOW_BB_FILE),
+        concat!(
+            "{\"t_ms\":10,\"boot\":1,\"event\":\"summary\",\"owner\":\"executor\",\"events\":9,",
+            "\"comparisons\":4,\"unexplained\":0,\"invariant_violations\":0,",
+            "\"interval_unverifiable\":true,\"tail_unverifiable\":true,",
+            "\"driver_staging_undrained_at_exit\":5,\"short_staging_drain_dropped\":3,",
+            "\"short_staging_drain_events\":2,\"ring_dropped\":0,\"staging_dropped\":8,",
+            "\"enforced\":false}\n"
+        ),
+    )
+    .unwrap();
+    let sup2 = Arc::new(ArmSupervisor::new(build_dm_config(true)));
+    let detector2 = armd::api::proxy::DetectorUpstream::from_env();
+    let grasp2 = armd::grasp::GraspDeps::http(detector2.clone(), None);
+    let app2 = armd::api::create_router_full(
+        sup2,
+        detector2,
+        grasp2,
+        armd::diagnostics::DiagnosticsState {
+            blackbox_dir: Some(dir2.path().to_path_buf()),
+            boot: 2,
+        },
+        OperatorAuth::disabled(),
+    );
+    let prev2_resp = app2
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/diagnostics/shadow-blackbox?prev=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prev2_bytes = axum::body::to_bytes(prev2_resp.into_body(), usize::MAX).await.unwrap();
+    let prev2_json: serde_json::Value = serde_json::from_slice(&prev2_bytes).unwrap();
+    assert_eq!(prev2_json["boot"].as_u64(), Some(1));
+    assert_eq!(prev2_json["records"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!(prev2_json["driver_staging_undrained_at_exit"].as_u64(), Some(5));
+    assert_eq!(prev2_json["short_staging_drain_dropped"].as_u64(), Some(3));
+    assert_eq!(prev2_json["short_staging_drain_events"].as_u64(), Some(2));
+    assert_eq!(prev2_json["tail_unverifiable"].as_bool(), Some(true));
+    assert_eq!(prev2_json["interval_unverifiable"].as_bool(), Some(true));
+
+    // Case C: ?all_boots=1 must not attach single-boot live counters from current boot.
+    let all_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/diagnostics/shadow-blackbox?all_boots=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_resp.status(), StatusCode::OK);
+    let all_bytes = axum::body::to_bytes(all_resp.into_body(), usize::MAX).await.unwrap();
+    let all_json: serde_json::Value = serde_json::from_slice(&all_bytes).unwrap();
+    assert_eq!(all_json["all_boots"].as_bool(), Some(true));
+    assert!(all_json.get("driver_staging_undrained_at_exit").is_none());
+    assert!(all_json.get("comparisons_by_kind").is_none());
+}
+
 /// R1 Major 2 (Gap 5): Real Damiao, FashionStar, and RobStride drivers must record per-attempt
 /// enable transport progress so partial sends before `Pending` or a subsequent error emit `Sent`
 /// strictly for dispatched axes and attribute a later error to the first unsent axis (`PerAxis`)

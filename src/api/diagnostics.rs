@@ -86,8 +86,11 @@ pub async fn get_shadow_blackbox(
     let all_boots = q.all_boots.unwrap_or(0) != 0;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let shadow_diag = supervisor.torque_shadow_diagnostics();
-        blocking(move || shadow_blackbox_body_with_diag(&state, prev, all_boots, Some(&shadow_diag))).await
+        let shadow_diag = (!prev && !all_boots).then(|| supervisor.torque_shadow_diagnostics());
+        blocking(move || {
+            shadow_blackbox_body_with_diag(&state, prev, all_boots, shadow_diag.as_ref())
+        })
+        .await
     }
     #[cfg(target_arch = "wasm32")]
     {

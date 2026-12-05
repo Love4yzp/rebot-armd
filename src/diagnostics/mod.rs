@@ -180,8 +180,61 @@ pub fn shadow_blackbox_body(state: &DiagnosticsState, prev: bool, all_boots: boo
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ShadowBootCountersLine {
+    interval_unverifiable: Option<bool>,
+    tail_unverifiable: Option<bool>,
+    driver_staging_undrained_at_exit: Option<u64>,
+    short_staging_drain_dropped: Option<u64>,
+    short_staging_drain_events: Option<u64>,
+}
+
+fn summarize_shadow_boot_counters(lines: &[String]) -> Option<serde_json::Value> {
+    let mut saw_any = false;
+    let mut interval_unverifiable = false;
+    let mut tail_unverifiable = false;
+    let mut undrained_at_exit = 0u64;
+    let mut short_dropped = 0u64;
+    let mut short_events = 0u64;
+    for l in lines {
+        let Ok(rec) = serde_json::from_str::<ShadowBootCountersLine>(l) else {
+            continue;
+        };
+        if let Some(v) = rec.interval_unverifiable {
+            saw_any = true;
+            interval_unverifiable |= v;
+        }
+        if let Some(v) = rec.tail_unverifiable {
+            saw_any = true;
+            tail_unverifiable |= v;
+        }
+        if let Some(v) = rec.driver_staging_undrained_at_exit {
+            saw_any = true;
+            undrained_at_exit = undrained_at_exit.max(v);
+        }
+        if let Some(v) = rec.short_staging_drain_dropped {
+            saw_any = true;
+            short_dropped = short_dropped.max(v);
+        }
+        if let Some(v) = rec.short_staging_drain_events {
+            saw_any = true;
+            short_events = short_events.max(v);
+        }
+    }
+    saw_any.then(|| {
+        serde_json::json!({
+            "interval_unverifiable": interval_unverifiable,
+            "tail_unverifiable": tail_unverifiable,
+            "driver_staging_undrained_at_exit": undrained_at_exit,
+            "short_staging_drain_dropped": short_dropped,
+            "short_staging_drain_events": short_events,
+        })
+    })
+}
+
 /// JSON body of `GET /api/v1/diagnostics/shadow-blackbox` enriched with live shadow evidence
 /// counters and `tail_unverifiable` flag from [`crate::torque::shadow_metrics::TorqueShadowDiagnostics`].
+/// Live counters are strictly scoped to the current boot (`!prev && !all_boots`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn shadow_blackbox_body_with_diag(
     state: &DiagnosticsState,
@@ -189,17 +242,21 @@ pub fn shadow_blackbox_body_with_diag(
     all_boots: bool,
     shadow_diag: Option<&crate::torque::shadow_metrics::TorqueShadowDiagnostics>,
 ) -> String {
-    let extra = shadow_diag.map(|d| {
-        serde_json::json!({
-            "enforced": false,
-            "interval_unverifiable": d.ring.interval_unverifiable,
-            "tail_unverifiable": d.ring.tail_unverifiable,
-            "driver_staging_undrained_at_exit": d.ring.driver_staging_undrained_at_exit,
-            "short_staging_drain_dropped": d.ring.short_staging_drain_dropped,
-            "short_staging_drain_events": d.ring.short_staging_drain_events,
-            "comparisons_by_kind": d.comparisons_by_kind,
+    let extra = if !prev && !all_boots {
+        shadow_diag.map(|d| {
+            serde_json::json!({
+                "enforced": false,
+                "interval_unverifiable": d.ring.interval_unverifiable,
+                "tail_unverifiable": d.ring.tail_unverifiable,
+                "driver_staging_undrained_at_exit": d.ring.driver_staging_undrained_at_exit,
+                "short_staging_drain_dropped": d.ring.short_staging_drain_dropped,
+                "short_staging_drain_events": d.ring.short_staging_drain_events,
+                "comparisons_by_kind": d.comparisons_by_kind,
+            })
         })
-    });
+    } else {
+        None
+    };
     shadow_blackbox_body_inner(state, prev, all_boots, extra)
 }
 
@@ -210,7 +267,7 @@ fn shadow_blackbox_body_inner(
     extra: Option<serde_json::Value>,
 ) -> String {
     let target = if prev { state.boot.saturating_sub(1) } else { state.boot };
-    let head = |enabled: bool, truncated: bool| {
+    let head = |enabled: bool, truncated: bool, extra_obj: Option<&serde_json::Value>| {
         let mut obj = serde_json::json!({
             "enabled": enabled,
             "boot": target,
@@ -220,7 +277,7 @@ fn shadow_blackbox_body_inner(
             "enforced": false,
         });
         if let (Some(dst), Some(serde_json::Value::Object(src))) =
-            (obj.as_object_mut(), extra.as_ref())
+            (obj.as_object_mut(), extra_obj)
         {
             for (k, v) in src {
                 dst.insert(k.clone(), v.clone());
@@ -229,7 +286,7 @@ fn shadow_blackbox_body_inner(
         obj
     };
     let Some(dir) = &state.blackbox_dir else {
-        return body(head(false, false), "records", &[]);
+        return body(head(false, false, extra.as_ref()), "records", &[]);
     };
     let mut chunks: Vec<Vec<String>> = Vec::new();
     let mut bytes = 0usize;
@@ -269,7 +326,14 @@ fn shadow_blackbox_body_inner(
     }
     let mut lines: Vec<String> = chunks.into_iter().rev().flatten().collect();
     let truncated = cap_newest(&mut lines);
-    body(head(true, truncated), "records", &lines)
+    let derived_prev = (extra.is_none() && prev && !all_boots)
+        .then(|| summarize_shadow_boot_counters(&lines))
+        .flatten();
+    body(
+        head(true, truncated, extra.as_ref().or(derived_prev.as_ref())),
+        "records",
+        &lines,
+    )
 }
 
 #[cfg(test)]
