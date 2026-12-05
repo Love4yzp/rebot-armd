@@ -112,17 +112,14 @@ pub fn adapter_unqualified_arm_error(operation: &str) -> ArmError {
 }
 
 impl SupervisorInner {
-    /// Zero-allocation check: true iff the attached motor driver is `doc_based_unqualified`.
+    /// Zero-allocation, zero-lock check: true iff the attached motor driver is `doc_based_unqualified`.
     /// Damiao, Feetech, Sim, and driverless Mock always return `false`.
     #[inline]
     pub(crate) fn is_doc_based_unqualified(&self) -> bool {
-        if self.core.doc_based_unqualified() {
-            return true;
-        }
-        let Some(ref slot) = self.driver else {
-            return false;
-        };
-        slot.try_with_ref(|drv| drv.is_doc_based_unqualified())
-            .unwrap_or(false)
+        self.core.doc_based_unqualified()
+            || self
+                .driver
+                .as_ref()
+                .is_some_and(crate::supervisor_lock::DriverSlot::is_doc_based_unqualified)
     }
 }
