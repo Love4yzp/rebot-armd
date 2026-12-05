@@ -96,8 +96,9 @@ pub fn record_has_unknown_write_outcome(rec: &crate::torque::shadow::ShadowRecor
 ///   - `ProgressTapPhase::Start`: requires a nonzero `cur_attempt_id` strictly distinct from
 ///     `last_seen_attempt_id` (which is updated as soon as any start begins, even while `Pending`).
 ///   - `ProgressTapPhase::Poll`: requires a nonzero `cur_attempt_id` matching `active_attempt_id`.
-///   Missing/stale attempt ids and unproven/short writes record [`MotorWriteOutcome::Unknown`]
-///   (never `Sent`), causing the comparator to mark the interval unverifiable instead of comparing.
+///
+/// Missing/stale attempt ids and unproven/short writes record [`MotorWriteOutcome::Unknown`]
+/// (never `Sent`), causing the comparator to mark the interval unverifiable instead of comparing.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_enable_progress_tap(
     state: &mut EnableTapState,
