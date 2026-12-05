@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::collision::{rest_exempt_joints, CollisionGuard, Sensitivity};
+use crate::collision::{CollisionGuard, CollisionPolicy, Sensitivity};
 use crate::kinematics::{self as k, Mat3};
 use crate::model::{ArmConfig, FollowingErrorPolicy, KeepoutBox};
 use crate::motion::{self, GoalFrame, GoalSpec, JointPath, MotionError, PlanInput, Speed};
@@ -704,7 +704,7 @@ impl WasmEngine {
         if let Some(sensitivity) = sensitivity {
             self.collision.sensitivity = sensitivity;
         }
-        let supported = rest_exempt_joints(&self.config, q_meas, &policy);
+        let supported = self.supported_joints(q_meas, &policy);
         let collision = self.collision.step_guard(
             residual.as_ref(),
             dt_s,
@@ -765,6 +765,34 @@ impl WasmEngine {
             }
         }
         limits
+    }
+
+    fn supported_joints(&self, q: &[f32], policy: &CollisionPolicy) -> [bool; 6] {
+        let mut supported = [false; 6];
+        let Some(rest) = self.config.resting_pose.as_ref() else {
+            return supported;
+        };
+        let n = self.config.resting_arm_joints();
+        let home = self.config.resting_positions();
+        if n > 0
+            && (0..n).all(
+                |j| match (q.get(j), home.get(j), rest.position_tolerances.get(j)) {
+                    (Some(q), Some(home), Some(tolerance)) => (q - home).abs() <= *tolerance,
+                    _ => false,
+                },
+            )
+        {
+            if let Some(exempt) = policy.rest_exempt_joints {
+                supported = exempt;
+            } else {
+                for &(j, _) in &rest.support_torque_limits {
+                    if j < 6 {
+                        supported[j] = true;
+                    }
+                }
+            }
+        }
+        supported
     }
 }
 

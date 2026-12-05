@@ -1,5 +1,4 @@
 use super::*;
-use crate::collision::CollisionPolicy;
 
 const INSPECT: [f64; 6] = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0];
 

@@ -8,11 +8,8 @@
 //! measured J1 ±1.1, J2 ~1.2, J3 ~7.0-7.5, J4 ~2.2 (4.4 during a J4 move), J5 ~0.9 N·m, above
 //! several placeholder thresholds.
 //!
-//! A rest-exempt joint is unwatched within its own home tolerance (`collision.rest_tolerances`,
-//! default `resting_pose.position_tolerances`). Its mechanical support can carry load that would
-//! otherwise appear as residual torque. Contact loading a folded joint toward its stop is
-//! undetected while it stays in this window. Detection resumes outside the window with the usual
-//! persistence requirement.
+//! Supported joints are exempt when all arm joints are within `collision.rest_tolerances` of home
+//! (default: `resting_pose.position_tolerances`). Support force shows up as residual.
 //!
 //! Per tick the guard costs O(6) and allocates nothing; strings are built only on a trip.
 
@@ -20,6 +17,7 @@
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::model::ArmConfig;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::motion::MotionError;
@@ -57,46 +55,12 @@ pub struct CollisionPolicy {
     /// Trips within `escalate_window_s` that still auto-resume; the next one latches Fault.
     pub max_auto_resumes: u32,
     pub escalate_window_s: f64,
-    /// J1..J6 eligible for exemption while within their own rest tolerance of home
-    /// (`collision.rest_tolerances`, default `resting_pose.position_tolerances`).
-    /// `None` selects the joints listed in `resting_pose.support_torque_limits`.
+    /// J1..J6 not watched while every arm joint is within its rest tolerance of home.
+    /// `None`: the joints listed in `resting_pose.support_torque_limits`.
     pub rest_exempt_joints: Option<[bool; 6]>,
     /// Collision exemption tolerances in rad. `None`: use `resting_pose.position_tolerances`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rest_tolerances: Option<[f32; 6]>,
-}
-
-/// Residual-monitoring exemptions for the current measured positions.
-pub(crate) fn rest_exempt_joints(
-    config: &ArmConfig,
-    positions: &[f32],
-    policy: &CollisionPolicy,
-) -> [bool; 6] {
-    let Some(rest) = config.resting_pose.as_ref() else {
-        return [false; 6];
-    };
-    let tolerances = policy
-        .rest_tolerances
-        .as_ref()
-        .map_or(rest.position_tolerances.as_slice(), |t| t.as_slice());
-    let home = config.resting_positions();
-    let arm_joints = config.resting_arm_joints();
-    let eligible = policy.rest_exempt_joints.unwrap_or_else(|| {
-        let mut mask = [false; 6];
-        for &(joint, _) in &rest.support_torque_limits {
-            if let Some(exempt) = mask.get_mut(joint) {
-                *exempt = true;
-            }
-        }
-        mask
-    });
-    std::array::from_fn(|joint| {
-        joint < arm_joints && eligible[joint]
-            && match (positions.get(joint), home.get(joint), tolerances.get(joint)) {
-                (Some(q), Some(h), Some(tolerance)) => (q - h).abs() <= *tolerance,
-                _ => false,
-            }
-    })
 }
 
 impl Default for CollisionPolicy {
@@ -422,13 +386,35 @@ impl SupervisorInner {
         }
     }
 
-    /// Residual-monitoring exemptions for the measured arm pose.
+    /// J1..J6 resting on their support: listed in `collision.rest_exempt_joints` (default: the
+    /// joints of `resting_pose.support_torque_limits`) when every measured arm joint is within
+    /// its tolerance of home.
     pub fn collision_supported_joints(&self) -> [bool; 6] {
-        rest_exempt_joints(&self.config, &self.measured_positions, &self.collision_policy())
+        let mut out = [false; 6];
+        let Some(policy) = self.config.resting_pose.as_ref() else { return out; };
+        let collision = self.collision_policy();
+        let tolerances = collision.rest_tolerances.as_ref()
+            .map_or(policy.position_tolerances.as_slice(), |t| t.as_slice());
+        let home = self.config.resting_positions();
+        // Every arm joint needs a tolerance and a reading within it (a short tolerance vector
+        // would leave the joints past its end unchecked).
+        let n = self.config.resting_arm_joints();
+        let at_rest = n > 0 && (0..n).all(|i| {
+            match (self.measured_positions.get(i), home.get(i), tolerances.get(i)) {
+                (Some(q), Some(h), Some(tol)) => (q - h).abs() <= *tol,
+                _ => false,
+            }
+        });
+        if at_rest {
+            match collision.rest_exempt_joints {
+                Some(exempt) => out = exempt,
+                None => for &(i, _) in &policy.support_torque_limits { if i < 6 { out[i] = true; } },
+            }
+        }
+        out
     }
 
-    /// One control tick after residuals are known and before the motion reference is stepped.
-    /// `dt` is the control-loop step in seconds.
+    /// Evaluate the guard after computing the tick's residuals, before stepping motion.
     pub(crate) fn collision_tick(&mut self, dt: f64) {
         let p = self.collision_policy();
         let active_arm = self.is_torqued

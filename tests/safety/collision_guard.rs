@@ -473,71 +473,24 @@ fn b601_dm_support_exemption_allows_base_offset_at_rest() {
     assert!((obs.residual_torques.unwrap()[2] - 7.6).abs() < 0.001);
     assert!(inner.collision.hold.is_none(), "supported J3 must not trip");
 
-    // Moving an ineligible distal wrist axis leaves folded J2..J4 exempt.
+    // Moving a wrist axis beyond its 0.5 rad support tolerance ends the whole exemption.
     arm.0.lock().unwrap().q[5] += 0.55;
     inner.commanded_positions[5] += 0.55;
     inner.target_positions[5] += 0.55;
     ticks(&mut inner, 5);
-    assert_eq!(inner.collision_supported_joints(), [false, true, true, true, false, false]);
-    assert!(inner.collision.hold.is_none(), "supported J3 stays exempt while J6 moves");
-
-    // Lifting J3 beyond its 0.08 rad tolerance ends J3's exemption and trips J3.
-    arm.0.lock().unwrap().q[2] -= 0.09;
-    inner.commanded_positions[2] -= 0.09;
-    inner.target_positions[2] -= 0.09;
-    ticks(&mut inner, 5);
-    assert!(!inner.collision_supported_joints()[2]);
+    assert_eq!(inner.collision_supported_joints(), [false; 6]);
     assert_eq!(inner.collision.hold.map(|h| h.joint), Some(2));
 }
 
-#[test]
-fn j1_motion_keeps_folded_axes_exempt_until_j3_leaves_its_tolerance() {
-    let policy = CollisionPolicy { enabled: true, ..ArmConfig::rebot_dm().collision.unwrap() };
-    let (mut inner, arm) = rig(Some(policy));
-    let home = inner.config.resting_positions().to_vec();
-    let tolerances = policy
-        .rest_tolerances
-        .map(|t| t.to_vec())
-        .unwrap_or_else(|| inner.config.resting_pose.as_ref().unwrap().position_tolerances.clone());
-    let j3_lift = 2.0 * tolerances[2];
-    let mut q = home.clone();
-    q[0] += tolerances[0] + 0.1;
-    assert!((q[0] - home[0]).abs() > tolerances[0]);
-    // Feed the measured pose after a J1-only jog, with the ideal servo holding it.
-    arm.0.lock().unwrap().q.copy_from_slice(&q);
-    inner.commanded_positions = q.clone();
-    inner.target_positions = q.clone();
-    arm.set_residual(1, 1.2);
-    arm.set_residual(2, 7.0);
-    arm.set_residual(3, 2.15);
-    let persist = policy.persist_ticks as usize;
-    let obs = ticks(&mut inner, persist * 2);
-    let collision = obs.collision.expect("guard enabled during the J1-only jog");
-    assert!(!collision.active && collision.trips_in_window == 0, "{collision:?}");
-    assert_eq!(inner.collision_supported_joints(), [false, true, true, true, false, false]);
-
-    q[2] -= j3_lift; // Negative J3 moves away from the folded stop.
-    arm.0.lock().unwrap().q.copy_from_slice(&q);
-    inner.commanded_positions = q.clone();
-    inner.target_positions = q;
-    ticks(&mut inner, persist - 1);
-    assert_eq!(inner.collision_supported_joints(), [false, true, false, true, false, false]);
-    assert!(inner.collision.hold.is_none(), "J3 starts a new persistence window");
-    let collision = ticks(&mut inner, 1).collision.unwrap();
-    assert!(collision.active && collision.joint == Some(3), "{collision:?}");
-    assert!((collision.residual_nm.unwrap() - 7.0).abs() < 1e-3);
-}
-
-/// Profile validation refuses a short vector. At runtime an axis lacking a tolerance
-/// stays watched even when it is explicitly eligible and at home.
+/// The support exemption needs a tolerance for every arm joint: a profile with a short
+/// tolerance vector is refused, and an unvalidated one never exempts (J6 far off home).
 #[test]
 fn short_resting_tolerances_are_refused_and_never_exempt() {
     let mut config = profile(Some(policy()));
     config.resting_pose.as_mut().unwrap().position_tolerances = vec![0.15, 0.08, 0.08];
     let err = config.clone().validate().unwrap_err();
     assert!(err.contains("position_tolerances needs a value for each of the 6 arm joints"), "{err}");
-    let kit = ArmConfig::rebot_dm().collision.unwrap().rest_exempt_joints;
-    let (mut inner, arm) = rig(Some(CollisionPolicy { rest_exempt_joints: kit, ..policy() }));
+    let (mut inner, arm) = rig(Some(policy()));
     inner.config.resting_pose.as_mut().unwrap().position_tolerances = vec![0.15, 0.08, 0.08];
     let mut q: Vec<f32> = inner.config.home_positions.clone();
     q[5] += 1.0; // J6 far from home, J1..J5 at home
@@ -545,10 +498,7 @@ fn short_resting_tolerances_are_refused_and_never_exempt() {
     inner.commanded_positions = q.clone();
     inner.target_positions = q.clone();
     ticks(&mut inner, 3);
-    assert_eq!(inner.collision_supported_joints(), [false, true, true, false, false, false]);
-    arm.set_residual(3, 3.0);
-    let obs = ticks(&mut inner, policy().persist_ticks as usize);
-    assert_eq!(obs.collision.unwrap().joint, Some(4));
+    assert_eq!(inner.collision_supported_joints(), [false; 6]);
 }
 
 #[test]
