@@ -180,6 +180,25 @@ impl<T: Transport> FeetechArmDriver<T> {
         pkt_rx_at: Instant,
         req_written_at: Option<Instant>,
     ) -> bool {
+        self.apply_decoded_position_reply_with_rx(
+            pkt_id,
+            pkt_error,
+            params,
+            pkt_rx_at,
+            Some(pkt_rx_at),
+            req_written_at,
+        )
+    }
+
+    pub(in crate::driver::bus_servo) fn apply_decoded_position_reply_with_rx(
+        &mut self,
+        pkt_id: u8,
+        pkt_error: u8,
+        params: &[u8; 8],
+        pkt_rx_at: Instant,
+        real_rx_at: Option<Instant>,
+        req_written_at: Option<Instant>,
+    ) -> bool {
         if pkt_id == feetech::BROADCAST_ID {
             return false;
         }
@@ -242,7 +261,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         self.last_feedback_instant[joint_idx] = Some(pkt_rx_at);
         if let Some(slot) = self.last_feedback_rx_instant.get_mut(joint_idx) {
-            *slot = Some(pkt_rx_at);
+            *slot = real_rx_at;
         }
         self.feedback_seq[joint_idx] = self.feedback_seq[joint_idx].wrapping_add(1);
         // Feed the post-motion sample into whole-arm rest evidence.
@@ -283,20 +302,21 @@ impl<T: Transport> FeetechArmDriver<T> {
                     } else {
                         None
                     };
-                    let pkt_rx_at = self
+                    let real_rx_at = self
                         .rx_timestamps
                         .get(consumed.saturating_sub(1))
-                        .copied()
-                        .unwrap_or(fallback_time);
+                        .copied();
+                    let pkt_rx_at = real_rx_at.unwrap_or(fallback_time);
                     self.drain_rx_prefix(consumed);
                     *rx_budget = rx_budget.saturating_sub(1);
                     decoded = decoded.saturating_add(1);
                     if let Some(p8) = params8 {
-                        let _ = self.apply_decoded_position_reply(
+                        let _ = self.apply_decoded_position_reply_with_rx(
                             pkt_id,
                             pkt_error,
                             &p8,
                             pkt_rx_at,
+                            real_rx_at,
                             None,
                         );
                     }
@@ -465,10 +485,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         while !rx.is_empty() {
             match feetech::parse_response(rx) {
                 Ok((pkt, consumed)) => {
-                    let pkt_rx_at = rx_ts
+                    let real_rx_at = rx_ts
                         .as_deref()
-                        .and_then(|ts| ts.get(consumed.saturating_sub(1)).copied())
-                        .unwrap_or(fallback_time);
+                        .and_then(|ts| ts.get(consumed.saturating_sub(1)).copied());
+                    let pkt_rx_at = real_rx_at.unwrap_or(fallback_time);
                     rx.drain(..consumed);
                     if let Some(ts) = rx_ts.as_deref_mut() {
                         let c = consumed.min(ts.len());
@@ -522,6 +542,9 @@ impl<T: Transport> FeetechArmDriver<T> {
                                         self.feedback_continuity_epoch[joint_idx].wrapping_add(1);
                                 }
                                 self.last_feedback_instant[joint_idx] = Some(pkt_rx_at);
+                                if let Some(slot) = self.last_feedback_rx_instant.get_mut(joint_idx) {
+                                    *slot = real_rx_at;
+                                }
                                 self.feedback_seq[joint_idx] = self.feedback_seq[joint_idx].wrapping_add(1);
                                 // Feed the post-motion sample into whole-arm rest evidence.
                                 let after_motion = self.last_motion_write_at[joint_idx].is_none_or(|w| {
@@ -596,15 +619,18 @@ impl<T: Transport> FeetechArmDriver<T> {
     ) {
         let mut rx = std::mem::take(&mut self.partial_pos_rx);
         let mut ts = std::mem::take(&mut self.partial_pos_rx_timestamps);
-        ts.resize(rx.len(), inc_ts);
+        let has_ts = ts.len() == rx.len();
         self.decode_position_frames_from(
             &mut rx,
-            Some(&mut ts),
+            has_ts.then_some(&mut ts),
             expected_ids,
             replied_ids,
             inc_ts,
             Some((inc_ts, ttl)),
         );
+        if !has_ts {
+            ts.clear();
+        }
         self.partial_pos_rx = rx;
         self.partial_pos_rx_timestamps = ts;
     }

@@ -668,11 +668,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn feedback_seqs(&self) -> Vec<u64> { self.feedback_seq.clone() }
 
     fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
-        self.last_feedback_rx_instant
-            .iter()
-            .zip(self.last_feedback_instant.iter())
-            .map(|(rx, inst)| rx.or(*inst))
-            .collect()
+        self.last_feedback_rx_instant.clone()
     }
 
     fn fresh_joint_positions_into(
@@ -888,15 +884,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
 
     fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) {
         out.clear();
-        for i in 0..self.last_feedback_instant.len() {
-            let rx = self
-                .last_feedback_rx_instant
-                .get(i)
-                .copied()
-                .flatten()
-                .or(self.last_feedback_instant[i]);
-            out.push(rx);
-        }
+        out.extend_from_slice(&self.last_feedback_rx_instant);
     }
 
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {

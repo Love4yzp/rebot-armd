@@ -315,3 +315,73 @@ fn recovery_publication_uses_full_feedback_for_velocity_and_load_and_pending_win
         assert!(missing.get("settling_joint").is_none(), "{missing}");
     }
 }
+
+#[test]
+fn position_poll_without_real_rx_invalidates_cached_reply_rx_instant() {
+    use std::collections::HashSet;
+
+    let wire = CountGoalTransport::default();
+    let clock = wire.clock.clone();
+    let mut driver = FeetechArmDriver::new(wire, vec![1]);
+    driver.config.calibrated = true;
+    driver.tx_echo = Some(false);
+
+    // 1. Scheduled pose2 reply records real host rx_at = t1 (with earlier req_started_at = t0).
+    let t0 = clock.now();
+    clock.advance(Duration::from_millis(2));
+    let t1 = clock.now();
+    driver.rt_apply_pose2_reply(0, 0, 2048u16.to_le_bytes(), t1, Some(t0));
+    assert_eq!(driver.feedback_receive_instants(), vec![Some(t1)]);
+    let mut rx_out = Vec::with_capacity(1);
+    driver.feedback_receive_instants_into(&mut rx_out);
+    assert_eq!(rx_out, vec![Some(t1)]);
+    assert_eq!(driver.feedback_seqs(), vec![1]);
+
+    // 2. Position-poll decode without per-byte RX timestamps advances freshness + seq and MUST
+    //    invalidate the cached RX instant (absent, never pairing the new sample with stale t1).
+    clock.advance(Duration::from_millis(10));
+    let t2 = clock.now();
+    let mut params = [0u8; 8];
+    params[0..2].copy_from_slice(&2100u16.to_le_bytes());
+    params[7] = 25;
+    let mut pkt = vec![0xFF, 0xFF, 1, 10, 0];
+    pkt.extend_from_slice(&params);
+    let checksum = !(pkt[2..].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+    pkt.push(checksum);
+    let expected: HashSet<u8> = [1].into_iter().collect();
+    let mut replied = HashSet::new();
+    driver.decode_position_frames_from(&mut pkt.clone(), None, &expected, &mut replied, t2, None);
+    assert!(replied.contains(&1));
+    assert_eq!(driver.feedback_seqs(), vec![2]);
+    assert_eq!(driver.feedback_instants(), vec![Some(t2)]);
+    assert_eq!(driver.feedback_receive_instants(), vec![None]);
+    driver.feedback_receive_instants_into(&mut rx_out);
+    assert_eq!(rx_out, vec![None]);
+
+    let mut core = crate::rt_core::ArmCore::new(1);
+    let mut sc = crate::rt_core::scratch::TickScratch::with_dof(1).fb;
+    let mut bounds = Vec::with_capacity(1);
+    core.poll_feedback(&mut bounds, 1, &driver, &mut sc);
+    assert_eq!(core.feedback().rx_instants(), &[None]);
+    assert_eq!(core.feedback().seqs(), &[2]);
+
+    // 3. Position-poll decode WITH real per-byte RX timestamps refreshes the RX slot to t3 (not t1).
+    clock.advance(Duration::from_millis(5));
+    let t3 = clock.now();
+    let mut rx_bytes = pkt;
+    let mut rx_ts = vec![t3; rx_bytes.len()];
+    replied.clear();
+    driver.decode_position_frames_from(
+        &mut rx_bytes,
+        Some(&mut rx_ts),
+        &expected,
+        &mut replied,
+        t2,
+        None,
+    );
+    assert!(replied.contains(&1));
+    assert_eq!(driver.feedback_seqs(), vec![3]);
+    assert_eq!(driver.feedback_receive_instants(), vec![Some(t3)]);
+    driver.feedback_receive_instants_into(&mut rx_out);
+    assert_eq!(rx_out, vec![Some(t3)]);
+}
