@@ -561,6 +561,7 @@ async fn armd_cli_cell_flag_and_config_key_and_rejections() {
     let mut mismatch_profile: Value = serde_json::from_str(include_str!("../../profiles/so_arm101.json")).unwrap();
     let rs_profile: Value = serde_json::from_str(include_str!("../../profiles/rebot_b601_rs.json")).unwrap();
     mismatch_profile.as_object_mut().unwrap().remove("feetech");
+    mismatch_profile["vendor"] = json!("robstride");
     mismatch_profile["robstride"] = rs_profile["robstride"].clone();
     mismatch_profile["urdf"] = json!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/so101_new_calib.urdf"));
     std::fs::write(&mismatch_profile_path, serde_json::to_vec(&mismatch_profile).unwrap()).unwrap();
