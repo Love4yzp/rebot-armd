@@ -9,7 +9,7 @@
 | 适配器 | CLI `--follower` | 执行器准入（`src/rt_core/executor/owner.rs`） | Profile 与 URDF | 套件手册 |
 |---|---|---|---|---|
 | **RobStride**（reBot B601-RS） | `rebot-rs` | `AdapterStatus::Ready`，带 `doc_based_unqualified = true`；必须显式传 `--config`；无法归因的力矩证据保持 `Unknown` → 进入 `SAFE-HOLD` | [`profiles/rebot_b601_rs.json`](../profiles/rebot_b601_rs.json) + `assets/ReBot_Arm_RS.urdf`（所有硬件测量项标明 `measure before motion`） | [`kits/robstride/README.md`](../kits/robstride/README.md) |
-| **FashionStar**（Star ARM102） | `fashionstar`、`star-arm102` | `AdapterStatus::Pending`（在有界 Linux 串口传输认证完成前，于打开串口前拒绝启动）；适配器保持 `doc_based_unqualified = true` | [`profiles/star_arm102.json`](../profiles/star_arm102.json) + [`kits/fashionstar/profile/star_arm102.placeholder.urdf`](../kits/fashionstar/profile/star_arm102.placeholder.urdf)（`kinematics`/`workspace`/`resting_pose` 实测前留空） | [`kits/fashionstar/README.md`](../kits/fashionstar/README.md) |
+| **FashionStar**（Star ARM102） | `fashionstar`、`star-arm102` | Linux 构建为 `AdapterStatus::Ready`（非 Linux 构建为 `AdapterStatus::Pending`，于打开串口前拒绝启动），以台架模式 `doc_based_unqualified = true` 准入；必须显式传 `--config` | [`profiles/star_arm102.json`](../profiles/star_arm102.json) + [`kits/fashionstar/profile/star_arm102.placeholder.urdf`](../kits/fashionstar/profile/star_arm102.placeholder.urdf)（`kinematics`/`workspace`/`resting_pose` 实测前留空） | [`kits/fashionstar/README.md`](../kits/fashionstar/README.md) |
 
 ## 运动前实测门禁
 
@@ -53,4 +53,4 @@ armd --follower mock --config profiles/star_arm102.json --port 19102
 ## 仍需实机验证项（`needs hardware`）
 
 - **RobStride（`rebot-rs`）**：`TYPE_ENABLE`/`TYPE_STOP` 因果力矩状态证据；具体电机型号的 `RobStrideLimits` 量程与故障位定义；板载 CAN 看门狗寄存器与启动恢复；`TYPE_SET_ZERO (6)` 与 type 22 保存的掉电持久性；B601-RS 实际限位、方向、零位、工作空间净空、停靠位与连杆质量；电源电压/电流规格与终端电阻实测。
-- **FashionStar（`fashionstar`、`star-arm102`）**：真实 USB-UART/RS485 硬件上的有界 Linux 串口传输与半双工回显/FIFO 恢复（当前为 `AdapterStatus::Pending`）；`CMD_SET_TORQUE (0x1A)` / `CMD_QUERY_STATUS (0x1E)` 力矩状态与 `status` 字节语义；`CMD_SET_SERVO_ANGLE (0x08)` 应答及 `power = 0` 语义；6 舵机总线状态/温度/电压/电流轮询预算；断链/看门狗行为与启动恢复；Star ARM102 实测 URDF 几何与惯量、限位、方向、零位、净空与停靠位；物理总线电气标准（TTL 或 RS485）、波特率、电源规格与终端/上拉实测。
+- **FashionStar（`fashionstar`、`star-arm102`）**：真实 USB-UART/RS485 硬件上的有界 Linux 串口传输与半双工回显/FIFO 恢复实机认证（Linux 构建以台架模式 `doc_based_unqualified` 准入，非 Linux 构建为 `AdapterStatus::Pending`）；`CMD_SET_TORQUE (0x1A)` / `CMD_QUERY_STATUS (0x1E)` 力矩状态与 `status` 字节语义；`CMD_SET_SERVO_ANGLE (0x08)` 应答及 `power = 0` 语义；6 舵机总线状态/温度/电压/电流轮询预算；断链/看门狗行为与启动恢复；Star ARM102 实测 URDF 几何与惯量、限位、方向、零位、净空与停靠位；物理总线电气标准（TTL 或 RS485）、波特率、电源规格与终端/上拉实测。
