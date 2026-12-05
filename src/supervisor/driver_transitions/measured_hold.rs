@@ -950,17 +950,8 @@ impl SupervisorInner {
             1.0 / f64::from(self.config.control_frequency_hz.max(1)),
         );
         let per_tick_budget = period.saturating_sub(self.tx_release_publish_margin());
-        #[cfg(not(target_arch = "wasm32"))]
-        let (shadow_live_intent, shadow_live_is_torqued, shadow_live_stopped) = (
-            self.shadow_live_intent(),
-            self.is_torqued,
-            self.safety.state().is_stopped(),
-        );
         let step = {
             let d = self.driver.as_mut().expect("checked is_some");
-            let measured_positions = &self.measured_positions;
-            #[cfg(not(target_arch = "wasm32"))]
-            let shadow_rt = &mut self.torque_shadow;
             d.with_mut(|drv| {
                 let pending_hs = drv.torque_transition_pending();
                 let partial_dispatched = drv.disable_dispatched_mask() != 0;
@@ -971,15 +962,6 @@ impl SupervisorInner {
                     drv.begin_control_release(control_release_seq);
                 }
                 let drv_now = drv.clock_now();
-                #[cfg(not(target_arch = "wasm32"))]
-                shadow_rt.enqueue_at(
-                    drv_now,
-                    crate::torque::shadow::ShadowInputKind::TransitionWake {
-                        live_intent: shadow_live_intent,
-                        live_is_torqued: shadow_live_is_torqued,
-                        live_stopped: shadow_live_stopped,
-                    },
-                );
                 let (poll_res, updated_ctx) = if pending_hs {
                     (with_requested_disable_context(drv, poll_ctx, |d| d.poll_torque(drv_now + per_tick_budget)), None)
                 } else {
@@ -1003,12 +985,10 @@ impl SupervisorInner {
                     &*drv,
                     dof,
                     feedback_numeric_valid,
-                    measured_positions,
+                    &self.measured_positions,
                     &mut ages_buf,
                     &mut bounds_buf,
                 );
-                #[cfg(not(target_arch = "wasm32"))]
-                shadow_rt.drain_from_driver(drv);
                 Some((poll_res, updated_ctx, post_now, frames_dispatched, dispatched_mask, snap))
             })
             .flatten()

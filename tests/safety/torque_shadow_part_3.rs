@@ -53,7 +53,10 @@ fn realarm_dev21_legacy_soak_and_boot_resync_zero_divergences() {
             inner.tick_control(0.02);
         }
         inner.disable_torque().unwrap();
-        for _ in 0..5 {
+        // 6 ticks so the final repeat pass staged by `service_legacy_pending_disable` on tick 5 is
+        // drained by tick 6's `poll_hardware_rx` before remount (matching disable #1's post-disable
+        // tick without adding a pre-poll wake on the legacy stopped path).
+        for _ in 0..6 {
             clock.advance(Duration::from_millis(25));
             bus.with(|s| s.push_all_feedback());
             inner.tick_control(0.02);
@@ -86,7 +89,10 @@ fn realarm_dev21_legacy_soak_and_boot_resync_zero_divergences() {
             inner.tick_control(0.02);
         }
         inner.disable_torque().unwrap();
-        for _ in 0..5 {
+        // 6 ticks so the final repeat pass staged by `service_legacy_pending_disable` on tick 5 is
+        // drained by tick 6's `poll_hardware_rx` before remount (matching disable #1's post-disable
+        // tick without adding a pre-poll wake on the legacy stopped path).
+        for _ in 0..6 {
             clock.advance(Duration::from_millis(25));
             bus.with(|s| s.push_all_feedback());
             inner.tick_control(0.02);
