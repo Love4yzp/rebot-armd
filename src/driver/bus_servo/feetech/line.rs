@@ -117,6 +117,12 @@ impl<T: Transport> Line<T> {
         &mut self.transport
     }
 
+    /// True when an executor-managed release is currently active on this line.
+    #[inline]
+    pub fn is_in_release(&self) -> bool {
+        self.release.is_some()
+    }
+
     /// Legacy sending is available outside executor-managed releases.
     pub fn legacy_write_all(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         if self.release.is_some() {

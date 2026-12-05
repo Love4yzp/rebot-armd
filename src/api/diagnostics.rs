@@ -8,7 +8,11 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::diagnostics::{blackbox_body, boots_body, shadow_blackbox_body, DiagnosticsState};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::diagnostics::shadow_blackbox_body_with_diag;
+#[cfg(target_arch = "wasm32")]
+use crate::diagnostics::shadow_blackbox_body;
+use crate::diagnostics::{blackbox_body, boots_body, DiagnosticsState};
 
 /// Longest window `seconds` accepts (the files hold about this much while torqued).
 pub const MAX_SECONDS: u64 = 3600;
@@ -74,12 +78,25 @@ pub struct ShadowBlackboxQuery {
 
 /// `GET /api/v1/diagnostics/shadow-blackbox[?prev=1][&all_boots=1]`
 pub async fn get_shadow_blackbox(
+    axum::extract::State(supervisor): axum::extract::State<std::sync::Arc<crate::supervisor::ArmSupervisor>>,
     Extension(state): Extension<DiagnosticsState>,
     Query(q): Query<ShadowBlackboxQuery>,
 ) -> Response {
     let prev = q.prev.unwrap_or(0) != 0;
     let all_boots = q.all_boots.unwrap_or(0) != 0;
-    blocking(move || shadow_blackbox_body(&state, prev, all_boots)).await
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let shadow_diag = (!prev && !all_boots).then(|| supervisor.torque_shadow_diagnostics());
+        blocking(move || {
+            shadow_blackbox_body_with_diag(&state, prev, all_boots, shadow_diag.as_ref())
+        })
+        .await
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = supervisor;
+        blocking(move || shadow_blackbox_body(&state, prev, all_boots)).await
+    }
 }
 
 /// `GET /api/v1/diagnostics/tick`: control tick timing over the last 1000 ticks plus monotonic

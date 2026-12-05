@@ -94,11 +94,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if self.torque_hs.is_some() {
             return Err(ArmDriverError::ProtocolStatic("a torque transition is pending"));
         }
+        self.begin_shadow_enable_attempt();
         if let Err((max_frames, required)) = self.check_watchdog_tx_budget_for_enable_inner() {
-            return Err(ArmDriverError::WatchdogBudgetInsufficient {
-                max_frames,
-                required,
-            });
+            return Err(ArmDriverError::WatchdogBudgetInsufficient { max_frames, required });
         }
         self.discard_all_pending_tx();
         if max_rx_frames.is_none() {

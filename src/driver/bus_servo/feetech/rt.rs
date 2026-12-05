@@ -129,6 +129,14 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pub(in crate::driver::bus_servo) disable_dispatch_history: [Option<crate::driver::ShadowDisableDispatch>; 8],
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::driver::bus_servo) disable_dispatch_seq: u64,
+    /// Shadow-only distinction between `Tx::Proven` and `Tx::Unproven` enable writes in the
+    /// active enable attempt (never alters live `enable_dispatched` semantics).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::bus_servo) shadow_enable_attempt_id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::bus_servo) shadow_enable_proven: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::bus_servo) shadow_enable_unproven: bool,
 }
 
 impl FeetechRt {
@@ -166,6 +174,12 @@ impl FeetechRt {
             disable_dispatch_history: [None; 8],
             #[cfg(not(target_arch = "wasm32"))]
             disable_dispatch_seq: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            shadow_enable_attempt_id: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            shadow_enable_proven: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            shadow_enable_unproven: false,
         }
     }
 
@@ -440,6 +454,17 @@ impl<T: Transport> FeetechArmDriver<T> {
         park: Option<(Option<u64>, Option<u64>)>,
         recovery: Option<RecoveryPreseedAuthorization>,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if disable.is_none()
+            && !self
+                .rt
+                .transition
+                .is_some_and(|job| job.park == park && job.disable == disable && job.recovery == recovery)
+        {
+            self.rt.shadow_enable_attempt_id = self.rt.shadow_enable_attempt_id.wrapping_add(1).max(1);
+            self.rt.shadow_enable_proven = false;
+            self.rt.shadow_enable_unproven = false;
+        }
         if self.feetech_qualification && disable.is_none() {
             self.feetech_limits_verified_for_goals = false;
         }
@@ -999,6 +1024,14 @@ impl<T: Transport> FeetechArmDriver<T> {
                     .legacy_goal_proof
                     .fill(LegacyGoalProof::Unverified);
                 self.rt.enable_dispatched = true;
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(tx, Tx::Proven { .. }) {
+                    self.rt.shadow_enable_proven = true;
+                    self.rt.shadow_enable_unproven = false;
+                } else {
+                    self.rt.shadow_enable_proven = false;
+                    self.rt.shadow_enable_unproven = true;
+                }
                 self.torque_enable_commanded = true;
                 self.disable_dispatched_mask = 0;
                 if let Some(survey) = &mut self.rt.enable_survey {

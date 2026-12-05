@@ -612,6 +612,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
                 if let Some(idx) = enable_motor_idx {
                     self.enable_frames_sent_any = true;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if idx < 64 {
+                        self.shadow_enable_dispatched_mask |= 1u64 << idx;
+                    }
                     self.motor_post_enable_feedback[idx] = false;
                     self.motor_enable_seq[idx] = self.rx_seq;
                     self.motor_last_enable_tx[idx] = Some((tx_seq_mark, tx_started_mark));
@@ -690,6 +694,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     }
                     if let Some(idx) = enable_motor_idx.or(pre_enable_pf_hold_idx) {
                         self.enable_frames_sent_any = true;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if enable_motor_idx.is_some() && idx < 64 {
+                            self.shadow_enable_unproven_mask |= 1u64 << idx;
+                        }
                         self.motor_last_enable_tx[idx] = Some((tx_seq_mark, tx_started_mark));
                         self.motor_disarmed_after_enable[idx] = false;
                         self.panic_disable_active = false;

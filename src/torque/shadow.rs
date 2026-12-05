@@ -402,324 +402,7 @@ pub enum ShadowDriverObs {
     },
 }
 
-/// Heap-backed driver staging buffer with intrusive Treiber stack link so if an `ArmDriver` is
-/// dropped on `armd-control` (executor exit/unwind), its staging allocation is retired lock-free
-/// and freed off-thread (0 allocs, 0 frees, 0 locks on RT teardown).
-struct DriverStagingBuf {
-    buf: Box<[Option<ShadowDriverObs>]>,
-    next_retired: *mut DriverStagingBuf,
-}
-
-// SAFETY: uniquely owned inside `ShadowDriverStaging` until retired via atomic Treiber stack.
-unsafe impl Send for DriverStagingBuf {}
-unsafe impl Sync for DriverStagingBuf {}
-
-static RETIRED_DRIVER_STAGING_HEAD: AtomicPtr<DriverStagingBuf> =
-    AtomicPtr::new(std::ptr::null_mut());
-
-#[inline]
-fn retire_driver_staging_buf(boxed: Box<DriverStagingBuf>) {
-    let raw = Box::into_raw(boxed);
-    loop {
-        let head = RETIRED_DRIVER_STAGING_HEAD.load(Ordering::Acquire);
-        // SAFETY: `raw` is uniquely owned before atomic publication.
-        unsafe {
-            (*raw).next_retired = head;
-        }
-        if RETIRED_DRIVER_STAGING_HEAD
-            .compare_exchange_weak(head, raw, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            break;
-        }
-    }
-}
-
-fn reclaim_retired_driver_staging() {
-    let mut cur = RETIRED_DRIVER_STAGING_HEAD.swap(std::ptr::null_mut(), Ordering::AcqRel);
-    while !cur.is_null() {
-        // SAFETY: exclusively reclaimed from the Treiber stack; created by `Box::into_raw`.
-        let node = unsafe { Box::from_raw(cur) };
-        cur = node.next_retired;
-        drop(node);
-    }
-}
-
-/// Bounded preallocated staging ring embedded in each driver struct (0 RT allocs, 0 locks, 0 RT frees).
-pub struct ShadowDriverStaging {
-    enabled: bool,
-    len: usize,
-    dropped: u64,
-    sample_seq: u64,
-    /// Deduplicates identical pre-transport refusal spins within a single driver guard call.
-    last_refusal: Option<(WriteKind, ChannelMask, MotorWriteOutcome)>,
-    /// Preallocated fixed-capacity heap slice when enabled (`None` when disabled -> 0 bytes allocated).
-    buf: Option<Box<DriverStagingBuf>>,
-}
-
-impl Drop for ShadowDriverStaging {
-    fn drop(&mut self) {
-        if let Some(boxed) = self.buf.take() {
-            if crate::rt_core::executor::on_rt_control_thread() {
-                retire_driver_staging_buf(boxed);
-            }
-        }
-    }
-}
-
-impl Default for ShadowDriverStaging {
-    fn default() -> Self {
-        Self::new(true)
-    }
-}
-
-impl ShadowDriverStaging {
-    pub fn new(enabled: bool) -> Self {
-        let buf = if enabled {
-            Some(Box::new(DriverStagingBuf {
-                buf: vec![None; DRIVER_SHADOW_STAGING_CAP].into_boxed_slice(),
-                next_retired: std::ptr::null_mut(),
-            }))
-        } else {
-            None
-        };
-        Self {
-            enabled,
-            len: 0,
-            dropped: 0,
-            sample_seq: 0,
-            last_refusal: None,
-            buf,
-        }
-    }
-
-    /// Allocated staging slot count (`0` when disabled).
-    #[inline]
-    pub fn allocated_capacity(&self) -> usize {
-        self.buf.as_ref().map_or(0, |b| b.buf.len())
-    }
-
-    /// Enable or disable staging (called off-RT at driver install). Preallocates fixed buffer once.
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        self.last_refusal = None;
-        if enabled {
-            if self.buf.as_ref().is_none_or(|b| b.buf.len() != DRIVER_SHADOW_STAGING_CAP) {
-                self.buf = Some(Box::new(DriverStagingBuf {
-                    buf: vec![None; DRIVER_SHADOW_STAGING_CAP].into_boxed_slice(),
-                    next_retired: std::ptr::null_mut(),
-                }));
-            }
-        } else {
-            self.len = 0;
-            self.dropped = 0;
-        }
-    }
-
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    #[inline]
-    pub fn next_sample_id(&mut self) -> u64 {
-        self.sample_seq = self.sample_seq.wrapping_add(1).max(1);
-        self.sample_seq
-    }
-
-    #[inline]
-    pub fn push(&mut self, obs: ShadowDriverObs) {
-        if !self.enabled {
-            return;
-        }
-        if matches!(obs, ShadowDriverObs::WriteResult { .. }) {
-            self.last_refusal = None;
-        }
-        let Some(ref mut inner) = self.buf else {
-            self.dropped = self.dropped.saturating_add(1);
-            return;
-        };
-        if self.len < inner.buf.len() {
-            inner.buf[self.len] = Some(obs);
-            self.len += 1;
-        } else {
-            self.dropped = self.dropped.saturating_add(1);
-        }
-    }
-
-    /// Push a pre-transport write refusal, deduplicating repeated identical refusals within one
-    /// driver guard call (e.g. tight blocking retry/poll loops) while always recording the first
-    /// occurrence and any change in `(kind, mask, outcome)`.
-    #[inline]
-    pub fn push_dedup_refusal(
-        &mut self,
-        kind: WriteKind,
-        mask: ChannelMask,
-        outcome: MotorWriteOutcome,
-        obs: ShadowDriverObs,
-    ) {
-        if !self.enabled {
-            return;
-        }
-        let key = (kind, mask, outcome);
-        if self.last_refusal == Some(key) {
-            return;
-        }
-        self.last_refusal = Some(key);
-        let Some(ref mut inner) = self.buf else {
-            self.dropped = self.dropped.saturating_add(1);
-            return;
-        };
-        if self.len < inner.buf.len() {
-            inner.buf[self.len] = Some(obs);
-            self.len += 1;
-        } else {
-            self.dropped = self.dropped.saturating_add(1);
-        }
-    }
-
-    /// Copy staged observations out into `out`, returning `(copied, dropped_count)`.
-    /// Resets the staging buffer cleanly with zero heap allocation.
-    #[inline]
-    pub fn drain_into(&mut self, out: &mut [Option<ShadowDriverObs>]) -> (usize, u64) {
-        let Some(ref mut inner) = self.buf else {
-            let dropped = self.dropped;
-            self.len = 0;
-            self.dropped = 0;
-            self.last_refusal = None;
-            return (0, dropped);
-        };
-        let count = self.len.min(out.len()).min(inner.buf.len());
-        let overflow_from_small_out = self.len.saturating_sub(count) as u64;
-        for (dst, src) in out.iter_mut().zip(inner.buf.iter_mut()).take(count) {
-            *dst = src.take();
-        }
-        for slot in inner.buf.iter_mut().take(self.len).skip(count) {
-            *slot = None;
-        }
-        let dropped = self.dropped.saturating_add(overflow_from_small_out);
-        self.len = 0;
-        self.dropped = 0;
-        self.last_refusal = None;
-        (count, dropped)
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-// =========================================================================
-// Lock-Free Overflow & Blackbox Summary Atomics
-// =========================================================================
-
-/// Lock-free atomic loss watermarks & live summary counters shared between producer (`ShadowRuntime`),
-/// off-thread comparator (`TorqueShadowHub`), and `BlackBox` piggyback summary.
-pub struct ShadowOverflowAtomics {
-    /// Monotonic highest input sequence allocated by `ShadowRuntime` (for lock-free contention cutoffs).
-    pub last_allocated_seq: AtomicU64,
-    /// Monotonic first input sequence lost to driver/owner staging overflow (`u64::MAX` = none).
-    pub first_staging_loss_seq: AtomicU64,
-    /// Monotonic first record sequence dropped on full outgoing SPSC ring (`u64::MAX` = none).
-    pub first_ring_loss_seq: AtomicU64,
-    pub staging_dropped_records: AtomicU64,
-    pub staging_overflow_events: AtomicU64,
-    pub ring_dropped_records: AtomicU64,
-    pub ring_overflow_events: AtomicU64,
-    /// Lock-free mirror of unexplained divergences total (written by comparator, read by `bb.jsonl`).
-    pub unexplained_divergences_mirror: AtomicU64,
-    /// Lock-free mirror of invariant violations total (written by comparator, read by `bb.jsonl`).
-    pub invariant_violations_mirror: AtomicU64,
-    /// Lock-free mirror of latched unverifiable status (written by producer on loss & comparator).
-    pub interval_unverifiable_mirror: AtomicBool,
-}
-
-impl Default for ShadowOverflowAtomics {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ShadowOverflowAtomics {
-    pub fn new() -> Self {
-        Self {
-            last_allocated_seq: AtomicU64::new(0),
-            first_staging_loss_seq: AtomicU64::new(u64::MAX),
-            first_ring_loss_seq: AtomicU64::new(u64::MAX),
-            staging_dropped_records: AtomicU64::new(0),
-            staging_overflow_events: AtomicU64::new(0),
-            ring_dropped_records: AtomicU64::new(0),
-            ring_overflow_events: AtomicU64::new(0),
-            unexplained_divergences_mirror: AtomicU64::new(0),
-            invariant_violations_mirror: AtomicU64::new(0),
-            interval_unverifiable_mirror: AtomicBool::new(false),
-        }
-    }
-
-    #[inline]
-    pub fn record_staging_loss(&self, first_lost_seq: u64, dropped_count: u64) {
-        self.first_staging_loss_seq
-            .fetch_min(first_lost_seq, Ordering::Release);
-        self.staging_dropped_records
-            .fetch_add(dropped_count, Ordering::Relaxed);
-        self.staging_overflow_events.fetch_add(1, Ordering::Relaxed);
-        self.interval_unverifiable_mirror
-            .store(true, Ordering::Release);
-    }
-
-    #[inline]
-    pub fn record_ring_loss(&self, seq: u64) {
-        self.first_ring_loss_seq.fetch_min(seq, Ordering::Release);
-        self.ring_dropped_records.fetch_add(1, Ordering::Relaxed);
-        self.ring_overflow_events.fetch_add(1, Ordering::Relaxed);
-        self.interval_unverifiable_mirror
-            .store(true, Ordering::Release);
-    }
-
-    /// Compact summary piggybacked onto existing `bb.jsonl` lines ONLY when non-zero
-    /// (`None` when clean, keeping clean `bb.jsonl` lines byte-identical).
-    #[inline]
-    pub fn blackbox_compact(&self) -> Option<ShadowBbCompact> {
-        let d = self.unexplained_divergences_mirror.load(Ordering::Acquire);
-        let inv = self.invariant_violations_mirror.load(Ordering::Acquire);
-        let u = self.interval_unverifiable_mirror.load(Ordering::Acquire);
-        let drop = self
-            .ring_dropped_records
-            .load(Ordering::Relaxed)
-            .saturating_add(self.staging_dropped_records.load(Ordering::Relaxed));
-        if d == 0 && inv == 0 && !u && drop == 0 {
-            None
-        } else {
-            Some(ShadowBbCompact { d, inv, u, drop })
-        }
-    }
-}
-
-/// Compact shadow summary (~40 B) piggybacked onto `bb.jsonl` lines when non-clean.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShadowBbCompact {
-    /// Unexplained divergences total.
-    pub d: u64,
-    /// Invariant violations total.
-    #[serde(skip_serializing_if = "is_zero_u64")]
-    pub inv: u64,
-    /// Interval unverifiable (ring or staging overflow latched).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub u: bool,
-    /// Total dropped records (ring + staging).
-    #[serde(skip_serializing_if = "is_zero_u64")]
-    pub drop: u64,
-}
-
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
+pub use super::shadow_staging::{ShadowBbCompact, ShadowDriverStaging, ShadowOverflowAtomics};
 
 // =========================================================================
 // Compact Comparison, Taxonomy & SPSC Record Types
@@ -947,6 +630,12 @@ pub struct ShadowRecord {
     pub post_intent: TorqueIntent,
     pub coverage_gap: Option<CoverageGapKind>,
     pub reviewed_pr2: Option<ReviewedPr2Kind>,
+    /// Verdict provenance: always `false` in PR4a (reserved for PR4b authority gating).
+    pub enforced: bool,
+    /// Dispatch/enable attempt identifier correlated with dispatch evidence (`0` when N/A).
+    pub dispatch_attempt_id: u64,
+    /// Whether dispatch evidence on this record is per-axis or batch-attributed.
+    pub dispatch_attribution: super::shadow_dispatch::DispatchAttribution,
 }
 
 /// Test-only fault injection hook (never exposed on HTTP/WS/CLI/env/profile JSON).
@@ -982,6 +671,7 @@ pub struct ShadowInput {
     pub order_rank: u8,
     pub order_seq: u64,
     pub kind: ShadowInputKind,
+    pub attribution: super::shadow_dispatch::DispatchAttribution,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1185,6 +875,8 @@ pub(super) struct RetiredTailMeta {
     park_binding: ParkBinding,
     pending_head: usize,
     pending_len: usize,
+    driver_staging_undrained: u64,
+    driver_staging_dropped: u64,
 }
 
 pub(super) struct ShadowRuntimeInner {
@@ -1236,7 +928,15 @@ pub struct ShadowRuntime {
 impl Drop for ShadowRuntime {
     fn drop(&mut self) {
         if let Some(mut boxed) = self.inner.take() {
-            if self.pending_len > 0 || boxed.tap_buf.has_pending_or_dropped() {
+            let driver_staging_undrained =
+                self.overflow.staging_live_undrained.swap(0, Ordering::AcqRel);
+            let driver_staging_dropped =
+                self.overflow.staging_live_dropped.swap(0, Ordering::AcqRel);
+            if self.pending_len > 0
+                || boxed.tap_buf.has_pending_or_dropped()
+                || driver_staging_undrained > 0
+                || driver_staging_dropped > 0
+            {
                 boxed.retired_tail = Some(RetiredTailMeta {
                     owner: self.owner,
                     vendor: self.vendor,
@@ -1251,6 +951,8 @@ impl Drop for ShadowRuntime {
                     park_binding: self.park_binding,
                     pending_head: self.pending_head,
                     pending_len: self.pending_len,
+                    driver_staging_undrained,
+                    driver_staging_dropped,
                 });
             }
             if let Some(ref hub) = self.hub {
@@ -1603,6 +1305,9 @@ impl ShadowRuntime {
         if !self.enabled {
             return;
         }
+        if matches!(kind, ShadowInputKind::EnableStart { .. } | ShadowInputKind::EnableCancelledPreTx { .. }) {
+            if let Some(ref mut inner) = self.inner { inner.tap_buf.reset_enable_dispatch_tracking(); }
+        }
         let order_seq = self.alloc_order_seq();
         self.insert_ordered_input(edge_instant, super::shadow_tap::ORDER_RANK_NORMAL, order_seq, kind);
     }
@@ -1616,50 +1321,75 @@ impl ShadowRuntime {
         self.enqueue_at(at, ShadowInputKind::RestEnvelopeUpdate { verdict: super::pr3_model::RestEnvelopeVerdict::from_rest_pose_gate(status) });
     }
 
-    /// Copy staged observations out of a driver (while the driver lock is ALREADY held) into
-    /// `pending_inputs` in exact arrival order. Zero reducer steps, zero SPSC pushes, zero allocs.
+    /// Copy staged observations out of a driver into `pending_inputs` in arrival order.
     #[inline]
     pub fn drain_driver_staging_into_fifo(
         &mut self,
         drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64),
     ) {
-        if !self.enabled {
-            return;
-        }
-        let Some(ref mut inner) = self.inner else {
-            return;
-        };
-        let (count, driver_dropped) = drain_fn(&mut inner.driver_scratch);
-        for i in 0..count {
-            let obs = match self.inner.as_mut() {
-                Some(inner) => inner.driver_scratch[i].take(),
-                None => None,
-            };
-            if let Some(obs) = obs {
-                let edge_ts = driver_obs_edge_instant(&obs);
-                self.enqueue_at(edge_ts, ShadowInputKind::DriverObs(obs));
-            }
-        }
-        if driver_dropped > 0 {
-            let first_lost = self.alloc_seq();
-            // Advance sequence counter past all dropped items so gaps are exact.
-            self.next_input_seq = self
-                .next_input_seq
-                .saturating_add(driver_dropped.saturating_sub(1));
-            self.overflow
-                .last_allocated_seq
-                .fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
-            self.overflow.record_staging_loss(first_lost, driver_dropped);
-        }
+        if !self.enabled { return; }
+        let mut writes = 0usize;
+        self.drain_driver_staging_into_fifo_inner(drain_fn, super::shadow_dispatch::DispatchAttribution::PerAxis, true, &mut writes);
     }
 
-    /// Convenience wrapper draining staged observations directly from a locked `ArmDriver`.
     #[inline]
     pub fn drain_from_driver(&mut self, drv: &mut dyn crate::driver::ArmDriver) {
-        if !self.enabled {
-            return;
+        let _ = self.drain_from_driver_counting_writes(drv);
+    }
+
+    #[inline]
+    pub(super) fn drain_from_driver_counting_writes(&mut self, drv: &mut dyn crate::driver::ArmDriver) -> usize {
+        if !self.enabled { return 0; }
+        let attr = drv.shadow().enable_dispatch_attribution();
+        let stages_own = drv.shadow().stages_own_write_results();
+        let mut writes = 0usize;
+        self.drain_driver_staging_into_fifo_inner(|buf| drv.shadow_mut().drain_shadow_observations(buf), attr, stages_own, &mut writes);
+        writes
+    }
+
+    #[inline]
+    pub(super) fn record_external_staging_loss_at(&mut self, dropped: u64, boundary: super::shadow_staging::LossBoundary) {
+        if !self.enabled || dropped == 0 { return; }
+        let first_lost = self.alloc_seq();
+        self.next_input_seq = self.next_input_seq.saturating_add(dropped.saturating_sub(1));
+        self.overflow.last_allocated_seq.fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
+        let cutoff = self.inner.as_ref().map_or(first_lost, |inner| {
+            super::shadow_staging::loss_cutoff_seq(&inner.pending_inputs, self.pending_head, self.pending_len, boundary, first_lost)
+        });
+        self.overflow.record_staging_loss(cutoff, dropped);
+    }
+
+    #[inline]
+    fn drain_driver_staging_into_fifo_inner(
+        &mut self,
+        drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64),
+        write_attr: super::shadow_dispatch::DispatchAttribution,
+        stages_own_writes: bool,
+        write_count: &mut usize,
+    ) {
+        let Some(ref mut inner) = self.inner else { return; };
+        self.overflow.reset_drain_loss_boundary();
+        let (count, driver_dropped) = drain_fn(&mut inner.driver_scratch);
+        let mut max_kept_key: Option<(Instant, u8, u64)> = None;
+        for i in 0..count {
+            let obs = self.inner.as_mut().and_then(|inner| inner.driver_scratch[i].take());
+            if let Some(obs) = obs {
+                debug_assert!(stages_own_writes || !matches!(obs, ShadowDriverObs::WriteResult { kind: WriteKind::Enable, .. }), "non-staging driver must not stage WriteKind::Enable");
+                let is_write = matches!(obs, ShadowDriverObs::WriteResult { .. });
+                if is_write { *write_count += 1; }
+                let edge_ts = driver_obs_edge_instant(&obs);
+                let order_seq = self.alloc_order_seq();
+                let key = (edge_ts, super::shadow_tap::ORDER_RANK_NORMAL, order_seq);
+                max_kept_key = Some(max_kept_key.map_or(key, |prev| prev.max(key)));
+                let attr = if is_write { write_attr } else { super::shadow_dispatch::DispatchAttribution::PerAxis };
+                self.insert_ordered_input_attributed(edge_ts, super::shadow_tap::ORDER_RANK_NORMAL, order_seq, ShadowInputKind::DriverObs(obs), attr);
+            }
         }
-        self.drain_driver_staging_into_fifo(|buf| drv.shadow_mut().drain_shadow_observations(buf));
+        let ov_boundary = self.overflow.take_drain_loss_boundary();
+        if driver_dropped > 0 {
+            let boundary = ov_boundary.unwrap_or_else(|| max_kept_key.map_or(super::shadow_staging::LossBoundary::AtFallbackSeq, super::shadow_staging::LossBoundary::AfterKey));
+            self.record_external_staging_loss_at(driver_dropped, boundary);
+        }
     }
 
     #[inline]
@@ -1795,7 +1525,55 @@ impl ShadowRuntime {
         coverage_gap: Option<CoverageGapKind>,
         reviewed_pr2: Option<ReviewedPr2Kind>,
     ) {
+        self.emit_record_attributed(
+            seq,
+            now_us,
+            kind,
+            event,
+            rt_actions,
+            live,
+            join,
+            coverage_gap,
+            reviewed_pr2,
+            super::shadow_dispatch::DispatchAttribution::PerAxis,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_record_attributed(
+        &mut self,
+        seq: u64,
+        now_us: u64,
+        kind: ShadowRecordKind,
+        event: Option<Event>,
+        rt_actions: ActionSummary,
+        live: LiveDecisionSummary,
+        join: JoinMeta,
+        coverage_gap: Option<CoverageGapKind>,
+        reviewed_pr2: Option<ReviewedPr2Kind>,
+        dispatch_attribution: super::shadow_dispatch::DispatchAttribution,
+    ) {
         let st = self.state_ref();
+        let dispatch_attempt_id = match event {
+            Some(Event::WriteResult(wr)) => wr.dispatch_id,
+            Some(Event::EnableStart { .. }) => {
+                if rt_actions.enable_attempt_id != 0 {
+                    rt_actions.enable_attempt_id
+                } else {
+                    join.capability_id
+                }
+            }
+            Some(Event::EnableCancelledPreTx { attempt_id, .. })
+            | Some(Event::HandshakeResult { attempt_id, .. }) => attempt_id,
+            Some(Event::DisableRequest { .. }) => {
+                if rt_actions.disable_dispatch_id != 0 {
+                    rt_actions.disable_dispatch_id
+                } else {
+                    join.capability_id
+                }
+            }
+            _ => 0,
+        };
         let rec = ShadowRecord {
             seq,
             owner: self.owner,
@@ -1811,6 +1589,9 @@ impl ShadowRuntime {
             post_intent: st.groups[0].torque_intent,
             coverage_gap,
             reviewed_pr2,
+            enforced: false,
+            dispatch_attempt_id,
+            dispatch_attribution,
         };
         self.push_record(rec);
     }
@@ -1974,7 +1755,7 @@ impl ShadowRuntime {
                     None,
                 );
             }
-            ShadowInputKind::DriverObs(obs) => self.process_driver_obs(seq, obs),
+            ShadowInputKind::DriverObs(obs) => self.process_driver_obs(seq, obs, input.attribution),
             ShadowInputKind::Release {
                 release_seq: _,
                 live_intent,
@@ -2766,7 +2547,12 @@ impl ShadowRuntime {
     }
 
     #[inline(never)]
-    fn process_driver_obs(&mut self, seq: u64, obs: ShadowDriverObs) {
+    fn process_driver_obs(
+        &mut self,
+        seq: u64,
+        obs: ShadowDriverObs,
+        dispatch_attribution: super::shadow_dispatch::DispatchAttribution,
+    ) {
         match obs {
             ShadowDriverObs::CausalSample {
                 channel,
@@ -2992,13 +2778,12 @@ impl ShadowRuntime {
                     WriteKind::DisableProtective => Some(DisableKind::Protective),
                     _ => None,
                 };
-                let mut sent_or_ambig = ChannelMask::EMPTY;
+                let (mut sent_or_ambig, mut any_fatal) = (ChannelMask::EMPTY, false);
                 for c in target_mask.iter() {
-                    if matches!(
-                        outcomes[c as usize],
-                        MotorWriteOutcome::Sent | MotorWriteOutcome::Ambiguous
-                    ) {
-                        sent_or_ambig.insert(c);
+                    match outcomes[c as usize] {
+                        MotorWriteOutcome::Sent | MotorWriteOutcome::Ambiguous => sent_or_ambig.insert(c),
+                        MotorWriteOutcome::Failed | MotorWriteOutcome::RejectedStale => any_fatal = true,
+                        _ => {}
                     }
                 }
                 let live_partial = live_disable_kind.is_some()
@@ -3017,7 +2802,7 @@ impl ShadowRuntime {
                     .then_some(CoverageGapKind::AmbiguousWriteOutcomeUnavailable)
                     .or_else(|| feetech_internal_defer.then_some(CoverageGapKind::RestGateUnobserved));
 
-                self.emit_record(
+                self.emit_record_attributed(
                     seq,
                     now_us,
                     ShadowRecordKind::Step,
@@ -3025,6 +2810,7 @@ impl ShadowRuntime {
                     rt_actions,
                     LiveDecisionSummary {
                         comparable: is_comparable,
+                        live_refusal: (kind == WriteKind::Enable && any_fatal && !unmatched).then_some(LiveRefusalKind::EnableFailed),
                         live_intent,
                         live_enable_started: kind == WriteKind::Enable && !sent_or_ambig.is_empty(),
                         live_disable_kind,
@@ -3043,6 +2829,7 @@ impl ShadowRuntime {
                     },
                     write_gap,
                     None,
+                    dispatch_attribution,
                 );
             }
             ShadowDriverObs::ModeVerified {
@@ -3382,6 +3169,8 @@ struct TorqueShadowConsumer {
     clock_origin: Instant,
     consumer_clock: Option<Arc<dyn DriverClock>>,
     bb_queue: Option<ShadowBbQueue>,
+    #[cfg(any(test, feature = "testing"))]
+    last_record_provenance: Option<(bool, u64, super::shadow_dispatch::DispatchAttribution)>,
 }
 
 impl TorqueShadowConsumer {
@@ -3399,6 +3188,8 @@ impl TorqueShadowConsumer {
             stop_settle_max_us: super::shadow_parity::STOP_SETTLE_FALLBACK_US,
             enable_deadline_unverified: false,
             clock_origin: Instant::now(), consumer_clock: None, bb_queue: None,
+            #[cfg(any(test, feature = "testing"))]
+            last_record_provenance: None,
         }
     }
 
@@ -3422,6 +3213,8 @@ impl TorqueShadowConsumer {
             pending_disable: None, pending_stop_settle: None, stop_settle_max_us,
             enable_deadline_unverified: false,
             clock_origin, consumer_clock, bb_queue: None,
+            #[cfg(any(test, feature = "testing"))]
+            last_record_provenance: None,
         }
     }
 
@@ -3471,13 +3264,17 @@ impl TorqueShadowConsumer {
         };
         let t_ms = q.start.elapsed().as_millis() as u64;
         let line = format!(
-            "{{\"boot\":{},\"t_ms\":{},\"kind\":\"torque_shadow\",\"event\":\"overflow\",\"owner\":\"{:?}\",\"cutoff_seq\":{},\"ring_dropped\":{},\"staging_dropped\":{},\"interval_unverifiable\":true}}\n",
+            "{{\"boot\":{},\"t_ms\":{},\"kind\":\"torque_shadow\",\"event\":\"overflow\",\"owner\":\"{:?}\",\"enforced\":false,\"cutoff_seq\":{},\"ring_dropped\":{},\"staging_dropped\":{},\"driver_staging_undrained_at_exit\":{},\"short_staging_drain_dropped\":{},\"short_staging_drain_events\":{},\"tail_unverifiable\":{},\"interval_unverifiable\":true}}\n",
             q.boot,
             t_ms,
             active_owner,
             cutoff_seq,
             atomics.ring_dropped_records.load(Ordering::Relaxed),
             atomics.staging_dropped_records.load(Ordering::Relaxed),
+            atomics.driver_staging_undrained_at_exit.load(Ordering::Relaxed),
+            atomics.short_staging_drain_dropped.load(Ordering::Relaxed),
+            atomics.short_staging_drain_events.load(Ordering::Relaxed),
+            atomics.tail_unverifiable.load(Ordering::Acquire),
         );
         q.try_send(line)
     }
@@ -3500,9 +3297,11 @@ impl TorqueShadowConsumer {
             return;
         };
         let t_ms = q.start.elapsed().as_millis() as u64;
+        let tail_unverifiable = atomics.tail_unverifiable.load(Ordering::Acquire);
         let unverifiable = self.first_unverifiable_seq.is_some()
             || Self::effective_atomic_cutoff(atomics).is_some()
-            || atomics.interval_unverifiable_mirror.load(Ordering::Acquire);
+            || atomics.interval_unverifiable_mirror.load(Ordering::Acquire)
+            || tail_unverifiable;
         if let Some(line) = super::shadow_metrics::format_bb_summary(
             q.boot,
             t_ms,
@@ -3511,6 +3310,10 @@ impl TorqueShadowConsumer {
             self.comparisons_total,
             self.taxonomy.unexplained_total(),
             unverifiable,
+            tail_unverifiable,
+            atomics.driver_staging_undrained_at_exit.load(Ordering::Relaxed),
+            atomics.short_staging_drain_dropped.load(Ordering::Relaxed),
+            atomics.short_staging_drain_events.load(Ordering::Relaxed),
             &self.comparisons_by_kind,
         ) {
             q.try_send(line);
@@ -3582,11 +3385,10 @@ impl TorqueShadowConsumer {
 
             let live_cutoff = Self::effective_atomic_cutoff(atomics);
             self.update_cutoff(live_cutoff, atomics, active_owner);
-
-            if self
-                .first_unverifiable_seq
-                .is_some_and(|cut| rec.seq >= cut)
-            {
+            if super::shadow_dispatch::record_has_unknown_write_outcome(&rec) {
+                self.update_cutoff(Some(rec.seq), atomics, active_owner);
+            }
+            if self.first_unverifiable_seq.is_some_and(|cut| rec.seq >= cut) {
                 self.last_state = ShadowLastState {
                     drive_state: rec.post_drive_state,
                     torque_intent: rec.post_intent,
@@ -3613,6 +3415,11 @@ impl TorqueShadowConsumer {
     }
 
     fn consume_verifiable_record(&mut self, rec: ShadowRecord, atomics: &ShadowOverflowAtomics) {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.last_record_provenance =
+                Some((rec.enforced, rec.dispatch_attempt_id, rec.dispatch_attribution));
+        }
         let ev_kind = ShadowEventKind::from_record(&rec);
         self.comparisons_by_kind.bump_event(ev_kind);
         self.last_state = ShadowLastState {
@@ -4361,8 +4168,16 @@ impl TorqueShadowConsumer {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        let driver_staging_undrained_at_exit =
+            atomics.driver_staging_undrained_at_exit.load(Ordering::Relaxed);
+        let short_staging_drain_dropped =
+            atomics.short_staging_drain_dropped.load(Ordering::Relaxed);
+        let short_staging_drain_events =
+            atomics.short_staging_drain_events.load(Ordering::Relaxed);
+        let tail_unverifiable = atomics.tail_unverifiable.load(Ordering::Acquire);
         let interval_unverifiable = first_unverifiable_seq.is_some()
-            || atomics.interval_unverifiable_mirror.load(Ordering::Acquire);
+            || atomics.interval_unverifiable_mirror.load(Ordering::Acquire)
+            || tail_unverifiable;
 
         TorqueShadowDiagnostics {
             enabled: true,
@@ -4381,6 +4196,10 @@ impl TorqueShadowConsumer {
                 staging_overflow_events: staging_ov,
                 first_unverifiable_seq,
                 interval_unverifiable,
+                driver_staging_undrained_at_exit,
+                short_staging_drain_dropped,
+                short_staging_drain_events,
+                tail_unverifiable,
                 blackbox_written: bb_written,
                 blackbox_dropped: bb_dropped,
             },
@@ -4507,7 +4326,7 @@ impl ShadowHubCore {
     }
 
     fn reclaim_retired(&self) {
-        reclaim_retired_driver_staging();
+        super::shadow_staging::reclaim_retired_driver_staging();
         let mut cur = self
             .retired_head
             .swap(std::ptr::null_mut(), Ordering::AcqRel);
@@ -4517,6 +4336,26 @@ impl ShadowHubCore {
             let mut node = unsafe { Box::from_raw(cur) };
             cur = node.next_retired;
             if let Some(meta) = node.retired_tail.take() {
+                let first_tail_seq = if meta.pending_len > 0 {
+                    node.pending_inputs[meta.pending_head]
+                        .map_or(meta.next_input_seq, |i| i.seq)
+                } else {
+                    meta.next_input_seq
+                };
+                if meta.driver_staging_undrained > 0 || meta.driver_staging_dropped > 0 {
+                    self.overflow.record_driver_staging_exit_loss(
+                        Some(first_tail_seq),
+                        meta.driver_staging_undrained,
+                        meta.driver_staging_dropped,
+                    );
+                } else if self.overflow.tail_unverifiable.load(Ordering::Acquire) {
+                    self.overflow
+                        .first_staging_loss_seq
+                        .fetch_min(first_tail_seq, Ordering::Release);
+                    self.overflow
+                        .interval_unverifiable_mirror
+                        .store(true, Ordering::Release);
+                }
                 let mut temp = ShadowRuntime {
                     enabled: true,
                     owner: meta.owner,
@@ -4895,6 +4734,14 @@ impl TorqueShadowHub {
         snap.ring.ring_overflow_events = atomics.ring_overflow_events.load(Ordering::Relaxed);
         snap.ring.staging_dropped_records = atomics.staging_dropped_records.load(Ordering::Relaxed);
         snap.ring.staging_overflow_events = atomics.staging_overflow_events.load(Ordering::Relaxed);
+        snap.ring.driver_staging_undrained_at_exit =
+            atomics.driver_staging_undrained_at_exit.load(Ordering::Relaxed);
+        snap.ring.short_staging_drain_dropped =
+            atomics.short_staging_drain_dropped.load(Ordering::Relaxed);
+        snap.ring.short_staging_drain_events =
+            atomics.short_staging_drain_events.load(Ordering::Relaxed);
+        snap.ring.tail_unverifiable =
+            snap.ring.tail_unverifiable || atomics.tail_unverifiable.load(Ordering::Acquire);
         snap.ring.blackbox_written = self.core.bb_written.load(Ordering::Relaxed);
         snap.ring.blackbox_dropped = self.core.bb_dropped.load(Ordering::Relaxed);
         let atomic_cutoff = TorqueShadowConsumer::effective_atomic_cutoff(atomics);
@@ -4905,9 +4752,24 @@ impl TorqueShadowHub {
             (None, None) => None,
         };
         snap.ring.interval_unverifiable = snap.ring.interval_unverifiable
+            || snap.ring.tail_unverifiable
             || snap.ring.first_unverifiable_seq.is_some()
             || atomics.interval_unverifiable_mirror.load(Ordering::Acquire);
         snap
+    }
+
+    /// Test-only: return `(enforced, dispatch_attempt_id, dispatch_attribution)` from the last
+    /// consumed verifiable `ShadowRecord`.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_last_record_provenance(
+        &self,
+    ) -> Option<(bool, u64, super::shadow_dispatch::DispatchAttribution)> {
+        self.core
+            .consumer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_record_provenance
     }
 
     /// Stop the consumer worker and flush queued shadow records + `bb_shadow.jsonl` under ONE

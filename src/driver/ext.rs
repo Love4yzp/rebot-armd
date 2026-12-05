@@ -1142,6 +1142,14 @@ pub trait ShadowExt {
     /// Enable or disable inline fixed-capacity shadow observation staging inside the driver.
     fn set_shadow_enabled(&mut self, _enabled: bool) {}
 
+    /// Attach or detach the owning `ShadowOverflowAtomics` off-RT so retired driver staging
+    /// attributes exit loss to the exact owner hub (default no-op).
+    fn attach_shadow_overflow(
+        &mut self,
+        _overflow: Option<std::sync::Arc<crate::torque::shadow::ShadowOverflowAtomics>>,
+    ) {
+    }
+
     /// Drain staged shadow observations into `out` while the caller ALREADY holds the driver lock.
     /// Returns `(copied, dropped_count)` with zero heap allocations.
     fn drain_shadow_observations(
@@ -1161,6 +1169,18 @@ pub trait ShadowExt {
     /// write outcomes from the already-returned result and pure getters after the call returns.
     fn uses_post_call_write_tap(&self) -> bool {
         self.uses_post_call_executor_tap()
+    }
+
+    /// True when the driver stages its own `WriteResult` observations at send (e.g. `SimArmDriver`)
+    /// so post-call taps must not duplicate `Sent` records, while early pre-send errors before
+    /// staging still emit one refusal record.
+    fn stages_own_write_results(&self) -> bool {
+        false
+    }
+
+    /// Whether enable dispatch evidence is attributed per-axis or as an all-axis batch.
+    fn enable_dispatch_attribution(&self) -> crate::torque::shadow_dispatch::DispatchAttribution {
+        crate::torque::shadow_dispatch::DispatchAttribution::PerAxis
     }
 
     /// Pure read-only getter returning `(copied, new_seen_seq, dropped_before_window)` for serial
@@ -1209,9 +1229,23 @@ pub trait ShadowExt {
         (0, seen_seq, 0)
     }
 
+    /// Pure read-only monotonic attempt identifier stamped at the very start of each enable
+    /// attempt (before any early return or guard check) when the driver resets its per-attempt
+    /// enable masks. Returns `0` when no attempt has started or when the driver stages its own
+    /// write results (`stages_own_write_results() == true`).
+    fn enable_attempt_id(&self) -> u64 {
+        0
+    }
+
     /// Pure read-only bitmask of axes for which an enable frame has been dispatched in the current
     /// enable sequence (for per-axis enable progress attribution in post-call taps).
     fn enable_dispatched_mask(&self) -> u64 {
+        0
+    }
+
+    /// Pure read-only bitmask of axes for which an enable write suffered an ambiguous/unproven
+    /// short write or hard transport error in the current enable sequence (`Ambiguous`, never `Sent`).
+    fn enable_unproven_mask(&self) -> u64 {
         0
     }
 

@@ -43,6 +43,9 @@ pub(super) struct ReleaseState {
     // A protective disable owns its targets even if the first submission is congested.
     pub(super) protective_mask: u64,
     pub(super) enable: Option<((u64, u64), usize)>,
+    pub(super) shadow_enable_attempt_id: u64,
+    pub(super) shadow_enable_dispatched_mask: u64,
+    pub(super) shadow_enable_unproven_mask: u64,
     requested_disable: Option<DisableRequest>,
     angle_queries: u16,
     torque_tx_seq: u64,
@@ -118,6 +121,9 @@ impl ReleaseState {
             hold_pose_needed: 0,
             protective_mask: 0,
             enable: None,
+            shadow_enable_attempt_id: 0,
+            shadow_enable_dispatched_mask: 0,
+            shadow_enable_unproven_mask: 0,
             requested_disable: None,
             angle_queries: 0,
             torque_tx_seq: 0,
@@ -215,7 +221,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         self.rt.io.is_some()
     }
 
-    fn axis_mask(&self) -> u64 {
+    pub(super) fn axis_mask(&self) -> u64 {
         (1_u64 << self.servo_ids.len()) - 1
     }
 
@@ -507,6 +513,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 None,
             );
         }
+        self.rt.shadow_enable_attempt_id = self.rt.shadow_enable_attempt_id.wrapping_add(1).max(1);
+        self.rt.shadow_enable_dispatched_mask = 0;
+        self.rt.shadow_enable_unproven_mask = 0;
         let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
         self.rt.requested_disable = None;
@@ -529,11 +538,29 @@ impl<T: Transport> FashionStarArmDriver<T> {
             let frame = self.rt_torque_frame(axis, true);
             self.strict_stop_check(Some(stamp))?;
             self.rt.ordinary_output_requested = true;
-            if self.now() >= deadline
-                || !self.rt_submit(frame.as_slice(), axis, Output::Motion(stamp))?
-            {
+            let partial_before = self.diagnostics.partial_writes;
+            if self.now() >= deadline {
                 self.rt.enable = Some((stamp, axis));
                 return Ok(TorqueProgress::Pending { wake: self.now() });
+            }
+            match self.rt_submit(frame.as_slice(), axis, Output::Motion(stamp)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.diagnostics.partial_writes != partial_before && axis < 64 {
+                        self.rt.shadow_enable_unproven_mask |= 1u64 << axis;
+                    }
+                    self.rt.enable = Some((stamp, axis));
+                    return Ok(TorqueProgress::Pending { wake: self.now() });
+                }
+                Err(e) => {
+                    if self.diagnostics.partial_writes != partial_before && axis < 64 {
+                        self.rt.shadow_enable_unproven_mask |= 1u64 << axis;
+                    }
+                    return Err(e);
+                }
+            }
+            if axis < 64 {
+                self.rt.shadow_enable_dispatched_mask |= 1u64 << axis;
             }
             self.disable_dispatched_mask &= !(1 << axis);
             self.rt.hold_pose[axis] = None;

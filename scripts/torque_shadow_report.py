@@ -351,8 +351,12 @@ def render_table(
     )
     lines.append(
         f"  interval_unverifiable={ring.get('interval_unverifiable', False)} "
+        f"tail_unverifiable={ring.get('tail_unverifiable', False)} "
         f"ring_dropped={ring.get('ring_dropped_records', 0)} "
         f"staging_dropped={ring.get('staging_dropped_records', 0)} "
+        f"driver_staging_undrained_at_exit={ring.get('driver_staging_undrained_at_exit', 0)} "
+        f"short_staging_drain_dropped={ring.get('short_staging_drain_dropped', 0)} "
+        f"short_staging_drain_events={ring.get('short_staging_drain_events', 0)} "
         f"bb_written={ring.get('blackbox_written', 0)} bb_dropped={ring.get('blackbox_dropped', 0)}"
     )
     lines.append(f"  blackbox_source={bb_source} (records={bb_summary['total_records']})")
@@ -507,7 +511,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     bb_summary = summarize_blackbox(bb_records)
     ring = ts.get("ring") if isinstance(ts.get("ring"), dict) else {}
     enabled = bool(ts.get("enabled", False))
-    unverifiable = bool(ring.get("interval_unverifiable", False))
+    tail_unverifiable = bool(ring.get("tail_unverifiable", False))
+    unverifiable = bool(ring.get("interval_unverifiable", False)) or tail_unverifiable
+    driver_staging_undrained_at_exit = int(ring.get("driver_staging_undrained_at_exit", 0) or 0)
+    short_staging_drain_dropped = int(ring.get("short_staging_drain_dropped", 0) or 0)
+    short_staging_drain_events = int(ring.get("short_staging_drain_events", 0) or 0)
     events_total, comparisons_total, unexplained = totals
 
     if args.json:
@@ -525,6 +533,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "comparisons_total": comparisons_total,
             "unexplained_divergences_total": unexplained,
             "interval_unverifiable": unverifiable,
+            "tail_unverifiable": tail_unverifiable,
+            "driver_staging_undrained_at_exit": driver_staging_undrained_at_exit,
+            "short_staging_drain_dropped": short_staging_drain_dropped,
+            "short_staging_drain_events": short_staging_drain_events,
             "ring": ring,
             "min_comparisons": args.min_comparisons,
             "summary": {

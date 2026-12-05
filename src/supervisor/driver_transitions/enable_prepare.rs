@@ -727,13 +727,14 @@ impl SupervisorInner {
                             live_stopped: start_stopped,
                         },
                     );
-                    shadow_rt.tap_driver_torque_progress_post_call(
+                    shadow_rt.tap_driver_torque_progress_post_call_in_phase(
                         drv,
                         crate::torque::WriteKind::Enable,
                         0,
                         &started,
                         dof,
                         drv_now,
+                        crate::torque::shadow_dispatch::ProgressTapPhase::Start,
                     );
                 }
                 let timeout_readbacks = drv.take_enable_timeout_readbacks();

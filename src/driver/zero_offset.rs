@@ -654,6 +654,12 @@ impl ShadowExt for ZeroOffsetDriver {
     fn set_shadow_enabled(&mut self, enabled: bool) {
         self.inner.shadow_mut().set_shadow_enabled(enabled);
     }
+    fn attach_shadow_overflow(
+        &mut self,
+        overflow: Option<std::sync::Arc<crate::torque::shadow::ShadowOverflowAtomics>>,
+    ) {
+        self.inner.shadow_mut().attach_shadow_overflow(overflow);
+    }
     fn drain_shadow_observations(
         &mut self,
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
@@ -679,6 +685,12 @@ impl ShadowExt for ZeroOffsetDriver {
     }
     fn uses_post_call_write_tap(&self) -> bool {
         self.inner.shadow().uses_post_call_write_tap()
+    }
+    fn stages_own_write_results(&self) -> bool {
+        self.inner.shadow().stages_own_write_results()
+    }
+    fn enable_dispatch_attribution(&self) -> crate::torque::shadow_dispatch::DispatchAttribution {
+        self.inner.shadow().enable_dispatch_attribution()
     }
     fn copy_line_quarantines_since(
         &self,
@@ -711,8 +723,14 @@ impl ShadowExt for ZeroOffsetDriver {
     ) -> (usize, u64, u64) {
         self.inner.shadow().copy_rx_rejects_since(seen_seq, out)
     }
+    fn enable_attempt_id(&self) -> u64 {
+        self.inner.shadow().enable_attempt_id()
+    }
     fn enable_dispatched_mask(&self) -> u64 {
         self.inner.shadow().enable_dispatched_mask()
+    }
+    fn enable_unproven_mask(&self) -> u64 {
+        self.inner.shadow().enable_unproven_mask()
     }
     fn active_enable_expires(&self) -> Option<Instant> {
         self.inner.shadow().active_enable_expires()
