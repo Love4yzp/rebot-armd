@@ -546,8 +546,11 @@ impl<T: Transport> FeetechArmDriver<T> {
 }
 impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn motor_zero_support(&self) -> MotorZeroSupport {
-        MotorZeroSupport::unsupported("Feetech: the zero is the profile's feetech.joints calibration (zero_step, \
-            homing_offset_steps), written by the SO-ARM calibration, not a motor command in armd")
+        MotorZeroSupport::unsupported_with_code(
+            "HW_ZERO_PROFILE_CALIBRATED",
+            "Feetech: the zero is the profile's feetech.joints calibration (zero_step, \
+            homing_offset_steps), written by the SO-ARM calibration, not a motor command in armd",
+        )
     }
 
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
@@ -1450,6 +1453,8 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn feetech_servo_limits(&self) -> [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF] {
         self.feetech_limits
     }
+    fn commissioning_ext(&self) -> Option<&dyn CommissioningExt> { Some(self) }
+    fn commissioning_ext_mut(&mut self) -> Option<&mut dyn CommissioningExt> { Some(self) }
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
     fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.rt_available().then_some(self) }

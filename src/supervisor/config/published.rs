@@ -124,6 +124,7 @@ enum CapturedDriverCaps {
     None,
     Poisoned,
     Live {
+        doc_based_unqualified: bool,
         supports_nonblocking_mode_switch: bool,
         torque_feedback: bool,
         temperature_feedback: bool,
@@ -139,6 +140,7 @@ enum CapturedDriverCaps {
 fn read_driver_caps(drv: &dyn crate::driver::ArmDriver) -> CapturedDriverCaps {
     let caps = drv.capabilities();
     CapturedDriverCaps::Live {
+        doc_based_unqualified: drv.is_doc_based_unqualified(),
         supports_nonblocking_mode_switch: drv.mode_switch().supports_nonblocking_mode_switch(),
         torque_feedback: caps.torque_feedback,
         temperature_feedback: caps.temperature_feedback,
@@ -341,6 +343,7 @@ impl PublishedConfigCapture {
             CapturedDriverCaps::None => true,
             CapturedDriverCaps::Poisoned => false,
             CapturedDriverCaps::Live {
+                doc_based_unqualified,
                 supports_mit_mode_switch,
                 velocity_feedback,
                 torque_feedback,
@@ -348,7 +351,8 @@ impl PublishedConfigCapture {
                 supports_nonblocking_mode_switch,
                 ..
             } => {
-                *supports_mit_mode_switch
+                !*doc_based_unqualified
+                    && *supports_mit_mode_switch
                     && *velocity_feedback
                     && *torque_feedback
                     && *enable_feedback
@@ -419,6 +423,13 @@ impl PublishedConfigCapture {
     fn finalize(self: Box<Self>) -> PublishedConfig {
         let this = *self;
         let has_driver = !matches!(this.driver_caps, CapturedDriverCaps::None);
+        let doc_based_unqualified = matches!(
+            this.driver_caps,
+            CapturedDriverCaps::Live {
+                doc_based_unqualified: true,
+                ..
+            }
+        );
         let gravity_comp_supported = this.compute_gravity_comp_supported(has_driver);
         let effective_planned_close_speed = this.compute_effective_planned_close_speed();
         let driver_supports_automatic_unload = this.compute_automatic_unload(has_driver);
@@ -488,6 +499,7 @@ impl PublishedConfigCapture {
             feetech_qualification: this.feetech_qualification,
             operator_auth_enforced: this.operator_auth_enforced,
             has_driver,
+            doc_based_unqualified,
             driver_supports_nonblocking_mode_switch,
             driver_torque_feedback,
             driver_temperature_feedback,

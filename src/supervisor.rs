@@ -33,6 +33,7 @@ mod types;
 mod driver_shadow;
 mod legacy_loop;
 mod mode_switch;
+pub(crate) mod bench_gate; mod commissioning_scan;
 mod observation;
 mod motor_settings;
 mod ownership;

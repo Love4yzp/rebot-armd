@@ -299,11 +299,10 @@ impl SupervisorInner {
     }
 
     fn gravity_comp_blocker_with_owner_gate(&self, enforce_executor_gate: bool) -> Option<ModeReason> {
-        let support = if enforce_executor_gate {
-            self.gravity_comp_support()
-        } else {
-            self.gravity_comp_driver_support()
-        };
+        if self.is_doc_based_unqualified() {
+            return Some(reason("ADAPTER_UNQUALIFIED", crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_MESSAGE));
+        }
+        let support = if enforce_executor_gate { self.gravity_comp_support() } else { self.gravity_comp_driver_support() };
         if let Err(r) = support { return Some(r); }
         if self.gravity_comp.is_some() { return None; }
         // MIT torque commands are only as right as the mapping ranges: require the

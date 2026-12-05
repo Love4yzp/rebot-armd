@@ -1656,12 +1656,10 @@ impl SupervisorInner {
         Ok(())
     }
 
-    /// Zero-allocation equivalent of [`Self::check_prepared_fresh`] preserving identical
-    /// refusal precedence and static codes.
+    /// Zero-allocation equivalent of [`Self::check_prepared_fresh`] preserving refusal precedence.
     pub(crate) fn check_prepared_fresh_static(&self, epoch: u64) -> Result<(), &'static str> {
-        if self.safety.epoch_id() != epoch {
-            return Err("PLAN_STALE");
-        }
+        if self.is_doc_based_unqualified() { return Err("ADAPTER_UNQUALIFIED"); }
+        if self.safety.epoch_id() != epoch { return Err("PLAN_STALE"); }
         if self.handover_settling_since.is_some() { return Err("REJECTED"); }
         if self.e_stop_latched.load(Ordering::SeqCst) { return Err("ESTOP_ACTIVE"); }
         match self.safety.state() {

@@ -15,6 +15,8 @@ use crate::transport::{CanFrame, CanRxTime, CanTransport, TransportError};
 
 #[path = "rt.rs"]
 mod rt;
+#[path = "telemetry.rs"]
+mod telemetry;
 
 const ROBSTRIDE_MISSING_RX_HISTORY_CAP: usize = 32;
 const _: () = assert!(ROBSTRIDE_MISSING_RX_HISTORY_CAP.is_power_of_two());
@@ -23,7 +25,11 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     can: C,
     motor_ids: Vec<u8>,
     master_id: u8,
-    limits: RobStrideLimits,
+    models: Vec<robstride::RobStrideModel>,
+    control_modes: Vec<crate::motor_mode::ControlMode>,
+    limits: Vec<RobStrideLimits>,
+    voltage_param_index: Vec<Option<u16>>,
+    watchdog: Option<robstride::RobStrideWatchdogConfig>,
     default_kp: f32,
     default_kd: f32,
     pub(in crate::driver) cached_states: Vec<JointState>,
@@ -55,6 +61,14 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     /// exhausted drain); fail-closed for the rest-pose disable gate until a drain completes.
     awaiting_rx_boundary: bool,
     fault_flags: Vec<u8>,
+    detailed_fault_bits: Vec<u32>,
+    detailed_warning_bits: Vec<u32>,
+    last_mode_status: Vec<Option<robstride::RobStrideModeStatus>>,
+    reset_detected_mask: u64,
+    bus_voltage_v: Vec<Option<f32>>,
+    bus_voltage_instant: Vec<Option<Instant>>,
+    last_param_reply: Vec<Option<(robstride::RobStrideParamReply, Instant)>>,
+    last_device_identity: Vec<Option<(robstride::RobStrideDeviceIdentity, Instant)>>,
     clock: Option<Arc<dyn crate::transport::DriverClock>>,
     abort_flag: Option<Arc<AtomicBool>>,
     estop_gate: Option<crate::rt_core::urgent::EstopGate>,
@@ -80,8 +94,12 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         Self {
             can,
             motor_ids,
-            master_id: 0xFD,
-            limits: RobStrideLimits::default(),
+            master_id: robstride::DEFAULT_HOST_ID,
+            models: vec![robstride::RobStrideModel::Custom; dof],
+            control_modes: vec![crate::motor_mode::ControlMode::Impedance; dof],
+            limits: vec![RobStrideLimits::default(); dof],
+            voltage_param_index: vec![None; dof],
+            watchdog: None,
             default_kp: 40.0,
             default_kd: 1.0,
             cached_states: vec![JointState::default(); dof],
@@ -100,6 +118,14 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             last_read_drained: false,
             awaiting_rx_boundary: false,
             fault_flags: vec![0; dof],
+            detailed_fault_bits: vec![0; dof],
+            detailed_warning_bits: vec![0; dof],
+            last_mode_status: vec![None; dof],
+            reset_detected_mask: 0,
+            bus_voltage_v: vec![None; dof],
+            bus_voltage_instant: vec![None; dof],
+            last_param_reply: vec![None; dof],
+            last_device_identity: vec![None; dof],
             clock,
             abort_flag: None,
             estop_gate: None,
@@ -297,11 +323,23 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             match self.can.receive_with_rx_time() {
                 Ok((frame, rx_time)) => {
                     frames_processed += 1;
-                    if self.rt_active() && frame.id as u8 != self.master_id {
+                    if !frame.is_extended || frame.is_rtr || frame.dlc < 8 {
                         continue;
                     }
-                    if let Ok(feedback) = robstride::unpack_feedback_frame(&frame, &self.limits) {
-                        if let Some(idx) = self.motor_ids.iter().position(|&id| id == feedback.motor_id) {
+                    let comm_type = ((frame.id >> 24) & 0x1F) as u8;
+                    if comm_type != robstride::TYPE_FEEDBACK {
+                        self.handle_non_feedback_frame(&frame, rx_time, deadline, &mut survey);
+                        continue;
+                    }
+                    if (frame.id & 0xFF) as u8 != self.master_id {
+                        continue;
+                    }
+                    let motor_id = ((frame.id >> 8) & 0xFF) as u8;
+                    let Some(idx) = self.motor_ids.iter().position(|&id| id == motor_id) else {
+                        continue;
+                    };
+                    if let Ok(feedback) = robstride::unpack_feedback_frame(&frame, &self.limits[idx]) {
+                        {
                             let decode_now = self.now();
                             // Host dequeue time never counts; reject missing or future-dated
                             // timestamps completely (never clamp).
@@ -460,6 +498,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                 temperature: feedback.mos_temperature,
                             };
                             self.fault_flags[idx] = feedback.fault_flags;
+                            self.observe_mode_status(idx, feedback.mode_status);
                             let prev_rx = self.last_feedback_instant[idx];
                             let prev_qb = self.feedback_queue_bound[idx];
                             if prev_rx.is_none_or(|p| rx_at.saturating_duration_since(p) > STOPPED_DISABLE_FEEDBACK_MAX_AGE)
@@ -724,13 +763,17 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         }
     }
 
+    fn is_doc_based_unqualified(&self) -> bool { true }
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }
-
     fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }
+
+    fn commissioning_ext(&self) -> Option<&dyn CommissioningExt> { Some(self) }
+
+    fn commissioning_ext_mut(&mut self) -> Option<&mut dyn CommissioningExt> { Some(self) }
 
     fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
         if self.rt_active() {
@@ -769,7 +812,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         }
     }
     fn motor_zero_support(&self) -> MotorZeroSupport {
-        MotorZeroSupport::unsupported("RobStride: src/protocol/robstride.rs has TYPE_SET_ZERO (communication type 6) but no \
+        MotorZeroSupport::unsupported_with_code("HW_ZERO_UNVERIFIED", "RobStride: src/protocol/robstride.rs has TYPE_SET_ZERO (communication type 6) but no \
             verified zero sequence: motorbridge, the SDK of the official reBotArm_control_py, lists RobStride zero calibration \
             as unresolved (device-side zero_sta / mechPos verification can fail), and whether type 6 persists without \
             type 22 (save parameters) is not checked")
@@ -1031,16 +1074,46 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
     }
 
     fn check_hardware_status(&self) -> Result<(), ArmDriverError> {
-        for (i, &flags) in self.fault_flags.iter().enumerate() {
-            if flags != 0 {
-                let motor_id = self.motor_ids.get(i).copied().unwrap_or(0);
-                return Err(ArmDriverError::HardwareFault(format!(
-                    "RobStride Joint {} (CAN ID 0x{:X}) reported fault flags: 0x{:02X}",
-                    i, motor_id, flags
-                )));
-            }
+        if let Some(detail) = self.format_hardware_fault_detail() {
+            return Err(ArmDriverError::HardwareFault(detail));
         }
         Ok(())
+    }
+
+    fn hardware_fault_detail_bounded(
+        &self,
+        out: &mut crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
+    ) -> bool {
+        self.write_hardware_fault_detail_bounded(out)
+    }
+
+    fn motor_status(&self) -> Option<Vec<u8>> {
+        Some(self.fault_flags.clone())
+    }
+
+    fn motor_status_into(&self, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        out.extend_from_slice(&self.fault_flags);
+        true
+    }
+
+    fn decode_motor_error(&self, code: u8) -> Option<String> {
+        self.decode_driver_error(code)
+    }
+
+    fn decode_motor_error_static(&self, code: u8) -> Option<&'static str> {
+        self.decode_driver_error_static(code)
+    }
+
+    fn reconcile_startup_timeout(
+        &mut self,
+        _joint: usize,
+        _counts: u32,
+        _estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
+    ) -> Result<StartupTimeoutOutcome, ArmDriverError> {
+        Err(ArmDriverError::ProtocolStatic(
+            "RobStride startup watchdog restore is disabled until hardware verification",
+        ))
     }
 
     fn clear_fault_disables_joints(&self) -> Vec<usize> {
@@ -1056,7 +1129,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
     }
 
     fn has_hardware_fault(&self) -> bool {
-        self.fault_flags.iter().any(|&flags| flags != 0)
+        self.has_any_fault()
     }
 
     fn clear_fault(&mut self) -> Result<(), ArmDriverError> {
@@ -1132,6 +1205,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
             })
         } else {
             self.disable_dispatched_mask = 0;
+            self.reset_detected_mask = 0;
             let start_stamp = self.current_stop_stamp();
             for idx in 0..self.motor_ids.len() {
                 let id = self.motor_ids[idx];
@@ -1303,7 +1377,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
                 kp,
                 kd,
                 torque,
-                &self.limits,
+                &self.limits[i],
             );
             self.pending_stop_check(Some(start_stamp))?;
             let t0 = Instant::now();
@@ -1396,7 +1470,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
                 kp,
                 kd,
                 torque,
-                &self.limits,
+                &self.limits[i],
             );
             self.rest_pose_window[i].reset();
             if self.rest_envelope.is_some_and(|e| e.is_arm_joint(i)) {

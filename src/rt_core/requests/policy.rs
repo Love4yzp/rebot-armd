@@ -546,6 +546,9 @@ fn check_policy_start_preconditions_rt(
     i_am_at_the_arm: bool,
     epoch_id: u64,
 ) -> Result<(), &'static str> {
+    if inner.is_doc_based_unqualified() {
+        return Err(crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE);
+    }
     if inner.config.active_tool.commissioning_required {
         return Err("COMMISSIONING_REQUIRED");
     }

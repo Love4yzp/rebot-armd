@@ -8,7 +8,7 @@ impl ArmConfig {
     /// 1. Explicit top-level `vendor` field.
     /// 2. Explicit per-joint `control_mode[*].vendor`.
     /// 3. Vendor-specific profile sections (`feetech`, `damiao_ranges`/`damiao_gripper`,
-    ///    `RebotDevArm` kinematics/gravity).
+    ///    `RebotDevArm` kinematics/gravity, `robstride`, `fashionstar`).
     /// 4. Deprecated fallback from `profile_id` text for user profiles without `vendor`
     ///    (logs a deprecation warning).
     pub fn infer_vendor_binding(&self) -> Option<VendorBinding> {
@@ -30,10 +30,17 @@ impl ArmConfig {
         {
             return Some(VendorBinding::Damiao);
         }
+        if self.has_robstride_config() {
+            return Some(VendorBinding::RobStride);
+        }
+        if self.has_fashionstar_config() {
+            return Some(VendorBinding::FashionStar);
+        }
         let inferred = match self.profile_id.as_deref() {
             Some(id) if id.starts_with("so_arm") => Some(VendorBinding::Feetech),
             Some("rebot_b601dm") => Some(VendorBinding::Damiao),
             Some("rebot_b601_rs") => Some(VendorBinding::RobStride),
+            Some("star_arm102") => Some(VendorBinding::FashionStar),
             _ => None,
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -62,6 +69,16 @@ impl ArmConfig {
         if vendor != VendorBinding::Feetech && self.has_feetech_config() {
             return Err(format!(
                 "vendor '{vendor}' conflicts with feetech section in profile"
+            ));
+        }
+        if vendor != VendorBinding::RobStride && self.has_robstride_config() {
+            return Err(format!(
+                "vendor '{vendor}' conflicts with robstride section in profile"
+            ));
+        }
+        if vendor != VendorBinding::FashionStar && self.has_fashionstar_config() {
+            return Err(format!(
+                "vendor '{vendor}' conflicts with fashionstar section in profile"
             ));
         }
         Ok(())

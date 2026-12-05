@@ -154,6 +154,13 @@ impl SupervisorInner {
         j7_gate: crate::supervisor::J7PosForceGate,
         stamp: crate::supervisor::AdmissionStamp,
     ) -> Result<(), SafetyError> {
+        if self.is_doc_based_unqualified() {
+            return Err(SafetyError::ClearFaultRejected(format!(
+                "{}: {}",
+                crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE,
+                crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_MESSAGE
+            )));
+        }
         if targets_in.len() > crate::model::MAX_MOTION_DOF { return self.servo_slice_oversized(targets_in.to_vec(), epoch_id); }
         let mut buf = [0.0f32; crate::model::MAX_MOTION_DOF];
         let targets = &mut buf[..targets_in.len()];
@@ -224,6 +231,9 @@ impl SupervisorInner {
             .consume()
             .map_err(|e| Refusal::code(targets::safety_code(&e)))?;
         this.j7_admitted_stamp = prev_j7_stamp;
+        if this.is_doc_based_unqualified() {
+            return Err(Refusal::code(crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE));
+        }
         if targets_in.len() > crate::rt_core::mailbox::MAX_DOF {
             return Err(Refusal::code("SAFETY_ERROR"));
         }

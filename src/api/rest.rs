@@ -364,17 +364,9 @@ impl From<ArmError> for ApiError {
                     current_revision: None,
                     retry_after_s: None,
                 },
-                crate::safety::SafetyError::ClearFaultRejected(msg) => ApiError {
-                    status: StatusCode::CONFLICT,
-                    error: "ClearFaultRejected".to_string(),
-                    message: msg,
-                    code: Some("CLEAR_FAULT_REJECTED".to_string()),
-                    safety_state: Some("Fault".to_string()),
-                    details: None,
-                    workspace_violation: None,
-                    current_revision: None,
-                    retry_after_s: None,
-                },
+                crate::safety::SafetyError::ClearFaultRejected(msg) => {
+                    super::commissioning::map_clear_fault_rejected(msg)
+                }
                 crate::safety::SafetyError::EStopActive => ApiError {
                     status: StatusCode::CONFLICT,
                     error: "ESTOP_ACTIVE".to_string(),

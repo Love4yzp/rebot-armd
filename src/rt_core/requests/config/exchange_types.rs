@@ -521,6 +521,8 @@ pub enum ConfigRequest {
     },
     /// Updates `SupervisorInner::operator_auth_enforced` on the active owner (0 alloc, 0 lock).
     SetOperatorAuthEnforced(bool),
+    /// Bounded, read-only per-joint motor commissioning identity scan (0 alloc on `armd-control`).
+    MotorIdentityScan,
 }
 
 impl ConfigRequest {
@@ -556,8 +558,20 @@ impl ConfigRequest {
                 "/api/v1/action/run_sequence"
             }
             Self::SetOperatorAuthEnforced(_) => "/api/v1/auth/enforced",
+            Self::MotorIdentityScan => "/api/v1/commissioning/motor_scan",
         }
     }
+}
+
+/// Zero-allocation refusal for `ConfigRequest::MotorIdentityScan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotorScanRefusal {
+    Armed,
+    MotionBusy,
+    ConfigBusy,
+    UnsupportedDriver,
+    DriverContended,
+    DriverError(&'static str),
 }
 
 /// Reply produced on the owner and read off-thread from `ConfigExchange`.
@@ -594,6 +608,7 @@ pub enum ConfigReply {
     /// Reservation, calibration revision and model generation after the commit.
     IntermediateCalibrationCommitted(Result<(Reservation, u64), ConfigError>),
     OperatorAuthEnforced(bool),
+    MotorIdentityScanned(Result<crate::driver::MotorScanSnapshot, MotorScanRefusal>),
 }
 
 /// Inline, `Copy`, zero-allocation request to admit a PR0C `ModeSwitch` session on the active owner.

@@ -1011,6 +1011,9 @@ impl SupervisorInner {
     /// Zero-allocation mirror of [`Self::action_preconditions`] returning static terminal codes
     /// for RT commit paths (`armd-control`).
     pub(crate) fn action_preconditions_static(&self) -> Result<(), &'static str> {
+        if self.is_doc_based_unqualified() {
+            return Err(crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE);
+        }
         if self.handover_settling_since.is_some() { return Err("REJECTED"); }
         if self.e_stop_latched.load(Ordering::SeqCst) { return Err("ESTOP_ACTIVE"); }
         match self.safety.state() {
@@ -1031,6 +1034,9 @@ impl SupervisorInner {
 
     /// Preconditions shared by Cartesian and gripper actions.
     pub(crate) fn action_preconditions(&self) -> Result<(), ArmError> {
+        if self.is_doc_based_unqualified() {
+            return Err(crate::supervisor::bench_gate::adapter_unqualified_arm_error("action"));
+        }
         if self.handover_settling_since.is_some() { return Err(SafetyError::HandoverSettling.into()); }
         if self.e_stop_latched.load(Ordering::SeqCst) { return Err(SafetyError::EStopActive.into()); }
         match self.safety.state() {

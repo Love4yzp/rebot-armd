@@ -414,6 +414,9 @@ impl ArmDriver for ZeroOffsetDriver {
     fn driver_clock(&self) -> Option<std::sync::Arc<dyn crate::transport::DriverClock>> {
         self.inner.driver_clock()
     }
+    fn is_doc_based_unqualified(&self) -> bool {
+        self.inner.is_doc_based_unqualified()
+    }
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.inner.rt_ext().map(|_| self as &dyn rt_contract::RtDriverExt)
     }
@@ -544,6 +547,17 @@ impl CommissioningExt for ZeroOffsetDriver {
             fb.joint_position = fb.raw_position - o;
         }
         Some(fb)
+    }
+    fn scan_motor_identities(&mut self, deadline: Instant) -> Result<MotorScanSnapshot, &'static str> {
+        let mut snapshot = self.inner.commissioning_mut().scan_motor_identities(deadline)?;
+        let n = snapshot.dof.min(snapshot.joints.len());
+        for (i, slot) in snapshot.joints[..n].iter_mut().enumerate() {
+            if let Some(pos) = slot.position_rad {
+                let shifted = pos - self.off(i);
+                slot.position_rad = shifted.is_finite().then_some(shifted);
+            }
+        }
+        Ok(snapshot)
     }
 }
 

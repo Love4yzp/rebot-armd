@@ -1093,14 +1093,34 @@ function estopPinSync() {
 $('fault-msg').addEventListener('click', (e) => { if (e.target.closest && e.target.closest('#fm-details')) return; if (isStopped() || (!S.obs?.is_torqued && hasCarriedOverMotorErrors())) clearFault({ directLease: true }); });
 
 /* speed */
-(() => {
+function renderSpeedSeg() {
   const seg = $('speed-seg');
+  if (!seg) return;
+  seg.replaceChildren();
   CFG.speeds.forEach((sp, i) => {
     const b = document.createElement('button');
     b.dataset.i = i; b.textContent = Math.round(sp * 100) + '%';
     b.setAttribute('role', 'radio');
     seg.appendChild(b);
   });
+}
+function applyBenchSpeedMode(unqualified) {
+  const next = !!unqualified;
+  if (S.docBasedUnqualified === next) return;
+  S.docBasedUnqualified = next;
+  CFG.speeds = (next ? CFG.benchSpeeds : CFG.defaultSpeeds).slice();
+  renderSpeedSeg();
+  if (next) {
+    const sp = store('rebot.bench_speed');
+    setSpeed(sp != null && /^[0-1]$/.test(sp) ? Number(sp) : 0);
+  } else {
+    const sp = store('rebot.speed');
+    setSpeed(sp != null && /^[0-2]$/.test(sp) ? Number(sp) : 1);
+  }
+}
+(() => {
+  const seg = $('speed-seg');
+  renderSpeedSeg();
   seg.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setSpeed(Number(b.dataset.i)); });
   const pill = $('speed-pill');
   if (pill) {
@@ -1112,14 +1132,18 @@ $('fault-msg').addEventListener('click', (e) => { if (e.target.closest && e.targ
 })();
 function setSpeed(i) {
   S.speedIdx = clamp(i, 0, CFG.speeds.length - 1);
-  store('rebot.speed', String(S.speedIdx));
+  store(S.docBasedUnqualified ? 'rebot.bench_speed' : 'rebot.speed', String(S.speedIdx));
+  const pct = Math.round(CFG.speeds[S.speedIdx] * 100);
   const pill = $('speed-pill');
-  if (pill) pill.textContent = Math.round(CFG.speeds[S.speedIdx] * 100) + '% ▾';
+  if (pill) pill.textContent = pct + '% ▾';
   const exSp = $('ex-speed-btn');
-  if (exSp) exSp.textContent = t('ex.speed.btn', { p: Math.round(CFG.speeds[S.speedIdx] * 100) });
-  for (const b of $('speed-seg').children) {
-    const on = Number(b.dataset.i) === S.speedIdx;
-    b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on));
+  if (exSp) exSp.textContent = t('ex.speed.btn', { p: pct });
+  const seg = $('speed-seg');
+  if (seg) {
+    for (const b of seg.children) {
+      const on = Number(b.dataset.i) === S.speedIdx;
+      b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on));
+    }
   }
 }
 

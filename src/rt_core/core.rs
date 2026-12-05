@@ -108,6 +108,10 @@ pub struct ArmCore {
     pub(crate) adapter_release: Option<super::executor::driver_release::AdapterRelease>,
     /// The terminal record of the last macro action that ended.
     last_macro: Option<MacroTerminal>,
+    /// Positive scan-gate state for `doc_based_unqualified` adapters; enable requires `Clean`.
+    unqualified_scan_status: crate::driver::UnqualifiedScanStatus,
+    /// True when the attached motor driver is `doc_based_unqualified` (enforces bench-only mode).
+    doc_based_unqualified: bool,
 }
 
 /// How a macro action ended, kept after its action record is finished or replaced, so the
@@ -142,6 +146,8 @@ impl ArmCore {
             #[cfg(not(target_arch = "wasm32"))]
             adapter_release: None,
             last_macro: None,
+            unqualified_scan_status: crate::driver::UnqualifiedScanStatus::NotScanned,
+            doc_based_unqualified: false,
         }
     }
 
@@ -433,6 +439,27 @@ impl ArmCore {
     /// A hold inhibits motion (a motion domain is reserved or persisted, or any domain is
     /// reconciling): checked at motion admission and at commit.
     pub fn motion_inhibited_by_config(&self) -> bool { self.config.motion_inhibited() }
+
+    /// Most recent `motor_scan` status for `doc_based_unqualified` enable admission (0 alloc).
+    #[inline]
+    pub fn unqualified_scan_status(&self) -> crate::driver::UnqualifiedScanStatus {
+        self.unqualified_scan_status
+    }
+
+    /// Updates the `doc_based_unqualified` motor-scan admission gate state.
+    #[inline]
+    pub fn set_unqualified_scan_status(&mut self, status: crate::driver::UnqualifiedScanStatus) {
+        self.unqualified_scan_status = status;
+    }
+
+    /// True when the attached motor driver is `doc_based_unqualified` (bench-only mode).
+    #[inline]
+    pub fn doc_based_unqualified(&self) -> bool { self.doc_based_unqualified }
+
+    /// Records whether the attached motor driver is `doc_based_unqualified`.
+    pub fn set_doc_based_unqualified(&mut self, unqualified: bool) {
+        self.doc_based_unqualified = unqualified;
+    }
 
     // -- target streams -------------------------------------------------------------------
 

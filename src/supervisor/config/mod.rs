@@ -43,7 +43,7 @@ impl SupervisorInner {
         let (motor, software) = (support.supported, self.config.zero_reference.is_some());
         let methods: Vec<String> = [(software, "software"), (motor, "motor")].into_iter().filter(|(ok, _)| *ok).map(|(_, m)| m.to_string()).collect();
         if software && !motor {
-            support = crate::model::MotorZeroSupport { supported: true, notes: support.reason.take().map(|r| vec![format!("motor zero: {r}")]).unwrap_or_default(), ..Default::default() };
+            support = crate::model::MotorZeroSupport { supported: true, reason_code: support.reason_code.take(), notes: support.reason.take().map(|r| vec![format!("motor zero: {r}")]).unwrap_or_default(), ..Default::default() };
         }
         let any = motor || software;
         let motor_zero = MotorZeroTool {

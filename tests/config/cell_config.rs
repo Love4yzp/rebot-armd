@@ -555,10 +555,13 @@ async fn armd_cli_cell_flag_and_config_key_and_rejections() {
     assert!(stderr_orphan.contains("requires a cell config"), "unexpected stderr: {stderr_orphan}");
 
     // 6. An admitted RobStride follower mismatches the SO-ARM101 cell arm before mounting.
-    // Keep the SO-ARM101 geometry and profile ID, omitting its Feetech driver settings.
+    // Keep the SO-ARM101 geometry and profile ID, replacing its Feetech section with RobStride
+    // transport config so startup reaches the cell hardware-follower mismatch check.
     let mismatch_profile_path = dir.path().join("so101_without_driver.json");
     let mut mismatch_profile: Value = serde_json::from_str(include_str!("../../profiles/so_arm101.json")).unwrap();
+    let rs_profile: Value = serde_json::from_str(include_str!("../../profiles/rebot_b601_rs.json")).unwrap();
     mismatch_profile.as_object_mut().unwrap().remove("feetech");
+    mismatch_profile["robstride"] = rs_profile["robstride"].clone();
     mismatch_profile["urdf"] = json!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/so101_new_calib.urdf"));
     std::fs::write(&mismatch_profile_path, serde_json::to_vec(&mismatch_profile).unwrap()).unwrap();
     let out_hw_mismatch = clean_cmd()

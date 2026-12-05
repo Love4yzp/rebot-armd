@@ -644,6 +644,9 @@ impl SupervisorInner {
             }
             return Err(self.target_refusal(code, frame));
         }
+        if self.is_doc_based_unqualified() {
+            return Err(Refusal::code(crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE));
+        }
         if self.lease_enabled && frame.authority.lease_generation == 0 { return Err(Refusal::code("NO_LEASE")); }
         if self.core.motion_inhibited_by_config() { return Err(Refusal::code("CONFIG_BUSY")); }
         #[cfg(not(target_arch = "wasm32"))]

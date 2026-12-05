@@ -1,0 +1,112 @@
+{
+  "_note": "Single-actuator bench bring-up profile for FashionStar / Star ARM102 (--follower fashionstar or --follower star-arm102), 1 joint. Status: doc_based_unqualified — NOT VERIFIED ON HARDWARE. Use for Stages 1-3 single-actuator bench scan and tests; switch to profiles/star_arm102.json for Stage 4 assembled 6-axis arm.",
+  "_qualification_status": "doc_based_unqualified",
+  "_measure_before_motion": {
+    "limits": "measure before motion — conservative bench travel limits; keep servo horn uncoupled on a rigid bench fixture",
+    "signs": "measure before motion — verify physical rotation direction on bench",
+    "zeros": "measure before motion — 12-bit magnetic encoder center defaults to 2048 (0..4095); verify on bench",
+    "resting_pose": "measure before motion — omitted (null) on bench profile",
+    "servo_ids": "measure on hardware — defaults to servo_id=1; verify via read-only Ping (0x01) motor_scan before enabling",
+    "serial_port_and_baud": "measure on hardware — defaults to /dev/ttyUSB0 at 115200 baud; verify physical port, baud rate, and half-duplex adapter timing",
+    "angle_command_params": "measure on hardware — CMD_SET_SERVO_ANGLE (0x08) defaults to interval_ms=20 and power_limit=1000",
+    "power_and_termination": "measure on hardware — confirm current-limited bench PSU voltage/current rating, common ground, and RS485 termination or TTL pull-up"
+  },
+  "profile_id": "star_arm102_bench1",
+  "profile_version": 1,
+  "dof": 1,
+  "joint_names": [
+    "joint_1"
+  ],
+  "limits": [
+    {
+      "name": "joint_1",
+      "min_position": -1.57,
+      "max_position": 1.57,
+      "max_velocity": 1.0,
+      "max_acceleration": 2.0
+    }
+  ],
+  "home_positions": [
+    0.0
+  ],
+  "lease_timeout_ms": 2500,
+  "max_temperature": 70.0,
+  "control_frequency_hz": 50,
+  "planned_max_velocity": 0.3,
+  "control_mode": [
+    {
+      "mode": "position",
+      "vendor": "fashionstar",
+      "runtime_modes": [],
+      "limits": {
+        "interval_ms": 20,
+        "power_limit": 1000
+      }
+    }
+  ],
+  "fashionstar": {
+    "port": "/dev/ttyUSB0",
+    "baud_rate": 115200,
+    "joints": [
+      {
+        "servo_id": 1,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit on bench"
+      }
+    ],
+    "half_duplex": {
+      "tx_fifo_allowance": null,
+      "rx_fifo_drain_allowance": {
+        "secs": 0,
+        "nanos": 2000000
+      },
+      "reply_wire_window": {
+        "secs": 0,
+        "nanos": 5000000
+      },
+      "device_parser_reset_quiet": {
+        "secs": 0,
+        "nanos": 10000000
+      },
+      "rx_to_tx_turnaround": {
+        "secs": 0,
+        "nanos": 200000
+      },
+      "local_echo": false,
+      "expect_reply_on_set_commands": false
+    },
+    "status_poll": {
+      "poll_interval": null,
+      "telemetry_max_age": {
+        "secs": 1,
+        "nanos": 0
+      },
+      "status_bits": {
+        "fault_mask": 0,
+        "overvoltage_mask": 0,
+        "undervoltage_mask": 0,
+        "overtemp_mask": 0,
+        "overcurrent_mask": 0,
+        "stall_mask": 0,
+        "power_reset_mask": 0,
+        "brownout_voltage_v": null,
+        "measure_note": "measure on hardware — status bit masks stay 0 until verified on target servo firmware"
+      },
+      "measure_note": "measure on hardware — keep poll_interval null until bus budget is verified"
+    },
+    "model_check": null
+  },
+  "hardware": {
+    "physical_estop": false,
+    "notes": [
+      "doc_based_unqualified: FashionStar single-actuator bench profile (bench-only mode enforced by armd).",
+      "Measure before motion: clamp one uncoupled servo to a rigid bench fixture and keep a physical power cut within reach.",
+      "No physical E-stop declared; keep bench PSU power cut within reach."
+    ]
+  },
+  "ui": {
+    "cartesian": "joint_only"
+  }
+}

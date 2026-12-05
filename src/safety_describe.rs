@@ -371,6 +371,13 @@ pub fn build_safety_describe(pub_cfg: &crate::rt_core::requests::config::Publish
         };
         let hardware = json!({
             "feetech_qualification": pub_cfg.feetech_qualification,
+            "doc_based_unqualified": pub_cfg.doc_based_unqualified,
+            "bench_only_mode": {
+                "active": pub_cfg.doc_based_unqualified,
+                "max_speed_scale": crate::supervisor::bench_gate::BENCH_ONLY_MAX_SPEED_SCALE,
+                "max_step_rad": crate::supervisor::bench_gate::BENCH_ONLY_MAX_STEP_RAD,
+                "single_joint_only": true,
+            },
             "can_diagnostics": {
                 "observation": "can.suspected_tx_stall",
                 "recovery": "CAN transmission appears stalled. Check motor power and wiring. If it stays stalled with power on, restart the arm service in the reCamera console (rebot-teleop).",

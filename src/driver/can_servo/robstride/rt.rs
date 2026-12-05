@@ -28,10 +28,10 @@ struct RequestedDisable {
 }
 
 pub(super) struct ReleaseState {
-    io: Option<ReleaseIo>,
+    pub(super) io: Option<ReleaseIo>,
     release_stop_stamp: (u64, u64),
-    used: ReleaseIoUsed,
-    protective_attempts: u16,
+    pub(super) used: ReleaseIoUsed,
+    pub(super) protective_attempts: u16,
     pub(super) last_target_sent_mask: u64,
     debt: Vec<Option<Instant>>,
     hold_cycle_mask: u64,
@@ -42,6 +42,7 @@ pub(super) struct ReleaseState {
     pub(super) enable: Option<((u64, u64), usize)>,
     torque_tx_seq: u64,
     evidence: Vec<TorqueEvidence>,
+    pub(super) type0_rx_counts: [u16; crate::rt_core::mailbox::MAX_DOF],
 }
 
 impl ReleaseState {
@@ -64,6 +65,7 @@ impl ReleaseState {
             enable: None,
             torque_tx_seq: 0,
             evidence: vec![TorqueEvidence::UNKNOWN; dof],
+            type0_rx_counts: [0; crate::rt_core::mailbox::MAX_DOF],
         }
     }
 }
@@ -423,6 +425,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 return Ok(TorqueProgress::Pending { wake: self.now() });
             }
             self.disable_dispatched_mask &= !(1 << axis);
+            if axis < 64 {
+                self.reset_detected_mask &= !(1u64 << axis);
+            }
             self.rt_record_motion(axis);
         }
         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
@@ -729,7 +734,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             target.kp.unwrap_or(self.default_kp),
             target.kd.unwrap_or(self.default_kd),
             target.torque.unwrap_or(0.0),
-            &self.limits,
+            &self.limits[axis],
         )
     }
 

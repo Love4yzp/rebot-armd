@@ -20,6 +20,7 @@ mod motor_error_carryover;
 mod motor_modes;
 mod motor_zero;
 mod rs_profile;
+mod rsfs_kits;
 mod s4_damiao_forwarding;
 mod stage1a_so_arm101;
 mod stage2_feetech;

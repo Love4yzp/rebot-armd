@@ -1023,6 +1023,14 @@ fn install_start_gravity_comp_enter(
         }
         None => None,
     };
+    if core.is_doc_based_unqualified() {
+        retired.gravity_comp_policy = policy;
+        return Err(ConfigError::CalibPrecondition {
+            status: 409,
+            code: crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE,
+            message: crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_MESSAGE,
+        });
+    }
     if core.calibration_busy {
         retired.gravity_comp_policy = policy;
         return Err(ConfigError::CalibPrecondition {
@@ -1125,6 +1133,14 @@ fn install_gravity_comp(
             scale,
             damping_kd,
         } => {
+            if core.is_doc_based_unqualified() {
+                retired.gravity_comp_policy = policy;
+                return Err(ConfigError::CalibPrecondition {
+                    status: 409,
+                    code: crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE,
+                    message: crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_MESSAGE,
+                });
+            }
             if core.rt_executor_owned
                 && core
                     .read_driver_for_tick()
