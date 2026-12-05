@@ -166,6 +166,64 @@ pub fn blackbox_body(state: &DiagnosticsState, seconds: u64, prev: bool) -> Stri
     body(head(true, truncated), "records", &lines)
 }
 
+/// JSON body of `GET /api/v1/diagnostics/shadow-blackbox`: `bb_shadow.jsonl*` records for this
+/// boot (`prev = false`, `all_boots = false`), previous boot (`prev = true`), or all retained
+/// boots (`all_boots = true`), oldest first.
+pub fn shadow_blackbox_body(state: &DiagnosticsState, prev: bool, all_boots: bool) -> String {
+    let target = if prev { state.boot.saturating_sub(1) } else { state.boot };
+    let head = |enabled: bool, truncated: bool| {
+        serde_json::json!({
+            "enabled": enabled,
+            "boot": target,
+            "current_boot": state.boot,
+            "all_boots": all_boots,
+            "truncated": truncated,
+        })
+    };
+    let Some(dir) = &state.blackbox_dir else {
+        return body(head(false, false), "records", &[]);
+    };
+    let mut chunks: Vec<Vec<String>> = Vec::new();
+    let mut bytes = 0usize;
+    for p in files_oldest_first(&dir.join("bb_shadow.jsonl"), 2).iter().rev() {
+        let Ok(text) = std::fs::read_to_string(p) else { continue };
+        let mut kept = Vec::new();
+        let mut done = false;
+        for l in text.lines().rev() {
+            let Some(s) = l
+                .starts_with('{')
+                .then(|| serde_json::from_str::<Stamp>(l).ok())
+                .flatten()
+            else {
+                continue;
+            };
+            if !all_boots {
+                if s.boot > target {
+                    continue;
+                }
+                if s.boot < target {
+                    done = true;
+                    break;
+                }
+            }
+            if bytes > MAX_RESPONSE_BYTES {
+                done = true;
+                break;
+            }
+            bytes += l.len() + 1;
+            kept.push(l.to_string());
+        }
+        kept.reverse();
+        chunks.push(kept);
+        if done {
+            break;
+        }
+    }
+    let mut lines: Vec<String> = chunks.into_iter().rev().flatten().collect();
+    let truncated = cap_newest(&mut lines);
+    body(head(true, truncated), "records", &lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

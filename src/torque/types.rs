@@ -1659,27 +1659,29 @@ pub struct GroupRuntime {
     pub thermal_trip_release_id: Option<u64>,
     /// Live Tier-1 worker-panic park capability (`None` when no park is pending, B3/M1).
     pub pending_park: Option<PendingPark>,
+    #[serde(default)]
+    pub envelope_rest_verdict: Option<super::pr3_model::RestEnvelopeVerdict>,
+    #[serde(default)]
+    pub process_exit_deferred: bool,
+    #[serde(default)]
+    pub process_exit_deadline_us: u64,
 }
 
 /// Per-device runtime state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRuntime {
-    /// Connection/power session id; incremented on bus loss/reset to invalidate cached TIMEOUT readbacks (M11).
     pub session_id: u64,
-    /// Live device-wide mode transition fence (B13); cleared only once every channel on this device is verified.
     pub mode_fence_active: bool,
-    /// Feetech/serial poisoned line: samples/polls before this timestamp are rejected.
     pub poisoned_until_us: u64,
-    /// Per-device continuous bus-loss timer while any group on this device is in Tier-2 `SafeHold` (B11).
     pub safe_hold_bus_loss_since_us: Option<u64>,
-    /// Consecutive serviced releases where stopped-hold writes were skipped due to lock contention (M10).
     pub consecutive_contention_skips: u16,
-    /// True if a stopped-hold `LockContended` was observed in the current release (M10).
     pub hold_contended_in_release: bool,
-    /// True if a stopped-hold write succeeded (`Sent`/`Ambiguous`) in the current release (M10).
     pub hold_succeeded_in_release: bool,
-    /// True once contention has escalated (escalates once per streak, resets on hold success, M10).
     pub contention_escalated: bool,
+    #[serde(default)]
+    pub inhibit_mask: ChannelMask,
+    #[serde(default)]
+    pub isolated_mask: ChannelMask,
 }
 
 /// Complete, self-contained reducer state (stack POD, zero heap allocation).
@@ -1910,15 +1912,9 @@ pub enum PanicTier {
 pub enum Event {
     /// Start of a new control release at monotonic timestamp `now_us`.
     Release { now_us: u64 },
-    /// Sub-release transition-wake tick (e.g. Window 2 / headless transition polling between
-    /// periodic releases). Advances in-flight disable repeats and transaction deadlines without
-    /// incrementing `current_release_id` or touching hold contention streaks.
     TransitionWake { now_us: u64 },
-    /// Causal sensor / actuator sample (or whole-device handshake ACK).
     CausalSample(CausalSample),
-    /// Per-motor wire result returned by the emitter.
     WriteResult(WriteResult),
-    /// Enable handshake readback / completion progress bound to `attempt_id` (B2).
     HandshakeResult {
         group: u8,
         #[serde(default)]
@@ -1927,39 +1923,27 @@ pub enum Event {
         confirmed_mask: ChannelMask,
         outcome: HandshakeOutcome,
     },
-    /// Request to enable torque on `group`.
-    EnableStart { group: u8, now_us: u64 },
-    /// Pre-TX cancellation or expiry of an active enable attempt before any wire enable write was
-    /// issued. Transitions `ReadyToSwitchOn -> SwitchOnDisabled` ONLY when `!any_write_sent` and
-    /// `confirmed_channels.is_empty()`; otherwise enters `FailedHold` (`ENABLE_FAILED`).
+    EnableStart {
+        group: u8,
+        now_us: u64,
+        #[serde(default)]
+        enable_deadline_us: Option<u64>,
+    },
     EnableCancelledPreTx {
         group: u8,
         #[serde(default)]
         attempt_id: u64,
         now_us: u64,
     },
-    /// Request to disable torque on `group` (subject to role rest/release gate).
     DisableRequest {
         group: u8,
         now_us: u64,
         explicit_release_authorized: bool,
         recipient_mask_override: Option<ChannelMask>,
     },
-    /// Stop, E-stop, fault, watchdog, or lease loss targeting `groups`.
-    Stop {
-        groups: GroupMask,
-        kind: StopKind,
-        now_us: u64,
-    },
-    /// Operator fault clear targeting `groups` (never dispatches a disable).
+    Stop { groups: GroupMask, kind: StopKind, now_us: u64 },
     FaultClear { groups: GroupMask, now_us: u64 },
-    /// Thermal observation for `channel`.
-    Thermal {
-        channel: u8,
-        temperature_c: f32,
-        now_us: u64,
-    },
-    /// MIT / control-mode ownership change (clears verified mode until readback confirms).
+    Thermal { channel: u8, temperature_c: f32, now_us: u64 },
     MitOwnershipChange {
         group: u8,
         channels: ChannelMask,
@@ -1967,40 +1951,17 @@ pub enum Event {
         device_wide: bool,
         now_us: u64,
     },
-    /// Hardware readback verified `channel` is in `mode`.
-    ModeVerified {
-        channel: u8,
-        mode: ControlMode,
-        now_us: u64,
-    },
-    /// Damiao Reg 9 `TIMEOUT` readback confirmed `timeout_reg` on `channel` in the current device session.
-    TimeoutReadback {
-        channel: u8,
-        timeout_reg: u16,
-        now_us: u64,
-    },
-    /// Motion admission / fence check for `group` and `channels`.
-    MotionCommand {
-        group: u8,
-        channels: ChannelMask,
-        now_us: u64,
-    },
-    /// Serial / bus timeout (poisons Feetech line for 20 ms of silence).
+    ModeVerified { channel: u8, mode: ControlMode, now_us: u64 },
+    TimeoutReadback { channel: u8, timeout_reg: u16, now_us: u64 },
+    MotionCommand { group: u8, channels: ChannelMask, now_us: u64 },
     SerialTimeout { device: u8, now_us: u64 },
-    /// Update bounded grasp setpoint / force ceiling on a gripper channel while operational.
     GraspStateUpdate {
         channel: u8,
         setpoint_rad: f32,
         force_limit_raw: Option<u16>,
         now_us: u64,
     },
-    /// Owner accepted the pending Tier-1 worker-panic park capability `park_id` (M1).
-    ParkAccepted {
-        group: u8,
-        park_id: u64,
-        now_us: u64,
-    },
-    /// Outcome of a pending park-to-rest trajectory bound to `park_id` (B3).
+    ParkAccepted { group: u8, park_id: u64, now_us: u64 },
     ParkSettled {
         group: u8,
         #[serde(default)]
@@ -2008,12 +1969,13 @@ pub enum Event {
         succeeded: bool,
         now_us: u64,
     },
-    /// FU-PANIC event at one of the three crash tiers.
     Panic { tier: PanicTier, now_us: u64 },
-    /// Clean process exit requesting `DisableProtective` (preceded by damping if configured).
     ProcessExit { now_us: u64 },
-    /// Ordinary bus loss on `device` (grants NO protective authority outside `SafeHold`).
     BusLoss { device: u8, now_us: u64 },
+    BootSync { sync: super::pr3_model::BootSyncParams, now_us: u64 },
+    AxisFenceUpdate { device: u8, inhibit_mask: ChannelMask, isolated_mask: ChannelMask, now_us: u64 },
+    RestEnvelopeUpdate { group: u8, verdict: super::pr3_model::RestEnvelopeVerdict, now_us: u64 },
+    ProcessExitDeferred { group: u8, deadline_us: u64, now_us: u64 },
 }
 
 // =========================================================================

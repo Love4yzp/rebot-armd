@@ -117,8 +117,8 @@ impl StoppedDisable {
                 slot.write(line, write, expiry.min(slot.cutoff), sources)
             })
             .ok()??;
-        if let Tx::Proven { at } | Tx::Unproven { at } = result.tx.tx {
-            driver.rt_commit_scheduled_disable(self.ctx, at);
+        if let tx @ (Tx::Proven { at } | Tx::Unproven { at }) = result.tx.tx {
+            driver.rt_commit_scheduled_disable(self.ctx, at, tx);
             self.phase = phase + 1;
         }
         Some(result)

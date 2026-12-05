@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::diagnostics::{blackbox_body, boots_body, DiagnosticsState};
+use crate::diagnostics::{blackbox_body, boots_body, shadow_blackbox_body, DiagnosticsState};
 
 /// Longest window `seconds` accepts (the files hold about this much while torqued).
 pub const MAX_SECONDS: u64 = 3600;
@@ -27,10 +27,13 @@ async fn blocking(f: impl FnOnce() -> String + Send + 'static) -> Response {
 /// `GET /api/v1/diagnostics`: structured daemon diagnostics (shadow `TorqueController` telemetry).
 pub async fn get_diagnostics(
     axum::extract::State(supervisor): axum::extract::State<std::sync::Arc<crate::supervisor::ArmSupervisor>>,
+    state: Option<Extension<DiagnosticsState>>,
 ) -> Response {
     #[cfg(not(target_arch = "wasm32"))]
     {
         axum::Json(serde_json::json!({
+            "boot_id": format!("{:016x}", crate::rt_core::broker::BootId::process().0),
+            "boot": state.map(|Extension(s)| s.boot),
             "effective_owner": supervisor.effective_owner().as_str(),
             "owner_reason": supervisor.owner_reason().as_str(),
             "torque_shadow": supervisor.torque_shadow_diagnostics(),
@@ -40,7 +43,7 @@ pub async fn get_diagnostics(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = supervisor;
+        let _ = (supervisor, state);
         axum::Json(serde_json::json!({})).into_response()
     }
 }
@@ -61,6 +64,22 @@ pub async fn get_blackbox(Extension(state): Extension<DiagnosticsState>, Query(q
     let seconds = q.seconds.unwrap_or(60).min(MAX_SECONDS);
     let prev = q.prev.unwrap_or(0) != 0;
     blocking(move || blackbox_body(&state, seconds, prev)).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShadowBlackboxQuery {
+    pub prev: Option<u8>,
+    pub all_boots: Option<u8>,
+}
+
+/// `GET /api/v1/diagnostics/shadow-blackbox[?prev=1][&all_boots=1]`
+pub async fn get_shadow_blackbox(
+    Extension(state): Extension<DiagnosticsState>,
+    Query(q): Query<ShadowBlackboxQuery>,
+) -> Response {
+    let prev = q.prev.unwrap_or(0) != 0;
+    let all_boots = q.all_boots.unwrap_or(0) != 0;
+    blocking(move || shadow_blackbox_body(&state, prev, all_boots)).await
 }
 
 /// `GET /api/v1/diagnostics/tick`: control tick timing over the last 1000 ticks plus monotonic

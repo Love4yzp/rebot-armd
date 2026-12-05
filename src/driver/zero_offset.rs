@@ -660,6 +660,49 @@ impl ShadowExt for ZeroOffsetDriver {
         }
         (count, dropped)
     }
+    fn uses_post_call_executor_tap(&self) -> bool {
+        self.inner.shadow().uses_post_call_executor_tap()
+    }
+    fn uses_post_call_write_tap(&self) -> bool {
+        self.inner.shadow().uses_post_call_write_tap()
+    }
+    fn copy_line_quarantines_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        self.inner.shadow().copy_line_quarantines_since(seen_seq, out)
+    }
+    fn copy_missing_rx_stamps_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(u8, Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        self.inner.shadow().copy_missing_rx_stamps_since(seen_seq, out)
+    }
+    fn copy_axis_rx_meta(&self, out: &mut [ShadowAxisRxMeta]) -> usize {
+        self.inner.shadow().copy_axis_rx_meta(out)
+    }
+    fn copy_disable_dispatches_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [Option<ShadowDisableDispatch>],
+    ) -> (usize, u64, u64) {
+        self.inner.shadow().copy_disable_dispatches_since(seen_seq, out)
+    }
+    fn copy_rx_rejects_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [Option<ShadowRxReject>],
+    ) -> (usize, u64, u64) {
+        self.inner.shadow().copy_rx_rejects_since(seen_seq, out)
+    }
+    fn enable_dispatched_mask(&self) -> u64 {
+        self.inner.shadow().enable_dispatched_mask()
+    }
+    fn active_enable_expires(&self) -> Option<Instant> {
+        self.inner.shadow().active_enable_expires()
+    }
 }
 
 impl JointZeroExt for ZeroOffsetDriver {

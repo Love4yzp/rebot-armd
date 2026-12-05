@@ -1,6 +1,7 @@
 {
   "_note": "SO-ARM100 5-DOF follower arm with Feetech STS3215 bus servos (TheRobotStudio SO-ARM100/101 geometry and reCamera Eye-in-Hand camera mount).",
   "profile_id": "so_arm100",
+  "vendor": "feetech",
   "profile_version": 1,
   "dof": 6,
   "joint_names": [

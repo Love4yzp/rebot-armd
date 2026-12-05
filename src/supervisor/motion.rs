@@ -269,14 +269,7 @@ impl SupervisorInner {
 
     fn apply_estop_latch_impl(&mut self, ext_driver: Option<&std::sync::Mutex<Box<dyn ArmDriver>>>) {
         self.estop_state.latch();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.torque_shadow
-            .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
-                kind: crate::torque::StopKind::EStop,
-                live_intent: self.shadow_live_intent(),
-                live_is_torqued: self.is_torqued,
-                live_stopped: true,
-            });
+        self.shadow_record_estop();
         // Immediate rigid lock at current position, latch E-Stop, advance epoch.
         // Maintain active restorative torque hold: do NOT cut power or set is_torqued=false.
         self.pending_normal_unload = false;
@@ -295,7 +288,7 @@ impl SupervisorInner {
         // fresh and finite. In `DriverSlot::Exclusive`, borrows directly with zero lock; in
         // `DriverSlot::Legacy` / external test mutex, uses non-blocking `try_lock`.
         self.measured_hold.clear();
-        const ESTOP_FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as ESTOP_FEEDBACK_MAX_AGE;
         let dof = self.config.dof;
         let feedback_numeric_valid = self.feedback_numeric_valid;
         let has_driver = ext_driver.is_some() || self.driver.is_some();
@@ -693,15 +686,7 @@ impl SupervisorInner {
                 self.record_applied_qualifying_fault_stop();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.revoke_sessions_on_stop("THERMAL_TRIP");
-                #[cfg(not(target_arch = "wasm32"))]
-                self.torque_shadow
-                    .enqueue(crate::torque::shadow::ShadowInputKind::Thermal {
-                        channel: (joint_idx.min(crate::torque::MAX_CHANNELS - 1)) as u8,
-                        temperature_c: temperature,
-                        live_intent: self.shadow_live_intent(),
-                        live_is_torqued: self.is_torqued,
-                        live_stopped: true,
-                    });
+                self.shadow_record_thermal(joint_idx, temperature);
                 self.redispatch_thermal_protective_disable();
             }
             StopPolicy::BusLossFallback => {
@@ -737,21 +722,7 @@ impl SupervisorInner {
                 self.record_applied_qualifying_fault_stop();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.revoke_sessions_on_stop("BUS_LOSS");
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let multi_device_gap = self
-                        .torque_shadow
-                        .state()
-                        .is_some_and(|s| s.config.device_count > 1);
-                    self.torque_shadow
-                        .enqueue(crate::torque::shadow::ShadowInputKind::BusLoss {
-                            device: 0,
-                            multi_device_gap,
-                            live_intent: self.shadow_live_intent(),
-                            live_is_torqued: self.is_torqued,
-                            live_stopped: true,
-                        });
-                }
+                self.shadow_record_bus_loss();
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1108,6 +1079,7 @@ impl SupervisorInner {
             crate::safety::FaultKind::WatchdogTimeout,
             crate::safety::FaultDetail::WatchdogTimeout,
         );
+        self.shadow_record_watchdog();
     }
 
     /// Drops the lease if `client_id`/`generation` own it. Returns true only when the
@@ -2006,6 +1978,7 @@ impl SupervisorInner {
         }
         self.advance_stop_generation();
         self.abort_legacy_enable_on_authorized_stop();
+        self.shadow_record_user_stop();
         true
     }
 

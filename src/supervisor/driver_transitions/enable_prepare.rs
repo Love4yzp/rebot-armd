@@ -616,19 +616,30 @@ impl SupervisorInner {
         self.torque_intent = TorqueIntent::On;
         self.enable_lifecycle = EnableLifecycle::Enabling;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let live_op_id = self.torque_shadow.alloc_live_op_id();
-            self.shadow_enable_op_id = live_op_id;
-            self.torque_shadow
-                .enqueue(crate::torque::shadow::ShadowInputKind::EnableStart {
-                    live_op_id,
-                    live_refusal: None,
-                    live_intent: self.shadow_live_intent(),
-                    live_is_torqued: self.is_torqued,
-                    live_stopped: self.safety.state().is_stopped(),
-                });
-        }
+        let start_shadow = self.torque_shadow.is_enabled().then(|| {
+            self.sync_shadow_fault_latches();
+            let id = self.torque_shadow.alloc_live_op_id();
+            self.shadow_enable_op_id = id;
+            (
+                id,
+                self.shadow_live_intent(),
+                self.is_torqued,
+                self.safety.state().is_stopped(),
+            )
+        });
         if self.driver.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((live_op_id, start_live_intent, start_is_torqued, start_stopped)) = start_shadow {
+                self.torque_shadow
+                    .enqueue(crate::torque::shadow::ShadowInputKind::EnableStart {
+                        live_op_id,
+                        enable_deadline_at: None,
+                        live_refusal: None,
+                        live_intent: start_live_intent,
+                        live_is_torqued: start_is_torqued,
+                        live_stopped: start_stopped,
+                    });
+            }
             return self.step_enable_validate(
                 EnableReducer { phase: EnableReducerPhase::Validate, ..reducer },
                 None,
@@ -639,6 +650,8 @@ impl SupervisorInner {
         let mut bounds_buf = std::mem::take(&mut self.scratch.fb.bounds);
         let dof = self.config.dof;
         let feedback_numeric_valid = self.feedback_numeric_valid;
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_direct_now_read();
         let owner_now = Instant::now();
         let req_dl = match origin {
             EnableOrigin::LegacyWs { deadline, .. } => Some(deadline),
@@ -684,7 +697,31 @@ impl SupervisorInner {
                     &mut bounds_buf,
                 );
                 #[cfg(not(target_arch = "wasm32"))]
-                shadow_rt.drain_from_driver(drv);
+                if let Some((live_op_id, start_live_intent, start_is_torqued, start_stopped)) = start_shadow {
+                    let enable_deadline_at = match &started {
+                        Ok(Drv::Pending { .. }) => drv.shadow().active_enable_expires(),
+                        _ => None,
+                    };
+                    shadow_rt.enqueue_at(
+                        drv_now,
+                        crate::torque::shadow::ShadowInputKind::EnableStart {
+                            live_op_id,
+                            enable_deadline_at,
+                            live_refusal: None,
+                            live_intent: start_live_intent,
+                            live_is_torqued: start_is_torqued,
+                            live_stopped: start_stopped,
+                        },
+                    );
+                    shadow_rt.tap_driver_torque_progress_post_call(
+                        drv,
+                        crate::torque::WriteKind::Enable,
+                        0,
+                        &started,
+                        dof,
+                        drv_now,
+                    );
+                }
                 let timeout_readbacks = drv.take_enable_timeout_readbacks();
                 (started, enable_fb, drv_now, snap, timeout_readbacks)
             };
@@ -697,6 +734,18 @@ impl SupervisorInner {
         self.scratch.ages = ages_buf;
         self.scratch.fb.bounds = bounds_buf;
         let Some((started, enable_fb, drv_now, snap, timeout_readbacks)) = res else {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((live_op_id, start_live_intent, start_is_torqued, start_stopped)) = start_shadow {
+                self.torque_shadow
+                    .enqueue(crate::torque::shadow::ShadowInputKind::EnableStart {
+                        live_op_id,
+                        enable_deadline_at: None,
+                        live_refusal: None,
+                        live_intent: start_live_intent,
+                        live_is_torqued: start_is_torqued,
+                        live_stopped: start_stopped,
+                    });
+            }
             self.owner_driver_snapshot.invalidate();
             let message = self.enter_failed_hold(was_torqued, |buf| {
                 buf.push_str("driver mutex unavailable during enable");

@@ -442,6 +442,7 @@ fn exhaustive_race_partial_dispatch_vs_release_enable_motion() {
         Event::EnableStart {
             group: 0,
             now_us: 70_000,
+            enable_deadline_us: None,
         },
         Event::MotionCommand {
             group: 0,
@@ -522,6 +523,7 @@ fn exhaustive_race_thermal_preemption_and_damping() {
             Event::EnableStart {
                 group: 0,
                 now_us: 10_000,
+                enable_deadline_us: None,
             },
             Event::DisableRequest {
                 group: 0,
@@ -615,6 +617,7 @@ fn exhaustive_race_enable_interruption() {
         Event::EnableStart {
             group: 0,
             now_us: 10_000,
+            enable_deadline_us: None,
         },
     )
     .enable_for(0)
@@ -915,7 +918,7 @@ fn gen_random_event(
             }
             Event::WriteResult(wr)
         }
-        13 => Event::EnableStart { group: g, now_us },
+        13 => Event::EnableStart { group: g, now_us, enable_deadline_us: None },
         14 => {
             let attempt_id = if rng.gen_range(4) == 0 {
                 oracle.stale_enables[g as usize].map_or(999, |e| e.attempt_id)
@@ -1212,7 +1215,19 @@ fn set_event_now_us(ev: &mut Event, new_now: u64) {
         | Event::ParkSettled { now_us, .. }
         | Event::Panic { now_us, .. }
         | Event::ProcessExit { now_us }
-        | Event::BusLoss { now_us, .. } => *now_us = new_now,
+        | Event::BusLoss { now_us, .. }
+        | Event::BootSync { now_us, .. }
+        | Event::AxisFenceUpdate { now_us, .. }
+        | Event::RestEnvelopeUpdate { now_us, .. } => *now_us = new_now,
+        Event::ProcessExitDeferred {
+            deadline_us,
+            now_us,
+            ..
+        } => {
+            let rem = deadline_us.saturating_sub(*now_us);
+            *now_us = new_now;
+            *deadline_us = new_now.saturating_add(rem);
+        }
         Event::CausalSample(s) => {
             let delta = s.now_us.saturating_sub(s.rx_timestamp_us);
             let future_delta = s.rx_timestamp_us.saturating_sub(s.now_us);

@@ -800,6 +800,49 @@ pub trait BusRecoveryExt {
     fn set_pending_rearm(&mut self, _pending: bool) {}
 }
 
+/// Per-axis pure read-only causal RX metadata exposed by drivers for post-call executor taps.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShadowAxisRxMeta {
+    pub poll_issued: Option<Instant>,
+    pub last_motion_write_at: Option<Instant>,
+    pub reported_enabled: Option<bool>,
+    pub live_post_settle: bool,
+}
+
+/// Pure read-only record of a wire disable dispatch completed by a driver (e.g. Feetech post-output).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowDisableDispatch {
+    pub kind: crate::torque::WriteKind,
+    pub mask: u64,
+    pub at: Instant,
+    pub seq: u64,
+    /// `true` for `Tx::Proven` (complete host transfer), `false` for `Tx::Unproven`
+    /// (partial transfer or closed-line write; maps to `MotorWriteOutcome::Ambiguous`).
+    pub proven: bool,
+}
+
+/// Kind of RX timestamp/clock rejection observed by a CAN/serial driver.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowRxRejectKind {
+    Missing,
+    Future,
+    Unmappable,
+    OffsetDrifted,
+}
+
+/// Pure read-only record of an RX sample rejected by a driver's clock/timestamp validation.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowRxReject {
+    pub axis: u8,
+    pub kind: ShadowRxRejectKind,
+    pub at: Instant,
+    pub seq: u64,
+}
+
 /// Shadow `TorqueController` observation staging.
 #[cfg(not(target_arch = "wasm32"))]
 pub trait ShadowExt {
@@ -818,6 +861,76 @@ pub trait ShadowExt {
         _out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
     ) -> (usize, u64) {
         (0, 0)
+    }
+
+    /// True when the driver does not stage RT shadow observations inline; the executor records
+    /// the driver's already-returned live outcomes and pure getters after each call returns.
+    fn uses_post_call_executor_tap(&self) -> bool {
+        false
+    }
+
+    /// True when the driver does not stage RT TX write observations inline; the executor records
+    /// write outcomes from the already-returned result and pure getters after the call returns.
+    fn uses_post_call_write_tap(&self) -> bool {
+        self.uses_post_call_executor_tap()
+    }
+
+    /// Pure read-only getter returning `(copied, new_seen_seq, dropped_before_window)` for serial
+    /// line quarantine / poison events recorded with monotonic sequence `> seen_seq`.
+    fn copy_line_quarantines_since(
+        &self,
+        seen_seq: u64,
+        _out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        (0, seen_seq, 0)
+    }
+
+    /// Pure read-only getter returning `(copied, new_seen_seq, dropped_before_window)` for
+    /// feedback samples rejected due to a missing RX timestamp (`(axis, decode_now, seq)`).
+    fn copy_missing_rx_stamps_since(
+        &self,
+        seen_seq: u64,
+        _out: &mut [(u8, Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        (0, seen_seq, 0)
+    }
+
+    /// Pure read-only per-axis causal RX metadata (`poll_issued`, `last_motion_write_at`,
+    /// `reported_enabled`, `live_post_settle`). Returns number of axes copied.
+    fn copy_axis_rx_meta(&self, _out: &mut [ShadowAxisRxMeta]) -> usize {
+        0
+    }
+
+    /// Pure read-only cursor getter for actual wire disable dispatches completed by the driver
+    /// (including post-output / scheduled-shutdown dispatches outside `begin`/`poll` return).
+    fn copy_disable_dispatches_since(
+        &self,
+        seen_seq: u64,
+        _out: &mut [Option<ShadowDisableDispatch>],
+    ) -> (usize, u64, u64) {
+        (0, seen_seq, 0)
+    }
+
+    /// Pure read-only cursor getter for RX clock/timestamp rejections (`Future`/`Unmappable`/
+    /// `OffsetDrifted`) recorded in RT mode without in-driver staging.
+    fn copy_rx_rejects_since(
+        &self,
+        seen_seq: u64,
+        _out: &mut [Option<ShadowRxReject>],
+    ) -> (usize, u64, u64) {
+        (0, seen_seq, 0)
+    }
+
+    /// Pure read-only bitmask of axes for which an enable frame has been dispatched in the current
+    /// enable sequence (for per-axis enable progress attribution in post-call taps).
+    fn enable_dispatched_mask(&self) -> u64 {
+        0
+    }
+
+    /// Copy-only read of the driver's stored absolute expiry for the currently active enable
+    /// transition (`None` when terminal or when the backend does not store a transition expiry).
+    fn active_enable_expires(&self) -> Option<Instant> {
+        None
     }
 }
 

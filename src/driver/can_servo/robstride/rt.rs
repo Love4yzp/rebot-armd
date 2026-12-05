@@ -32,6 +32,7 @@ pub(super) struct ReleaseState {
     release_stop_stamp: (u64, u64),
     used: ReleaseIoUsed,
     protective_attempts: u16,
+    pub(super) last_target_sent_mask: u64,
     debt: Vec<Option<Instant>>,
     hold_cycle_mask: u64,
     // A protective disable owns its targets even if the first submission is congested.
@@ -54,6 +55,7 @@ impl ReleaseState {
                 rx_drained: false,
             },
             protective_attempts: 0,
+            last_target_sent_mask: 0,
             debt: vec![None; dof],
             hold_cycle_mask: 0,
             protective_mask: 0,
@@ -257,6 +259,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         targets: &[JointTarget],
     ) -> Result<TxBatchOutcome, ArmDriverError> {
         self.rt_check_targets(targets)?;
+        self.rt.last_target_sent_mask = 0;
         let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 || self.rt.enable.is_some() {
@@ -276,6 +279,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 return Ok(TxBatchOutcome::Deferred {
                     pending: targets.len() - axis,
                 });
+            }
+            if axis < 64 {
+                self.rt.last_target_sent_mask |= 1u64 << axis;
             }
             self.rt_record_motion(axis);
         }
@@ -577,6 +583,7 @@ impl<C: CanTransport> RtDriverExt for RobStrideArmDriver<C> {
             rx_drained: false,
         };
         self.rt.protective_attempts = 0;
+        self.rt.last_target_sent_mask = 0;
     }
 
     fn end_release(&mut self) -> ReleaseIoUsed {
@@ -778,5 +785,144 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             self.rt.debt[axis] = None;
         }
         Ok(())
+    }
+}
+
+impl<C: CanTransport> BoundedTxExt for RobStrideArmDriver<C> {
+    fn last_target_tx_sent_mask(&self) -> u64 {
+        self.rt.last_target_sent_mask
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<C: CanTransport> ShadowExt for RobStrideArmDriver<C> {
+    fn shadow_vendor_kind(&self) -> crate::torque::VendorKind {
+        crate::torque::VendorKind::RobStride
+    }
+
+    fn set_shadow_enabled(&mut self, enabled: bool) {
+        self.shadow_staging.set_enabled(enabled);
+    }
+
+    fn drain_shadow_observations(
+        &mut self,
+        out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
+    ) -> (usize, u64) {
+        self.shadow_staging.drain_into(out)
+    }
+
+    fn uses_post_call_executor_tap(&self) -> bool {
+        true
+    }
+
+    fn copy_missing_rx_stamps_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(u8, Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        let latest = self.missing_rx_stamp_seq;
+        if latest <= seen_seq {
+            return (0, seen_seq, 0);
+        }
+        let oldest_kept = latest.saturating_sub(ROBSTRIDE_MISSING_RX_HISTORY_CAP as u64);
+        let dropped = oldest_kept.saturating_sub(seen_seq);
+        let start_seq = seen_seq.max(oldest_kept).saturating_add(1);
+        let mut copied = 0usize;
+        let mut cur_seen = seen_seq.max(oldest_kept);
+        for seq in start_seq..=latest {
+            if copied >= out.len() {
+                break;
+            }
+            let slot = (seq.wrapping_sub(1) as usize) & (ROBSTRIDE_MISSING_RX_HISTORY_CAP - 1);
+            let (axis, at_opt, stored_seq) = self.missing_rx_stamp_history[slot];
+            if stored_seq == seq && at_opt.is_some() {
+                out[copied] = (axis, at_opt, seq);
+                copied += 1;
+                cur_seen = seq;
+            }
+        }
+        (copied, cur_seen, dropped)
+    }
+
+    fn copy_axis_rx_meta(&self, out: &mut [crate::driver::ShadowAxisRxMeta]) -> usize {
+        let count = self.motor_ids.len().min(out.len());
+        let settle = crate::driver::TORQUE_CAUSAL_SETTLE_WINDOW;
+        for (axis, slot) in out.iter_mut().take(count).enumerate() {
+            let rx_at = self.last_feedback_instant.get(axis).copied().flatten();
+            let last_mw = self
+                .rest_pose_boundary
+                .get(axis)
+                .copied()
+                .flatten()
+                .map(|b| b.write_done);
+            let live_post_settle = match (rx_at, last_mw) {
+                (Some(r), Some(w)) => r > w + settle,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            *slot = crate::driver::ShadowAxisRxMeta {
+                poll_issued: None,
+                last_motion_write_at: last_mw,
+                reported_enabled: None,
+                live_post_settle,
+            };
+        }
+        count
+    }
+
+    fn copy_rx_rejects_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [Option<crate::driver::ShadowRxReject>],
+    ) -> (usize, u64, u64) {
+        let latest = self.rx_reject_seq;
+        if latest <= seen_seq {
+            return (0, seen_seq, 0);
+        }
+        let oldest_kept = latest.saturating_sub(ROBSTRIDE_MISSING_RX_HISTORY_CAP as u64);
+        let dropped = oldest_kept.saturating_sub(seen_seq);
+        let start_seq = seen_seq.max(oldest_kept).saturating_add(1);
+        let mut copied = 0usize;
+        let mut cur_seen = seen_seq.max(oldest_kept);
+        for seq in start_seq..=latest {
+            if copied >= out.len() {
+                break;
+            }
+            let slot = (seq.wrapping_sub(1) as usize) & (ROBSTRIDE_MISSING_RX_HISTORY_CAP - 1);
+            if let Some(item) = self.rx_reject_history[slot] {
+                if item.seq == seq {
+                    out[copied] = Some(item);
+                    copied += 1;
+                    cur_seen = seq;
+                }
+            }
+        }
+        (copied, cur_seen, dropped)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<C: CanTransport> RobStrideArmDriver<C> {
+    #[inline]
+    pub(super) fn record_rx_reject(
+        &mut self,
+        axis: usize,
+        kind: crate::driver::ShadowRxRejectKind,
+        at: Instant,
+    ) {
+        if !self.shadow_staging.is_enabled() || axis >= crate::torque::MAX_CHANNELS {
+            return;
+        }
+        #[cfg(any(test, feature = "testing"))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_history_write();
+        let seq = self.rx_reject_seq.wrapping_add(1).max(1);
+        self.rx_reject_seq = seq;
+        let slot = (seq.wrapping_sub(1) as usize) & (ROBSTRIDE_MISSING_RX_HISTORY_CAP - 1);
+        self.rx_reject_history[slot] = Some(crate::driver::ShadowRxReject {
+            axis: axis as u8,
+            kind,
+            at,
+            seq,
+        });
     }
 }

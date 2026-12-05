@@ -122,7 +122,7 @@ impl SupervisorInner {
                     release_seq: self.control_release_seq,
                     live_intent: self.shadow_live_intent(),
                     live_is_torqued: self.is_torqued,
-                    live_stopped: self.safety.state().is_stopped(),
+                    live_stopped: !matches!(self.safety.state(), SafetyState::Moving),
                 },
             );
         let was_thermal_active = self.thermal_protection_active();
@@ -755,7 +755,8 @@ impl SupervisorInner {
                     driver,
                 );
                 #[cfg(not(target_arch = "wasm32"))]
-                self.torque_shadow.drain_from_driver(driver);
+                self.torque_shadow
+                    .tap_driver_read_post_call(driver, &sc.states, self.config.dof);
             };
             let poll_res = if use_try {
                 d.try_with_mut(run_poll)

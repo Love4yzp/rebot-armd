@@ -125,6 +125,10 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     hold_wait_since: Option<Instant>,
     /// Start of the scheduled shutdown the decision record describes.
     pub(super) shutdown_diag_t0: Option<Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::bus_servo) disable_dispatch_history: [Option<crate::driver::ShadowDisableDispatch>; 8],
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::bus_servo) disable_dispatch_seq: u64,
 }
 
 impl FeetechRt {
@@ -158,6 +162,10 @@ impl FeetechRt {
             motion_wait_since: None,
             hold_wait_since: None,
             shutdown_diag_t0: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            disable_dispatch_history: [None; 8],
+            #[cfg(not(target_arch = "wasm32"))]
+            disable_dispatch_seq: 0,
         }
     }
 
@@ -409,6 +417,13 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.rt.disable_keys.commit_started(ctx);
         }
         self.rt_poll_torque(now + UNIT)
+    }
+
+    pub(in crate::driver::bus_servo) fn active_enable_expires(&self) -> Option<Instant> {
+        self.rt
+            .transition
+            .filter(|job| job.disable.is_none())
+            .map(|job| job.expires)
     }
 
     pub(in crate::driver::bus_servo) fn rt_start_torque(

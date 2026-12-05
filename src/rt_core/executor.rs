@@ -30,7 +30,7 @@ use super::ids::ArmId;
 use super::mailbox::TargetWriter;
 use super::ops::{
     CoreOps, PlanSlot, PlanningSnapshot, ReleaseEngine, SubReleaseBudget, SubReleaseWakeKind,
-    MAX_SERVICE_WAKES, SUB_RELEASE_SHADOW_MARGIN,
+    MAX_SERVICE_WAKES,
 };
 use super::publish::{Snapshot, StateHub};
 use super::sched::{MemoryLock, RtReadiness, RtSchedConfig};
@@ -83,6 +83,9 @@ const OFFLOAD_RECLAIM_CAPACITY: usize = MAINT_QUEUE_CAPACITY
 
 mod owner;
 pub(crate) mod driver_release;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use driver_release::testing_run_executor_release_end;
 pub use owner::{
     check_adapter_tx_grant, executor_admission, follower_admission,
     follower_admission_with_feetech_qualification, AdapterStatus, AdmissionRefusal,

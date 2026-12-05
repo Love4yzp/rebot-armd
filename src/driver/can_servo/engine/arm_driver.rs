@@ -1121,4 +1121,8 @@ impl<C: CanTransport> ShadowExt for DamiaoArmDriver<C> {
         }
         self.shadow_staging.drain_into(out)
     }
+
+    fn uses_post_call_write_tap(&self) -> bool {
+        self.rt_no_sleep
+    }
 }

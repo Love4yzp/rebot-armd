@@ -14,6 +14,9 @@ use crate::transport::{Transport, TransportError};
 #[path = "rt.rs"]
 mod rt;
 
+const FASHIONSTAR_POISON_HISTORY_CAP: usize = 32;
+const _: () = assert!(FASHIONSTAR_POISON_HISTORY_CAP.is_power_of_two());
+
 pub struct FashionStarArmDriver<T: Transport> {
     transport: T,
     servo_ids: Vec<u8>,
@@ -38,6 +41,8 @@ pub struct FashionStarArmDriver<T: Transport> {
     /// only after `TORQUE_CAUSAL_SETTLE_WINDOW` passes with no stray bytes.
     line_poisoned: bool,
     line_poison_quiet_until: Option<Instant>,
+    poison_history: [(Option<Instant>, u64); FASHIONSTAR_POISON_HISTORY_CAP],
+    poison_seq: u64,
     clock: Option<Arc<dyn crate::transport::DriverClock>>,
     abort_flag: Option<Arc<AtomicBool>>,
     estop_gate: Option<crate::rt_core::urgent::EstopGate>,
@@ -72,6 +77,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
             rx_needs_post_motion_flush: false,
             line_poisoned: false,
             line_poison_quiet_until: None,
+            poison_history: [(None, 0); FASHIONSTAR_POISON_HISTORY_CAP],
+            poison_seq: 0,
             clock,
             abort_flag: None,
             estop_gate: None,
@@ -91,8 +98,12 @@ impl<T: Transport> FashionStarArmDriver<T> {
         for w in &mut self.rest_pose_window {
             w.reset();
         }
+        // O(1) fixed-slot poison history for pure read-only post-call shadow getter.
+        self.poison_seq = self.poison_seq.saturating_add(1);
+        let slot = (self.poison_seq.wrapping_sub(1) as usize) & (FASHIONSTAR_POISON_HISTORY_CAP - 1);
+        self.poison_history[slot] = (Some(now), self.poison_seq);
         #[cfg(not(target_arch = "wasm32"))]
-        if self.shadow_staging.is_enabled() {
+        if !self.rt_active() && self.shadow_staging.is_enabled() {
             self.shadow_staging
                 .push(crate::torque::shadow::ShadowDriverObs::SerialTimeout { device: 0, now });
         }
@@ -426,7 +437,7 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         if self.last_feedback_instant.is_empty() {
             return false;
         }
-        const FRESHNESS_LIMIT: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as FRESHNESS_LIMIT;
         self.last_feedback_instant
             .iter()
             .all(|opt| opt.is_some_and(|instant| self.since(instant) <= FRESHNESS_LIMIT))
@@ -777,12 +788,16 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                 actual: targets.len(),
             });
         }
+        self.rt.last_target_sent_mask = 0;
 
         for (i, target) in targets.iter().enumerate() {
             self.rest_pose_window[i].reset();
             let angle_tenth = fashionstar::rad_to_tenth_deg(target.position);
             let pkt = fashionstar::build_set_angle(self.servo_ids[i], angle_tenth, 20, 1000);
             self.transport.write_all(&pkt)?;
+            if i < 64 {
+                self.rt.last_target_sent_mask |= 1u64 << i;
+            }
         }
         self.transport.flush()?;
         self.record_motion_write_done_all();
@@ -1075,10 +1090,18 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
 
         Ok(self.cached_states.clone())
     }
+    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.rt_available().then_some(self) }
+    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { self.rt_available().then_some(self) }
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
+}
+
+impl<T: Transport> BoundedTxExt for FashionStarArmDriver<T> {
+    fn last_target_tx_sent_mask(&self) -> u64 {
+        self.rt.last_target_sent_mask
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1096,5 +1119,60 @@ impl<T: Transport> ShadowExt for FashionStarArmDriver<T> {
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
     ) -> (usize, u64) {
         self.shadow_staging.drain_into(out)
+    }
+
+    fn uses_post_call_executor_tap(&self) -> bool {
+        true
+    }
+
+    fn copy_line_quarantines_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        let latest = self.poison_seq;
+        if latest <= seen_seq {
+            return (0, seen_seq, 0);
+        }
+        let oldest_kept = latest.saturating_sub(FASHIONSTAR_POISON_HISTORY_CAP as u64);
+        let dropped = oldest_kept.saturating_sub(seen_seq);
+        let start_seq = seen_seq.max(oldest_kept).saturating_add(1);
+        let mut copied = 0usize;
+        let mut cur_seen = seen_seq.max(oldest_kept);
+        for seq in start_seq..=latest {
+            if copied >= out.len() {
+                break;
+            }
+            let slot = (seq.wrapping_sub(1) as usize) & (FASHIONSTAR_POISON_HISTORY_CAP - 1);
+            if let (Some(at), stored_seq) = self.poison_history[slot] {
+                if stored_seq == seq {
+                    out[copied] = (Some(at), seq);
+                    copied += 1;
+                    cur_seen = seq;
+                }
+            }
+        }
+        (copied, cur_seen, dropped)
+    }
+
+    fn copy_axis_rx_meta(&self, out: &mut [crate::driver::ShadowAxisRxMeta]) -> usize {
+        let count = self.servo_ids.len().min(out.len());
+        let settle = crate::driver::TORQUE_CAUSAL_SETTLE_WINDOW;
+        for (axis, slot) in out.iter_mut().take(count).enumerate() {
+            let rx_at = self.last_feedback_instant.get(axis).copied().flatten();
+            let last_mw = self.last_motion_write_at.get(axis).copied().flatten();
+            let live_post_settle = match (rx_at, last_mw) {
+                (Some(r), Some(w)) => r > w + settle,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            *slot = crate::driver::ShadowAxisRxMeta {
+                poll_issued: rx_at,
+                last_motion_write_at: last_mw,
+                reported_enabled: None,
+                live_post_settle,
+            };
+        }
+        count
     }
 }
