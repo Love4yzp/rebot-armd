@@ -1603,6 +1603,9 @@ impl ShadowRuntime {
         if !self.enabled {
             return;
         }
+        if matches!(kind, ShadowInputKind::EnableStart { .. } | ShadowInputKind::EnableCancelledPreTx { .. }) {
+            if let Some(ref mut inner) = self.inner { inner.tap_buf.reset_enable_dispatch_tracking(); }
+        }
         let order_seq = self.alloc_order_seq();
         self.insert_ordered_input(edge_instant, super::shadow_tap::ORDER_RANK_NORMAL, order_seq, kind);
     }
@@ -1623,43 +1626,43 @@ impl ShadowRuntime {
         &mut self,
         drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64),
     ) {
-        if !self.enabled {
-            return;
-        }
-        let Some(ref mut inner) = self.inner else {
-            return;
-        };
+        if !self.enabled { return; }
+        let mut writes = 0usize;
+        self.drain_driver_staging_into_fifo_inner(drain_fn, &mut writes);
+    }
+
+    /// Convenience wrapper draining staged observations directly from a locked `ArmDriver`.
+    #[inline]
+    pub fn drain_from_driver(&mut self, drv: &mut dyn crate::driver::ArmDriver) {
+        let _ = self.drain_from_driver_counting_writes(drv);
+    }
+
+    #[inline]
+    pub(super) fn drain_from_driver_counting_writes(&mut self, drv: &mut dyn crate::driver::ArmDriver) -> usize {
+        if !self.enabled { return 0; }
+        let mut writes = 0usize;
+        self.drain_driver_staging_into_fifo_inner(|buf| drv.shadow_mut().drain_shadow_observations(buf), &mut writes);
+        writes
+    }
+
+    #[inline]
+    fn drain_driver_staging_into_fifo_inner(&mut self, drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64), write_count: &mut usize) {
+        let Some(ref mut inner) = self.inner else { return; };
         let (count, driver_dropped) = drain_fn(&mut inner.driver_scratch);
         for i in 0..count {
-            let obs = match self.inner.as_mut() {
-                Some(inner) => inner.driver_scratch[i].take(),
-                None => None,
-            };
+            let obs = self.inner.as_mut().and_then(|inner| inner.driver_scratch[i].take());
             if let Some(obs) = obs {
+                if matches!(obs, ShadowDriverObs::WriteResult { .. }) { *write_count += 1; }
                 let edge_ts = driver_obs_edge_instant(&obs);
                 self.enqueue_at(edge_ts, ShadowInputKind::DriverObs(obs));
             }
         }
         if driver_dropped > 0 {
             let first_lost = self.alloc_seq();
-            // Advance sequence counter past all dropped items so gaps are exact.
-            self.next_input_seq = self
-                .next_input_seq
-                .saturating_add(driver_dropped.saturating_sub(1));
-            self.overflow
-                .last_allocated_seq
-                .fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
+            self.next_input_seq = self.next_input_seq.saturating_add(driver_dropped.saturating_sub(1));
+            self.overflow.last_allocated_seq.fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
             self.overflow.record_staging_loss(first_lost, driver_dropped);
         }
-    }
-
-    /// Convenience wrapper draining staged observations directly from a locked `ArmDriver`.
-    #[inline]
-    pub fn drain_from_driver(&mut self, drv: &mut dyn crate::driver::ArmDriver) {
-        if !self.enabled {
-            return;
-        }
-        self.drain_driver_staging_into_fifo(|buf| drv.shadow_mut().drain_shadow_observations(buf));
     }
 
     #[inline]

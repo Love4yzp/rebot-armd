@@ -680,6 +680,12 @@ impl ShadowExt for ZeroOffsetDriver {
     fn uses_post_call_write_tap(&self) -> bool {
         self.inner.shadow().uses_post_call_write_tap()
     }
+    fn stages_own_write_results(&self) -> bool {
+        self.inner.shadow().stages_own_write_results()
+    }
+    fn enable_dispatch_attribution(&self) -> crate::torque::shadow_dispatch::DispatchAttribution {
+        self.inner.shadow().enable_dispatch_attribution()
+    }
     fn copy_line_quarantines_since(
         &self,
         seen_seq: u64,

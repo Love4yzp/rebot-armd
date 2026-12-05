@@ -105,6 +105,10 @@ impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
         }
     }
 
+    fn enable_dispatch_attribution(&self) -> crate::torque::shadow_dispatch::DispatchAttribution {
+        crate::torque::shadow_dispatch::DispatchAttribution::Batch
+    }
+
     fn active_enable_expires(&self) -> Option<Instant> {
         FeetechArmDriver::active_enable_expires(self)
     }

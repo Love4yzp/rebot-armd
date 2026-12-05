@@ -1457,6 +1457,23 @@ impl crate::driver::ShadowExt for SimArmDriver {
     ) -> (usize, u64) {
         self.shadow_staging.drain_into(out)
     }
+
+    fn stages_own_write_results(&self) -> bool {
+        true
+    }
+
+    fn enable_dispatched_mask(&self) -> u64 {
+        if matches!(self.torque_hs, Some((true, _))) {
+            let n = self.dof.min(crate::torque::MAX_CHANNELS);
+            if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+        } else {
+            0
+        }
+    }
+
+    fn enable_dispatch_attribution(&self) -> crate::torque::shadow_dispatch::DispatchAttribution {
+        crate::torque::shadow_dispatch::DispatchAttribution::Batch
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,423 @@
+// TQ-PR4a Item 1 (Gap 5), Item 2 (Gap 6), Item 3 (Short staging drain), Item 4 (Provenance & Diagnostics).
+// Included from `tests/safety/torque_shadow.rs`.
+
+fn pr4a_count_enable_sent_per_axis(
+    records: &[ShadowInputKind],
+    dof: usize,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut sent = vec![0usize; dof];
+    let mut deferred = vec![0usize; dof];
+    let mut refused = vec![0usize; dof];
+    for rec in records {
+        if let ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
+            kind: WriteKind::Enable,
+            target_mask,
+            outcomes,
+            ..
+        }) = rec
+        {
+            for ch in target_mask.iter() {
+                let idx = usize::from(ch);
+                if idx >= dof {
+                    continue;
+                }
+                match outcomes[idx] {
+                    MotorWriteOutcome::Sent => sent[idx] += 1,
+                    MotorWriteOutcome::Deferred => deferred[idx] += 1,
+                    MotorWriteOutcome::RejectedStale | MotorWriteOutcome::Failed => refused[idx] += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    (sent, deferred, refused)
+}
+
+/// Gap 5 test 1: Multi-tick enable (Feetech batch & progressive per-axis) must record dispatch
+/// evidence strictly ONCE per (kind, attempt, axis) with no duplicate `Sent` on `Done` and no
+/// spurious `Deferred` after `Sent`.
+#[test]
+fn pr4a_gap5_multi_tick_enable_dispatches_once_per_axis_and_feetech_batch() {
+    use armd::driver::{ArmDriverError, TorqueOutcome, TorqueProgress};
+    use armd::torque::shadow_tap::ReleaseTapBuffer;
+
+    // 1. Progressive per-axis mock driver (dispatches axis 0, then axis 1, then Done on axis 2).
+    struct ProgEnableDrv {
+        en_mask: u64,
+        clock: Arc<MockClock>,
+    }
+    impl ArmDriver for ProgEnableDrv {
+        fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, ArmDriverError> {
+            Ok(vec![armd::model::JointState::default(); 3])
+        }
+        fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), ArmDriverError> {
+            Ok(())
+        }
+        fn set_torque(&mut self, _: bool) -> Result<(), ArmDriverError> { Ok(()) }
+        fn is_enabled(&self) -> bool { false }
+        fn clock_now(&self) -> Instant { self.clock.now() }
+        fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
+        fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
+    }
+    impl ShadowExt for ProgEnableDrv {
+        fn shadow_vendor_kind(&self) -> VendorKind { VendorKind::RobStride }
+        fn uses_post_call_executor_tap(&self) -> bool { true }
+        fn enable_dispatched_mask(&self) -> u64 { self.en_mask }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let mut drv = ProgEnableDrv { en_mask: 0x1, clock: clock.clone() };
+    let mut tap = ReleaseTapBuffer::new();
+    let pending: Result<TorqueProgress, ArmDriverError> =
+        Ok(TorqueProgress::Pending { wake: clock.now() });
+    let done: Result<TorqueProgress, ArmDriverError> =
+        Ok(TorqueProgress::Done(TorqueOutcome::Confirmed));
+
+    // Tick 1: axis 0 dispatched
+    tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &pending, 3, clock.now());
+    // Tick 2: still axis 0 only (no new progress)
+    clock.advance(Duration::from_millis(5));
+    tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &pending, 3, clock.now());
+    // Tick 3: axis 1 dispatched
+    clock.advance(Duration::from_millis(5));
+    drv.en_mask = 0x3;
+    tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &pending, 3, clock.now());
+    // Tick 4: Done (axis 2 finishes and ACK confirmed; driver clears active mask to 0)
+    clock.advance(Duration::from_millis(5));
+    drv.en_mask = 0x0;
+    tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &done, 3, clock.now());
+
+    let mut records = Vec::new();
+    let _ = tap.sort_and_drain(|_, k| records.push(k));
+    let (sent, deferred, refused) = pr4a_count_enable_sent_per_axis(&records, 3);
+    assert_eq!(
+        sent,
+        vec![1, 1, 1],
+        "progressive multi-tick enable must report Sent strictly once per axis, got sent={sent:?} records={records:?}"
+    );
+    assert_eq!(
+        deferred,
+        vec![0, 0, 0],
+        "already-dispatched axes must not be overwritten with Deferred, got deferred={deferred:?}"
+    );
+    assert_eq!(refused, vec![0, 0, 0]);
+
+    // 2. Feetech all-axis batch: Pending with cur_en == full_mask -> Pending (ACK wait) -> Done.
+    let mut fdrv = ProgEnableDrv { en_mask: 0x7, clock: clock.clone() };
+    let mut ftap = ReleaseTapBuffer::new();
+    ftap.tap_torque_progress_post_call(&fdrv, WriteKind::Enable, 0, &pending, 3, clock.now());
+    clock.advance(Duration::from_millis(5));
+    ftap.tap_torque_progress_post_call(&fdrv, WriteKind::Enable, 0, &pending, 3, clock.now());
+    clock.advance(Duration::from_millis(5));
+    fdrv.en_mask = 0; // driver clears rt.active on Done
+    ftap.tap_torque_progress_post_call(&fdrv, WriteKind::Enable, 0, &done, 3, clock.now());
+    let mut frecords = Vec::new();
+    let _ = ftap.sort_and_drain(|_, k| frecords.push(k));
+    let (fsent, fdef, fref) = pr4a_count_enable_sent_per_axis(&frecords, 3);
+    assert_eq!(
+        fsent,
+        vec![1, 1, 1],
+        "batch enable Pending->Pending->Done must report Sent strictly once per axis, got sent={fsent:?} records={frecords:?}"
+    );
+    assert_eq!(
+        fdef,
+        vec![0, 0, 0],
+        "batch enable ACK-wait Pending ticks must not emit Deferred for already-sent axes, got deferred={fdef:?}"
+    );
+    assert_eq!(fref, vec![0, 0, 0]);
+}
+
+/// Gap 5 test 2: Distinguish zero-progress refusal, partial-progress refusal, and post-dispatch
+/// poll errors (never fabricating a pre-send refusal for already-dispatched axes).
+#[test]
+fn pr4a_gap5_zero_progress_refusal_vs_partial_and_post_dispatch_poll_error() {
+    use armd::driver::{ArmDriverError, TorqueProgress};
+    use armd::torque::shadow_tap::ReleaseTapBuffer;
+
+    struct PollErrDrv {
+        en_mask: u64,
+        clock: Arc<MockClock>,
+    }
+    impl ArmDriver for PollErrDrv {
+        fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, ArmDriverError> {
+            Ok(vec![armd::model::JointState::default(); 3])
+        }
+        fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), ArmDriverError> {
+            Ok(())
+        }
+        fn set_torque(&mut self, _: bool) -> Result<(), ArmDriverError> { Ok(()) }
+        fn is_enabled(&self) -> bool { false }
+        fn clock_now(&self) -> Instant { self.clock.now() }
+        fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
+        fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
+    }
+    impl ShadowExt for PollErrDrv {
+        fn shadow_vendor_kind(&self) -> VendorKind { VendorKind::Feetech }
+        fn uses_post_call_executor_tap(&self) -> bool { true }
+        fn enable_dispatched_mask(&self) -> u64 { self.en_mask }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let pending: Result<TorqueProgress, ArmDriverError> =
+        Ok(TorqueProgress::Pending { wake: clock.now() });
+    let err_estop: Result<TorqueProgress, ArmDriverError> = Err(ArmDriverError::EstopInhibited);
+
+    // Post-dispatch poll error: all 3 axes dispatched on tick 1, then poll fails with EstopInhibited.
+    let drv = PollErrDrv { en_mask: 0x7, clock: clock.clone() };
+    let mut tap = ReleaseTapBuffer::new();
+    tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &pending, 3, clock.now());
+    clock.advance(Duration::from_millis(5));
+    tap.tap_torque_progress_post_call(&drv, WriteKind::Enable, 0, &err_estop, 3, clock.now());
+
+    let mut records = Vec::new();
+    let _ = tap.sort_and_drain(|_, k| records.push(k));
+    let (sent, deferred, refused) = pr4a_count_enable_sent_per_axis(&records, 3);
+    assert_eq!(sent, vec![1, 1, 1], "dispatched axes recorded once");
+    assert_eq!(deferred, vec![0, 0, 0]);
+    assert_eq!(
+        refused,
+        vec![0, 0, 0],
+        "post-dispatch poll error must NOT fabricate a pre-send refusal for already-dispatched axes: {records:?}"
+    );
+
+    // Zero-progress refusal on Feetech (enable_dispatched_mask == 0) must record Batch attribution
+    // explicitly rather than guessing a single axis.
+    let zdrv = PollErrDrv { en_mask: 0, clock: clock.clone() };
+    let mut ztap = ReleaseTapBuffer::new();
+    let err_lease: Result<TorqueProgress, ArmDriverError> = Err(ArmDriverError::LeaseFenced);
+    ztap.tap_torque_progress_post_call(&zdrv, WriteKind::Enable, 0, &err_lease, 3, clock.now());
+    let mut zrecs = Vec::new();
+    let _ = ztap.sort_and_drain_records(|r| zrecs.push(r));
+    assert_eq!(zrecs.len(), 1);
+    assert_eq!(
+        zrecs[0].attribution,
+        armd::torque::shadow_dispatch::DispatchAttribution::Batch,
+        "zero-progress refusal must explicitly record Batch attribution"
+    );
+    assert!(matches!(
+        zrecs[0].kind,
+        ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
+            kind: WriteKind::Enable,
+            target_mask,
+            outcomes,
+            ..
+        }) if target_mask == ChannelMask::from_count(3)
+            && outcomes[0] == MotorWriteOutcome::RejectedStale
+            && outcomes[1] == MotorWriteOutcome::RejectedStale
+            && outcomes[2] == MotorWriteOutcome::RejectedStale
+    ));
+
+    // Partial-progress refusal on a per-axis driver (axis 0 sent, then Err) must attribute refusal
+    // strictly to the first unsent axis (axis 1) with PerAxis attribution.
+    struct PerAxisPartDrv { en_mask: u64, clock: Arc<MockClock> }
+    impl ArmDriver for PerAxisPartDrv {
+        fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, ArmDriverError> { Ok(vec![]) }
+        fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), ArmDriverError> { Ok(()) }
+        fn set_torque(&mut self, _: bool) -> Result<(), ArmDriverError> { Ok(()) }
+        fn is_enabled(&self) -> bool { false }
+        fn clock_now(&self) -> Instant { self.clock.now() }
+        fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
+        fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
+    }
+    impl ShadowExt for PerAxisPartDrv {
+        fn shadow_vendor_kind(&self) -> VendorKind { VendorKind::RobStride }
+        fn uses_post_call_executor_tap(&self) -> bool { true }
+        fn enable_dispatched_mask(&self) -> u64 { self.en_mask }
+    }
+    let pdrv = PerAxisPartDrv { en_mask: 0x1, clock: clock.clone() };
+    let mut ptap = ReleaseTapBuffer::new();
+    ptap.tap_torque_progress_post_call(&pdrv, WriteKind::Enable, 0, &pending, 3, clock.now());
+    clock.advance(Duration::from_millis(5));
+    ptap.tap_torque_progress_post_call(&pdrv, WriteKind::Enable, 0, &err_lease, 3, clock.now());
+    let mut precs = Vec::new();
+    let _ = ptap.sort_and_drain_records(|r| precs.push(r));
+    assert_eq!(precs.len(), 2, "expected 1 Sent(axis0) + 1 Refused(axis1): {precs:?}");
+    assert_eq!(precs[1].attribution, armd::torque::shadow_dispatch::DispatchAttribution::PerAxis);
+    assert!(matches!(
+        precs[1].kind,
+        ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
+            kind: WriteKind::Enable,
+            target_mask,
+            outcomes,
+            ..
+        }) if target_mask == ChannelMask::bit(1)
+            && outcomes[1] == MotorWriteOutcome::RejectedStale
+    ));
+}
+
+/// Gap 5 test 3: SimArmDriver — early pre-send error before staging produces one refusal record;
+/// multi-tick enable Pending->Done produces one dispatch record (no double-count even via tap);
+/// post-dispatch poll error does not fabricate a pre-send refusal.
+#[test]
+fn pr4a_gap5_sim_multi_tick_enable_early_error_and_poll_error() {
+    use armd::driver::{ArmDriverError, TorqueProgress};
+    use armd::sim_driver::{SimArmDriver, SimCommand, SimMode, SimState};
+    use armd::torque::shadow_tap::ReleaseTapBuffer;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let peer = UdpSocket::bind("127.0.0.1:0").expect("bind udp peer");
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let addr = peer.local_addr().unwrap().to_string();
+    let dof = 3usize;
+    let session = 42u64;
+    let writer_id = 1u64;
+
+    let (mut sim_drv, driver_addr) = std::thread::scope(|scope| {
+        let responder = scope.spawn(|| {
+            let mut packet = [0u8; 4096];
+            let (hello, driver_addr) = loop {
+                let (n, driver_addr) = peer.recv_from(&mut packet).unwrap();
+                let msg: SimCommand = serde_json::from_slice(&packet[..n]).unwrap();
+                if msg.kind == "hello" {
+                    break (msg, driver_addr);
+                }
+            };
+            let state = SimState {
+                v: 2,
+                kind: "state".into(),
+                session,
+                writer_id,
+                hello_nonce: Some(hello.seq),
+                seq: 1,
+                applied_seq: 0,
+                enable_seq: 0,
+                modes: vec![SimMode::PosVel; dof],
+                mode_seq: vec![0; dof],
+                enabled: false,
+                q: vec![0.0; dof],
+                dq: vec![0.0; dof],
+                tau: vec![0.0; dof],
+                temp: vec![30.0; dof],
+                loads: None,
+                t: 0.0,
+            };
+            peer.send_to(&serde_json::to_vec(&state).unwrap(), driver_addr).unwrap();
+            driver_addr
+        });
+        let drv = SimArmDriver::connect(&addr, dof).expect("connect sim driver");
+        let driver_addr = responder.join().unwrap();
+        (drv, driver_addr)
+    });
+
+    let estop_epoch = Arc::new(AtomicU64::new(0));
+    let estop_latched = Arc::new(AtomicU64::new(0));
+    sim_drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(
+        estop_epoch.clone(),
+        estop_latched.clone(),
+    ));
+    sim_drv.set_shadow_enabled(true);
+
+    let mut cfg = build_dm_config(true);
+    cfg.dof = dof;
+    cfg.joint_names = vec!["j1".into(), "j2".into(), "j3".into()];
+    let (mut rt, _hub) = ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, None);
+
+    // 3a. Early pre-send error before staging (E-Stop inhibited before send_ref stages WriteResult).
+    estop_latched.store(1, Ordering::SeqCst);
+    let now = Instant::now();
+    let res_early = sim_drv.begin_torque(true);
+    assert!(
+        matches!(res_early, Err(ArmDriverError::EstopInhibited)),
+        "expected EstopInhibited before staging, got {res_early:?}"
+    );
+    rt.tap_driver_torque_progress_post_call(&mut sim_drv, WriteKind::Enable, 0, &res_early, dof, now);
+    let pending_early = rt.test_commit_and_peek_pending();
+    let early_kinds: Vec<ShadowInputKind> = pending_early.into_iter().map(|x| x.4).collect();
+    let (_, _, early_refused) = pr4a_count_enable_sent_per_axis(&early_kinds, dof);
+    assert_eq!(
+        early_refused,
+        vec![1, 1, 1],
+        "Sim early error before staging must still produce one refusal record, got {early_kinds:?}"
+    );
+    rt.flush_and_drain_sync();
+
+    // Clear E-Stop for multi-tick enable.
+    estop_latched.store(0, Ordering::SeqCst);
+    let res_begin = sim_drv.begin_torque(true);
+    assert!(matches!(res_begin, Ok(TorqueProgress::Pending { .. })), "begin_torque: {res_begin:?}");
+    // Receive the enable UDP command from sim_drv.
+    let mut pkt = [0u8; 4096];
+    let (n, _) = peer.recv_from(&mut pkt).expect("recv sim enable cmd");
+    let cmd: SimCommand = serde_json::from_slice(&pkt[..n]).unwrap();
+    assert_eq!(cmd.enable, Some(true));
+
+    // Also test direct ReleaseTapBuffer tap does not double-count a driver that stages its own writes.
+    let mut direct_tap = ReleaseTapBuffer::new();
+    direct_tap.tap_torque_progress_post_call(&sim_drv, WriteKind::Enable, 0, &res_begin, dof, Instant::now());
+    let mut direct_recs = Vec::new();
+    let _ = direct_tap.sort_and_drain(|_, k| direct_recs.push(k));
+    assert!(
+        direct_recs.is_empty(),
+        "ReleaseTapBuffer must not duplicate WriteResult for a driver that stages its own writes: {direct_recs:?}"
+    );
+
+    // 3b. Multi-tick enable via ShadowRuntime: Pending -> Pending -> Done(Confirmed).
+    rt.tap_driver_torque_progress_post_call(&mut sim_drv, WriteKind::Enable, 0, &res_begin, dof, Instant::now());
+    let res_poll1 = sim_drv.poll_torque(Instant::now() + Duration::from_millis(5));
+    assert!(matches!(res_poll1, Ok(TorqueProgress::Pending { .. })));
+    rt.tap_driver_torque_progress_post_call(&mut sim_drv, WriteKind::Enable, 0, &res_poll1, dof, Instant::now());
+
+    // Peer sends ACK for cmd.seq.
+    let ack = SimState {
+        v: 2,
+        kind: "state".into(),
+        session,
+        writer_id,
+        hello_nonce: None,
+        seq: 2,
+        applied_seq: cmd.seq,
+        enable_seq: cmd.seq,
+        modes: vec![SimMode::PosVel; dof],
+        mode_seq: vec![0; dof],
+        enabled: true,
+        q: vec![0.0; dof],
+        dq: vec![0.0; dof],
+        tau: vec![0.0; dof],
+        temp: vec![30.0; dof],
+        loads: None,
+        t: 0.02,
+    };
+    peer.send_to(&serde_json::to_vec(&ack).unwrap(), driver_addr).unwrap();
+    let mut res_done = Err(ArmDriverError::Protocol("not polled".into()));
+    for _ in 0..50 {
+        let r = sim_drv.poll_torque(Instant::now() + Duration::from_millis(5));
+        if matches!(r, Ok(TorqueProgress::Done(_))) {
+            res_done = r;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(matches!(res_done, Ok(TorqueProgress::Done(_))), "expected Done, got {res_done:?}");
+    rt.tap_driver_torque_progress_post_call(&mut sim_drv, WriteKind::Enable, 0, &res_done, dof, Instant::now());
+
+    let pending_multi = rt.test_commit_and_peek_pending();
+    let multi_kinds: Vec<ShadowInputKind> = pending_multi.into_iter().map(|x| x.4).collect();
+    let (msent, mdef, mref) = pr4a_count_enable_sent_per_axis(&multi_kinds, dof);
+    assert_eq!(msent, vec![1, 1, 1], "Sim multi-tick enable must report Sent once per axis: {multi_kinds:?}");
+    assert_eq!(mdef, vec![0, 0, 0]);
+    assert_eq!(mref, vec![0, 0, 0]);
+    rt.flush_and_drain_sync();
+
+    // 3c. Post-dispatch poll error on Sim: begin_torque sends & stages Sent, then E-Stop latches
+    // before poll_torque -> poll_torque returns Err(EstopInhibited) which must NOT emit a refusal.
+    let res_begin2 = sim_drv.begin_torque(true);
+    assert!(matches!(res_begin2, Ok(TorqueProgress::Pending { .. })));
+    let _ = peer.recv_from(&mut pkt);
+    rt.tap_driver_torque_progress_post_call(&mut sim_drv, WriteKind::Enable, 0, &res_begin2, dof, Instant::now());
+    estop_latched.store(1, Ordering::SeqCst);
+    let res_poll_err = sim_drv.poll_torque(Instant::now() + Duration::from_millis(5));
+    assert!(matches!(res_poll_err, Err(ArmDriverError::EstopInhibited)));
+    rt.tap_driver_torque_progress_post_call(&mut sim_drv, WriteKind::Enable, 0, &res_poll_err, dof, Instant::now());
+
+    let pending_post = rt.test_commit_and_peek_pending();
+    let post_kinds: Vec<ShadowInputKind> = pending_post.into_iter().map(|x| x.4).collect();
+    let (psent, pdef, pref) = pr4a_count_enable_sent_per_axis(&post_kinds, dof);
+    assert_eq!(psent, vec![1, 1, 1]);
+    assert_eq!(pdef, vec![0, 0, 0]);
+    assert_eq!(
+        pref,
+        vec![0, 0, 0],
+        "Sim post-dispatch poll error must NOT fabricate a pre-send refusal: {post_kinds:?}"
+    );
+}

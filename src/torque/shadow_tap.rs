@@ -105,6 +105,9 @@ use crate::model::JointState;
 use crate::torque::shadow::{
     EvidenceProvenance, RxStampKind, ShadowDriverObs, ShadowInput, ShadowInputKind,
 };
+use crate::torque::shadow_dispatch::{
+    plan_enable_progress_tap, plan_staged_driver_early_error, DispatchAttribution,
+};
 use crate::torque::{ChannelMask, MotorWriteOutcome, WriteKind, MAX_CHANNELS};
 use crate::transport::TransportError;
 
@@ -131,6 +134,7 @@ pub struct OrderedTapRecord {
     pub order_rank: u8,
     pub source_seq: u64,
     pub kind: ShadowInputKind,
+    pub attribution: DispatchAttribution,
 }
 
 /// Fixed-size per-release record buffer owned by `ShadowRuntimeInner` (preallocated once at
@@ -208,6 +212,21 @@ impl ReleaseTapBuffer {
     }
 
     #[inline]
+    pub fn reset_enable_dispatch_tracking(&mut self) {
+        self.seen_enable_dispatched_mask = 0;
+    }
+
+    #[inline]
+    pub fn seen_enable_dispatched_mask(&self) -> u64 {
+        self.seen_enable_dispatched_mask
+    }
+
+    #[inline]
+    pub fn note_enable_dispatched(&mut self, mask: u64) {
+        self.seen_enable_dispatched_mask |= mask;
+    }
+
+    #[inline]
     pub fn push(
         &mut self,
         timestamp: Instant,
@@ -215,12 +234,25 @@ impl ReleaseTapBuffer {
         source_seq: u64,
         kind: ShadowInputKind,
     ) {
+        self.push_attributed(timestamp, order_rank, source_seq, kind, DispatchAttribution::PerAxis);
+    }
+
+    #[inline]
+    pub fn push_attributed(
+        &mut self,
+        timestamp: Instant,
+        order_rank: u8,
+        source_seq: u64,
+        kind: ShadowInputKind,
+        attribution: DispatchAttribution,
+    ) {
         if self.len < RELEASE_TAP_BUF_CAP {
             self.buf[self.len] = Some(OrderedTapRecord {
                 timestamp,
                 order_rank,
                 source_seq,
                 kind,
+                attribution,
             });
             self.len += 1;
         } else {
@@ -635,6 +667,30 @@ impl ReleaseTapBuffer {
         now: Instant,
         order_seq: &mut u64,
     ) {
+        self.tap_write_post_call_with_seq_attributed(
+            drv,
+            kind,
+            target_mask_u64,
+            sent_mask_u64,
+            unsent_outcome,
+            DispatchAttribution::PerAxis,
+            now,
+            order_seq,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tap_write_post_call_with_seq_attributed(
+        &mut self,
+        drv: &dyn ArmDriver,
+        kind: WriteKind,
+        target_mask_u64: u64,
+        sent_mask_u64: u64,
+        unsent_outcome: MotorWriteOutcome,
+        attribution: DispatchAttribution,
+        now: Instant,
+        order_seq: &mut u64,
+    ) {
         let mut target_mask = ChannelMask::EMPTY;
         let mut outcomes = [MotorWriteOutcome::NotTargeted; MAX_CHANNELS];
         for axis in 0..MAX_CHANNELS {
@@ -651,7 +707,7 @@ impl ReleaseTapBuffer {
         }
         if !target_mask.is_empty() {
             let seq = bump_order_seq(order_seq);
-            self.push(
+            self.push_attributed(
                 now,
                 ORDER_RANK_NORMAL,
                 seq,
@@ -664,6 +720,7 @@ impl ReleaseTapBuffer {
                     outcomes,
                     ambiguous_gap: false,
                 }),
+                attribution,
             );
         }
         self.pull_driver_quarantines_with_seq(drv, order_seq);
@@ -710,43 +767,32 @@ impl ReleaseTapBuffer {
         let full_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
         match kind {
             WriteKind::Enable => {
-                let cur_en = drv.shadow().enable_dispatched_mask() & full_mask;
-                let (target_mask, sent_mask, unsent_outcome) = match res {
-                    Ok(TorqueProgress::Done(_)) => {
-                        self.seen_enable_dispatched_mask = 0;
-                        (full_mask, full_mask, MotorWriteOutcome::Sent)
-                    }
-                    Ok(TorqueProgress::Pending { .. }) => {
-                        let new_en = cur_en & !self.seen_enable_dispatched_mask;
-                        self.seen_enable_dispatched_mask |= new_en;
-                        (full_mask, new_en, MotorWriteOutcome::Deferred)
-                    }
-                    Err(err) => {
-                        self.seen_enable_dispatched_mask = 0;
-                        let unsent_axes = full_mask & !cur_en;
-                        let tgt = if unsent_axes != 0 {
-                            // Attribute pre-transport refusal to the exact first unsent axis when
-                            // partial enable progress exists, otherwise the full unsent batch.
-                            if cur_en != 0 {
-                                1u64 << unsent_axes.trailing_zeros()
-                            } else {
-                                unsent_axes
-                            }
-                        } else {
-                            full_mask
-                        };
-                        (tgt, 0, map_driver_err_to_outcome(err))
-                    }
-                };
-                self.tap_write_post_call_with_seq(
-                    drv,
-                    kind,
-                    target_mask,
-                    sent_mask,
-                    unsent_outcome,
-                    now,
-                    order_seq,
+                let sh = drv.shadow();
+                let plan = plan_enable_progress_tap(
+                    &mut self.seen_enable_dispatched_mask,
+                    sh.enable_dispatched_mask(),
+                    full_mask,
+                    sh.enable_dispatch_attribution(),
+                    sh.stages_own_write_results(),
+                    res,
                 );
+                let mut emitted_any = false;
+                for w in plan.iter() {
+                    emitted_any = true;
+                    self.tap_write_post_call_with_seq_attributed(
+                        drv,
+                        kind,
+                        w.target_mask,
+                        w.sent_mask,
+                        w.unsent_outcome,
+                        w.attribution,
+                        now,
+                        order_seq,
+                    );
+                }
+                if !emitted_any {
+                    self.pull_driver_quarantines_with_seq(drv, order_seq);
+                }
             }
             WriteKind::DisableRequested | WriteKind::DisableProtective => {
                 // First pull any wire disable dispatches recorded via pure cursor getter so we
@@ -1013,7 +1059,51 @@ impl crate::torque::shadow::ShadowRuntime {
             return;
         }
         if !drv.shadow().uses_post_call_write_tap() {
-            self.drain_from_driver(drv);
+            let drained_writes = self.drain_from_driver_counting_writes(drv);
+            if drv.shadow().stages_own_write_results() {
+                let count = dof.min(MAX_CHANNELS);
+                let full_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
+                let prev_seen = self
+                    .inner
+                    .as_ref()
+                    .map_or(0, |i| i.tap_buf.seen_enable_dispatched_mask());
+                let cur_en = drv.shadow().enable_dispatched_mask() & full_mask;
+                if kind == WriteKind::Enable {
+                    if let Some(ref mut inner) = self.inner {
+                        if matches!(res, Ok(TorqueProgress::Pending { .. })) {
+                            let dispatched_now = if drained_writes > 0 { full_mask } else { cur_en };
+                            inner.tap_buf.note_enable_dispatched(dispatched_now);
+                        } else {
+                            inner.tap_buf.reset_enable_dispatch_tracking();
+                        }
+                    }
+                }
+                let already_dispatched = match kind {
+                    WriteKind::Enable => ((cur_en | prev_seen) & full_mask) != 0,
+                    WriteKind::DisableRequested | WriteKind::DisableProtective => {
+                        drv.disable_frames_dispatched()
+                            || ((drv.disable_dispatched_mask() & !prev_dispatched_mask) & full_mask) != 0
+                    }
+                    _ => false,
+                };
+                if let Some(w) =
+                    plan_staged_driver_early_error(drained_writes, already_dispatched, full_mask, res)
+                {
+                    let order_seq = &mut self.next_order_seq;
+                    if let Some(ref mut inner) = self.inner {
+                        inner.tap_buf.tap_write_post_call_with_seq_attributed(
+                            drv,
+                            kind,
+                            w.target_mask,
+                            w.sent_mask,
+                            w.unsent_outcome,
+                            w.attribution,
+                            now,
+                            order_seq,
+                        );
+                    }
+                }
+            }
             return;
         }
         let order_seq = &mut self.next_order_seq;

@@ -1163,6 +1163,18 @@ pub trait ShadowExt {
         self.uses_post_call_executor_tap()
     }
 
+    /// True when the driver stages its own `WriteResult` observations at send (e.g. `SimArmDriver`)
+    /// so post-call taps must not duplicate `Sent` records, while early pre-send errors before
+    /// staging still emit one refusal record.
+    fn stages_own_write_results(&self) -> bool {
+        false
+    }
+
+    /// Whether enable dispatch evidence is attributed per-axis or as an all-axis batch.
+    fn enable_dispatch_attribution(&self) -> crate::torque::shadow_dispatch::DispatchAttribution {
+        crate::torque::shadow_dispatch::DispatchAttribution::PerAxis
+    }
+
     /// Pure read-only getter returning `(copied, new_seen_seq, dropped_before_window)` for serial
     /// line quarantine / poison events recorded with monotonic sequence `> seen_seq`.
     fn copy_line_quarantines_since(
