@@ -17,6 +17,10 @@ pub const MAX_DELAY_TICKS: usize = 32;
 /// Feetech STS3215 12-bit magnetic encoder resolution (2π / 4096 rad).
 pub const STS3215_QUANT_RAD: f64 = std::f64::consts::TAU / 4096.0;
 
+/// Tolerance for f32->f64 widening at the exact `stick_rad` break-away boundary
+/// (e.g., `0.05_f32 as f64 == 0.05000000074505806` must not spuriously break away from `0.05`).
+const STICK_F32_BOUNDARY_EPS: f64 = 1e-6;
+
 /// Per-joint simulated servo dynamics parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MockServoJointParams {
@@ -122,6 +126,8 @@ pub struct MockServoModel {
     arm_dof: usize,
     params: [MockServoJointParams; MAX_MOTION_DOF],
     state: [JointState; MAX_MOTION_DOF],
+    last_refreshed_mask: u32,
+    next_step_dt_s: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,6 +292,8 @@ impl MockServoModel {
             arm_dof: n,
             params,
             state: [JointState::default(); MAX_MOTION_DOF],
+            last_refreshed_mask: u32::MAX,
+            next_step_dt_s: None,
         };
         model.reset(initial_positions);
         model
@@ -296,8 +304,29 @@ impl MockServoModel {
         &self.params[..self.arm_dof]
     }
 
+    /// Bitmask of joints whose reported feedback refreshed on the most recent [`Self::step`].
+    #[inline]
+    pub fn last_refreshed_mask(&self) -> u32 {
+        self.last_refreshed_mask
+    }
+
+    /// Record the step `dt` for the next Step-2 poll-before-push mock plant advance.
+    #[inline]
+    pub fn set_next_step_dt(&mut self, dt: f64) {
+        if dt.is_finite() && dt > 0.0 {
+            self.next_step_dt_s = Some(dt);
+        }
+    }
+
+    /// Step `dt` for the current Step-2 mock plant advance (falls back to `default_dt`).
+    #[inline]
+    pub fn next_step_dt(&self, default_dt: f64) -> f64 {
+        self.next_step_dt_s.unwrap_or(default_dt)
+    }
+
     /// Reset internal plant and delay buffers to `positions` with zero velocity (0 alloc).
     pub fn reset(&mut self, positions: &[f32]) {
+        self.last_refreshed_mask = u32::MAX;
         for j in 0..self.arm_dof {
             let q0 = positions.get(j).copied().filter(|x| x.is_finite()).unwrap_or(0.0) as f64;
             let st = &mut self.state[j];
@@ -329,6 +358,7 @@ impl MockServoModel {
         let dof = measured_positions.len().min(commanded_positions.len());
         let arm_n = self.arm_dof.min(dof);
         let dt_ok = dt.is_finite() && dt > 0.0;
+        let mut refreshed_mask: u32 = 0;
 
         for j in 0..arm_n {
             let p = self.params[j];
@@ -346,6 +376,9 @@ impl MockServoModel {
                 measured_positions[j] = st.q_reported as f32;
                 if j < measured_velocities.len() {
                     measured_velocities[j] = 0.0;
+                }
+                if j < 32 {
+                    refreshed_mask |= 1u32 << j;
                 }
                 continue;
             }
@@ -367,7 +400,12 @@ impl MockServoModel {
                 }
             } else {
                 if st.stuck {
-                    if err.abs() > p.stick_rad {
+                    let break_thresh = if p.stick_rad > 0.0 {
+                        p.stick_rad + STICK_F32_BOUNDARY_EPS
+                    } else {
+                        0.0
+                    };
+                    if err.abs() > break_thresh {
                         st.stuck = false;
                     }
                 } else if err.abs() <= p.dead_band_rad {
@@ -403,6 +441,9 @@ impl MockServoModel {
                 };
                 st.q_reported = q_q;
                 st.hold_counter = 0;
+                if j < 32 {
+                    refreshed_mask |= 1u32 << j;
+                }
             }
 
             measured_positions[j] = st.q_reported as f32;
@@ -417,7 +458,11 @@ impl MockServoModel {
             if j < measured_velocities.len() && j < commanded_velocities.len() {
                 measured_velocities[j] = commanded_velocities[j];
             }
+            if j < 32 {
+                refreshed_mask |= 1u32 << j;
+            }
         }
+        self.last_refreshed_mask = refreshed_mask;
     }
 }
 

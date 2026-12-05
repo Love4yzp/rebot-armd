@@ -4,6 +4,12 @@
 use super::*;
 
 impl ArmSupervisor {
+    /// Off-RT expiring preview proposal store for `/api/v1/action/identify_servo`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn servo_id_proposals(&self) -> &crate::servo_identification::ServoIdProposalStore {
+        &self.servo_id_proposals
+    }
+
     /// Owner-aware storage of a `measure_multiview` measurement payload for action `id`.
     /// On `OWNER_EXECUTOR`, stores in `self.hub` (never touching `SupervisorLock` or `armd-control`)
     /// so `StateHub::refresh` attaches `action.measurement` into every published observation and

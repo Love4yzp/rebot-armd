@@ -70,6 +70,20 @@ impl SupervisorInner {
             (driverless_accepted || (allow_output_accepted && batch_completed))
                 && !self.safety.state().is_stopped();
         let tick_output_accepted = arm_output_accepted && !j7_stale;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::rt_core::recorder::DriverSubmitStatus;
+            let status = if self.driver.is_none() {
+                DriverSubmitStatus::Driverless
+            } else if tick_output_accepted {
+                DriverSubmitStatus::Accepted
+            } else if has_pending_motion || !allow_output_accepted {
+                DriverSubmitStatus::Deferred
+            } else {
+                DriverSubmitStatus::Rejected
+            };
+            self.rt_recorder.set_last_submit_status(status);
+        }
 
         if !gravity_handback_ran {
             let gravity_stiff_hold_completed =
@@ -242,17 +256,12 @@ impl SupervisorInner {
             }
         }
 
-        // If in simulation (no hardware driver attached), advance mock servo model or mirror commanded into measured
+        // If in simulation (no hardware driver attached), mirror commanded into measured when no
+        // mock servo model is installed (mock_servo steps in Step 2 hardware_poll to match
+        // hardware poll-before-push ordering).
         if self.driver.is_none() {
             if let Some(model) = self.mock_servo.as_mut() {
-                model.step(
-                    &self.commanded_positions,
-                    &self.commanded_velocities,
-                    servo_dt,
-                    self.is_torqued,
-                    &mut self.measured_positions,
-                    &mut self.measured_velocities,
-                );
+                model.set_next_step_dt(servo_dt);
             } else {
                 copy_into(&mut self.measured_positions, &self.commanded_positions);
                 copy_into(&mut self.measured_velocities, &self.commanded_velocities);
@@ -336,28 +345,117 @@ impl SupervisorInner {
         self.assert_jog_key_synced_with_lease(lease);
     }
 
-    /// Pushes one sample with read-only fixed-size timing telemetry to the active recorder path.
+    fn recorder_sample_telemetry(&self) -> crate::recording::RecorderSampleTelemetry {
+        let fb = self.core.feedback();
+        crate::recording::RecorderSampleTelemetry::from_feedback(
+            self.driver.is_some(),
+            self.config.dof,
+            self.start_time,
+            fb.rx_instants(),
+            fb.has_driver_seqs().then_some(fb.seqs()),
+        )
+    }
+
+    /// Pushes one sample with read-only fixed-size timing telemetry (and RT capture metadata) to
+    /// the active recorder path.
     pub(in crate::supervisor) fn push_recorder_sample(&mut self, timestamp: f64) {
-        let tele = || {
-            let fb = self.core.feedback();
-            crate::recording::RecorderSampleTelemetry::from_feedback(
-                self.driver.is_some(), self.config.dof, self.start_time, fb.rx_instants(), fb.has_driver_seqs().then_some(fb.seqs()),
-            )
-        };
         if self.rt_executor_owned {
             #[cfg(not(target_arch = "wasm32"))]
-            if self.sessions.slot(crate::rt_core::session::SessionSlot::Recorder).is_some_and(crate::rt_core::session::ActiveSession::is_live) {
-                let _ = self.rt_recorder.try_push_sample_with_telemetry(self.control_release_seq, timestamp, &self.measured_positions, &self.commanded_positions, tele());
+            if self
+                .sessions
+                .slot(crate::rt_core::session::SessionSlot::Recorder)
+                .is_some_and(crate::rt_core::session::ActiveSession::is_live)
+            {
+                let _ = self.push_rt_recorder_sample(timestamp);
             }
         } else if self.recording_frame_room() {
             let pushed = if self.core.recording_active() {
                 let seq = self.core.published_seq() + 1;
-                self.core.record_sample_with_telemetry(seq, self.control_release_seq, timestamp, &self.measured_positions, &self.commanded_positions, tele())
+                let tele = self.recorder_sample_telemetry();
+                self.core.record_sample_with_telemetry(
+                    seq,
+                    self.control_release_seq,
+                    timestamp,
+                    &self.measured_positions,
+                    &self.commanded_positions,
+                    tele,
+                )
             } else {
-                self.recorder.append_frame(RecordFrame { timestamp, observation_state: self.measured_positions.clone(), action: self.commanded_positions.clone() });
+                self.recorder.append_frame(RecordFrame {
+                    timestamp,
+                    observation_state: self.measured_positions.clone(),
+                    action: self.commanded_positions.clone(),
+                });
                 true
             };
-            if pushed { let count = self.recording_frames(); if let Some(r) = &self.recording { r.note_frame_count(count); } }
+            if pushed {
+                let count = self.recording_frames();
+                if let Some(r) = &self.recording {
+                    r.note_frame_count(count);
+                }
+            }
         }
+    }
+
+    /// Streams one zero-alloc bounded recorder sample carrying per-axis receive timestamps,
+    /// receive sequences, command release timestamp, active action/phase metadata, driver
+    /// submission status, and Parquet timing telemetry.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::supervisor) fn push_rt_recorder_sample(&mut self, timestamp: f64) -> bool {
+        use crate::rt_core::mailbox::MAX_DOF;
+        use crate::rt_core::recorder::RecorderSampleMeta;
+
+        let tele = self.recorder_sample_telemetry();
+        let dof = self.config.dof.min(MAX_DOF);
+        let mut feedback_rx_s = [f64::NAN; MAX_DOF];
+        let mut feedback_seq = [0u64; MAX_DOF];
+        let fb = self.core.feedback();
+        let rx_instants = fb.rx_instants();
+        let seqs = fb.seqs();
+        for j in 0..dof {
+            if let Some(inst) = rx_instants.get(j).copied().flatten().or_else(|| fb.instant(j)) {
+                feedback_rx_s[j] = match inst.checked_duration_since(self.start_time) {
+                    Some(d) => d.as_secs_f64(),
+                    None => -self.start_time.saturating_duration_since(inst).as_secs_f64(),
+                };
+            }
+            if let Some(&s) = seqs.get(j) {
+                feedback_seq[j] = s;
+            }
+        }
+        let (action_id, child_seq) = match self.macro_run.as_ref() {
+            Some(m) => (m.id, m.child.seq),
+            None => (self.last_action.as_ref().map_or(0, |a| a.id), 0),
+        };
+        let phase_hash = self
+            .last_action
+            .as_ref()
+            .and_then(|a| a.phase.as_ref())
+            .map_or(0, |p| {
+                let mut h: u32 = 0x811c_9dc5;
+                for &b in p.as_str().as_bytes() {
+                    h ^= u32::from(b);
+                    h = h.wrapping_mul(0x0100_0193);
+                }
+                h
+            });
+        let meta = RecorderSampleMeta {
+            feedback_rx_s,
+            feedback_seq,
+            command_release_s: timestamp,
+            action_id,
+            child_seq,
+            phase_hash,
+            driver_submit_status: self.rt_recorder.last_submit_status(),
+            sequence_verified: fb.sequence_verified(),
+        };
+        self.rt_recorder.try_push_sample_with_meta_and_telemetry(
+            self.control_release_seq,
+            timestamp,
+            &self.measured_positions,
+            &self.commanded_positions,
+            meta,
+            tele,
+        )
     }
 }

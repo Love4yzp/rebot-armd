@@ -45,18 +45,21 @@ impl std::ops::DerefMut for ObservationBuffer {
 /// Written only by [`ArmCore::poll_feedback`] / [`ArmCore::simulate_feedback`].
 pub struct FeedbackState {
     instants: Vec<Option<Instant>>,
-    /// Host receive instants from `ArmDriver::feedback_receive_instants_into` when the driver
-    /// records host RX instants (never reconstructed from ages; empty for Feetech drivers whose
-    /// cache can hold request-start time).
+    /// Actual host reply receive instants from `ArmDriver::feedback_receive_instants_into` when
+    /// reported (distinct from `instants` on drivers like Feetech where `instants` may carry
+    /// `req_started_at`; empty when the driver does not report host RX instants, never
+    /// reconstructed from ages).
     rx_instants: Vec<Option<Instant>>,
     seqs: Vec<u64>,
     driver_seqs: bool,
+    /// True iff `seqs` came from a driver declaring genuine per-frame feedback sequences (or mock).
+    sequence_verified: bool,
 }
 
 impl FeedbackState {
-    /// Monotonic hardware receive instant of each joint's latest feedback.
+    /// Monotonic hardware freshness instant of each joint's latest feedback.
     pub fn instants(&self) -> &[Option<Instant>] { &self.instants }
-    /// Provable per-axis host RX instants (empty when unavailable).
+    /// Provable per-axis host reply receive instants (empty when unavailable).
     pub fn rx_instants(&self) -> &[Option<Instant>] { &self.rx_instants }
     /// Per-joint count of distinct feedback samples.
     pub fn seqs(&self) -> &[u64] { &self.seqs }
@@ -64,7 +67,11 @@ impl FeedbackState {
     /// synthetic fallback or driverless simulation.
     pub fn has_driver_seqs(&self) -> bool { self.driver_seqs }
     pub fn instant(&self, joint: usize) -> Option<Instant> { self.instants.get(joint).copied().flatten() }
+    pub fn rx_instant(&self, joint: usize) -> Option<Instant> {
+        self.rx_instants.get(joint).copied().flatten().or_else(|| self.instant(joint))
+    }
     pub fn seq(&self, joint: usize) -> u64 { self.seqs.get(joint).copied().unwrap_or(0) }
+    pub fn sequence_verified(&self) -> bool { self.sequence_verified }
 }
 
 /// The RT-owned state of one arm.
@@ -124,6 +131,7 @@ impl ArmCore {
                 rx_instants: Vec::with_capacity(dof),
                 seqs: vec![0; dof],
                 driver_seqs: false,
+                sequence_verified: false,
             },
             publisher,
             record: RecordProducer::new(dof),
@@ -148,22 +156,17 @@ impl ArmCore {
     /// driver (read into `sc`, no allocation), and the driver's receive-queue bounds into
     /// `queue_bounds` (cleared when the driver reports none for every joint).
     pub fn poll_feedback(&mut self, queue_bounds: &mut Vec<Option<Instant>>, dof: usize, driver: &dyn ArmDriver, sc: &mut FeedbackScratch) {
-        let FeedbackState { instants: joint_feedback_instants, rx_instants, seqs: joint_feedback_seqs, driver_seqs } = &mut self.feedback;
+        let FeedbackState {
+            instants: joint_feedback_instants,
+            rx_instants: joint_feedback_rx_instants,
+            seqs: joint_feedback_seqs,
+            driver_seqs,
+            sequence_verified,
+        } = &mut self.feedback;
         driver.feedback_instants_into(&mut sc.instants);
+        driver.feedback_receive_instants_into(&mut sc.rx_instants);
         driver.feedback_seqs_into(&mut sc.seqs);
         driver.feedback_queue_bounds_into(&mut sc.bounds);
-        // Only record host RX instants from drivers whose `feedback_receive_instants_into` is
-        // guaranteed to hold host RX time (default trait impl returns empty, never reconstructed
-        // from ages; Feetech shares `last_feedback_instant` with `req_started_at` on pose2 replies,
-        // and unscheduled Feetech is left null as-is).
-        if driver.rt_ext().is_some_and(|rt| rt.supports_feetech_release_schedule()) {
-            rx_instants.clear();
-        } else {
-            driver.feedback_receive_instants_into(rx_instants);
-            if rx_instants.len() != dof {
-                rx_instants.clear();
-            }
-        }
         if sc.bounds.len() == dof {
             copy_into(queue_bounds, &sc.bounds);
         } else {
@@ -175,8 +178,10 @@ impl ArmCore {
         if sc.seqs.len() == dof {
             *driver_seqs = true;
             copy_into(joint_feedback_seqs, &sc.seqs);
+            *sequence_verified = driver.has_per_frame_feedback_seq();
         } else {
             *driver_seqs = false;
+            *sequence_verified = false;
             for i in 0..dof {
                 let prev = joint_feedback_instants.get(i).copied().flatten();
                 let cur = sc.instants.get(i).copied().flatten();
@@ -188,18 +193,41 @@ impl ArmCore {
             }
         }
         copy_into(joint_feedback_instants, &sc.instants);
+        if sc.rx_instants.len() == dof {
+            copy_into(joint_feedback_rx_instants, &sc.rx_instants);
+        } else {
+            joint_feedback_rx_instants.clear();
+        }
     }
 
     /// Driverless simulation: every joint got a fresh sample at `now`.
     pub fn simulate_feedback(&mut self, dof: usize, now: Instant) {
+        self.simulate_feedback_masked(dof, now, u32::MAX);
+    }
+
+    /// Driverless simulation with per-joint refresh bitmask: only joints with bit `j` set
+    /// (or uninitialized `seq == 0`) advance their receive instant and sequence counter (0 alloc
+    /// when already sized to `dof`).
+    pub fn simulate_feedback_masked(&mut self, dof: usize, now: Instant, refreshed_mask: u32) {
         let f = &mut self.feedback;
-        f.rx_instants.clear();
+        if f.instants.len() != dof {
+            f.instants.resize(dof, None);
+        }
+        if f.rx_instants.len() != dof {
+            f.rx_instants.resize(dof, None);
+        }
+        if f.seqs.len() != dof {
+            f.seqs.resize(dof, 0);
+        }
         f.driver_seqs = false;
-        f.instants.resize(dof, Some(now));
-        f.instants.fill(Some(now));
-        f.seqs.resize(dof, 0);
-        for seq in &mut f.seqs {
-            *seq = seq.wrapping_add(1);
+        f.sequence_verified = true;
+        for j in 0..dof {
+            let refreshed = j >= 32 || (refreshed_mask & (1u32 << j)) != 0;
+            if refreshed || f.seqs[j] == 0 {
+                f.instants[j] = Some(now);
+                f.rx_instants[j] = Some(now);
+                f.seqs[j] = f.seqs[j].wrapping_add(1);
+            }
         }
     }
 

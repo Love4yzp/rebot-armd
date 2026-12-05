@@ -79,8 +79,9 @@ fn so_arm101_config() -> ArmConfig {
     c.servo_max_velocity = None;
     c.resting_pose = None;
     c.power_budget = None;
-    // Clear the B601-DM Damiao joint_tracking seed alongside the other Damiao fields.
+    // Clear the B601-DM Damiao joint_tracking and servo_identification seeds alongside the other Damiao fields.
     c.joint_tracking = None;
+    c.servo_identification = None;
     c.load_arm_model(None).unwrap();
     c.validate().unwrap();
     c
@@ -124,8 +125,9 @@ fn config_6_plus_0() -> ArmConfig {
     c.servo_max_velocity = None;
     c.resting_pose = None;
     c.power_budget = None;
-    // Clear the B601-DM Damiao joint_tracking seed alongside the other Damiao fields.
+    // Clear the B601-DM Damiao joint_tracking and servo_identification seeds alongside the other Damiao fields.
     c.joint_tracking = None;
+    c.servo_identification = None;
     c.load_arm_model(None).unwrap();
     c.validate().unwrap();
     c

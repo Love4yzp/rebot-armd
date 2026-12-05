@@ -187,6 +187,7 @@ pub enum MacroKind {
     CalibHover,
     MeasureMultiview,
     GripperCalibrate,
+    ServoIdentify,
 }
 
 impl MacroKind {
@@ -198,6 +199,7 @@ impl MacroKind {
             Self::CalibHover => "calib_hover",
             Self::MeasureMultiview => "measure_multiview",
             Self::GripperCalibrate => "gripper_calibrate",
+            Self::ServoIdentify => "identify_servo",
         }
     }
 }

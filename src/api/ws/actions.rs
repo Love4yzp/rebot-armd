@@ -147,6 +147,18 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
         executor_route: ExecutorWsRoute::Action,
     },
     DispatchEntry {
+        key: DispatchKey::command(crate::servo_identification::PATH),
+        handler: DispatchHandler::ExecutorOnly,
+        handler_name: "ws::actions::handle_executor_ws_action",
+        admission: AdmissionClass::Ordinary,
+        lease: LeaseRequirement::Required,
+        auth: AuthRequirement::Operator(Some("identify_servo")),
+        reply: ReplyPolicy::CommandImmediate,
+        ownership: RouteOwnership::ExecutorRequest,
+        fault: FaultAvailability::Fenced,
+        executor_route: ExecutorWsRoute::Action,
+    },
+    DispatchEntry {
         key: DispatchKey::command(crate::measure_multiview::PATH),
         handler: DispatchHandler::ExecutorOnly,
         handler_name: "ws::actions::handle_executor_ws_action",
@@ -759,6 +771,7 @@ pub(super) async fn handle_executor_ws_action(
         || path == "/api/v1/action/place"
         || path == "/api/v1/action/run_sequence"
         || path == crate::gripper_calib::CALIBRATE_PATH
+        || path == crate::servo_identification::PATH
         || path == crate::calib_hover::PATH
         || path == crate::measure_multiview::PATH;
     if !is_prepared && !is_gripper_zero_check && !is_macro {
@@ -1303,34 +1316,20 @@ pub(super) async fn handle_executor_ws_action(
                 }
             }
         }
-        crate::gripper_calib::CALIBRATE_PATH => {
-            let tag = match crate::motion::tag(body) {
-                Ok(tag) => tag,
-                Err(error) => {
-                    return immediate(off_lock_action_reject(
-                        &request_id_val,
-                        epoch,
-                        ArmError::from(error).into(),
-                    ));
+        crate::gripper_calib::CALIBRATE_PATH | crate::servo_identification::PATH => {
+            let gate = CommandReplyGateGuard::enter_with_tracker(command_reply_pending, recv_supervisor.hub(), wire_ack_tracker);
+            let res = if path == crate::gripper_calib::CALIBRATE_PATH {
+                match crate::motion::tag(body) {
+                    Ok(tag) => crate::gripper_calib::begin_calibration_executor_ws(recv_supervisor, snap, tag, Arc::clone(wire_ack_tracker)).await,
+                    Err(error) => Err(ArmError::from(error)),
                 }
+            } else {
+                crate::servo_identification::begin_identify_executor_ws(recv_supervisor, snap, body, Arc::clone(wire_ack_tracker)).await
             };
-            let gate = CommandReplyGateGuard::enter_with_tracker(
-                command_reply_pending,
-                recv_supervisor.hub(),
-                wire_ack_tracker,
-            );
-            match crate::gripper_calib::begin_calibration_executor_ws(
-                recv_supervisor,
-                snap,
-                tag,
-                Arc::clone(wire_ack_tracker),
-            )
-            .await
-            {
+            match res {
                 Ok((started, ack_guard)) => Some(ExecutorActionDispatch::Reply {
                     reply: off_lock_action_ack(recv_supervisor, &request_id_val, Some(started), epoch),
-                    gate: Some(gate),
-                    ack_guard: Some(ack_guard),
+                    gate: Some(gate), ack_guard: Some(ack_guard),
                 }),
                 Err(error) => {
                     drop(gate);

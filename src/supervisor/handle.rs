@@ -93,6 +93,8 @@ pub struct ArmSupervisor {
     /// + `rt_core/stream`; never locked on `armd-control`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) executor_recorder: Arc<crate::teach::ExecutorRecorder>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) servo_id_proposals: Arc<crate::servo_identification::ServoIdProposalStore>,
     /// Test-only override for legacy WS `/api/v1/torque` request deadline in ms (0 = default).
     pub(super) legacy_torque_deadline_override_ms: AtomicU64,
     /// Off-lock wakeup broadcast for legacy WS `/api/v1/torque` waiters, notified strictly AFTER
