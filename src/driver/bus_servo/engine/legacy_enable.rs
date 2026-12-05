@@ -93,22 +93,21 @@ impl<T: Transport> FeetechArmDriver<T> {
                     break;
                 }
                 let pkt = feetech::build_set_torque(id, true);
+                let blocked_by_release = self.line.is_in_release();
                 if let Err(e) = self.line.legacy_write_all(&pkt) {
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS {
                         let now = self.clock_now();
                         let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
                             crate::torque::MAX_CHANNELS];
-                        outcomes[idx] = if matches!(
-                            e,
-                            TransportError::WouldBlock | TransportError::NoBufferSpace
-                        ) || matches!(
-                            &e,
-                            TransportError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock
-                        ) {
+                        // `legacy_write_all` loops `Transport::write` and discards partial progress
+                        // on error: only the pre-write `release.is_some()` guard proves zero bytes
+                        // reached the wire; every other error must record `Unknown` so the shadow
+                        // comparator marks the interval unverifiable.
+                        outcomes[idx] = if blocked_by_release {
                             crate::torque::MotorWriteOutcome::Deferred
                         } else {
-                            crate::torque::MotorWriteOutcome::Failed
+                            crate::torque::MotorWriteOutcome::Unknown
                         };
                         self.shadow_staging.push(
                             crate::torque::shadow::ShadowDriverObs::WriteResult {
@@ -118,7 +117,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                                 now,
                                 target_mask: crate::torque::ChannelMask::bit(idx as u8),
                                 outcomes,
-                                ambiguous_gap: false,
+                                ambiguous_gap: !blocked_by_release,
                             },
                         );
                     }
@@ -132,7 +131,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                         let now = self.clock_now();
                         let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
                             crate::torque::MAX_CHANNELS];
-                        outcomes[idx] = crate::torque::MotorWriteOutcome::Ambiguous;
+                        outcomes[idx] = crate::torque::MotorWriteOutcome::Unknown;
                         self.shadow_staging.push(
                             crate::torque::shadow::ShadowDriverObs::WriteResult {
                                 device: 0,
@@ -154,7 +153,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                         let now = self.clock_now();
                         let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
                             crate::torque::MAX_CHANNELS];
-                        outcomes[idx] = crate::torque::MotorWriteOutcome::Ambiguous;
+                        outcomes[idx] = crate::torque::MotorWriteOutcome::Unknown;
                         self.shadow_staging.push(
                             crate::torque::shadow::ShadowDriverObs::WriteResult {
                                 device: 0,
