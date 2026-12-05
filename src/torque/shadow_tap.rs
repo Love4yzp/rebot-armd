@@ -976,13 +976,16 @@ impl crate::torque::shadow::ShadowRuntime {
                 count += 1;
             })
         });
+        let mut max_kept_key: Option<(Instant, u8, u64)> = None;
         for slot in staged.iter_mut().take(count) {
             if let Some(rec) = slot.take() {
+                let key = (rec.timestamp, rec.order_rank, rec.source_seq);
+                max_kept_key = Some(max_kept_key.map_or(key, |prev| prev.max(key)));
                 self.insert_ordered_input(rec.timestamp, rec.order_rank, rec.source_seq, rec.kind);
             }
         }
         if dropped > 0 {
-            self.record_external_staging_loss(dropped);
+            self.record_external_staging_loss_after(dropped, max_kept_key);
         }
     }
 

@@ -10,9 +10,38 @@
 
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
-use super::shadow::{ShadowDriverObs, ShadowOverflowAtomics, DRIVER_SHADOW_STAGING_CAP};
+use super::shadow::{ShadowDriverObs, ShadowInput, ShadowOverflowAtomics, DRIVER_SHADOW_STAGING_CAP};
 use super::{ChannelMask, MotorWriteOutcome, WriteKind};
+
+/// Find the earliest `ShadowInput.seq` in `pending` that sorts strictly AFTER `max_kept_key`
+/// (or the earliest pending input if `max_kept_key` is `None`), clamped with `fallback_seq`.
+/// Ensures a short staging drain or tap overflow marks all later queued inputs unverifiable
+/// BEFORE they can be compared.
+#[inline]
+pub(super) fn earliest_seq_after_key(
+    pending: &[Option<ShadowInput>],
+    head: usize,
+    len: usize,
+    max_kept_key: Option<(Instant, u8, u64)>,
+    fallback_seq: u64,
+) -> u64 {
+    let cap = pending.len();
+    if cap == 0 || len == 0 {
+        return fallback_seq;
+    }
+    for i in 0..len {
+        let idx = (head + i) % cap;
+        if let Some(item) = pending[idx] {
+            let item_key = (item.edge_instant, item.order_rank, item.order_seq);
+            if max_kept_key.is_none_or(|k| item_key > k) {
+                return item.seq.min(fallback_seq);
+            }
+        }
+    }
+    fallback_seq
+}
 
 /// Atomically subtract up to `max` from `atom`, returning the exact amount claimed (lock-free).
 #[inline]
@@ -304,6 +333,9 @@ impl ShadowDriverStaging {
         if let Some(ref ov) = inner.owner_overflow {
             let _ = claim_up_to(&ov.staging_live_undrained, prev_len as u64);
             let _ = claim_up_to(&ov.staging_live_dropped, prev_dropped);
+            if overflow_from_small_out > 0 {
+                ov.record_short_staging_drain(overflow_from_small_out);
+            }
         }
         let dropped = prev_dropped.saturating_add(overflow_from_small_out);
         self.len = 0;

@@ -426,6 +426,10 @@ pub struct ShadowOverflowAtomics {
     pub(super) staging_live_dropped: AtomicU64,
     /// Off-thread counter of driver-staging records left undrained at exit/retire (Gap 6).
     pub driver_staging_undrained_at_exit: AtomicU64,
+    /// Records discarded as a short-drain suffix when the drain buffer was smaller than staged len.
+    pub short_staging_drain_dropped: AtomicU64,
+    /// Number of short staging drain events that discarded a suffix.
+    pub short_staging_drain_events: AtomicU64,
     /// Latched when driver-staging exit loss renders the retired tail interval unverifiable.
     pub tail_unverifiable: AtomicBool,
     /// Lock-free mirror of unexplained divergences total (written by comparator, read by `bb.jsonl`).
@@ -455,6 +459,8 @@ impl ShadowOverflowAtomics {
             staging_live_undrained: AtomicU64::new(0),
             staging_live_dropped: AtomicU64::new(0),
             driver_staging_undrained_at_exit: AtomicU64::new(0),
+            short_staging_drain_dropped: AtomicU64::new(0),
+            short_staging_drain_events: AtomicU64::new(0),
             tail_unverifiable: AtomicBool::new(false),
             unexplained_divergences_mirror: AtomicU64::new(0),
             invariant_violations_mirror: AtomicU64::new(0),
@@ -478,6 +484,20 @@ impl ShadowOverflowAtomics {
         self.first_ring_loss_seq.fetch_min(seq, Ordering::Release);
         self.ring_dropped_records.fetch_add(1, Ordering::Relaxed);
         self.ring_overflow_events.fetch_add(1, Ordering::Relaxed);
+        self.interval_unverifiable_mirror
+            .store(true, Ordering::Release);
+    }
+
+    /// Count records discarded by a short staging drain suffix and latch unverifiable immediately.
+    #[inline]
+    pub fn record_short_staging_drain(&self, suffix_dropped: u64) {
+        if suffix_dropped == 0 {
+            return;
+        }
+        self.short_staging_drain_dropped
+            .fetch_add(suffix_dropped, Ordering::Relaxed);
+        self.short_staging_drain_events
+            .fetch_add(1, Ordering::Relaxed);
         self.interval_unverifiable_mirror
             .store(true, Ordering::Release);
     }
@@ -1489,22 +1509,60 @@ impl ShadowRuntime {
     }
 
     #[inline]
-    fn drain_driver_staging_into_fifo_inner(&mut self, drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64), write_count: &mut usize) {
+    pub(super) fn record_external_staging_loss_after(
+        &mut self,
+        dropped: u64,
+        max_kept_key: Option<(Instant, u8, u64)>,
+    ) {
+        if !self.enabled || dropped == 0 {
+            return;
+        }
+        let first_lost = self.alloc_seq();
+        self.next_input_seq = self
+            .next_input_seq
+            .saturating_add(dropped.saturating_sub(1));
+        self.overflow
+            .last_allocated_seq
+            .fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
+        let cutoff = self.inner.as_ref().map_or(first_lost, |inner| {
+            super::shadow_staging::earliest_seq_after_key(
+                &inner.pending_inputs,
+                self.pending_head,
+                self.pending_len,
+                max_kept_key,
+                first_lost,
+            )
+        });
+        self.overflow.record_staging_loss(cutoff, dropped);
+    }
+
+    #[inline]
+    fn drain_driver_staging_into_fifo_inner(
+        &mut self,
+        drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64),
+        write_count: &mut usize,
+    ) {
         let Some(ref mut inner) = self.inner else { return; };
         let (count, driver_dropped) = drain_fn(&mut inner.driver_scratch);
+        let mut max_kept_key: Option<(Instant, u8, u64)> = None;
         for i in 0..count {
             let obs = self.inner.as_mut().and_then(|inner| inner.driver_scratch[i].take());
             if let Some(obs) = obs {
                 if matches!(obs, ShadowDriverObs::WriteResult { .. }) { *write_count += 1; }
                 let edge_ts = driver_obs_edge_instant(&obs);
-                self.enqueue_at(edge_ts, ShadowInputKind::DriverObs(obs));
+                let order_seq = self.alloc_order_seq();
+                let key = (edge_ts, super::shadow_tap::ORDER_RANK_NORMAL, order_seq);
+                max_kept_key = Some(max_kept_key.map_or(key, |prev| prev.max(key)));
+                self.insert_ordered_input(
+                    edge_ts,
+                    super::shadow_tap::ORDER_RANK_NORMAL,
+                    order_seq,
+                    ShadowInputKind::DriverObs(obs),
+                );
             }
         }
         if driver_dropped > 0 {
-            let first_lost = self.alloc_seq();
-            self.next_input_seq = self.next_input_seq.saturating_add(driver_dropped.saturating_sub(1));
-            self.overflow.last_allocated_seq.fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
-            self.overflow.record_staging_loss(first_lost, driver_dropped);
+            self.record_external_staging_loss_after(driver_dropped, max_kept_key);
         }
     }
 
@@ -4209,6 +4267,10 @@ impl TorqueShadowConsumer {
         };
         let driver_staging_undrained_at_exit =
             atomics.driver_staging_undrained_at_exit.load(Ordering::Relaxed);
+        let short_staging_drain_dropped =
+            atomics.short_staging_drain_dropped.load(Ordering::Relaxed);
+        let short_staging_drain_events =
+            atomics.short_staging_drain_events.load(Ordering::Relaxed);
         let tail_unverifiable = atomics.tail_unverifiable.load(Ordering::Acquire);
         let interval_unverifiable = first_unverifiable_seq.is_some()
             || atomics.interval_unverifiable_mirror.load(Ordering::Acquire)
@@ -4232,6 +4294,8 @@ impl TorqueShadowConsumer {
                 first_unverifiable_seq,
                 interval_unverifiable,
                 driver_staging_undrained_at_exit,
+                short_staging_drain_dropped,
+                short_staging_drain_events,
                 tail_unverifiable,
                 blackbox_written: bb_written,
                 blackbox_dropped: bb_dropped,

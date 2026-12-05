@@ -441,6 +441,10 @@ pub struct ShadowRingDiagnostics {
     #[serde(default)]
     pub driver_staging_undrained_at_exit: u64,
     #[serde(default)]
+    pub short_staging_drain_dropped: u64,
+    #[serde(default)]
+    pub short_staging_drain_events: u64,
+    #[serde(default)]
     pub tail_unverifiable: bool,
     pub blackbox_written: u64,
     pub blackbox_dropped: u64,

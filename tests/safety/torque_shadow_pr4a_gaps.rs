@@ -564,3 +564,73 @@ fn pr4a_gap6_driver_staging_undrained_at_exit_and_interleaving() {
     }
 }
 
+/// Item 3: Short staging drain suffix must count discarded suffix records and mark the affected
+/// interval unverifiable BEFORE comparing later inputs (e.g. an already-queued Stop at a later
+/// timestamp).
+#[test]
+fn pr4a_item3_short_staging_drain_marks_later_inputs_unverifiable() {
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let (mut rt, hub) =
+        ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+
+    let t0 = clock.now();
+    // Enqueue a LATER Stop at t0 + 20 ms into pending_inputs first.
+    rt.enqueue_at(
+        t0 + Duration::from_millis(20),
+        ShadowInputKind::Stop {
+            kind: StopKind::Stop,
+            live_intent: TorqueIntent::Off,
+            live_is_torqued: false,
+            live_stopped: true,
+        },
+    );
+
+    // Stage 5 earlier driver observations at t0 + 10..=14 ms, then drain with a short output
+    // slice of length 2 (discards 3-record suffix at t0 + 12..=14 ms, strictly BEFORE the Stop).
+    let mut staging = armd::torque::shadow::ShadowDriverStaging::new(true);
+    staging.attach_overflow(Some(Arc::clone(rt.overflow_atomics())));
+    for ms in 10..15u64 {
+        staging.push(ShadowDriverObs::SerialTimeout {
+            device: 0,
+            now: t0 + Duration::from_millis(ms),
+        });
+    }
+    rt.drain_driver_staging_into_fifo(|scratch| {
+        staging.drain_into(&mut scratch[..2])
+    });
+
+    rt.flush_and_drain_sync();
+    let snap = hub.snapshot();
+    assert!(snap.ring.interval_unverifiable, "short drain must latch unverifiable: {snap:?}");
+    assert_eq!(snap.ring.staging_dropped_records, 3);
+    assert_eq!(
+        snap.ring.short_staging_drain_dropped, 3,
+        "short staging drain must count discarded suffix records: {snap:?}"
+    );
+    assert_eq!(
+        snap.ring.short_staging_drain_events, 1,
+        "short staging drain must count short-drain events: {snap:?}"
+    );
+    assert_eq!(
+        snap.ring.first_unverifiable_seq,
+        Some(3),
+        "cutoff must start at later Stop (seq=3) rather than after it: {snap:?}"
+    );
+    assert_eq!(
+        snap.comparisons_by_kind
+            .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+            .comparisons,
+        2,
+        "2 earlier records kept BEFORE the discarded suffix remain verifiable: {snap:?}"
+    );
+    assert_eq!(
+        snap.comparisons_by_kind
+            .get(armd::torque::shadow::ShadowEventKind::Stop)
+            .comparisons,
+        0,
+        "later Stop (t0+20ms) AFTER discarded suffix (t0+12..14ms) MUST NOT be compared as verifiable: {snap:?}"
+    );
+}
+
+
