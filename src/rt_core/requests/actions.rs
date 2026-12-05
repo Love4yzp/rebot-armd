@@ -4449,12 +4449,14 @@ fn check_adaptive_begin_fence(spec: &BeginMacroSpec) -> Result<(), ActionRefusal
 /// active macro, allocates parent `ActionId`, and records [`MacroRun`] with optional
 /// owner-enforced whole-macro deadline.
 pub fn install_begin_macro(
-    inner: &mut SupervisorInner,
-    stamp: &ActionStamp,
-    ctx: &OwnerCheckCtx,
-    spec: &BeginMacroSpec,
-    legacy_tag: Option<String>,
-    legacy_task: Option<String>,
+    inner: &mut SupervisorInner, stamp: &ActionStamp, ctx: &OwnerCheckCtx, spec: &BeginMacroSpec,
+    legacy_tag: Option<String>, legacy_task: Option<String>,
+) -> Result<u64, ActionRefusal> {
+    install_begin_macro_with_measurement(inner, stamp, ctx, spec, legacy_tag, legacy_task, None)
+}
+pub(crate) fn install_begin_macro_with_measurement(
+    inner: &mut SupervisorInner, stamp: &ActionStamp, ctx: &OwnerCheckCtx, spec: &BeginMacroSpec,
+    legacy_tag: Option<String>, legacy_task: Option<String>, initial_measurement: Option<serde_json::Value>,
 ) -> Result<u64, ActionRefusal> {
     check_adaptive_begin_fence(spec)?;
     begin_macro::check_measurement_ref_fence(inner, stamp, ctx.now, spec)?;
@@ -4510,13 +4512,7 @@ pub fn install_begin_macro(
     let (this, proof) = admitted
         .consume()
         .map_err(|e| ActionRefusal::new(static_code(e.into())))?;
-    Ok(install_begin_macro_committed(
-        this,
-        &proof,
-        spec,
-        legacy_tag,
-        legacy_task,
-    ))
+    Ok(install_begin_macro_committed(this, &proof, spec, legacy_tag, legacy_task, initial_measurement))
 }
 
 /// Legacy adapter entry point for callers that already hold an A1 [`Admitted<'_>`] token
@@ -4544,12 +4540,15 @@ pub fn install_begin_macro_admitted(
 /// Same single owner-side `BeginMacro` commit path when the caller already consumed `Admitted`
 /// to inspect `SupervisorInner` (e.g. computing approach estimate or reading `boot_id`/`dof`).
 pub(crate) fn install_begin_macro_with_proof(
-    this: &mut SupervisorInner,
-    proof: &crate::supervisor::AdmittedProof,
-    spec: &BeginMacroSpec,
-    expected_workspace_revision: Option<u64>,
-    legacy_tag: Option<String>,
-    legacy_task: Option<String>,
+    this: &mut SupervisorInner, proof: &crate::supervisor::AdmittedProof, spec: &BeginMacroSpec,
+    expected_workspace_revision: Option<u64>, legacy_tag: Option<String>, legacy_task: Option<String>,
+) -> Result<u64, ArmError> {
+    install_begin_macro_with_proof_and_measurement(this, proof, spec, expected_workspace_revision, legacy_tag, legacy_task, None)
+}
+pub(crate) fn install_begin_macro_with_proof_and_measurement(
+    this: &mut SupervisorInner, proof: &crate::supervisor::AdmittedProof, spec: &BeginMacroSpec,
+    expected_workspace_revision: Option<u64>, legacy_tag: Option<String>, legacy_task: Option<String>,
+    initial_measurement: Option<serde_json::Value>,
 ) -> Result<u64, ArmError> {
     if spec.kind == MacroKind::GripperCalibrate
         || (spec.j7_intent_only
@@ -4601,21 +4600,12 @@ pub(crate) fn install_begin_macro_with_proof(
         this.action_preconditions()?;
     }
     this.gravity_comp_motion_busy()?;
-    Ok(install_begin_macro_committed(
-        this,
-        proof,
-        spec,
-        legacy_tag,
-        legacy_task,
-    ))
+    Ok(install_begin_macro_committed(this, proof, spec, legacy_tag, legacy_task, initial_measurement))
 }
 
 fn install_begin_macro_committed(
-    this: &mut SupervisorInner,
-    proof: &crate::supervisor::AdmittedProof,
-    spec: &BeginMacroSpec,
-    legacy_tag: Option<String>,
-    legacy_task: Option<String>,
+    this: &mut SupervisorInner, proof: &crate::supervisor::AdmittedProof, spec: &BeginMacroSpec,
+    legacy_tag: Option<String>, legacy_task: Option<String>, initial_measurement: Option<serde_json::Value>,
 ) -> u64 {
     if let Some(old_id) = this.macro_run.as_ref().map(|m| m.id) {
         let _ = this.quiesce_macro_children_rt(old_id);
@@ -4644,6 +4634,7 @@ fn install_begin_macro_committed(
         run = run.with_deadline(Some(d), tc);
     }
     this.macro_run = Some(run);
+    if let Some(m) = initial_measurement { if let Some(a) = this.last_action.as_mut().filter(|a| a.id == id) { a.measurement = Some(m); } }
     this.set_action_phase(id, "start", 0.0, None, None);
     begin_macro::set_request_metadata(this, id, spec, legacy_task);
     id

@@ -149,10 +149,10 @@ pub fn begin_with_stamp(
     stamp: crate::supervisor::AdmissionStamp,
     supervisor: &Arc<ArmSupervisor>,
     source: Arc<dyn DetectionSource>,
-    planned: PlannedGrasp,
+    mut planned: PlannedGrasp,
 ) -> Result<(u64, f64), ArmError> {
     use crate::rt_core::requests::actions::{
-        install_begin_macro, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
+        ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
     recheck_multiview_inner(inner, supervisor, &planned, stamp.estop_epoch, Some(stamp.lease_gen))?;
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
@@ -185,13 +185,14 @@ pub fn begin_with_stamp(
         crate::vision_detector::try_begin_vision_action()?
     };
     let owner_ctx = OwnerCheckCtx::for_legacy(inner);
-    let id = install_begin_macro(
+    let id = crate::rt_core::requests::actions::install_begin_macro_with_measurement(
         inner,
         &action_stamp,
         &owner_ctx,
         &spec,
         planned.request.tag.clone(),
         planned.request.task.clone(),
+        planned.selection_measurement.take(),
     )
     .map_err(|r| r.into_arm_error(inner))?;
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
@@ -277,7 +278,7 @@ async fn begin_executor_inner(
     supervisor: &Arc<ArmSupervisor>,
     stamp: crate::supervisor::AdmissionStamp,
     source: Arc<dyn DetectionSource>,
-    planned: PlannedGrasp,
+    mut planned: PlannedGrasp,
     policy: crate::rt_core::reply_router::ExternalDestinationPolicy,
     require_ack_commit: bool,
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
@@ -335,6 +336,9 @@ async fn begin_executor_inner(
         wire_tracker,
     )
     .await?;
+    if let Some(val) = planned.selection_measurement.take() {
+        supervisor.hub().record_action_measurement(id, val);
+    }
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
     } else {
