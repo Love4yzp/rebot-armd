@@ -1,6 +1,9 @@
 {
-  "v166_tag_commit": "9eceb2df01a6b82a1d43c3e0d3d2bfe3f5a25867",
-  "v166_code_commit": "83bd397d",
+  "header": {
+    "tag": "v1.6.6",
+    "tag_commit": "9eceb2df01a6b82a1d43c3e0d3d2bfe3f5a25867",
+    "generated_by": "scripts/gen_v166_parity_fixture.sh"
+  },
   "damiao_shadow_off": {
     "can_frames": [
       {
