@@ -15,19 +15,29 @@
 //!   `max_edge_features` edges with a uniform side (a plain face: the outline of a plain object)
 //!   and up to a third of it, less a fifth of the corners in the box, textured on both sides.
 //! - Depth range: a feature in the box is swept between `table_z - DEPTH_BELOW_TABLE_M` and
-//!   `table_z + max_height_m` (0.12 m), one outside it (table) up to `table_z + TABLE_SWEEP_ABOVE_M`.
-//!   Features in `exclude_px` (the gripper jaws) are not used.
+//!   `table_z + max_h`, where `max_h` is derived from the views' camera geometry as
+//!   `(min_cam_height_above_table - CAMERA_CLEARANCE_M)` clamped to
+//!   `[MAX_HEIGHT_MIN_M, MAX_HEIGHT_MAX_M]` (0.05..0.60 m), optionally narrowed (never widened)
+//!   by `Params::max_height_m`. A feature outside the box (table) is swept up to
+//!   `table_z + TABLE_SWEEP_ABOVE_M`. Features in `exclude_px` (the gripper jaws) are not used.
 //! - Views per feature: every other view for a corner; for an edge point only the views whose
 //!   epipolar line in the reference image crosses the edge at more than [`EDGE_MIN_ANGLE_DEG`]
 //!   (a line along the edge does not locate it). Of those, the [`SWEEP_VIEWS`] spread farthest
 //!   apart are swept and left-right checked.
 //! - Sweep (coarse to fine): the ray is swept in inverse depth on the 2x downsampled images (5x5
-//!   patches, one depth sample per 2 * `sweep_step_px` full-resolution pixels of image motion)
-//!   scoring the mean zero-normalised cross-correlation (NCC); the best depth needs `sweep_min` and
-//!   passes a ratio test against the best separate peak (`(1 - best) <= ratio * (1 - second)`). It
-//!   is then refined at full resolution (9x9 patches, bilinear, parabola). Edge patches are
-//!   gradient weighted: each pixel's weight is its gradient across the edge (plus 5 % of the
-//!   largest), so the uniform faces on either side count little.
+//!   patches) over the sub-interval that projects inside every target image. To keep the
+//!   per-feature depth-sample count roughly constant as the height range grows beyond the
+//!   reference 0.14 m span (`REF_SWEEP_RANGE_M = 0.12 + DEPTH_BELOW_TABLE_M`), the coarse step
+//!   scales linearly with range length up to [`MAX_COARSE_STEP_PX`] (2.0 full-res px = 1.0
+//!   half-res px, the Nyquist bound of nearest-pixel half-resolution sampling):
+//!   `min(2 * sweep_step_px * max(1.0, (z_hi - z_lo) / REF_SWEEP_RANGE_M), max(2 * sweep_step_px, MAX_COARSE_STEP_PX))`
+//!   full-resolution pixels of image motion per depth sample ([`coarse_sweep_step_px`]).
+//!   The sweep scores the mean zero-normalised cross-correlation (NCC); the best depth needs
+//!   `sweep_min` and passes a ratio test against the best separate peak
+//!   (`(1 - best) <= ratio * (1 - second)`). It is then refined at full resolution (9x9 patches,
+//!   bilinear, fixed `sweep_step_px` spacing over ±step, parabola). Edge patches are gradient
+//!   weighted: each pixel's weight is its gradient across the edge (plus 5 % of the largest), so
+//!   the uniform faces on either side count little.
 //! - Refinement per view at full resolution: a corner in 2D, an edge point along that view's
 //!   epipolar direction only (the aperture problem). NCC at least `ncc_min`. The swept views pass a
 //!   left-right check: their patch swept back (coarse) along their own ray must land within
@@ -45,15 +55,27 @@
 //!   reference pixel lies in the object box are object points, less isolated ones (false matches,
 //!   [`ISOLATION_K`]). The top is the median height of the highest cluster of corners and
 //!   consistent edge points ([`TOP_CLUSTER_MIN`] within [`TOP_CLUSTER_DZ_M`] and
-//!   [`TOP_CLUSTER_XY_M`]), else the p90 of their locally median-filtered heights; the footprint is
-//!   the oriented extent (PCA of x, y, 2nd to 98th percentile) of all object points. Points within
+//!   [`TOP_CLUSTER_XY_M`]), else the p90 of their locally median-filtered heights; the stereo
+//!   footprint uses the top-band outline ([`footprint::top_band_footprint`], points within the
+//!   top 15 % or at least 10 mm of the measured height projected onto the table plane) with a
+//!   fallback to PCA of all object points when the top band has too few points. Points within
 //!   [-0.05, `object_min_h_m`] m of the plane are table points (`table_check`).
 use std::time::Instant;
 
 pub mod footprint;
+pub mod height_range;
 pub mod kinematics;
 pub mod ncc_backend;
 pub mod pose;
+
+pub use height_range::{
+    coarse_sweep_step_px, effective_max_height_m, geometry_max_height_m, CAMERA_CLEARANCE_M,
+    DEFAULT_SWEEP_MAX_HEIGHT_M, DEPTH_BELOW_TABLE_M, MAX_COARSE_STEP_PX, MAX_HEIGHT_MAX_M,
+    MAX_HEIGHT_MIN_M, REF_SWEEP_RANGE_M, TABLE_SWEEP_ABOVE_M,
+};
+use height_range::{sweep, SweepEnd};
+#[cfg(test)]
+use height_range::RayProj;
 
 use kinematics::{Mat3, Vec3};
 pub use ncc_backend::{
@@ -68,10 +90,6 @@ pub use pose::{PosePassProfile, PoseProfile};
 pub const PATCH_R: usize = 4;
 /// Patch radius on the 2x downsampled images (5x5 patches).
 pub const COARSE_R: usize = 2;
-/// A feature's sweep starts this far below the table plane (m).
-pub const DEPTH_BELOW_TABLE_M: f64 = 0.02;
-/// A feature outside the object box is swept at most this far above the table (m).
-pub const TABLE_SWEEP_ABOVE_M: f64 = 0.01;
 /// Views (besides the reference) the ray sweep and the left-right check use.
 pub const SWEEP_VIEWS: usize = 2;
 /// Neighbours (the point included) of the local median before the top percentile.
@@ -181,8 +199,9 @@ pub struct View {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Params {
     pub table_z_m: f64,
-    /// Upper bound of the sweep above the table for features in the box (m).
-    pub max_height_m: f64,
+    /// Optional upper-bound cap of the in-box sweep above the table (m); can only narrow the
+    /// geometry-derived bound (`[MAX_HEIGHT_MIN_M, MAX_HEIGHT_MAX_M]`). `None` uses geometry only.
+    pub max_height_m: Option<f64>,
     /// Image region without features (px [x0, y0, x1, y1]; the gripper jaws, which move with the
     /// camera).
     pub exclude_px: Option<[f64; 4]>,
@@ -219,7 +238,7 @@ pub struct Params {
 impl Params {
     pub fn new(table_z_m: f64) -> Self {
         Self {
-            table_z_m, max_height_m: 0.12, exclude_px: None, max_object_features: 200, max_table_features: 60, max_edge_features: 120,
+            table_z_m, max_height_m: None, exclude_px: None, max_object_features: 200, max_table_features: 60, max_edge_features: 120,
             min_feature_dist_px: 5.0, min_edge_dist_px: 4.0, edge_min_grad: 6.0,
             sweep_min: 0.6, ncc_min: 0.8, ratio: 0.7, lr_tol_px: 2.0, reproj_max_px: 2.0, sweep_step_px: 0.75, object_min_h_m: 0.005,
             min_object_points: 8, plane: None, corner_rel_floor: 0.002, corner_cell_px: 16,
@@ -419,6 +438,10 @@ pub struct Reconstruction {
     /// Every feature and how it ended (`point`, `no_peak`, `flat`, `ambiguous`, `edge_no_view`,
     /// `refine`, `left_right`, `reprojection`), for diagnostics.
     pub outcomes: Vec<(Feature, &'static str)>,
+    /// In-box depth sweep height range above the table plane `[min_m, max_m]` used in this run.
+    pub sweep_height_range_m: [f64; 2],
+    /// Coarse sweep step (full-resolution px per depth sample) used for in-box features.
+    pub coarse_step_px: f64,
     #[cfg(feature = "mview-profile")]
     pub profile: Option<RecProfile>,
 }
@@ -1147,108 +1170,6 @@ impl Prepared {
     }
 }
 
-enum SweepEnd { NoPeak, Ambiguous }
-
-/// The projection into a target camera of the point at inverse optical depth w on a source ray:
-/// w X_cam(w) = w a + b (a = R_t^T (c_s - c_t), b = R_t^T d), so a pixel costs a few
-/// multiply-adds and one division per depth sample.
-struct RayProj { a: Vec3, b: Vec3, fx: f64, fy: f64, cx: f64, cy: f64 }
-
-impl RayProj {
-    fn new(src: &Camera, d: &Vec3, t: &Camera) -> Self {
-        let rt = kinematics::transpose(&t.r);
-        Self { a: kinematics::mat_vec(&rt, &kinematics::sub(&src.c, &t.c)), b: kinematics::mat_vec(&rt, d), fx: t.fx, fy: t.fy, cx: t.cx, cy: t.cy }
-    }
-    /// As [`Camera::project`] of the point at inverse depth `w` (> 0).
-    #[inline]
-    fn at(&self, w: f64) -> Option<[f64; 2]> {
-        let z = self.a[2] * w + self.b[2];
-        if z <= 0.01 * w { return None; }
-        let inv = 1.0 / z;
-        Some([self.fx * (self.a[0] * w + self.b[0]) * inv + self.cx, self.fy * (self.a[1] * w + self.b[1]) * inv + self.cy])
-    }
-}
-
-/// Sweep the ray of `px` in `src` (inverse depth, world z between `z_lo` and `z_hi`) against
-/// `targets`: coarse on the half-resolution images with `tc`, then (with `tf`) refined at full
-/// resolution. Returns the inverse optical depth (1/m).
-fn sweep(src: &Camera, px: [f64; 2], tc: &Tmpl, tf: Option<&Tmpl>, targets: &[&PView], z_lo: f64, z_hi: f64, p: &Params) -> Result<f64, SweepEnd> {
-    let d = src.ray(px);
-    if d[2] > -1e-3 { return Err(SweepEnd::NoPeak); }
-    let z_far = (z_lo - src.c[2]) / d[2];
-    let z_near = ((z_hi - src.c[2]) / d[2]).max(0.05);
-    if z_far.is_nan() || z_near.is_nan() || z_far <= z_near { return Err(SweepEnd::NoPeak); }
-    let (w0, w1) = (1.0 / z_far, 1.0 / z_near);
-    let (pf, pn) = (src.at_inv_depth(&d, w0), src.at_inv_depth(&d, w1));
-    let mut span: f64 = 0.0;
-    for v in targets {
-        match (v.cam.project(&pf), v.cam.project(&pn)) {
-            (Some(a), Some(b)) => span = span.max((a[0] - b[0]).hypot(a[1] - b[1])),
-            _ => span = span.max(800.0),
-        }
-    }
-    let step = 2.0 * p.sweep_step_px;
-    let n = ((span / step).ceil() as usize).clamp(2, 600);
-    let dw = (w1 - w0) / n as f64;
-    let t_coarse = ProfT::start();
-    prof_count(if tf.is_some() { "sweep.fwd_calls" } else { "sweep.back_calls" }, 1);
-    prof_count("sweep.coarse_samples", (n + 1) as u64);
-    let proj: Vec<RayProj> = targets.iter().map(|v| RayProj::new(src, &d, &v.cam)).collect();
-    let mut scores = vec![f32::NEG_INFINITY; n + 1];
-    let mut last = vec![None; targets.len()];
-    for (i, s) in scores.iter_mut().enumerate() {
-        let w = w0 + i as f64 * dw;
-        let mut sum = 0.0f32;
-        let mut ok = true;
-        for ((v, pr), last) in targets.iter().zip(&proj).zip(last.iter_mut()) {
-            match pr.at(w).and_then(|q| { let h = to_half(q); ncc_nearest_last(v.half, tc, h[0], h[1], last) }) {
-                Some(c) => sum += c,
-                None => { ok = false; break; }
-            }
-        }
-        if ok { *s = sum / targets.len() as f32; }
-    }
-    t_coarse.stop(if tf.is_some() { "sweep.coarse_ms" } else { "sweep.back_coarse_ms" });
-    let (ib, &best) = scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).ok_or(SweepEnd::NoPeak)?;
-    if f64::from(best) < p.sweep_min { return Err(SweepEnd::NoPeak); }
-    // best separate peak: local maxima at least 2 px of image motion from the best
-    let excl = (2.0 / step).ceil() as usize;
-    let mut second = f32::NEG_INFINITY;
-    for i in 0..=n {
-        if i.abs_diff(ib) <= excl || !scores[i].is_finite() { continue; }
-        let l = if i > 0 { scores[i - 1] } else { f32::NEG_INFINITY };
-        let r = if i < n { scores[i + 1] } else { f32::NEG_INFINITY };
-        if scores[i] >= l && scores[i] >= r { second = second.max(scores[i]); }
-    }
-    if second.is_finite() && (1.0 - f64::from(best)) > p.ratio * (1.0 - f64::from(second)) { return Err(SweepEnd::Ambiguous); }
-    let wb = w0 + ib as f64 * dw;
-    let Some(tf) = tf else { return Ok(wb); };
-    // full resolution: bilinear scores at half coarse steps over +-2 coarse steps, parabola
-    let score_at = |w: f64| -> f32 {
-        let x = src.at_inv_depth(&d, w);
-        let mut sum = 0.0f32;
-        for v in targets {
-            match v.cam.project(&x).and_then(|q| ncc(v.full, tf, q[0], q[1], true)) {
-                Some(c) => sum += c,
-                None => return f32::NEG_INFINITY,
-            }
-        }
-        sum / targets.len() as f32
-    };
-    let q = dw / 2.0;
-    let t_fine = ProfT::start();
-    let fine: Vec<(f64, f32)> = (-4..=4).map(|k| { let w = wb + f64::from(k) * q; (w, score_at(w)) }).collect();
-    t_fine.stop("sweep.fine_ms");
-    let (k, _) = fine.iter().enumerate().max_by(|a, b| a.1.1.total_cmp(&b.1.1)).ok_or(SweepEnd::NoPeak)?;
-    let mut w = fine[k].0;
-    if k > 0 && k + 1 < fine.len() {
-        let (a, b, c) = (f64::from(fine[k - 1].1), f64::from(fine[k].1), f64::from(fine[k + 1].1));
-        let den = a - 2.0 * b + c;
-        if a.is_finite() && c.is_finite() && den < -1e-9 { w += 0.5 * (a - c) / den * q; }
-    }
-    Ok(w.clamp(w0, w1))
-}
-
 #[inline]
 fn parabola(a: f32, b: f32, c: f32) -> f64 {
     let (a, b, c) = (f64::from(a), f64::from(b), f64::from(c));
@@ -1489,11 +1410,14 @@ fn reconstruct_impl(views: &[View], cams: Option<&[Camera]>, halves: Option<&[Gr
     rec.stats.features = feats.len();
     rec.stats.corners = feats.iter().filter(|f| f.normal.is_none()).count();
     rec.stats.edges = rec.stats.features - rec.stats.corners;
+    let max_h = effective_max_height_m(&cams, p);
+    rec.sweep_height_range_m = [-DEPTH_BELOW_TABLE_M, max_h];
+    rec.coarse_step_px = coarse_sweep_step_px(p.sweep_step_px, max_h + DEPTH_BELOW_TABLE_M);
     let sin_min = EDGE_MIN_ANGLE_DEG.to_radians().sin();
     for f in feats {
         let px = [f.x as f64, f.y as f64];
         let in_box = in_rect(px[0], px[1], &object_box);
-        let (z_lo, z_hi) = (p.table_z_m - DEPTH_BELOW_TABLE_M, p.table_z_m + if in_box { p.max_height_m } else { TABLE_SWEEP_ABOVE_M });
+        let (z_lo, z_hi) = (p.table_z_m - DEPTH_BELOW_TABLE_M, p.table_z_m + if in_box { max_h } else { TABLE_SWEEP_ABOVE_M });
         let d = rv.cam.ray(px);
         // views for this feature
         let valid: Vec<usize> = match f.normal {
@@ -1554,7 +1478,8 @@ fn reconstruct_impl(views: &[View], cams: Option<&[Camera]>, halves: Option<&[Gr
                     .and_then(|tb| sweep(&v.cam, q, &tb, None, &[rv], z_lo, z_hi, p).ok())
                     .and_then(|wb| { let db = v.cam.ray(q); rv.cam.project(&v.cam.at_inv_depth(&db, wb)) });
                 rec.stats.sweep_ms += ms(t0);
-                if !back.is_some_and(|b| (b[0] - px[0]).hypot(b[1] - px[1]) <= p.lr_tol_px) { fail = true; rec.stats.lr_rejected += 1; rec.outcomes.push((f, "left_right")); break; }
+                let lr_tol = p.lr_tol_px.max(0.5 * coarse_sweep_step_px(p.sweep_step_px, (z_hi - z_lo).max(0.0)) + 0.5);
+                if !back.is_some_and(|b| (b[0] - px[0]).hypot(b[1] - px[1]) <= lr_tol) { fail = true; rec.stats.lr_rejected += 1; rec.outcomes.push((f, "left_right")); break; }
             }
             mcams.push(v.cam);
             pxs.push(perturb(vi, q));
@@ -1611,6 +1536,10 @@ pub struct ObjectMeasure {
     /// How the top was found: `cluster` (the highest top cluster) or `p90` (no cluster: the p90
     /// of the locally median-filtered heights).
     pub top_method: &'static str,
+    /// How the stereo footprint was estimated: `top_band` or `all_points` (fallback).
+    pub footprint_method: &'static str,
+    /// Number of top-band points used when `footprint_method == "top_band"` (0 otherwise).
+    pub n_top_band_points: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1698,37 +1627,26 @@ pub fn measure(points: &[Point], p: &Params) -> Result<ObjectMeasure, &'static s
     z.sort_by(f64::total_cmp);
     let top_h = cluster.unwrap_or_else(|| quantile(&z, 0.9));
     let n = obj.len() as f64;
-    let (mx, my) = (obj.iter().map(|q| q.x[0]).sum::<f64>() / n, obj.iter().map(|q| q.x[1]).sum::<f64>() / n);
-    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
-    for q in &obj {
-        let (dx, dy) = (q.x[0] - mx, q.x[1] - my);
-        sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
-    }
-    let theta = 0.5 * (2.0 * sxy).atan2(sxx - syy);
-    let (c, s) = (theta.cos(), theta.sin());
-    let mut u: Vec<f64> = obj.iter().map(|q| (q.x[0] - mx) * c + (q.x[1] - my) * s).collect();
-    let mut v: Vec<f64> = obj.iter().map(|q| -(q.x[0] - mx) * s + (q.x[1] - my) * c).collect();
-    u.sort_by(f64::total_cmp);
-    v.sort_by(f64::total_cmp);
-    let (u0, u1, v0, v1) = (quantile(&u, 0.02), quantile(&u, 0.98), quantile(&v, 0.02), quantile(&v, 0.98));
-    let (uc, vc) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
-    let centre = [mx + uc * c - vc * s, my + uc * s + vc * c];
-    let yaw = (theta.to_degrees() + 90.0).rem_euclid(180.0) - 90.0;
     let rms = (obj.iter().map(|q| q.reproj_rms_px * q.reproj_rms_px).sum::<f64>() / n).sqrt();
-    let tz = p.table_z_at(centre[0], centre[1]);
+    let frame = p.plane.and_then(footprint::PlaneFrame::new).unwrap_or_else(|| footprint::PlaneFrame::horizontal(p.table_z_m));
+    let (centroid_m, top_z_m, width_m, length_m, yaw_deg, footprint_method, n_top_band_points) =
+        match footprint::top_band_footprint(&obj, &frame, top_h, footprint::FootprintParams::default().square_ratio) {
+            Some(tb) => (tb.centroid_m, tb.top_z_m, tb.width_m, tb.length_m, tb.yaw_deg, "top_band", tb.n_points),
+            None => {
+                let (c, tz, w, l, y) = footprint::pca_all_points_footprint(&obj, top_h, |x, y| p.table_z_at(x, y));
+                (c, tz, w, l, y, "all_points", 0)
+            }
+        };
     Ok(ObjectMeasure {
-        centroid_m: [centre[0], centre[1], tz + 0.5 * top_h],
-        top_z_m: tz + top_h,
-        height_m: top_h,
-        width_m: v1 - v0,
-        length_m: u1 - u0,
-        yaw_deg: yaw,
+        centroid_m, top_z_m, height_m: top_h, width_m, length_m, yaw_deg,
         n_points: obj.len(),
         n_edge_points: obj.iter().filter(|q| q.edge).count(),
         n_top_points: top_pts.len(),
         reproj_rms_px: rms,
         points: idx,
         top_method: if cluster.is_some() { "cluster" } else { "p90" },
+        footprint_method,
+        n_top_band_points,
     })
 }
 

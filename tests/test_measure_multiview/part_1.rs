@@ -1037,20 +1037,41 @@ fn off_uses_the_kinematic_cameras() {
 /// reconstruction with the return is within both, and the phases fit in the total.
 fn check_timing(m: &Value, trigger_min_ms: f64, fetch_min_ms: f64) {
     let t = &m["timing"];
+    let ts = &m["timings"];
     let f = |v: &Value, k: &str| v[k].as_f64().unwrap_or_else(|| panic!("{k} in {v}"));
     let views = m["views"].as_array().unwrap();
+    let ts_views = ts["views"].as_array().unwrap_or_else(|| panic!("timings.views missing in {ts}"));
+    assert_eq!(ts_views.len(), views.len(), "{ts}");
     for (k, v) in views.iter().enumerate() {
         let vt = &v["timing"];
+        assert_eq!(&ts_views[k], vt, "view {k}: timings.views mismatch");
         assert!(f(vt, "trigger_ms") >= trigger_min_ms && f(vt, "fetch_ms") >= fetch_min_ms, "view {k}: {vt}");
+        assert!((f(vt, "detection_ms") - f(vt, "trigger_ms")).abs() < 0.2, "view {k}: {vt}");
         assert!(f(vt, "capture_ms") + 0.2 >= f(vt, "trigger_ms") + f(vt, "fetch_ms"), "view {k}: {vt}");
         assert!(f(vt, "settle_ms") > 0.0, "view {k}: {vt}");
-        if k == 0 { assert_eq!(f(vt, "motion_ms"), 0.0, "{vt}"); } else { assert!(f(vt, "motion_ms") > 100.0, "view {k}: {vt}"); }
+        assert!(f(vt, "dwell_ms") >= 0.0 && f(vt, "stillness_gate_ms") > 0.0, "view {k}: {vt}");
+        assert!((f(vt, "dwell_ms") + f(vt, "stillness_gate_ms") - f(vt, "settle_ms")).abs() < 15.0, "view {k}: {vt}");
+        assert!(vt["feedback_cadence_hz"].as_f64().is_some_and(|x| x > 0.0), "view {k}: {vt}");
+        assert!(vt["feedback_sample_period_ms"].as_f64().is_some_and(|x| x > 0.0), "view {k}: {vt}");
+        assert!(vt["frame_exposure_age_ms"].as_f64().is_some_and(|x| x >= 0.0), "view {k}: {vt}");
+        assert_eq!(vt["retry_count"].as_u64(), Some(vt["retry_reasons"].as_array().unwrap().len() as u64), "view {k}: {vt}");
+        if k == 0 {
+            assert_eq!(f(vt, "motion_ms"), 0.0, "{vt}");
+            assert_eq!(f(vt, "ik_plan_ms"), 0.0, "{vt}");
+            assert_eq!(f(vt, "travel_ms"), 0.0, "{vt}");
+        } else {
+            assert!(f(vt, "motion_ms") > 100.0, "view {k}: {vt}");
+            assert!(f(vt, "ik_plan_ms") >= 0.0 && f(vt, "travel_ms") > 50.0, "view {k}: {vt}");
+            assert!(f(vt, "ik_plan_ms") + f(vt, "travel_ms") <= f(vt, "motion_ms") + 5.0, "view {k}: {vt}");
+        }
     }
-    for key in ["motion_ms", "settle_ms", "trigger_ms", "fetch_ms", "capture_ms"] {
+    for key in ["motion_ms", "ik_plan_ms", "travel_ms", "settle_ms", "dwell_ms", "stillness_gate_ms", "trigger_ms", "detection_ms", "fetch_ms", "capture_ms"] {
         let sum: f64 = views.iter().map(|v| f(&v["timing"], key)).sum();
         assert!((sum - f(t, key)).abs() < 0.5, "{key}: {sum} vs {t}");
+        assert!((sum - f(ts, key)).abs() < 0.5, "{key}: {sum} vs {ts}");
     }
     let (ret, comp, ov, total) = (f(t, "return_ms"), f(t, "compute_ms"), f(t, "compute_return_overlap_ms"), f(t, "total_ms"));
+    assert_eq!((f(ts, "return_ms"), f(ts, "compute_ms"), f(ts, "total_ms")), (ret, comp, total), "{ts}");
     assert!(ret > 100.0 && comp > 0.0 && ov >= 0.0 && ov <= ret.min(comp) + 0.2, "{t}");
     let first = &views[0]["timing"];
     assert!(f(t, "detect_ms") + 0.5 >= f(first, "settle_ms") + f(first, "capture_ms"), "{t}");
@@ -1229,9 +1250,30 @@ async fn settle_min_s_sets_the_wait_at_the_view_poses() {
     assert!((m["objects"][0]["height_m"].as_f64().unwrap() - HEIGHT).abs() < 0.003, "{m}");
     let d = r.sup.inner().read().await.safety_describe();
     assert_eq!(d["limits"]["measure_multiview"]["settle_min_s"], json!([0.5, 3.0]));
+    assert_eq!(d["limits"]["measure_multiview"]["settle_dwell_s"], json!([0.0, 3.0]));
     // the longest settle deadline a request can get: settle_min_s 3 + the 2 s of still windows
     assert_eq!(d["limits"]["measure_multiview"]["max_settle_s"], json!(5.0));
-    assert_eq!((mm::max_settle_s(mm::MIN_SETTLE_S), mm::max_settle_s(0.5)), (mm::MAX_SETTLE_S, 2.5));
+    assert_eq!((mm::max_settle_s(mm::MIN_SETTLE_S), mm::max_settle_s(0.5), mm::max_settle_s(0.0)), (mm::MAX_SETTLE_S, 2.5, 2.0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settle_dwell_s_zero_uses_stillness_gate_only() {
+    let mut r = rig(ArmConfig::rebot_dm()).await;
+    r.vision.gray.store(true, Ordering::SeqCst);
+    let ack = r.start(json!({"label": "box", "speed_scale": 0.5, "settle_dwell_s": 0.0})).await;
+    let a = r.wait(ack["action_id"].as_u64().unwrap_or_else(|| panic!("{ack}")), 150.0).await;
+    assert_eq!(a["state"], "done", "{a}");
+    let m = &a["measurement"];
+    assert_eq!(m["settle_dwell_s"], 0.0);
+    assert_eq!(m["settle_min_s"], 0.0);
+    check_timing(m, 0.0, 0.0);
+    let views = m["views"].as_array().unwrap();
+    for (k, v) in views.iter().enumerate() {
+        let vt = &v["timing"];
+        assert!(vt["dwell_ms"].as_f64().unwrap() < 50.0, "view {k} dwell should be ~0: {vt}");
+        assert!(vt["stillness_gate_ms"].as_f64().unwrap() >= (mm::STILL_WINDOW as f64 - 1.0) * 18.0, "view {k}: {vt}");
+    }
+    assert!((m["objects"][0]["height_m"].as_f64().unwrap() - HEIGHT).abs() < 0.003, "{m}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

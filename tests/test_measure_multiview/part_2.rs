@@ -554,3 +554,63 @@ async fn r2_m6_executor_and_legacy_multiview_publish_measurement_before_terminal
         handle.stop_and_join();
     }
 }
+
+#[test]
+fn object_result_prefers_top_band_for_tall_objects_and_falls_back_to_mid_height() {
+    use armd::mview_stereo::footprint::{Footprint, Grade};
+    use armd::mview_stereo::ObjectMeasure;
+
+    let make_fp = || Footprint {
+        length_m: 0.095,
+        width_m: 0.065,
+        centroid_m: [0.30, 0.0, 0.06],
+        top_z_m: 0.12,
+        yaw_deg: 25.0,
+        yaw_determinate: true,
+        views: vec![0, 1, 2],
+        source: "seg_mask",
+        length_confidence: Grade::Low,
+        width_confidence: Grade::Low,
+        view_spans_m: vec![[0.095, 0.065]; 3],
+        height_sensitivity_m: [0.06, 0.02],
+        max_ray_angle_deg: 35.0,
+        rejected: Vec::new(),
+        view_shifts_m: vec![[0.0, 0.0]; 3],
+        chord_length_m: 0.095,
+        chord_width_m: 0.065,
+    };
+    let make_m = |height_m: f64, footprint_method: &'static str, n_top_band_points: usize| ObjectMeasure {
+        centroid_m: [0.30, 0.0, 0.5 * height_m],
+        top_z_m: height_m,
+        height_m,
+        width_m: 0.050,
+        length_m: 0.051,
+        yaw_deg: 0.0,
+        n_points: 40,
+        n_edge_points: 20,
+        n_top_points: 30,
+        reproj_rms_px: 0.2,
+        points: Vec::new(),
+        top_method: "cluster",
+        footprint_method,
+        n_top_band_points,
+    };
+
+    let fp = Ok(make_fp());
+    // Tall object (120 mm) with valid top-band outline -> uses top_band, ignoring smeared mid-height seg_mask.
+    let tall_ok = mm::object_result(&make_m(0.12, "top_band", 20), &fp);
+    assert_eq!(tall_ok.footprint_source, "top_band");
+    assert_eq!(tall_ok.footprint_method, "top_band");
+    assert!((tall_ok.m.width_m - 0.050).abs() < 1e-9 && (tall_ok.m.length_m - 0.051).abs() < 1e-9);
+
+    // Tall object (120 mm) with too few top-band points -> falls back to mid-height seg_mask.
+    let tall_sparse = mm::object_result(&make_m(0.12, "all_points", 0), &fp);
+    assert_eq!(tall_sparse.footprint_source, "seg_mask");
+    assert_eq!(tall_sparse.footprint_method, "mid_height");
+    assert!((tall_sparse.m.length_m - 0.095).abs() < 1e-9);
+
+    // Low object (34 mm banana) -> keeps mid-height seg_mask.
+    let low = mm::object_result(&make_m(0.034, "top_band", 20), &fp);
+    assert_eq!(low.footprint_source, "seg_mask");
+    assert_eq!(low.footprint_method, "mid_height");
+}
