@@ -396,6 +396,7 @@ ap_guard() {
         fi
         STA=$(sta_channel) || STA=""
         if [ -n "$STA" ] && [ "$STA" != "$LAST_STA" ]; then
+            disable_wlan0_power_save "sta-associated"
             if ap_channel_pinned; then
                 [ "${STA#* }" != "$C" ] && warn_pinned_channel "$C" "${STA#* }"
                 LAST_STA=$STA
@@ -443,6 +444,33 @@ has_wifi() {
     [ -e /sys/class/net/wlan0 ] || [ -e /sys/class/net/wlan1 ]
 }
 
+# True when wlan0 exists, iw is available, and wlan0 is a managed (station) interface.
+wlan0_is_managed() {
+    [ -e /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1 || return 1
+    case "$(iw dev wlan0 info 2>/dev/null | sed -n 's/^[ 	]*type[ 	][ 	]*\([^ 	]*\).*/\1/p' | head -n 1)" in
+        managed|station) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Disable Wi-Fi power save on wlan0 when it is a managed STA interface, and verify via
+# `iw dev wlan0 get power_save`. Failures are logged only and never interrupt startup.
+disable_wlan0_power_save() {
+    wlan0_is_managed || return 0
+    if ! iw dev wlan0 set power_save off >/dev/null 2>&1; then
+        logger -t "$NAME" "wlan0 power_save off failed${1:+ ($1)}" 2>/dev/null || true
+        return 0
+    fi
+    PS_STATE=$(iw dev wlan0 get power_save 2>/dev/null || true)
+    case "$PS_STATE" in
+        *"Power save: off"*) ;;
+        *)
+            logger -t "$NAME" "wlan0 power_save verification failed${1:+ ($1)}: ${PS_STATE:-no output}" 2>/dev/null || true
+            ;;
+    esac
+    return 0
+}
+
 start_wifi() {
     if ! has_wifi; then
         echo "[rebot-teleop] no Wi-Fi interface on this device; Wi-Fi client and AP hotspot skipped"
@@ -450,10 +478,8 @@ start_wifi() {
         return 0
     fi
     # Wi-Fi power save on wlan0 drops ~80% of packets to armd (office unit 2026-11-30:
-    # on 80% ping loss, off 53 ms avg / 7% loss); keep it off for the STA link.
-    if [ -e /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1; then
-        iw dev wlan0 set power_save off >/dev/null 2>&1 || true
-    fi
+    # on 80% ping loss, off 53 ms avg / 7% loss); keep it off when wlan0 is a managed STA.
+    disable_wlan0_power_save "start"
     # 1. 启动 STA 外部 WiFi（如果配置了 sta_ssid）
     if [ -n "$STA_SSID" ]; then
         echo "[rebot-teleop] Connecting to external Wi-Fi: $STA_SSID..."
@@ -472,8 +498,21 @@ start_wifi() {
             wpa_cli -i wlan0 enable_network "$NID" >/dev/null 2>&1 || true
             wpa_cli -i wlan0 select_network "$NID" >/dev/null 2>&1 || true
         fi
-        # The driver may re-enable power save on (re)association.
-        iw dev wlan0 set power_save off >/dev/null 2>&1 || true
+        # Wait boundedly for STA association, then re-apply and verify power save off
+        # (the driver may re-enable power save on (re)association).
+        if wlan0_is_managed; then
+            w=0
+            while [ "$w" -lt "${STA_ASSOC_WAIT_TICKS:-10}" ]; do
+                iw dev wlan0 link 2>/dev/null | grep -q '^Connected to' && break
+                sleep "${STA_ASSOC_WAIT_SECS:-0.5}"
+                w=$((w + 1))
+            done
+            if iw dev wlan0 link 2>/dev/null | grep -q '^Connected to'; then
+                disable_wlan0_power_save "post-assoc"
+            else
+                logger -t "$NAME" "wlan0 not associated after STA select; skipping post-assoc power_save off" 2>/dev/null || true
+            fi
+        fi
     fi
 
     # network.hotspot = off: STA only; never start wlan1, AP hostapd, AP dnsmasq, or guard.
