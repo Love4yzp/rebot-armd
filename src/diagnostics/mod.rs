@@ -170,15 +170,63 @@ pub fn blackbox_body(state: &DiagnosticsState, seconds: u64, prev: bool) -> Stri
 /// boot (`prev = false`, `all_boots = false`), previous boot (`prev = true`), or all retained
 /// boots (`all_boots = true`), oldest first.
 pub fn shadow_blackbox_body(state: &DiagnosticsState, prev: bool, all_boots: bool) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shadow_blackbox_body_with_diag(state, prev, all_boots, None)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        shadow_blackbox_body_inner(state, prev, all_boots, None)
+    }
+}
+
+/// JSON body of `GET /api/v1/diagnostics/shadow-blackbox` enriched with live shadow evidence
+/// counters and `tail_unverifiable` flag from [`crate::torque::shadow_metrics::TorqueShadowDiagnostics`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn shadow_blackbox_body_with_diag(
+    state: &DiagnosticsState,
+    prev: bool,
+    all_boots: bool,
+    shadow_diag: Option<&crate::torque::shadow_metrics::TorqueShadowDiagnostics>,
+) -> String {
+    let extra = shadow_diag.map(|d| {
+        serde_json::json!({
+            "enforced": false,
+            "interval_unverifiable": d.ring.interval_unverifiable,
+            "tail_unverifiable": d.ring.tail_unverifiable,
+            "driver_staging_undrained_at_exit": d.ring.driver_staging_undrained_at_exit,
+            "short_staging_drain_dropped": d.ring.short_staging_drain_dropped,
+            "short_staging_drain_events": d.ring.short_staging_drain_events,
+            "comparisons_by_kind": d.comparisons_by_kind,
+        })
+    });
+    shadow_blackbox_body_inner(state, prev, all_boots, extra)
+}
+
+fn shadow_blackbox_body_inner(
+    state: &DiagnosticsState,
+    prev: bool,
+    all_boots: bool,
+    extra: Option<serde_json::Value>,
+) -> String {
     let target = if prev { state.boot.saturating_sub(1) } else { state.boot };
     let head = |enabled: bool, truncated: bool| {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "enabled": enabled,
             "boot": target,
             "current_boot": state.boot,
             "all_boots": all_boots,
             "truncated": truncated,
-        })
+            "enforced": false,
+        });
+        if let (Some(dst), Some(serde_json::Value::Object(src))) =
+            (obj.as_object_mut(), extra.as_ref())
+        {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        obj
     };
     let Some(dir) = &state.blackbox_dir else {
         return body(head(false, false), "records", &[]);

@@ -798,6 +798,12 @@ pub struct ShadowRecord {
     pub post_intent: TorqueIntent,
     pub coverage_gap: Option<CoverageGapKind>,
     pub reviewed_pr2: Option<ReviewedPr2Kind>,
+    /// Verdict provenance: always `false` in PR4a (reserved for PR4b authority gating).
+    pub enforced: bool,
+    /// Dispatch/enable attempt identifier correlated with dispatch evidence (`0` when N/A).
+    pub dispatch_attempt_id: u64,
+    /// Whether dispatch evidence on this record is per-axis or batch-attributed.
+    pub dispatch_attribution: super::shadow_dispatch::DispatchAttribution,
 }
 
 /// Test-only fault injection hook (never exposed on HTTP/WS/CLI/env/profile JSON).
@@ -833,6 +839,7 @@ pub struct ShadowInput {
     pub order_rank: u8,
     pub order_seq: u64,
     pub kind: ShadowInputKind,
+    pub attribution: super::shadow_dispatch::DispatchAttribution,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1699,7 +1706,55 @@ impl ShadowRuntime {
         coverage_gap: Option<CoverageGapKind>,
         reviewed_pr2: Option<ReviewedPr2Kind>,
     ) {
+        self.emit_record_attributed(
+            seq,
+            now_us,
+            kind,
+            event,
+            rt_actions,
+            live,
+            join,
+            coverage_gap,
+            reviewed_pr2,
+            super::shadow_dispatch::DispatchAttribution::PerAxis,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_record_attributed(
+        &mut self,
+        seq: u64,
+        now_us: u64,
+        kind: ShadowRecordKind,
+        event: Option<Event>,
+        rt_actions: ActionSummary,
+        live: LiveDecisionSummary,
+        join: JoinMeta,
+        coverage_gap: Option<CoverageGapKind>,
+        reviewed_pr2: Option<ReviewedPr2Kind>,
+        dispatch_attribution: super::shadow_dispatch::DispatchAttribution,
+    ) {
         let st = self.state_ref();
+        let dispatch_attempt_id = match event {
+            Some(Event::WriteResult(wr)) => wr.dispatch_id,
+            Some(Event::EnableStart { .. }) => {
+                if rt_actions.enable_attempt_id != 0 {
+                    rt_actions.enable_attempt_id
+                } else {
+                    join.capability_id
+                }
+            }
+            Some(Event::EnableCancelledPreTx { attempt_id, .. })
+            | Some(Event::HandshakeResult { attempt_id, .. }) => attempt_id,
+            Some(Event::DisableRequest { .. }) => {
+                if rt_actions.disable_dispatch_id != 0 {
+                    rt_actions.disable_dispatch_id
+                } else {
+                    join.capability_id
+                }
+            }
+            _ => 0,
+        };
         let rec = ShadowRecord {
             seq,
             owner: self.owner,
@@ -1715,6 +1770,9 @@ impl ShadowRuntime {
             post_intent: st.groups[0].torque_intent,
             coverage_gap,
             reviewed_pr2,
+            enforced: false,
+            dispatch_attempt_id,
+            dispatch_attribution,
         };
         self.push_record(rec);
     }
@@ -1878,7 +1936,7 @@ impl ShadowRuntime {
                     None,
                 );
             }
-            ShadowInputKind::DriverObs(obs) => self.process_driver_obs(seq, obs),
+            ShadowInputKind::DriverObs(obs) => self.process_driver_obs(seq, obs, input.attribution),
             ShadowInputKind::Release {
                 release_seq: _,
                 live_intent,
@@ -2670,7 +2728,12 @@ impl ShadowRuntime {
     }
 
     #[inline(never)]
-    fn process_driver_obs(&mut self, seq: u64, obs: ShadowDriverObs) {
+    fn process_driver_obs(
+        &mut self,
+        seq: u64,
+        obs: ShadowDriverObs,
+        dispatch_attribution: super::shadow_dispatch::DispatchAttribution,
+    ) {
         match obs {
             ShadowDriverObs::CausalSample {
                 channel,
@@ -2921,7 +2984,7 @@ impl ShadowRuntime {
                     .then_some(CoverageGapKind::AmbiguousWriteOutcomeUnavailable)
                     .or_else(|| feetech_internal_defer.then_some(CoverageGapKind::RestGateUnobserved));
 
-                self.emit_record(
+                self.emit_record_attributed(
                     seq,
                     now_us,
                     ShadowRecordKind::Step,
@@ -2947,6 +3010,7 @@ impl ShadowRuntime {
                     },
                     write_gap,
                     None,
+                    dispatch_attribution,
                 );
             }
             ShadowDriverObs::ModeVerified {
@@ -3286,6 +3350,8 @@ struct TorqueShadowConsumer {
     clock_origin: Instant,
     consumer_clock: Option<Arc<dyn DriverClock>>,
     bb_queue: Option<ShadowBbQueue>,
+    #[cfg(any(test, feature = "testing"))]
+    last_record_provenance: Option<(bool, u64, super::shadow_dispatch::DispatchAttribution)>,
 }
 
 impl TorqueShadowConsumer {
@@ -3303,6 +3369,8 @@ impl TorqueShadowConsumer {
             stop_settle_max_us: super::shadow_parity::STOP_SETTLE_FALLBACK_US,
             enable_deadline_unverified: false,
             clock_origin: Instant::now(), consumer_clock: None, bb_queue: None,
+            #[cfg(any(test, feature = "testing"))]
+            last_record_provenance: None,
         }
     }
 
@@ -3326,6 +3394,8 @@ impl TorqueShadowConsumer {
             pending_disable: None, pending_stop_settle: None, stop_settle_max_us,
             enable_deadline_unverified: false,
             clock_origin, consumer_clock, bb_queue: None,
+            #[cfg(any(test, feature = "testing"))]
+            last_record_provenance: None,
         }
     }
 
@@ -3375,13 +3445,17 @@ impl TorqueShadowConsumer {
         };
         let t_ms = q.start.elapsed().as_millis() as u64;
         let line = format!(
-            "{{\"boot\":{},\"t_ms\":{},\"kind\":\"torque_shadow\",\"event\":\"overflow\",\"owner\":\"{:?}\",\"cutoff_seq\":{},\"ring_dropped\":{},\"staging_dropped\":{},\"interval_unverifiable\":true}}\n",
+            "{{\"boot\":{},\"t_ms\":{},\"kind\":\"torque_shadow\",\"event\":\"overflow\",\"owner\":\"{:?}\",\"enforced\":false,\"cutoff_seq\":{},\"ring_dropped\":{},\"staging_dropped\":{},\"driver_staging_undrained_at_exit\":{},\"short_staging_drain_dropped\":{},\"short_staging_drain_events\":{},\"tail_unverifiable\":{},\"interval_unverifiable\":true}}\n",
             q.boot,
             t_ms,
             active_owner,
             cutoff_seq,
             atomics.ring_dropped_records.load(Ordering::Relaxed),
             atomics.staging_dropped_records.load(Ordering::Relaxed),
+            atomics.driver_staging_undrained_at_exit.load(Ordering::Relaxed),
+            atomics.short_staging_drain_dropped.load(Ordering::Relaxed),
+            atomics.short_staging_drain_events.load(Ordering::Relaxed),
+            atomics.tail_unverifiable.load(Ordering::Acquire),
         );
         q.try_send(line)
     }
@@ -3404,9 +3478,11 @@ impl TorqueShadowConsumer {
             return;
         };
         let t_ms = q.start.elapsed().as_millis() as u64;
+        let tail_unverifiable = atomics.tail_unverifiable.load(Ordering::Acquire);
         let unverifiable = self.first_unverifiable_seq.is_some()
             || Self::effective_atomic_cutoff(atomics).is_some()
-            || atomics.interval_unverifiable_mirror.load(Ordering::Acquire);
+            || atomics.interval_unverifiable_mirror.load(Ordering::Acquire)
+            || tail_unverifiable;
         if let Some(line) = super::shadow_metrics::format_bb_summary(
             q.boot,
             t_ms,
@@ -3415,6 +3491,10 @@ impl TorqueShadowConsumer {
             self.comparisons_total,
             self.taxonomy.unexplained_total(),
             unverifiable,
+            tail_unverifiable,
+            atomics.driver_staging_undrained_at_exit.load(Ordering::Relaxed),
+            atomics.short_staging_drain_dropped.load(Ordering::Relaxed),
+            atomics.short_staging_drain_events.load(Ordering::Relaxed),
             &self.comparisons_by_kind,
         ) {
             q.try_send(line);
@@ -3517,6 +3597,11 @@ impl TorqueShadowConsumer {
     }
 
     fn consume_verifiable_record(&mut self, rec: ShadowRecord, atomics: &ShadowOverflowAtomics) {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.last_record_provenance =
+                Some((rec.enforced, rec.dispatch_attempt_id, rec.dispatch_attribution));
+        }
         let ev_kind = ShadowEventKind::from_record(&rec);
         self.comparisons_by_kind.bump_event(ev_kind);
         self.last_state = ShadowLastState {
@@ -4831,6 +4916,14 @@ impl TorqueShadowHub {
         snap.ring.ring_overflow_events = atomics.ring_overflow_events.load(Ordering::Relaxed);
         snap.ring.staging_dropped_records = atomics.staging_dropped_records.load(Ordering::Relaxed);
         snap.ring.staging_overflow_events = atomics.staging_overflow_events.load(Ordering::Relaxed);
+        snap.ring.driver_staging_undrained_at_exit =
+            atomics.driver_staging_undrained_at_exit.load(Ordering::Relaxed);
+        snap.ring.short_staging_drain_dropped =
+            atomics.short_staging_drain_dropped.load(Ordering::Relaxed);
+        snap.ring.short_staging_drain_events =
+            atomics.short_staging_drain_events.load(Ordering::Relaxed);
+        snap.ring.tail_unverifiable =
+            snap.ring.tail_unverifiable || atomics.tail_unverifiable.load(Ordering::Acquire);
         snap.ring.blackbox_written = self.core.bb_written.load(Ordering::Relaxed);
         snap.ring.blackbox_dropped = self.core.bb_dropped.load(Ordering::Relaxed);
         let atomic_cutoff = TorqueShadowConsumer::effective_atomic_cutoff(atomics);
@@ -4841,9 +4934,24 @@ impl TorqueShadowHub {
             (None, None) => None,
         };
         snap.ring.interval_unverifiable = snap.ring.interval_unverifiable
+            || snap.ring.tail_unverifiable
             || snap.ring.first_unverifiable_seq.is_some()
             || atomics.interval_unverifiable_mirror.load(Ordering::Acquire);
         snap
+    }
+
+    /// Test-only: return `(enforced, dispatch_attempt_id, dispatch_attribution)` from the last
+    /// consumed verifiable `ShadowRecord`.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_last_record_provenance(
+        &self,
+    ) -> Option<(bool, u64, super::shadow_dispatch::DispatchAttribution)> {
+        self.core
+            .consumer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_record_provenance
     }
 
     /// Stop the consumer worker and flush queued shadow records + `bb_shadow.jsonl` under ONE

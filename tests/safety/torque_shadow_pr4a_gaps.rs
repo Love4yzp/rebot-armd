@@ -633,4 +633,254 @@ fn pr4a_item3_short_staging_drain_marks_later_inputs_unverifiable() {
     );
 }
 
+/// Item 4: `ShadowRecord` provenance (`enforced: false`, `dispatch_attempt_id`, `dispatch_attribution`),
+/// `GET /api/v1/diagnostics/shadow-blackbox` new counters + `tail_unverifiable`, and
+/// `scripts/torque_shadow_report.py` text, JSON, and `--strict` reporting.
+#[tokio::test]
+async fn pr4a_item4_provenance_diagnostics_and_report_script() {
+    // 1. Verify ShadowRecord provenance fields (enforced == false, dispatch_attempt_id > 0, Batch attribution).
+    {
+        use armd::driver::{ArmDriverError, TorqueProgress};
+        use armd::torque::shadow_dispatch::DispatchAttribution;
+
+        struct BatchEnDrv(Arc<MockClock>);
+        impl ArmDriver for BatchEnDrv {
+            fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, ArmDriverError> { Ok(vec![]) }
+            fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), ArmDriverError> { Ok(()) }
+            fn set_torque(&mut self, _: bool) -> Result<(), ArmDriverError> { Ok(()) }
+            fn is_enabled(&self) -> bool { false }
+            fn clock_now(&self) -> Instant { self.0.now() }
+            fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
+            fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
+        }
+        impl ShadowExt for BatchEnDrv {
+            fn shadow_vendor_kind(&self) -> VendorKind { VendorKind::Feetech }
+            fn uses_post_call_executor_tap(&self) -> bool { true }
+            fn enable_dispatched_mask(&self) -> u64 { 0x3f }
+            fn enable_dispatch_attribution(&self) -> DispatchAttribution { DispatchAttribution::Batch }
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let ft_cfg = build_feetech_6dof_config(true);
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&ft_cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        let mut drv = BatchEnDrv(clock.clone());
+        let now = clock.now();
+        rt.enqueue_at(
+            now,
+            ShadowInputKind::EnableStart {
+                live_op_id: 77,
+                enable_deadline_at: Some(now + Duration::from_millis(620)),
+                live_refusal: None,
+                live_intent: TorqueIntent::On,
+                live_is_torqued: false,
+                live_stopped: false,
+            },
+        );
+        rt.flush_and_drain_sync();
+        let (enforced_es, attempt_es, _) = hub
+            .test_last_record_provenance()
+            .expect("EnableStart record provenance");
+        assert!(!enforced_es, "PR4a ShadowRecord.enforced must always be false");
+        assert!(attempt_es > 0, "EnableStart must carry non-zero dispatch_attempt_id");
+
+        let pending: Result<TorqueProgress, ArmDriverError> =
+            Ok(TorqueProgress::Pending { wake: now });
+        rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::Enable, 0, &pending, 6, now);
+        rt.flush_and_drain_sync();
+        let (enforced_wr, attempt_wr, attr_wr) = hub
+            .test_last_record_provenance()
+            .expect("WriteResult(Enable) record provenance");
+        assert!(!enforced_wr, "PR4a ShadowRecord.enforced must always be false");
+        assert_eq!(
+            attempt_wr, attempt_es,
+            "WriteResult(Enable) must carry the matching enable attempt_id"
+        );
+        assert_eq!(
+            attr_wr,
+            DispatchAttribution::Batch,
+            "Feetech batch enable record must carry DispatchAttribution::Batch"
+        );
+    }
+
+    // 2. Verify GET /api/v1/diagnostics, GET /api/v1/diagnostics/shadow-blackbox, bb_shadow.jsonl,
+    //    and scripts/torque_shadow_report.py with non-zero new counters and tail_unverifiable=true.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = build_dm_config(true);
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    sup.torque_shadow_hub()
+        .attach_blackbox_dir(dir.path(), 9, Instant::now())
+        .expect("attach bb_shadow dir");
+
+    {
+        let ov = Arc::clone(sup.torque_shadow_hub().overflow_atomics());
+        let mut st_short = armd::torque::shadow::ShadowDriverStaging::new(true);
+        st_short.attach_overflow(Some(Arc::clone(&ov)));
+        for _ in 0..3 {
+            st_short.push(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: Instant::now(),
+            });
+        }
+        let mut small = [None; 2];
+        let (copied, _) = st_short.drain_into(&mut small);
+        assert_eq!(copied, 2);
+        drop(st_short);
+
+        let mut st_exit = armd::torque::shadow::ShadowDriverStaging::new(true);
+        st_exit.attach_overflow(Some(ov));
+        for _ in 0..2 {
+            st_exit.push(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: Instant::now(),
+            });
+        }
+        drop(st_exit);
+
+        let mut inner = sup.inner().write().await;
+        inner.authorized_stop();
+        inner.test_flush_and_drain_torque_shadow();
+    }
+    sup.torque_shadow_hub()
+        .stop_and_flush_bounded(Duration::from_secs(2));
+
+    let diag_state = armd::diagnostics::DiagnosticsState {
+        blackbox_dir: Some(dir.path().to_path_buf()),
+        boot: 9,
+    };
+    let detector = armd::api::proxy::DetectorUpstream::from_env();
+    let grasp = armd::grasp::GraspDeps::http(detector.clone(), None);
+    let app = armd::api::create_router_full(
+        sup.clone(),
+        detector,
+        grasp,
+        diag_state,
+        OperatorAuth::disabled(),
+    );
+
+    let diag_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/diagnostics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diag_resp.status(), StatusCode::OK);
+    let diag_bytes = axum::body::to_bytes(diag_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let diag_json: serde_json::Value = serde_json::from_slice(&diag_bytes).unwrap();
+
+    // Verify GET /api/v1/diagnostics/shadow-blackbox exposes new counters + tail_unverifiable + enforced:false.
+    let bb_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/diagnostics/shadow-blackbox")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bb_resp.status(), StatusCode::OK);
+    let bb_bytes = axum::body::to_bytes(bb_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let bb_json: serde_json::Value = serde_json::from_slice(&bb_bytes).unwrap();
+    assert_eq!(
+        bb_json["enforced"].as_bool(),
+        Some(false),
+        "shadow-blackbox must report enforced=false in PR4a: {bb_json}"
+    );
+    assert_eq!(
+        bb_json["driver_staging_undrained_at_exit"].as_u64(),
+        Some(2),
+        "shadow-blackbox must expose driver_staging_undrained_at_exit: {bb_json}"
+    );
+    assert_eq!(
+        bb_json["short_staging_drain_dropped"].as_u64(),
+        Some(1),
+        "shadow-blackbox must expose short_staging_drain_dropped: {bb_json}"
+    );
+    assert_eq!(
+        bb_json["short_staging_drain_events"].as_u64(),
+        Some(1),
+        "shadow-blackbox must expose short_staging_drain_events: {bb_json}"
+    );
+    assert_eq!(
+        bb_json["tail_unverifiable"].as_bool(),
+        Some(true),
+        "shadow-blackbox must expose tail_unverifiable: {bb_json}"
+    );
+
+    // Verify scripts/torque_shadow_report.py shows new counters and tail_unverifiable in both text and --json.
+    let diag_file = dir.path().join("diag.json");
+    std::fs::write(&diag_file, serde_json::to_vec_pretty(&diag_json).unwrap()).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts/torque_shadow_report.py");
+    let text_out = std::process::Command::new("python3")
+        .arg(&script)
+        .arg("--diagnostics-file")
+        .arg(&diag_file)
+        .output()
+        .expect("run torque_shadow_report.py");
+    assert!(
+        text_out.status.success(),
+        "report script text failed: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        text_stdout.contains("tail_unverifiable=True")
+            && text_stdout.contains("driver_staging_undrained_at_exit=2")
+            && text_stdout.contains("short_staging_drain_dropped=1"),
+        "report text table must show new counters and tail_unverifiable:\n{text_stdout}"
+    );
+
+    let json_out = std::process::Command::new("python3")
+        .arg(&script)
+        .arg("--diagnostics-file")
+        .arg(&diag_file)
+        .arg("--json")
+        .output()
+        .expect("run torque_shadow_report.py --json");
+    assert!(
+        json_out.status.success(),
+        "report script --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let rep_json: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse report --json");
+    assert_eq!(rep_json["tail_unverifiable"].as_bool(), Some(true));
+    assert_eq!(rep_json["driver_staging_undrained_at_exit"].as_u64(), Some(2));
+    assert_eq!(rep_json["short_staging_drain_dropped"].as_u64(), Some(1));
+    assert_eq!(rep_json["short_staging_drain_events"].as_u64(), Some(1));
+
+    let strict_out = std::process::Command::new("python3")
+        .arg(&script)
+        .arg("--diagnostics-file")
+        .arg(&diag_file)
+        .arg("--strict")
+        .output()
+        .expect("run torque_shadow_report.py --strict");
+    assert_eq!(
+        strict_out.status.code(),
+        Some(1),
+        "report script --strict must exit 1 when tail_unverifiable=true"
+    );
+
+    let bb_recs = bb_json["records"].as_array().expect("records array");
+    assert!(
+        bb_recs.iter().any(|r| r["event"] == "summary"
+            && r["enforced"] == false
+            && r["tail_unverifiable"] == true
+            && r["driver_staging_undrained_at_exit"] == 2
+            && r["short_staging_drain_dropped"] == 1),
+        "bb_shadow.jsonl summary must include enforced=false, tail_unverifiable, and new counters: {bb_recs:?}"
+    );
+}
+
+
 

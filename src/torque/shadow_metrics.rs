@@ -735,6 +735,7 @@ pub(crate) fn format_bb_divergence(
         "t_ms": t_ms,
         "kind": "torque_shadow",
         "event": "divergence",
+        "enforced": false,
         "owner": entry.owner,
         "event_kind": entry.event_kind,
         "seq": entry.seq,
@@ -753,6 +754,7 @@ pub(crate) fn format_bb_divergence(
 }
 
 /// Format a per-kind comparison summary JSONL line for `bb_shadow.jsonl` (written on shutdown flush).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn format_bb_summary(
     boot: u64,
     t_ms: u64,
@@ -761,6 +763,10 @@ pub(crate) fn format_bb_summary(
     comparisons_total: u64,
     unexplained_divergences_total: u64,
     interval_unverifiable: bool,
+    tail_unverifiable: bool,
+    driver_staging_undrained_at_exit: u64,
+    short_staging_drain_dropped: u64,
+    short_staging_drain_events: u64,
     comparisons_by_kind: &EventKindComparisonCounts,
 ) -> Option<String> {
     let payload = serde_json::json!({
@@ -768,11 +774,16 @@ pub(crate) fn format_bb_summary(
         "t_ms": t_ms,
         "kind": "torque_shadow",
         "event": "summary",
+        "enforced": false,
         "owner": owner,
         "events_processed": events_processed,
         "comparisons_total": comparisons_total,
         "unexplained_divergences_total": unexplained_divergences_total,
         "interval_unverifiable": interval_unverifiable,
+        "tail_unverifiable": tail_unverifiable,
+        "driver_staging_undrained_at_exit": driver_staging_undrained_at_exit,
+        "short_staging_drain_dropped": short_staging_drain_dropped,
+        "short_staging_drain_events": short_staging_drain_events,
         "comparisons_by_kind": comparisons_by_kind,
     });
     serde_json::to_string(&payload).ok().map(|mut s| {

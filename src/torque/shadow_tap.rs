@@ -916,6 +916,24 @@ impl crate::torque::shadow::ShadowRuntime {
         order_seq: u64,
         kind: ShadowInputKind,
     ) {
+        self.insert_ordered_input_attributed(
+            edge_instant,
+            order_rank,
+            order_seq,
+            kind,
+            DispatchAttribution::PerAxis,
+        );
+    }
+
+    #[inline]
+    pub(super) fn insert_ordered_input_attributed(
+        &mut self,
+        edge_instant: Instant,
+        order_rank: u8,
+        order_seq: u64,
+        kind: ShadowInputKind,
+        attribution: DispatchAttribution,
+    ) {
         let seq = self.alloc_seq();
         let Some(ref mut inner) = self.inner else {
             return;
@@ -951,6 +969,7 @@ impl crate::torque::shadow::ShadowRuntime {
             order_rank,
             order_seq,
             kind,
+            attribution,
         });
     }
 
@@ -981,7 +1000,13 @@ impl crate::torque::shadow::ShadowRuntime {
             if let Some(rec) = slot.take() {
                 let key = (rec.timestamp, rec.order_rank, rec.source_seq);
                 max_kept_key = Some(max_kept_key.map_or(key, |prev| prev.max(key)));
-                self.insert_ordered_input(rec.timestamp, rec.order_rank, rec.source_seq, rec.kind);
+                self.insert_ordered_input_attributed(
+                    rec.timestamp,
+                    rec.order_rank,
+                    rec.source_seq,
+                    rec.kind,
+                    rec.attribution,
+                );
             }
         }
         if dropped > 0 {
