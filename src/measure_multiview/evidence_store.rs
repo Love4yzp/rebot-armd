@@ -327,16 +327,25 @@ pub fn uniform_provider_instance_id<'a>(
     (count > 0).then(|| expected.map(str::to_string)).flatten()
 }
 
+/// Error returned by [`uniform_model_generation`] when views disagree on `model_generation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelGenerationError {
+    Inconsistent,
+}
+
 /// Check that `model_generation` is consistent across all views that report it.
 /// Returns `Ok(Some(g))` when every view reports the same generation, `Ok(None)` when no view
-/// reports one, or `Err(())` when views disagree or mix present/absent generations.
-pub fn uniform_model_generation(gens: impl IntoIterator<Item = Option<u64>>) -> Result<Option<u64>, ()> {
+/// reports one, or `Err(ModelGenerationError::Inconsistent)` when views disagree or mix
+/// present/absent generations.
+pub fn uniform_model_generation(
+    gens: impl IntoIterator<Item = Option<u64>>,
+) -> Result<Option<u64>, ModelGenerationError> {
     let mut first: Option<Option<u64>> = None;
     for g in gens {
         match first {
             None => first = Some(g),
             Some(prev) if prev == g => {}
-            Some(_) => return Err(()),
+            Some(_) => return Err(ModelGenerationError::Inconsistent),
         }
     }
     Ok(first.flatten())
@@ -356,7 +365,7 @@ pub struct PublishInput<'a> {
     pub gripper_calib_revision: u64,
     pub power_budget_revision: u64,
     pub provider_instance_id: Option<String>,
-    pub model_generation: Result<Option<u64>, ()>,
+    pub model_generation: Result<Option<u64>, ModelGenerationError>,
     pub return_to_start: bool,
     pub return_ok: bool,
     pub start_joints: &'a [f32],

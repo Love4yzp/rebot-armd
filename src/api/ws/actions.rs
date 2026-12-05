@@ -348,8 +348,8 @@ pub(super) enum PendingPlanKind {
 
 /// A macro action (crate::macro_action) checked under the lock, planned without it.
 pub(super) enum PendingMacro {
-    Grasp(crate::grasp::PendingGrasp),
-    Place(crate::place::PendingPlace),
+    Grasp(Box<crate::grasp::PendingGrasp>),
+    Place(Box<crate::place::PendingPlace>),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -361,8 +361,8 @@ pub(super) enum PlannedMacro {
 impl PendingMacro {
     pub(super) fn plan(self) -> Result<PlannedMacro, ArmError> {
         match self {
-            Self::Grasp(g) => crate::grasp::plan(g).map(PlannedMacro::Grasp),
-            Self::Place(p) => crate::place::plan(p).map(PlannedMacro::Place),
+            Self::Grasp(g) => crate::grasp::plan(*g).map(PlannedMacro::Grasp),
+            Self::Place(p) => crate::place::plan(*p).map(PlannedMacro::Place),
         }
     }
 }
@@ -1217,7 +1217,7 @@ pub(super) async fn handle_executor_ws_action(
             };
             let check = spawn_macro_check(
                 request_id_val,
-                PendingMacro::Grasp(pending),
+                PendingMacro::Grasp(Box::new(pending)),
                 local_generation,
                 ws_stamp,
                 recv_deps,
@@ -1234,7 +1234,7 @@ pub(super) async fn handle_executor_ws_action(
             };
             let check = spawn_macro_check(
                 request_id_val,
-                PendingMacro::Place(pending),
+                PendingMacro::Place(Box::new(pending)),
                 local_generation,
                 ws_stamp,
                 recv_deps,

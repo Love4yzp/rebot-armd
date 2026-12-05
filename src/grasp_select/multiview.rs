@@ -114,7 +114,7 @@ pub enum MultiviewResolution {
     None,
     /// Ref bound and passed quality gates; multiview evidence will be applied at `Target`
     /// construction (`evidence_from = "multiview"`).
-    Applied(MultiviewEvidence),
+    Applied(Box<MultiviewEvidence>),
     /// Ref bound cleanly to the target, but measurement quality or geometry agreement was too
     /// weak; discard multiview and replan single-view with full inflation, reporting `reason`.
     Fallback { reason: String },

@@ -573,7 +573,7 @@ pub fn resolve(
         FOOTPRINT_BOUND_MARGIN_M,
     );
     Ok((
-        MultiviewResolution::Applied(MultiviewEvidence {
+        MultiviewResolution::Applied(Box::new(MultiviewEvidence {
             measurement_ref: rec.measurement_ref,
             height_m: rec.height_m,
             height_interval_m: rec.height_interval_m,
@@ -592,7 +592,7 @@ pub fn resolve(
             footprint_method: rec.footprint_method,
             provider_instance_id: rec.provider_instance_id,
             ref_box_norm: rec.ref_box_norm,
-        }),
+        })),
         gate,
     ))
 }

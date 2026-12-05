@@ -291,7 +291,7 @@ fn attach_multiview_resolution(
 ) {
     let (mv, reason) = match res {
         crate::grasp_select::MultiviewResolution::None => return,
-        crate::grasp_select::MultiviewResolution::Applied(ev) => (Some(ev), None),
+        crate::grasp_select::MultiviewResolution::Applied(ev) => (Some(*ev), None),
         crate::grasp_select::MultiviewResolution::Fallback { reason } => (None, Some(reason)),
     };
     if let Some(pa) = pending.adaptive.as_mut() {

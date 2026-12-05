@@ -1157,7 +1157,7 @@ async fn fix3_item2_geometric_uniqueness_allows_far_same_label_and_refuses_near_
     // Helper: project a small non-overlapping box centred at a 3D point on mid-height plane.
     let z_mid = sc.setup.table_z_m + 0.020;
     let project_small_box = |xy: [f64; 2], half_n: f64| -> [f64; 4] {
-        let p = cam.to_norm(cam.project(&pose, &[xy[0], xy[1], z_mid]).unwrap());
+        let p = cam.to_norm(cam.project(pose, &[xy[0], xy[1], z_mid]).unwrap());
         [
             (p[0] - half_n).clamp(0.0, 1.0),
             (p[1] - half_n).clamp(0.0, 1.0),
