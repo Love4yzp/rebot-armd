@@ -569,3 +569,423 @@ fn pr4a_r2_single_source_sim_exposes_zero_post_call_mask() {
     assert_eq!(sim.shadow_ext().unwrap().enable_unproven_mask(), 0);
     assert_eq!(sim.shadow_ext().unwrap().enable_attempt_id(), 0);
 }
+
+/// R3 Test 1: Real Damiao RT enable partially dispatches (returns `Pending`), then a subsequent
+/// start is rejected early BEFORE attempt reset (production `EnableStart` + start tap flow).
+/// Must NEVER re-credit stale `Sent` bits from the pending attempt; must emit `Unknown` and mark
+/// the shadow interval unverifiable.
+#[test]
+fn pr4a_r3_damiao_rejected_start_while_partial_enable_pending_never_credits_stale_sent() {
+    use armd::driver::rt_contract::{ReleaseIo, RtDriverExt};
+    use armd::driver::TorqueProgress;
+    use std::sync::atomic::AtomicU64;
+
+    let clock = Arc::new(MockClock::new());
+    let bus = FakeCan::new(clock.clone());
+    let mut cfg = build_dm_config(true);
+    cfg.damiao_gripper = None;
+    let mut drv = build_dm_driver(bus.clone(), &cfg);
+    drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    ));
+    drv.set_shadow_enabled(true);
+    bus.with(|s| s.push_all_feedback());
+    let _ = drv.read_joint_states();
+    drv.set_torque(true).expect("seed Damiao verified modes");
+    drv.set_stopped_disable_gate(pr4a_make_rest_gate(6));
+    for _ in 0..4 {
+        clock.advance(Duration::from_millis(25));
+        bus.with(|s| {
+            s.set_pose(&[0.0; 7]);
+            s.push_all_feedback();
+        });
+        let _ = drv.read_joint_states();
+    }
+    drv.disable_torque(armd::driver::DisableKind::DisableRequested {
+        started_at: clock.now(),
+    })
+    .expect("disarm after mode seed");
+    clock.advance(Duration::from_millis(25));
+    bus.with(|s| s.push_all_feedback());
+    let _ = drv.read_joint_states();
+    drv.set_rt_mode(true);
+
+    let (mut rt, hub) =
+        ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+    let t1 = clock.now();
+    // Limit TX budget to 2 frames so axes 0..1 transmit CMD_ENABLE and attempt 1 stays Pending
+    // with `enable_dispatched_mask() == 0b000_0011` (NOT terminal).
+    drv.begin_release(ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: t1 + Duration::from_millis(12),
+        rx_remaining: 32,
+        tx_remaining: 2,
+    });
+    let r1 = drv.begin_torque_budgeted(true, 0);
+    assert!(
+        matches!(r1, Ok(TorqueProgress::Pending { .. })),
+        "attempt 1 must remain Pending after partial enable send: {r1:?}"
+    );
+    let dispatched_1 = drv.shadow_ext().unwrap().enable_dispatched_mask();
+    assert_eq!(
+        dispatched_1, 0b000_0011,
+        "attempt 1 must have partially dispatched axes 0..1 on wire"
+    );
+    // Production `enable_prepare.rs` sequence for attempt 1:
+    rt.enqueue_at(
+        t1,
+        ShadowInputKind::EnableStart {
+            live_op_id: 1,
+            enable_deadline_at: drv.shadow_ext().unwrap().active_enable_expires(),
+            live_refusal: None,
+            live_intent: TorqueIntent::On,
+            live_is_torqued: false,
+            live_stopped: false,
+        },
+    );
+    rt.tap_driver_torque_progress_post_call_in_phase(
+        &mut drv,
+        WriteKind::Enable,
+        0,
+        &r1,
+        7,
+        t1,
+        armd::torque::shadow_dispatch::ProgressTapPhase::Start,
+    );
+    let _ = drv.end_release();
+    rt.flush_and_drain_sync();
+    assert!(!hub.snapshot().ring.interval_unverifiable);
+
+    // Also verify direct `ReleaseTapBuffer::tap_torque_progress_post_call_in_phase(..., Start)`
+    // WITHOUT an intervening `EnableStart` reset rejects stale `attempt_id == active_attempt_id`.
+    let mut direct_tap = armd::torque::shadow_tap::ReleaseTapBuffer::new();
+    direct_tap.tap_torque_progress_post_call_in_phase(
+        &drv,
+        WriteKind::Enable,
+        0,
+        &r1,
+        7,
+        t1,
+        armd::torque::shadow_dispatch::ProgressTapPhase::Start,
+    );
+    let _ = direct_tap.sort_and_drain(|_, _| {});
+
+    // Attempt 2 starts while attempt 1 is STILL pending (never reached Done/Err):
+    // Damiao rejects at `if self.torque_hs.is_some()` BEFORE stamping a new attempt id or clearing masks.
+    clock.advance(Duration::from_millis(20));
+    let t2 = clock.now();
+    drv.begin_release(ReleaseIo {
+        release_seq: 2,
+        tx_cutoff: t2 + Duration::from_millis(12),
+        rx_remaining: 32,
+        tx_remaining: 16,
+    });
+    let r2 = drv.begin_torque_budgeted(true, 16);
+    assert!(
+        r2.is_err(),
+        "second enable start while partial attempt 1 is pending must be rejected: {r2:?}"
+    );
+    direct_tap.tap_torque_progress_post_call_in_phase(
+        &drv,
+        WriteKind::Enable,
+        0,
+        &r2,
+        7,
+        t2,
+        armd::torque::shadow_dispatch::ProgressTapPhase::Start,
+    );
+    let mut direct_sent = vec![0u32; 7];
+    let mut direct_unknown = vec![0u32; 7];
+    let _ = direct_tap.sort_and_drain(|_, kind| {
+        if let ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
+            kind: WriteKind::Enable,
+            target_mask,
+            outcomes,
+            ..
+        }) = kind
+        {
+            for ch in 0..7 {
+                if target_mask.contains(ch as u8) {
+                    match outcomes[ch] {
+                        MotorWriteOutcome::Sent => direct_sent[ch] += 1,
+                        MotorWriteOutcome::Unknown => direct_unknown[ch] += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!(direct_sent, vec![0; 7], "direct Start tap without EnableStart reset must NOT emit stale Sent");
+    assert_eq!(direct_unknown, vec![1; 7], "direct Start tap without fresh attempt stamp must emit Unknown");
+
+    // Exact production `enable_prepare.rs:719-737` sequence: EnableStart resets active tracking,
+    // then the explicit Start tap runs on the rejected result.
+    rt.enqueue_at(
+        t2,
+        ShadowInputKind::EnableStart {
+            live_op_id: 2,
+            enable_deadline_at: None,
+            live_refusal: None,
+            live_intent: TorqueIntent::On,
+            live_is_torqued: false,
+            live_stopped: false,
+        },
+    );
+    rt.tap_driver_torque_progress_post_call_in_phase(
+        &mut drv,
+        WriteKind::Enable,
+        0,
+        &r2,
+        7,
+        t2,
+        armd::torque::shadow_dispatch::ProgressTapPhase::Start,
+    );
+    let pending = rt.test_commit_and_peek_pending();
+    let mut sent = vec![0u32; 7];
+    let mut unknown = vec![0u32; 7];
+    for (_, _, _, _, kind) in &pending {
+        if let ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
+            kind: WriteKind::Enable,
+            target_mask,
+            outcomes,
+            ..
+        }) = kind
+        {
+            for ch in 0..7 {
+                if target_mask.contains(ch as u8) {
+                    match outcomes[ch] {
+                        MotorWriteOutcome::Sent => sent[ch] += 1,
+                        MotorWriteOutcome::Unknown => unknown[ch] += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        sent,
+        vec![0; 7],
+        "rejected start while partial enable is pending must NEVER credit stale Sent: sent={sent:?}"
+    );
+    assert_eq!(
+        unknown,
+        vec![1; 7],
+        "rejected start without fresh attempt stamp must record Unknown for all axes: unknown={unknown:?}"
+    );
+    let _ = drv.end_release();
+    rt.flush_and_drain_sync();
+    assert!(
+        hub.snapshot().ring.interval_unverifiable,
+        "Unknown from rejected start must mark interval unverifiable"
+    );
+}
+
+/// R3 Test 2: Legacy Feetech `legacy_write_all` writes a non-empty prefix and then returns an error
+/// (`WouldBlock` or `Io(BrokenPipe)`). Transport behavior stays unchanged, and the staged enable
+/// write result MUST record `MotorWriteOutcome::Unknown` (with `ambiguous_gap: true`) so the
+/// comparator marks the interval unverifiable instead of entering comparison.
+#[test]
+fn pr4a_r3_legacy_feetech_prefix_write_error_stages_unknown_and_marks_unverifiable() {
+    use armd::protocol::feetech as ft_wire;
+    use armd::torque::shadow::ShadowEventKind;
+    use armd::transport::{DriverClock, Transport, TransportError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PrefixFailFtBus {
+        clock: Arc<MockClock>,
+        rx: VecDeque<u8>,
+        fail_with_would_block: bool,
+        prefix_written: Arc<AtomicUsize>,
+        torque_enable_write_calls: usize,
+    }
+    impl PrefixFailFtBus {
+        fn respond_read(&mut self, data: &[u8]) {
+            if data.len() >= 6 && data[0] == 0xFF && data[1] == 0xFF {
+                let push_resp = |rx: &mut VecDeque<u8>, id: u8, params: &[u8]| {
+                    let len = (params.len() + 2) as u8;
+                    let mut pkt = vec![0xFF, 0xFF, id, len, 0x00];
+                    pkt.extend_from_slice(params);
+                    let sum: u8 = pkt[2..].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+                    pkt.push(!sum);
+                    rx.extend(pkt);
+                };
+                if data[4] == ft_wire::INST_READ && data.len() >= 7 {
+                    let mut p = vec![0u8; data[6] as usize];
+                    if p.len() >= 2 {
+                        p[0..2].copy_from_slice(&2048u16.to_le_bytes());
+                    }
+                    push_resp(&mut self.rx, data[2], &p);
+                } else if data[4] == ft_wire::INST_SYNC_READ && data.len() >= 8 {
+                    let count = data[6] as usize;
+                    for &sid in &data[7..data.len() - 1] {
+                        let mut p = vec![0u8; count];
+                        if p.len() >= 2 {
+                            p[0..2].copy_from_slice(&2048u16.to_le_bytes());
+                        }
+                        push_resp(&mut self.rx, sid, &p);
+                    }
+                }
+            }
+        }
+    }
+    impl Transport for PrefixFailFtBus {
+        fn read(&mut self, b: &mut [u8]) -> Result<usize, TransportError> {
+            let n = b.len().min(self.rx.len());
+            if n == 0 {
+                return Err(TransportError::WouldBlock);
+            }
+            for x in b.iter_mut().take(n) {
+                *x = self.rx.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+        fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> {
+            let is_torque_enable = d.len() >= 7
+                && d[0] == 0xFF
+                && d[1] == 0xFF
+                && d[4] == ft_wire::INST_WRITE
+                && d[5] == ft_wire::REG_TORQUE_ENABLE
+                && d[6] == 1;
+            if is_torque_enable && self.torque_enable_write_calls == 0 {
+                self.torque_enable_write_calls = 1;
+                let prefix = 3.min(d.len());
+                self.prefix_written.fetch_add(prefix, Ordering::SeqCst);
+                return Ok(prefix);
+            }
+            if self.torque_enable_write_calls == 1 {
+                self.torque_enable_write_calls = 2;
+                return if self.fail_with_would_block {
+                    Err(TransportError::WouldBlock)
+                } else {
+                    Err(TransportError::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "serial cable unplugged mid-frame",
+                    )))
+                };
+            }
+            self.respond_read(d);
+            Ok(d.len())
+        }
+        fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn clock(&self) -> Option<Arc<dyn DriverClock>> {
+            Some(self.clock.clone() as Arc<dyn DriverClock>)
+        }
+    }
+
+    for fail_with_would_block in [true, false] {
+        let clock = Arc::new(MockClock::new());
+        let prefix_written = Arc::new(AtomicUsize::new(0));
+        let mut drv = FeetechArmDriver::new(
+            PrefixFailFtBus {
+                clock: clock.clone(),
+                rx: VecDeque::new(),
+                fail_with_would_block,
+                prefix_written: prefix_written.clone(),
+                torque_enable_write_calls: 0,
+            },
+            vec![1, 2],
+        )
+        .with_tx_echo(Some(false))
+        .with_calibrated(true);
+        drv.set_shadow_enabled(true);
+        let _ = drv.read_joint_states().expect("initial legacy Feetech feedback");
+
+        let cfg = build_feetech_6dof_config(true);
+        let (mut rt, hub) = ShadowRuntime::new_with_hub(
+            &cfg,
+            true,
+            VendorKind::Feetech,
+            true,
+            Some(clock.clone()),
+        );
+        let now = clock.now();
+        rt.enqueue_at(
+            now,
+            ShadowInputKind::EnableStart {
+                live_op_id: 1,
+                enable_deadline_at: None,
+                live_refusal: None,
+                live_intent: TorqueIntent::On,
+                live_is_torqued: false,
+                live_stopped: false,
+            },
+        );
+        let res = drv.set_torque(true);
+        assert!(
+            res.is_err(),
+            "legacy Feetech set_torque(true) must fail after prefix write error (would_block={fail_with_would_block})"
+        );
+        assert_eq!(
+            prefix_written.load(Ordering::SeqCst),
+            3,
+            "transport write_all must preserve prefix write before error"
+        );
+        rt.drain_from_driver(&mut drv);
+        let pending = rt.test_commit_and_peek_pending();
+        let enable_writes: Vec<_> = pending
+            .iter()
+            .filter_map(|(_, _, _, _, kind)| match kind {
+                ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
+                    kind: WriteKind::Enable,
+                    target_mask,
+                    outcomes,
+                    ambiguous_gap,
+                    ..
+                }) => Some((*target_mask, *outcomes, *ambiguous_gap)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(enable_writes.len(), 1, "expected 1 staged Enable write result");
+        let (mask, outcomes, ambig_gap) = enable_writes[0];
+        assert!(mask.contains(0));
+        assert_eq!(
+            outcomes[0],
+            MotorWriteOutcome::Unknown,
+            "legacy_write_all error after prefix write must stage Unknown (would_block={fail_with_would_block}), got {:?}",
+            outcomes[0]
+        );
+        assert!(ambig_gap, "legacy_write_all unproven write must set ambiguous_gap=true");
+        rt.flush_and_drain_sync();
+        let snap = hub.snapshot();
+        assert!(
+            snap.ring.interval_unverifiable,
+            "Unknown staged from legacy Feetech must mark interval unverifiable"
+        );
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(ShadowEventKind::WriteEnable)
+                .comparisons,
+            0,
+            "unproven legacy Feetech write must NOT enter comparison"
+        );
+    }
+}
+
+/// R3 Test 3: `scripts/gen_v166_parity_fixture.sh` must be pinned to `v1.6.6` (`9eceb2df`) and
+/// reject non-v1.6.6 ref arguments with exit code 2 before touching git or the fixture.
+#[test]
+fn pr4a_r3_gen_v166_parity_fixture_script_rejects_other_refs() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let script = std::path::Path::new(manifest_dir).join("scripts/gen_v166_parity_fixture.sh");
+    for bad_ref in ["v0.0.0-not-v166", "HEAD"] {
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .arg(bad_ref)
+            .output()
+            .expect("run gen_v166_parity_fixture.sh with non-v1.6.6 ref");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "script must reject ref {bad_ref:?} with exit code 2 (got {:?}, stderr={stderr})",
+            out.status.code()
+        );
+        assert!(
+            stderr.contains("v1.6.6") && stderr.contains("9eceb2df"),
+            "script rejection stderr for {bad_ref:?} must state pinned v1.6.6 / 9eceb2df: {stderr}"
+        );
+    }
+}

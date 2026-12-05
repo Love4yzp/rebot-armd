@@ -6,10 +6,32 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-TAG="${1:-v1.6.6}"
-OUT_PATH="${2:-${REPO_ROOT}/tests/fixtures/torque_pr4a_v166_wire_parity.json}"
+readonly TAG="v1.6.6"
+readonly PINNED_COMMIT="9eceb2df01a6b82a1d43c3e0d3d2bfe3f5a25867"
+OUT_PATH="${REPO_ROOT}/tests/fixtures/torque_pr4a_v166_wire_parity.json"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --out)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --out requires a destination path" >&2
+                exit 2
+            fi
+            OUT_PATH="$2"
+            shift 2
+            ;;
+        *)
+            echo "error: ref is pinned to ${TAG} (${PINNED_COMMIT}); rejecting argument '$1' (only optional --out <path> is allowed)" >&2
+            exit 2
+            ;;
+    esac
+done
 
 TAG_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --verify "${TAG}^{commit}")"
+if [[ "${TAG_COMMIT}" != "${PINNED_COMMIT}" ]]; then
+    echo "error: tag ${TAG} resolved to ${TAG_COMMIT}, expected pinned commit ${PINNED_COMMIT}" >&2
+    exit 1
+fi
 TMP_WT="$(mktemp -d "${TMPDIR:-/tmp}/armd-v166-parity-XXXXXX")"
 
 cleanup() {
