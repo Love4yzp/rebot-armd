@@ -281,7 +281,7 @@ impl GateCamera {
             image_size_px: self.cam.size,
             detections,
             depth: depth_info,
-            model_generation: None,
+            model_generation: None, instance_id: None
         }
     }
 }

@@ -207,7 +207,7 @@ impl SimCamera {
         }
         let captured_at = if self.stale.load(Ordering::SeqCst) { captured - Duration::from_secs(30) } else { captured };
         let model_generation = (*self.frame_generation.lock().unwrap()).or_else(|| self.models.lock().unwrap().as_ref().map(|m| m.generation));
-        DetectionFrame { frame_id, captured_at, policy_captured_at: Some(captured_at), image_size_px: self.cam.size, detections, depth, model_generation }
+        DetectionFrame { frame_id, captured_at, policy_captured_at: Some(captured_at), image_size_px: self.cam.size, detections, depth, model_generation, instance_id: None }
     }
 
     /// Image angle (deg, [-90, 90)) of the object's long side when the rig reports one.

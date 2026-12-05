@@ -440,7 +440,7 @@ impl DetectionSource for DualGraspSim {
                 image_size_px: cam.size,
                 detections: vec![det],
                 depth,
-                model_generation: None,
+                model_generation: None, instance_id: None
             }))
         })
     }

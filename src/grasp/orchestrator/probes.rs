@@ -19,9 +19,28 @@ impl Orchestrator {
     /// image: one fresh frame must show it (else TARGET_LOST / DETECTION_UNAVAILABLE), within
     /// `recheck_tol_px` of the projection (else TARGET_DISPLACED). Records the box centre minus
     /// `grip_px` as `final_offset_px`. Nothing is checked when the target is not expected in view.
-    pub(super) async fn recheck(&self, label: &str, last: &Detection, t: &Vec3, grip_px: [f64; 2], since: Instant, after: &mut Option<u64>) -> Result<(), Stop> {
+    pub(super) async fn recheck(
+        &self,
+        label: &str,
+        last: &Detection,
+        t: &Vec3,
+        grip_px: [f64; 2],
+        since: Instant,
+        after: &mut Option<u64>,
+        multiview: Option<&crate::grasp_select::multiview::MultiviewEvidence>,
+    ) -> Result<(), Stop> {
         let pose = self.pose().await;
-        let Some(p) = self.cam.project(&pose, t) else { return Ok(()) };
+        let in_frame = |q: [f64; 2]| {
+            q[0] >= 0.0 && q[0] <= self.cam.size[0] && q[1] >= 0.0 && q[1] <= self.cam.size[1]
+        };
+        let Some(p_top) = self.cam.project(&pose, t) else { return Ok(()) };
+        if !in_frame(p_top) { return Ok(()); }
+        let p = if let Some(mv) = multiview {
+            let mid = [t[0], t[1], mv.table_base_z_m + 0.5 * mv.height_m];
+            self.cam.project(&pose, &mid).filter(|&q| in_frame(q)).unwrap_or(p_top)
+        } else {
+            p_top
+        };
         if !(p[0] >= 0.0 && p[0] <= self.cam.size[0] && p[1] >= 0.0 && p[1] <= self.cam.size[1]) { return Ok(()); }
         let mut tracker = Tracker { label: label.to_string(), predicted: last.box_norm, gate_px: self.setup.acquire_dist_px };
         tracker.predict_at(self.cam.to_norm(p));
@@ -806,7 +825,13 @@ impl Orchestrator {
     /// then `box`): the detector angle when the centring frames carry one with
     /// `angle_conf >= align_min_angle_conf`, else ±pi/2 from the box aspect. No turn when the
     /// last box is unreliable ([`align_guard`]) or no candidate fits J6's limits.
-    pub(super) async fn align_turn(&self, c: &Centred, plane: f64, tilted: bool) -> (Option<f64>, String) {
+    pub(super) async fn align_turn(
+        &self,
+        c: &Centred,
+        plane: f64,
+        tilted: bool,
+        multiview: Option<&crate::grasp_select::multiview::MultiviewEvidence>,
+    ) -> (Option<f64>, String) {
         let pose = self.pose().await;
         let (q_roll, lim, sign) = if self.is_executor() {
             match (self.sup.hub().prep_env(), self.sup.hub().latest()) {
@@ -875,6 +900,30 @@ impl Orchestrator {
             if let Some(spread) = out.angle_spread_deg { a.angle_spread_deg = Some(spread as f32); }
             a.yaw_estimates = out.entries.clone();
         }).await;
+        // When validated multiview OBB evidence is active, prefer its 3D `minAreaRect` face axis
+        // (matching dry-run `resolve_top_down_alignment`) so near-square boxes do not inherit a
+        // noisy 45° 2D PCA / axis-aligned bbox yaw (Sim (b)).
+        if let Some(mv) = multiview {
+            let axis = mv.yaw_axis();
+            let long = [axis[0], axis[1], 0.0];
+            let t0 = if tilted {
+                roll_about_tool_across_long_side(&pose.r, long)
+            } else {
+                roll_across_long_side(kinematics::column(&pose.r, 1), long)
+            };
+            let pi = std::f64::consts::PI;
+            if let Some(t) = [t0, t0 + pi, t0 - pi]
+                .into_iter()
+                .filter(|t| room(*t))
+                .min_by(|x, y| x.abs().total_cmp(&y.abs()))
+            {
+                return if t.abs() >= 1e-3 {
+                    (Some(t), "turned:multiview".into())
+                } else {
+                    (None, "kept:multiview".into())
+                };
+            }
+        }
         (out.turn, out.align)
     }
 

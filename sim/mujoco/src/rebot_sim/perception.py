@@ -29,6 +29,7 @@ import queue
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1010,20 +1011,17 @@ class Perception:
         self.depth_model = self._depth
         self.catalogue = {n: v for n, v in MODELS.items() if n != "depth" or self._depth}
         self.generation = 0
+        self.instance_id = f"sim-{uuid.uuid4().hex[:12]}"
         self.swap: dict | None = None  # the pending swap: {"detector"?: name|None, "depth"?: name|None}
         self.swap_state = "idle"
         self.mode, self.enabled, self.last_active = "off", False, "yolo"
         self.subs: dict[str, dict] = {}
         self._ids = itertools.count(1)
         self.cond = threading.Condition()
-        self.frame: dict | None = (
-            None  # newest rendered frame: id, ts_ms, mono, detections
-        )
+        self.frame: dict | None = None  # newest rendered frame: id, ts_ms, mono, detections
         self.latest: dict | None = None  # newest published result
         self.triggers = 0
-        self.pending: list[
-            dict
-        ] = []  # registered triggers: {"called": mono, "pipelines": [...]}
+        self.pending: list[dict] = []  # registered triggers: {"called": mono, "pipelines": [...]}
         self.mask_focus: dict | None = None
         self._gate = 0.0  # mono of the last frame the continuous rate let through
         self.frames_in: list[float] = []
@@ -1249,6 +1247,7 @@ class Perception:
         inf_ms = round(float(frame.get("inference_time_ms", 0.1)), 3)
         body = {
             "api_version": API_VERSION,
+            "instance_id": self.instance_id,
             "success": True,
             "mode": self.mode,
             "frame_id": frame["frame_id"],
@@ -1669,18 +1668,34 @@ class PerceptionServer:
         if path == "/sim/reset" and method == "POST":
             seed = body.get("seed")
             _validate_optional_seed(seed)
+            poses = body.get("poses")
+            if poses is not None:
+                if not isinstance(poses, list) or not poses:
+                    raise ValueError("poses must be a non-empty list of [x, y, yaw]")
+                for item in poses:
+                    if not isinstance(item, list) or len(item) != 3 or any(
+                        isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+                        for v in item
+                    ):
+                        raise ValueError("each pose in poses must be three finite numbers [x, y, yaw]")
+            kwargs: dict[str, Any] = {}
             if "dr" in body:
-                dr_cfg = DomainRandomizationConfig.from_dict(body.get("dr"))
+                kwargs["dr"] = DomainRandomizationConfig.from_dict(body.get("dr"))
+            if poses is not None:
+                kwargs["poses"] = poses
+            if kwargs:
                 if not hasattr(self.sim, "request_reset"):
                     return 404, {"error": "not found"}
                 import inspect
 
                 sig = inspect.signature(self.sim.request_reset)
-                if "dr" not in sig.parameters and not any(
+                has_varkw = any(
                     par.kind == inspect.Parameter.VAR_KEYWORD for par in sig.parameters.values()
-                ):
-                    raise ValueError("simulator does not support per-reset dr config")
-                out = self.sim.request_reset(seed, dr=dr_cfg)
+                )
+                for key in kwargs:
+                    if key not in sig.parameters and not has_varkw:
+                        raise ValueError(f"simulator does not support per-reset {key} config")
+                out = self.sim.request_reset(seed, **kwargs)
             else:
                 out = self.sim.request_reset(seed)
             return (500 if "error" in out else 200), out
@@ -2417,8 +2432,10 @@ class CameraRig:
                 self._registered_detectors[str(detector_id)] = entry
         return self._apply_detector_entry(entry, labels=eff_labels)
 
-    def request_reset(self, seed, dr: DomainRandomizationConfig | None = None):
-        if dr is not None:
+    def request_reset(self, seed, dr: DomainRandomizationConfig | None = None, poses=None):
+        if poses is not None:
+            out = self.link.call(("reset", seed, dr.to_dict() if dr is not None else None, poses))
+        elif dr is not None:
             out = self.link.call(("reset", seed, dr.to_dict()))
         else:
             out = self.link.call(("reset", seed))

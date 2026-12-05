@@ -723,6 +723,7 @@ impl PhaseBVision {
             detections,
             depth: None,
             model_generation,
+            instance_id: None,
         }
     }
 }

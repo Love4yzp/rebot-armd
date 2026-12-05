@@ -274,7 +274,7 @@ fn tracker_widens_the_gate_for_a_box_at_the_border() {
     let setup = GraspSetup::default();
     let frame = |b: [f64; 4]| {
         let now = Instant::now();
-        DetectionFrame { frame_id: 1, captured_at: now, policy_captured_at: Some(now), image_size_px: [640.0, 360.0], detections: vec![Detection { label: "cube".into(), ..det(b, None) }], depth: None, model_generation: None }
+        DetectionFrame { frame_id: 1, captured_at: now, policy_captured_at: Some(now), image_size_px: [640.0, 360.0], detections: vec![Detection { label: "cube".into(), ..det(b, None) }], depth: None, model_generation: None , instance_id: None}
     };
     // predicted cut box (v 0.9..1.0) after a step; the box seen whole is 96 px higher
     let seen = frame([0.4, 300.0 / 360.0 - 0.3, 0.5, 300.0 / 360.0]);

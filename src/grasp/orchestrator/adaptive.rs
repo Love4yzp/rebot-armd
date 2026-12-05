@@ -587,6 +587,18 @@ impl Orchestrator {
                     (wpts, "box")
                 }
             };
+            let fresh_poly = if let Some(mv_fp) = route.multiview_footprint_poly.as_ref() {
+                let clipped = crate::grasp_select::multiview::clip_polygon_to_convex(&fresh_poly, mv_fp);
+                if clipped.len() < 3 || crate::grasp_select::geometry::signed_area(&clipped).abs() < 1e-6 {
+                    return Err(fail(
+                        "TARGET_DISPLACED",
+                        format!("[{phase}] fresh detection of '{label}' does not overlap measured multiview footprint"),
+                    ));
+                }
+                clipped
+            } else {
+                fresh_poly
+            };
             let cap = self.effective_max_grasp_width_cap().await;
             let open_w = match open_width_override {
                 Some(w) => w,

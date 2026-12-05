@@ -93,6 +93,8 @@ pub struct DetectionFrame {
     pub depth: Option<DepthFrameInfo>,
     /// `model_generation`: the provider's model set the frame ran with, when reported.
     pub model_generation: Option<u64>,
+    /// `instance_id`: provider process identity reported with this frame, when present.
+    pub instance_id: Option<String>,
 }
 
 /// A provider's vision mode (`GET /api/mode` of rebot-vision).

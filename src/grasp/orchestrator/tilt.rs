@@ -17,9 +17,10 @@ impl Orchestrator {
         c: &Centred,
         plane: f64,
         tilted: bool,
+        multiview: Option<&crate::grasp_select::multiview::MultiviewEvidence>,
     ) -> (Option<f64>, String) {
         let (turn, align) = if self.setup.align_j6 {
-            self.align_turn(c, plane, tilted).await
+            self.align_turn(c, plane, tilted, multiview).await
         } else {
             (None, "off".to_string())
         };
@@ -95,6 +96,7 @@ impl Orchestrator {
         plane: f64,
         close_h: f64,
         tilt_deg: f64,
+        multiview: Option<&crate::grasp_select::multiview::MultiviewEvidence>,
     ) -> Result<(Vec3, String), Stop> {
         let vertical = self.tcp_pose().await;
         let contact = [vertical.p[0], vertical.p[1], self.setup.table_z_m + close_h];
@@ -111,7 +113,7 @@ impl Orchestrator {
         )
         .await?;
         self.report_tool_tilt(tilt_deg).await;
-        let (turn, align) = self.choose_alignment(centred, plane, true).await;
+        let (turn, align) = self.choose_alignment(centred, plane, true, multiview).await;
         if let Some(turn) = turn {
             self.move_arm_in(
                 GoalFrame::Tcp,

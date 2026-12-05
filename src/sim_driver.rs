@@ -19,7 +19,7 @@
 //!   "q":[..],"dq":[..],"tau":[..],"temp":[..],"t":s}` with one entry per joint.
 //!   `enable_seq` and per-axis `mode_seq` attribute applied state to the commands that set it.
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,11 @@ pub const DEFAULT_SIM_ADDR: &str = "127.0.0.1:47600";
 /// Feedback older than this is not valid (`is_feedback_valid` false, enable state
 /// Unknown); the supervisor's own BUS_LOSS bound then applies to the ages.
 pub const SIM_FEEDBACK_STALE: Duration = Duration::from_millis(200);
+/// Consecutive transient misses (RT RX-lock contention or late feedback sample) required before
+/// `SimArmDriver::enable_state()` drops a previously confirmed torque state to `Unknown`.
+/// Real drivers are untouched; peer identity / `enable_seq` mismatches and strict RT evidence
+/// (`torque_evidence_into`, `acked`) still fail closed immediately on a single miss.
+const SIM_TORQUE_PROOF_MISS_THRESHOLD: u8 = 3;
 /// Feedback poll interval. Polling never assigns or transfers a writer.
 const KEEPALIVE: Duration = Duration::from_millis(20);
 const ENABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(80);
@@ -153,6 +158,16 @@ struct SimCommandRef<'a> {
     hold_targets: Option<&'a [Option<SimTarget>]>,
 }
 
+#[derive(Clone, Copy)]
+enum TorqueProofStatus {
+    Confirmed(StateStamp, Instant),
+    /// Transient miss: RT `try_lock()` contended or the confirmed peer's latest sample is late.
+    TransientMiss,
+    /// Hard mismatch: missing state, `enable_seq == 0`, peer session/writer/enable_seq mismatch,
+    /// or handshake ack past deadline. Always fails closed immediately.
+    Mismatch,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendGate {
     /// Target write: inhibited while an unapplied urgent E-stop is pending (an applied E-stop
@@ -183,6 +198,14 @@ pub struct SimArmDriver {
     enable_requested: bool,
     /// Seq of the last enable / disable command; enable state is Unknown until acked.
     enable_seq: u64,
+    /// Incremented once per `read_joint_states_into` poll so multiple `enable_state()` reads in
+    /// the same control tick count as at most one transient torque-proof miss.
+    rx_poll_epoch: u64,
+    /// Sim-only transient miss grace state for `enable_state()` (lock-free, zero-alloc).
+    last_confirmed_torque_seq: AtomicU64,
+    last_confirmed_torque_enabled: AtomicBool,
+    torque_proof_misses: AtomicU8,
+    torque_proof_miss_epoch: AtomicU64,
     writer_session: u64,
     writer_id: u64,
     modes: Vec<JointMode>,
@@ -503,6 +526,9 @@ impl SimArmDriver {
         // stamp before it can read evidence again, and RX only updates its separate snapshot.
         if enable.is_some() {
             self.enable_seq = next_seq;
+            self.last_confirmed_torque_seq.store(0, Ordering::Relaxed);
+            self.torque_proof_misses.store(0, Ordering::Relaxed);
+            self.torque_proof_miss_epoch.store(u64::MAX, Ordering::Relaxed);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.shadow_staging.is_enabled() {
@@ -759,23 +785,84 @@ impl SimArmDriver {
         self.torque_proof(None)
     }
 
-    fn torque_proof(&self, ack_deadline: Option<Instant>) -> Option<(StateStamp, Instant)> {
+    fn torque_proof_status(&self, ack_deadline: Option<Instant>) -> TorqueProofStatus {
+        if self.enable_seq == 0 {
+            return TorqueProofStatus::Mismatch;
+        }
         // An owner-local snapshot can outlive a peer restart or writer handoff.
         // Read the proof and current RX identity under the same guard.
         let rx = if self.writer.is_rt() {
-            self.shared.try_lock().ok()?
+            match self.shared.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return TorqueProofStatus::TransientMiss,
+                Err(std::sync::TryLockError::Poisoned(_)) => return TorqueProofStatus::Mismatch,
+            }
         } else {
-            self.shared.lock().ok()?
+            match self.shared.lock() {
+                Ok(guard) => guard,
+                Err(_) => return TorqueProofStatus::Mismatch,
+            }
         };
-        let state = StateStamp::from(rx.latest.as_ref()?);
-        let received_at = rx.received_at?;
-        (self.enable_seq != 0
-            && state.session == self.writer_session
-            && state.writer_id == self.writer_id
-            && state.enable_seq == self.enable_seq
-            && ack_deadline.is_none_or(|deadline| rx.enable_ack_at.is_some_and(|at| at <= deadline))
-            && received_at.elapsed() <= SIM_FEEDBACK_STALE)
-            .then_some((state, received_at))
+        let Some(latest) = rx.latest.as_ref() else {
+            return TorqueProofStatus::Mismatch;
+        };
+        let Some(received_at) = rx.received_at else {
+            return TorqueProofStatus::Mismatch;
+        };
+        let state = StateStamp::from(latest);
+        if state.session != self.writer_session
+            || state.writer_id != self.writer_id
+            || state.enable_seq != self.enable_seq
+            || !ack_deadline.is_none_or(|deadline| rx.enable_ack_at.is_some_and(|at| at <= deadline))
+        {
+            return TorqueProofStatus::Mismatch;
+        }
+        if received_at.elapsed() > SIM_FEEDBACK_STALE {
+            return TorqueProofStatus::TransientMiss;
+        }
+        TorqueProofStatus::Confirmed(state, received_at)
+    }
+
+    fn torque_proof(&self, ack_deadline: Option<Instant>) -> Option<(StateStamp, Instant)> {
+        match self.torque_proof_status(ack_deadline) {
+            TorqueProofStatus::Confirmed(state, received_at) => Some((state, received_at)),
+            TorqueProofStatus::TransientMiss | TorqueProofStatus::Mismatch => None,
+        }
+    }
+
+    /// Sim-only torque-proof check for `enable_state()`: tolerates up to
+    /// `SIM_TORQUE_PROOF_MISS_THRESHOLD - 1` consecutive transient misses (a single late sample
+    /// under host load or RT `try_lock()` contention against `armd-sim-rx`) once the current
+    /// `enable_seq` has been confirmed. Hard identity / sequence mismatches fail closed at once.
+    fn confirmed_torque_for_enable_state(&self) -> Option<bool> {
+        match self.torque_proof_status(None) {
+            TorqueProofStatus::Confirmed(state, _) => {
+                self.last_confirmed_torque_seq.store(self.enable_seq, Ordering::Relaxed);
+                self.last_confirmed_torque_enabled.store(state.enabled, Ordering::Relaxed);
+                self.torque_proof_misses.store(0, Ordering::Relaxed);
+                self.torque_proof_miss_epoch.store(u64::MAX, Ordering::Relaxed);
+                Some(state.enabled)
+            }
+            TorqueProofStatus::TransientMiss => {
+                if self.last_confirmed_torque_seq.load(Ordering::Relaxed) != self.enable_seq {
+                    return None;
+                }
+                let epoch = self.rx_poll_epoch;
+                let misses = if self.torque_proof_miss_epoch.swap(epoch, Ordering::Relaxed) != epoch {
+                    self.torque_proof_misses.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+                } else {
+                    self.torque_proof_misses.load(Ordering::Relaxed)
+                };
+                (misses < SIM_TORQUE_PROOF_MISS_THRESHOLD)
+                    .then(|| self.last_confirmed_torque_enabled.load(Ordering::Relaxed))
+            }
+            TorqueProofStatus::Mismatch => {
+                self.last_confirmed_torque_seq.store(0, Ordering::Relaxed);
+                self.torque_proof_misses.store(0, Ordering::Relaxed);
+                self.torque_proof_miss_epoch.store(u64::MAX, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     fn snapshot(&self) -> (Option<SimState>, Option<Duration>) {
@@ -907,13 +994,15 @@ impl ArmDriver for SimArmDriver {
         let observed = if self.enable_seq == 0 {
             // Initial telemetry is useful to legacy callers, but is never torque evidence.
             let (state, rx, _) = self.rx_metadata();
-            state.filter(|_| rx.is_some_and(|rx| rx.elapsed() <= SIM_FEEDBACK_STALE))
+            state
+                .filter(|_| rx.is_some_and(|rx| rx.elapsed() <= SIM_FEEDBACK_STALE))
+                .map(|state| state.enabled)
         } else {
-            self.confirmed_torque().map(|(state, _)| state)
+            self.confirmed_torque_for_enable_state()
         };
         match observed {
-            Some(state) if state.enabled => EnableState::Enabled,
-            Some(_) => EnableState::Disabled,
+            Some(true) => EnableState::Enabled,
+            Some(false) => EnableState::Disabled,
             None => EnableState::Unknown,
         }
     }
@@ -1048,6 +1137,7 @@ impl ArmDriver for SimArmDriver {
     }
 
     fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
+        self.rx_poll_epoch = self.rx_poll_epoch.wrapping_add(1);
         self.refresh_from_rx();
         out.clear();
         out.extend_from_slice(&self.cached);

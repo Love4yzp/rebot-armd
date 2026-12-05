@@ -19,6 +19,12 @@ impl ArmSupervisor {
         }
     }
 
+    /// Off-RT sidecar store of published `measure_multiview` evidence records (`measurement_ref`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn multiview_evidence(&self) -> &Arc<crate::measure_multiview::MultiviewEvidenceStore> {
+        &self.multiview_evidence
+    }
+
     /// Owner-aware readback of the measurement payload recorded for action `id`.
     /// Never touches `SupervisorLock` when `OWNER_EXECUTOR` is active.
     pub async fn action_measurement(&self, id: u64) -> Option<serde_json::Value> {

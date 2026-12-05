@@ -429,6 +429,8 @@ impl ArmSupervisor {
             watchdog_park_planning: Arc::new(AtomicBool::new(false)),
             executor_hover_jobs: std::sync::Mutex::new(Vec::new()),
             #[cfg(not(target_arch = "wasm32"))]
+            multiview_evidence: Arc::new(crate::measure_multiview::MultiviewEvidenceStore::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             executor_recorder: Arc::new(crate::teach::ExecutorRecorder::new()),
             legacy_torque_deadline_override_ms: AtomicU64::new(0),
             legacy_torque_notify: Arc::new(tokio::sync::Notify::new()),

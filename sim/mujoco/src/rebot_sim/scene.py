@@ -157,6 +157,23 @@ def sample_poses(objects: list[SceneObject], seed: int | None) -> list[tuple[flo
     return poses
 
 
+def validate_poses(objects: list[SceneObject], poses) -> list[tuple[float, float, float]]:
+    """Validate explicit `(x, y, yaw)` poses (one per object)."""
+    if not isinstance(poses, (list, tuple)) or len(poses) != len(objects):
+        raise ValueError(f"poses must have {len(objects)} [x, y, yaw] entries")
+    out: list[tuple[float, float, float]] = []
+    for item in poses:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            raise ValueError("each pose must be [x, y, yaw]")
+        vals: list[float] = []
+        for v in item:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                raise ValueError("pose values must be finite numbers")
+            vals.append(float(v))
+        out.append((vals[0], vals[1], vals[2]))
+    return out
+
+
 class Scene:
     """Object poses in a model/data pair: reset by seed, report state."""
 
@@ -185,11 +202,11 @@ class Scene:
         self.table_id = model.geom("table").id
         self.seed: int | None = None
 
-    def reset(self, data: mujoco.MjData, seed: int | None) -> None:
-        """Place the objects for `seed` at rest (zero velocity); the arm is not touched."""
-        poses = sample_poses(self.objects, seed)  # raises on a bad seed before anything changes
+    def reset(self, data: mujoco.MjData, seed: int | None, poses=None) -> None:
+        """Place the objects for `seed` (or explicit `poses`) at rest; the arm is not touched."""
+        resolved = validate_poses(self.objects, poses) if poses is not None else sample_poses(self.objects, seed)
         self.seed = seed
-        for obj, qa, va, (x, y, yaw) in zip(self.objects, self.qpos, self.qvel, poses):
+        for obj, qa, va, (x, y, yaw) in zip(self.objects, self.qpos, self.qvel, resolved):
             data.qpos[qa:qa + 7] = [x, y, obj.rest_z, math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]
             data.qvel[va:va + 6] = 0.0
         mujoco.mj_forward(self.model, data)

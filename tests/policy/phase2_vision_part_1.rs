@@ -368,7 +368,7 @@
                         image_size_px: [640.0, 360.0],
                         detections: vec![make_detection("cube", 0.9, [0.2, 0.3, 0.6, 0.5])],
                         depth: None,
-                        model_generation: Some(1),
+                        model_generation: Some(1), instance_id: None
                     }))
                 })
             }
