@@ -8,12 +8,11 @@
 //! measured J1 ±1.1, J2 ~1.2, J3 ~7.0-7.5, J4 ~2.2 (4.4 during a J4 move), J5 ~0.9 N·m, above
 //! several placeholder thresholds.
 //!
-//! A rest-exempt joint is unwatched while it and all eligible joints closer to the base
-//! are within their home tolerances (`collision.rest_tolerances`, default
-//! `resting_pose.position_tolerances`). Mechanical support can carry load that would otherwise
-//! appear as residual torque. Residual monitoring misses contact that loads a folded joint
-//! toward its stop or lifts it while the exemption still applies. Once the exemption ends,
-//! a trip requires the usual number of consecutive ticks above threshold.
+//! A rest-exempt joint is unwatched within its own home tolerance (`collision.rest_tolerances`,
+//! default `resting_pose.position_tolerances`). Its mechanical support can carry load that would
+//! otherwise appear as residual torque. Contact loading a folded joint toward its stop is
+//! undetected while it stays in this window. Detection resumes outside the window with the usual
+//! persistence requirement.
 //!
 //! Per tick the guard costs O(6) and allocates nothing; strings are built only on a trip.
 
@@ -58,9 +57,8 @@ pub struct CollisionPolicy {
     /// Trips within `escalate_window_s` that still auto-resume; the next one latches Fault.
     pub max_auto_resumes: u32,
     pub escalate_window_s: f64,
-    /// J1..J6 eligible for exemption when they and all eligible joints closer to the base
-    /// are within their respective rest tolerances of home (`collision.rest_tolerances`,
-    /// default `resting_pose.position_tolerances`).
+    /// J1..J6 eligible for exemption while within their own rest tolerance of home
+    /// (`collision.rest_tolerances`, default `resting_pose.position_tolerances`).
     /// `None` selects the joints listed in `resting_pose.support_torque_limits`.
     pub rest_exempt_joints: Option<[bool; 6]>,
     /// Collision exemption tolerances in rad. `None`: use `resting_pose.position_tolerances`.
@@ -92,25 +90,13 @@ pub(crate) fn rest_exempt_joints(
         }
         mask
     });
-    let mut exempt = [false; 6];
-    for (joint, &eligible) in eligible.iter().enumerate().take(arm_joints) {
-        if !eligible {
-            continue;
-        }
-        let (Some(q), Some(h), Some(tolerance)) = (
-            positions.get(joint),
-            home.get(joint),
-            tolerances.get(joint),
-        ) else {
-            break;
-        };
-        if (q - h).abs() <= *tolerance {
-            exempt[joint] = true;
-        } else {
-            break;
-        }
-    }
-    exempt
+    std::array::from_fn(|joint| {
+        joint < arm_joints && eligible[joint]
+            && match (positions.get(joint), home.get(joint), tolerances.get(joint)) {
+                (Some(q), Some(h), Some(tolerance)) => (q - h).abs() <= *tolerance,
+                _ => false,
+            }
+    })
 }
 
 impl Default for CollisionPolicy {

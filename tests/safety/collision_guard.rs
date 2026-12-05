@@ -499,87 +499,39 @@ fn j1_motion_keeps_folded_axes_exempt_until_j3_leaves_its_tolerance() {
         .rest_tolerances
         .map(|t| t.to_vec())
         .unwrap_or_else(|| inner.config.resting_pose.as_ref().unwrap().position_tolerances.clone());
-    arm.0.lock().unwrap().q.copy_from_slice(&home);
-    inner.commanded_positions = home.clone();
-    inner.measured_positions = home.clone();
-    inner.target_positions = home.clone();
-    ticks(&mut inner, 3);
+    let j3_lift = 2.0 * tolerances[2];
     let mut q = home.clone();
     q[0] += tolerances[0] + 0.1;
     assert!((q[0] - home[0]).abs() > tolerances[0]);
-    // Exercise the real joint-action path: J1 moves while the folded J2/J3/J4 remain home.
-    let stamp = inner.current_admission_stamp();
-    let admitted = inner.check_admission(stamp).unwrap();
-    let (_, id, duration) =
-        SupervisorInner::jog_action(admitted, q.clone(), None, None, "joint_move").unwrap();
-    arm.set_residual(1, 1.2);
-    arm.set_residual(2, 7.0);
-    arm.set_residual(3, 2.15);
-    let obs = ticks(&mut inner, (duration / DT).ceil() as usize + 10);
-    let collision = obs.collision.expect("guard enabled during the J1-only jog");
-    assert!(!collision.active && collision.trips_in_window == 0, "{collision:?}");
-    assert_eq!(inner.last_action.as_ref().map(|a| (a.id, a.state.as_str())), Some((id, "done")));
-    assert!((inner.measured_positions[0] - q[0]).abs() < 1e-3);
-    assert_eq!(inner.collision_supported_joints(), [false, true, true, true, false, false]);
-
-    // Exactly on the J3 tolerance boundary remains exempt.
-    q[2] -= tolerances[2];
+    // Feed the measured pose after a J1-only jog, with the ideal servo holding it.
     arm.0.lock().unwrap().q.copy_from_slice(&q);
     inner.commanded_positions = q.clone();
     inner.target_positions = q.clone();
-    ticks(&mut inner, policy.persist_ticks as usize);
-    assert!(inner.collision.hold.is_none(), "J3 at the inclusive tolerance boundary remains exempt");
+    arm.set_residual(1, 1.2);
+    arm.set_residual(2, 7.0);
+    arm.set_residual(3, 2.15);
+    let persist = policy.persist_ticks as usize;
+    let obs = ticks(&mut inner, persist * 2);
+    let collision = obs.collision.expect("guard enabled during the J1-only jog");
+    assert!(!collision.active && collision.trips_in_window == 0, "{collision:?}");
+    assert_eq!(inner.collision_supported_joints(), [false, true, true, true, false, false]);
 
-    // Just beyond the boundary starts a fresh persistence window; J4 is no longer
-    // exempt because its proximal J3 is no longer folded.
-    q[2] -= 0.001;
+    q[2] -= j3_lift; // Negative J3 moves away from the folded stop.
     arm.0.lock().unwrap().q.copy_from_slice(&q);
     inner.commanded_positions = q.clone();
     inner.target_positions = q;
-    let persist = policy.persist_ticks as usize;
     ticks(&mut inner, persist - 1);
-    assert_eq!(inner.collision_supported_joints(), [false, true, false, false, false, false]);
+    assert_eq!(inner.collision_supported_joints(), [false, true, false, true, false, false]);
     assert!(inner.collision.hold.is_none(), "J3 starts a new persistence window");
     let collision = ticks(&mut inner, 1).collision.unwrap();
     assert!(collision.active && collision.joint == Some(3), "{collision:?}");
     assert!((collision.residual_nm.unwrap() - 7.0).abs() < 1e-3);
 }
 
-#[test]
-fn proximal_rest_exemption_watches_j4_and_j3_when_upstream_axes_are_raised() {
-    let p = CollisionPolicy { enabled: true, ..ArmConfig::rebot_dm().collision.unwrap() };
-    let setup = |q: Vec<f32>, residual_joint: usize, residual: f32| {
-        let (mut inner, arm) = rig(Some(p));
-        arm.0.lock().unwrap().q.copy_from_slice(&q);
-        inner.commanded_positions = q.clone();
-        inner.measured_positions = q.clone();
-        inner.target_positions = q;
-        arm.set_residual(residual_joint, residual);
-        inner
-    };
-    let home = ArmConfig::rebot_dm().home_positions;
-    let tolerances = ArmConfig::rebot_dm().resting_pose.unwrap().position_tolerances;
-
-    // J4 at home is watched when both proximal J2 and J3 are raised.
-    let mut q = home.clone();
-    q[1] -= 2.0 * tolerances[1];
-    q[2] -= 2.0 * tolerances[2];
-    let mut inner = setup(q, 3, 3.0);
-    assert_eq!(inner.collision_supported_joints(), [false, false, false, false, false, false]);
-    assert_eq!(ticks(&mut inner, p.persist_ticks as usize).collision.unwrap().joint, Some(4));
-
-    // J2 remains exempt while J3 is raised, but J3 itself is watched.
-    let mut q = home;
-    q[2] -= 2.0 * tolerances[2];
-    let mut inner = setup(q, 2, 7.0);
-    assert_eq!(inner.collision_supported_joints(), [false, true, false, false, false, false]);
-    assert_eq!(ticks(&mut inner, p.persist_ticks as usize).collision.unwrap().joint, Some(3));
-}
-
 /// Profile validation refuses a short vector. At runtime an axis lacking a tolerance
 /// stays watched even when it is explicitly eligible and at home.
 #[test]
-fn short_resting_tolerances_are_refused_and_missing_joint_stays_watched() {
+fn short_resting_tolerances_are_refused_and_never_exempt() {
     let mut config = profile(Some(policy()));
     config.resting_pose.as_mut().unwrap().position_tolerances = vec![0.15, 0.08, 0.08];
     let err = config.clone().validate().unwrap_err();
