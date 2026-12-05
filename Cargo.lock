@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "armd"
-version = "1.6.4"
+version = "1.6.6"
 dependencies = [
  "arc-swap",
  "arrow",
