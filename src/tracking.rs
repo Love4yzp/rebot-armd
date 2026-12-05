@@ -1676,7 +1676,7 @@ impl crate::supervisor::SupervisorInner {
         active_limits: &[crate::model::JointLimit],
         budget: &mut usize,
     ) -> Result<TrackingOutput, TrackingReject> {
-        let mut sweep = crate::chain::SweepBudget::fixed(*budget, crate::chain::BASE_SWEEP_FK_CAP);
+        let mut sweep = crate::chain::SweepBudget::fixed(*budget, (*budget).max(crate::chain::BASE_SWEEP_FK_CAP));
         let result = self.compute_position_lead_output_budgeted(dt, jt, active_limits, &mut sweep);
         *budget -= sweep.charged();
         result

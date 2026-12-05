@@ -127,6 +127,7 @@ pub(crate) struct SweepBudget {
 
 impl SweepBudget {
     pub(crate) fn fixed(remaining: usize, cap: usize) -> Self {
+        let cap = cap.max(remaining);
         Self {
             low_cap: cap,
             high_cap: cap,
@@ -228,5 +229,17 @@ mod tests {
         assert!(!fixed.charge(true));
         assert_eq!(fixed.cap(true), 3);
         assert_eq!(fixed.charged(), 1);
+    }
+
+    #[test]
+    fn fixed_budget_reported_cap_matches_allowance_when_caller_exceeds_base_cap() {
+        let mut fixed = SweepBudget::fixed(32, BASE_SWEEP_FK_CAP);
+        assert_eq!(fixed.cap(false), 32);
+        assert_eq!(fixed.cap(true), 32);
+        for _ in 0..32 {
+            assert!(fixed.charge(false));
+        }
+        assert!(!fixed.charge(false));
+        assert_eq!(fixed.charged(), 32);
     }
 }
