@@ -72,6 +72,34 @@ fn is_accepted_release(status: DriverSubmitStatus) -> bool {
     )
 }
 
+/// Resolves the monotonic command-time grid for recorded samples, preferring the pre-submit
+/// timestamp (`telemetry.cmd_submit_t`), then `command_release_s`, then `timestamp`, else the
+/// nominal grid `k * nominal_dt`.
+pub(super) fn resolve_command_times(samples: &[RecorderSample], nominal_dt: f64) -> Vec<f64> {
+    let mut t_rel = Vec::with_capacity(samples.len());
+    for (k, s) in samples.iter().enumerate() {
+        let candidate = if s.telemetry.cmd_submit_valid
+            && s.telemetry.cmd_submit_t.is_finite()
+            && s.telemetry.cmd_submit_t >= 0.0
+        {
+            s.telemetry.cmd_submit_t
+        } else if s.command_release_s.is_finite() && s.command_release_s > 0.0 {
+            s.command_release_s
+        } else if s.timestamp.is_finite() && (k == 0 || s.timestamp > 0.0) {
+            s.timestamp
+        } else {
+            k as f64 * nominal_dt
+        };
+        let prev = t_rel.last().copied();
+        let t = match prev {
+            Some(p) if candidate <= p => p + nominal_dt,
+            _ => candidate,
+        };
+        t_rel.push(t);
+    }
+    t_rel
+}
+
 impl FitSeries {
     fn from_samples(samples: &[RecorderSample], joint: usize, nominal_dt: f64) -> Self {
         let n = samples.len();
@@ -91,23 +119,7 @@ impl FitSeries {
             u_accepted.push(last_accepted.unwrap_or(fallback_u0));
         }
 
-        // Real release timestamps (prefer `command_release_s`, then `timestamp`, else nominal grid).
-        let mut t_rel = Vec::with_capacity(n);
-        for (k, s) in samples.iter().enumerate() {
-            let candidate = if s.command_release_s.is_finite() && s.command_release_s > 0.0 {
-                s.command_release_s
-            } else if s.timestamp.is_finite() && (k == 0 || s.timestamp > 0.0) {
-                s.timestamp
-            } else {
-                k as f64 * nominal_dt
-            };
-            let prev = t_rel.last().copied();
-            let t = match prev {
-                Some(p) if candidate <= p => p + nominal_dt,
-                _ => candidate,
-            };
-            t_rel.push(t);
-        }
+        let t_rel = resolve_command_times(samples, nominal_dt);
 
         let mut dt_step = Vec::with_capacity(n);
         let mut positive_dts = Vec::with_capacity(n);
@@ -1038,4 +1050,69 @@ pub fn fit_joint(input: &JointFitInput<'_>) -> JointFitResult {
         JointIdStatus::Refused
     };
     base_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::RecorderSampleTelemetry;
+    use crate::rt_core::mailbox::MAX_DOF;
+
+    fn make_sample(
+        release_seq: u64,
+        cmd_submit_t: f64,
+        submit_return_t: f64,
+        rx_t: f64,
+        fb_seq: u64,
+        action_q: f32,
+        meas_q: f32,
+    ) -> RecorderSample {
+        let mut obs = [0.0f32; MAX_DOF];
+        let mut act = [0.0f32; MAX_DOF];
+        obs[0] = meas_q;
+        act[0] = action_q;
+        let mut feedback_rx_s = [f64::NAN; MAX_DOF];
+        let mut feedback_seq = [0u64; MAX_DOF];
+        feedback_rx_s[0] = rx_t;
+        feedback_seq[0] = fb_seq;
+        let mut telemetry = RecorderSampleTelemetry::default();
+        telemetry.cmd_submit_t = cmd_submit_t;
+        telemetry.cmd_submit_valid = true;
+        RecorderSample {
+            session_id: 1,
+            release_seq,
+            timestamp: submit_return_t,
+            dof: 1,
+            observation_state: obs,
+            action: act,
+            telemetry,
+            feedback_rx_s,
+            feedback_seq,
+            command_release_s: submit_return_t,
+            action_id: 1,
+            child_seq: 1,
+            phase_hash: 0,
+            driver_submit_status: DriverSubmitStatus::Accepted,
+            sequence_verified: true,
+            capture_raw: true,
+        }
+    }
+
+    #[test]
+    fn causal_pairing_uses_pre_submit_time_when_rx_arrives_before_submit_return() {
+        // Row 1 submits at 20 ms and returns at 25 ms; Row 2 polls an RX reply stamped at 22 ms.
+        // The fitter must pair Row 2's 22 ms RX with Row 1 (the prior command submitted at 20 ms),
+        // not Row 0 (which would happen if post-submit return time 25 ms were used).
+        let samples = vec![
+            make_sample(1, 0.000, 0.005, 0.000, 1, 0.00, 0.00),
+            make_sample(2, 0.020, 0.025, 0.019, 2, 0.02, 0.00),
+            make_sample(3, 0.040, 0.045, 0.022, 3, 0.04, 0.02),
+        ];
+        let series = FitSeries::from_samples(&samples, 0, 0.020);
+        assert_eq!(
+            series.causal_cmd_row[2],
+            Some(1),
+            "RX at 22 ms after submit at 20 ms (return 25 ms) must select prior command row 1"
+        );
+    }
 }

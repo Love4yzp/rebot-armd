@@ -114,6 +114,7 @@ fn schema_with_kv(
             DataType::List(Arc::new(Field::new("item", DataType::UInt64, true))),
             true,
         ));
+        fields.push(Field::new("cmd_submit_t", DataType::Float64, true));
     }
     Arc::new(Schema::new_with_metadata(fields, metadata))
 }
@@ -305,9 +306,14 @@ fn write_parquet_kv(
             fb_seq_nulls,
         ));
 
+        let cmd_submit_arr: ArrayRef = Arc::new(Float64Array::from_iter(
+            (0..num_rows).map(|i| telemetry[i].cmd_submit_t),
+        ));
+
         columns.push(release_seq_arr);
         columns.push(fb_rx_list_arr);
         columns.push(fb_seq_list_arr);
+        columns.push(cmd_submit_arr);
     }
 
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
@@ -528,6 +534,14 @@ fn read_frame_telemetry_from<R: parquet::file::reader::ChunkReader + 'static>(
             Err(_) => None,
         };
 
+        let cmd_submit_col = match schema.index_of("cmd_submit_t") {
+            Ok(i) => Some(
+                batch.column(i).as_any().downcast_ref::<Float64Array>()
+                    .ok_or_else(|| ParquetRecordingError::Corrupted("cmd_submit_t column is not float64".into()))?,
+            ),
+            Err(_) => None,
+        };
+
         for i in 0..batch.num_rows() {
             let fb_rx_t = fb_rx_col.and_then(|c| {
                 (!c.is_null(i)).then(|| {
@@ -551,6 +565,7 @@ fn read_frame_telemetry_from<R: parquet::file::reader::ChunkReader + 'static>(
                 release_seq: rel_seq_col.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
                 fb_rx_t,
                 fb_seq,
+                cmd_submit_t: cmd_submit_col.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
             });
         }
     }

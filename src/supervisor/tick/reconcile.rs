@@ -345,7 +345,7 @@ impl SupervisorInner {
         self.assert_jog_key_synced_with_lease(lease);
     }
 
-    fn recorder_sample_telemetry(&self) -> crate::recording::RecorderSampleTelemetry {
+    fn recorder_sample_telemetry(&self, cmd_submit_s: f64) -> crate::recording::RecorderSampleTelemetry {
         let fb = self.core.feedback();
         crate::recording::RecorderSampleTelemetry::from_feedback(
             self.driver.is_some(),
@@ -353,12 +353,14 @@ impl SupervisorInner {
             self.start_time,
             fb.rx_instants(),
             fb.has_driver_seqs().then_some(fb.seqs()),
+            Some(cmd_submit_s),
         )
     }
 
     /// Pushes one sample with read-only fixed-size timing telemetry (and RT capture metadata) to
-    /// the active recorder path.
-    pub(in crate::supervisor) fn push_recorder_sample(&mut self, timestamp: f64) {
+    /// the active recorder path. `cmd_submit_s` is captured immediately before bus output
+    /// submission while `timestamp` is captured after output reconciliation.
+    pub(in crate::supervisor) fn push_recorder_sample(&mut self, timestamp: f64, cmd_submit_s: f64) {
         if self.rt_executor_owned {
             #[cfg(not(target_arch = "wasm32"))]
             if self
@@ -366,12 +368,12 @@ impl SupervisorInner {
                 .slot(crate::rt_core::session::SessionSlot::Recorder)
                 .is_some_and(crate::rt_core::session::ActiveSession::is_live)
             {
-                let _ = self.push_rt_recorder_sample(timestamp);
+                let _ = self.push_rt_recorder_sample(timestamp, cmd_submit_s);
             }
         } else if self.recording_frame_room() {
             let pushed = if self.core.recording_active() {
                 let seq = self.core.published_seq() + 1;
-                let tele = self.recorder_sample_telemetry();
+                let tele = self.recorder_sample_telemetry(cmd_submit_s);
                 self.core.record_sample_with_telemetry(
                     seq,
                     self.control_release_seq,
@@ -398,14 +400,18 @@ impl SupervisorInner {
     }
 
     /// Streams one zero-alloc bounded recorder sample carrying per-axis receive timestamps,
-    /// receive sequences, command release timestamp, active action/phase metadata, driver
-    /// submission status, and Parquet timing telemetry.
+    /// receive sequences, pre-submit command timestamp (`telemetry.cmd_submit_t`), post-output
+    /// timestamp, active action/phase metadata, driver submission status, and Parquet telemetry.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::supervisor) fn push_rt_recorder_sample(&mut self, timestamp: f64) -> bool {
+    pub(in crate::supervisor) fn push_rt_recorder_sample(
+        &mut self,
+        timestamp: f64,
+        cmd_submit_s: f64,
+    ) -> bool {
         use crate::rt_core::mailbox::MAX_DOF;
         use crate::rt_core::recorder::RecorderSampleMeta;
 
-        let tele = self.recorder_sample_telemetry();
+        let tele = self.recorder_sample_telemetry(cmd_submit_s);
         let dof = self.config.dof.min(MAX_DOF);
         let mut feedback_rx_s = [f64::NAN; MAX_DOF];
         let mut feedback_seq = [0u64; MAX_DOF];
