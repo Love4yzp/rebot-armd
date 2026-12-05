@@ -62,6 +62,7 @@ fn pr4a_gap5_multi_tick_enable_dispatches_once_per_axis_and_feetech_batch() {
     impl ShadowExt for ProgEnableDrv {
         fn shadow_vendor_kind(&self) -> VendorKind { VendorKind::RobStride }
         fn uses_post_call_executor_tap(&self) -> bool { true }
+        fn enable_attempt_id(&self) -> u64 { 1 }
         fn enable_dispatched_mask(&self) -> u64 { self.en_mask }
     }
 
@@ -154,6 +155,7 @@ fn pr4a_gap5_zero_progress_refusal_vs_partial_and_post_dispatch_poll_error() {
     impl ShadowExt for PollErrDrv {
         fn shadow_vendor_kind(&self) -> VendorKind { VendorKind::Feetech }
         fn uses_post_call_executor_tap(&self) -> bool { true }
+        fn enable_attempt_id(&self) -> u64 { 1 }
         fn enable_dispatched_mask(&self) -> u64 { self.en_mask }
     }
 
@@ -222,6 +224,7 @@ fn pr4a_gap5_zero_progress_refusal_vs_partial_and_post_dispatch_poll_error() {
     impl ShadowExt for PerAxisPartDrv {
         fn shadow_vendor_kind(&self) -> VendorKind { VendorKind::RobStride }
         fn uses_post_call_executor_tap(&self) -> bool { true }
+        fn enable_attempt_id(&self) -> u64 { 1 }
         fn enable_dispatched_mask(&self) -> u64 { self.en_mask }
     }
     let pdrv = PerAxisPartDrv { en_mask: 0x1, clock: clock.clone() };
@@ -950,10 +953,10 @@ async fn pr4a_item4_provenance_diagnostics_and_report_script() {
         impl ShadowExt for BatchEnDrv {
             fn shadow_vendor_kind(&self) -> VendorKind { VendorKind::Feetech }
             fn uses_post_call_executor_tap(&self) -> bool { true }
+            fn enable_attempt_id(&self) -> u64 { 1 }
             fn enable_dispatched_mask(&self) -> u64 { 0x3f }
             fn enable_dispatch_attribution(&self) -> DispatchAttribution { DispatchAttribution::Batch }
         }
-
         let clock = Arc::new(MockClock::new());
         let ft_cfg = build_feetech_6dof_config(true);
         let (mut rt, hub) =
@@ -1667,10 +1670,7 @@ fn pr4a_gap5_terminal_done_never_fabricates_sends_and_unproven_is_ambiguous() {
                     if target_mask.contains(ch as u8) {
                         match outcomes[ch] {
                             MotorWriteOutcome::Sent => sent[ch] += 1,
-                            MotorWriteOutcome::Ambiguous => {
-                                ambig[ch] += 1;
-                                had_ambig = true;
-                            }
+                            MotorWriteOutcome::Unknown => { ambig[ch] += 1; had_ambig = true; }
                             _ => {}
                         }
                     }

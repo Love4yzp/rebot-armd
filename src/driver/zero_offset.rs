@@ -723,6 +723,9 @@ impl ShadowExt for ZeroOffsetDriver {
     ) -> (usize, u64, u64) {
         self.inner.shadow().copy_rx_rejects_since(seen_seq, out)
     }
+    fn enable_attempt_id(&self) -> u64 {
+        self.inner.shadow().enable_attempt_id()
+    }
     fn enable_dispatched_mask(&self) -> u64 {
         self.inner.shadow().enable_dispatched_mask()
     }

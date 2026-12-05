@@ -1206,6 +1206,13 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         } else {
             self.disable_dispatched_mask = 0;
             self.reset_detected_mask = 0;
+            self.rt.shadow_enable_attempt_id = self.rt.shadow_enable_attempt_id.wrapping_add(1).max(1);
+            self.rt.shadow_enable_dispatched_mask = 0;
+            self.rt.shadow_enable_unproven_mask = if self.motor_ids.len() >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << self.motor_ids.len()) - 1
+            };
             let start_stamp = self.current_stop_stamp();
             for idx in 0..self.motor_ids.len() {
                 let id = self.motor_ids[idx];
@@ -1216,29 +1223,6 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
             }
             self.strict_stop_check(Some(start_stamp))?;
             self.can.flush()?;
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.shadow_staging.is_enabled() {
-                let now = self.now();
-                let mut mask = crate::torque::ChannelMask::EMPTY;
-                let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
-                    crate::torque::MAX_CHANNELS];
-                for i in 0..self.motor_ids.len().min(crate::torque::MAX_CHANNELS) {
-                    mask.insert(i as u8);
-                    outcomes[i] = crate::torque::MotorWriteOutcome::Sent;
-                }
-                if !mask.is_empty() {
-                    self.shadow_staging
-                        .push(crate::torque::shadow::ShadowDriverObs::WriteResult {
-                            device: 0,
-                            kind: crate::torque::WriteKind::Enable,
-                            write_done: now,
-                            now,
-                            target_mask: mask,
-                            outcomes,
-                            ambiguous_gap: false,
-                        });
-                }
-            }
             Ok(())
         }
     }

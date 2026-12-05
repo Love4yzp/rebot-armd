@@ -1229,6 +1229,14 @@ pub trait ShadowExt {
         (0, seen_seq, 0)
     }
 
+    /// Pure read-only monotonic attempt identifier stamped at the very start of each enable
+    /// attempt (before any early return or guard check) when the driver resets its per-attempt
+    /// enable masks. Returns `0` when no attempt has started or when the driver stages its own
+    /// write results (`stages_own_write_results() == true`).
+    fn enable_attempt_id(&self) -> u64 {
+        0
+    }
+
     /// Pure read-only bitmask of axes for which an enable frame has been dispatched in the current
     /// enable sequence (for per-axis enable progress attribution in post-call taps).
     fn enable_dispatched_mask(&self) -> u64 {

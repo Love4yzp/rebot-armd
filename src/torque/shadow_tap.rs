@@ -155,7 +155,7 @@ pub struct ReleaseTapBuffer {
     seen_missing_rx_seq: u64,
     seen_disable_dispatch_seq: u64,
     seen_rx_reject_seq: u64,
-    seen_enable_dispatched_mask: u64,
+    enable_tap_state: super::shadow_dispatch::EnableTapState,
     last_inhibit_mask: u64,
     last_isolated_mask: u64,
 }
@@ -175,7 +175,7 @@ impl ReleaseTapBuffer {
             seen_missing_rx_seq: 0,
             seen_disable_dispatch_seq: 0,
             seen_rx_reject_seq: 0,
-            seen_enable_dispatched_mask: 0,
+            enable_tap_state: super::shadow_dispatch::EnableTapState::default(),
             last_inhibit_mask: 0,
             last_isolated_mask: 0,
         }
@@ -203,7 +203,7 @@ impl ReleaseTapBuffer {
         self.seen_missing_rx_seq = 0;
         self.seen_disable_dispatch_seq = 0;
         self.seen_rx_reject_seq = 0;
-        self.seen_enable_dispatched_mask = 0;
+        self.enable_tap_state = super::shadow_dispatch::EnableTapState::default();
         self.last_inhibit_mask = 0;
         self.last_isolated_mask = 0;
         self.len = 0;
@@ -222,17 +222,18 @@ impl ReleaseTapBuffer {
 
     #[inline]
     pub fn reset_enable_dispatch_tracking(&mut self) {
-        self.seen_enable_dispatched_mask = 0;
+        self.enable_tap_state.seen_mask = 0;
+        self.enable_tap_state.active_attempt_id = 0;
     }
 
     #[inline]
     pub fn seen_enable_dispatched_mask(&self) -> u64 {
-        self.seen_enable_dispatched_mask
+        self.enable_tap_state.seen_mask
     }
 
     #[inline]
     pub fn note_enable_dispatched(&mut self, mask: u64) {
-        self.seen_enable_dispatched_mask |= mask;
+        self.enable_tap_state.seen_mask |= mask;
     }
 
     #[inline]
@@ -803,7 +804,8 @@ impl ReleaseTapBuffer {
             WriteKind::Enable => {
                 let sh = drv.shadow();
                 let plan = plan_enable_progress_tap(
-                    &mut self.seen_enable_dispatched_mask,
+                    &mut self.enable_tap_state,
+                    sh.enable_attempt_id(),
                     sh.enable_dispatched_mask(),
                     sh.enable_unproven_mask(),
                     full_mask,
@@ -1136,25 +1138,32 @@ impl crate::torque::shadow::ShadowRuntime {
         if !drv.shadow().uses_post_call_write_tap() {
             let drained_writes = self.drain_from_driver_counting_writes(drv);
             if drv.shadow().stages_own_write_results() {
+                debug_assert_eq!(
+                    drv.shadow().enable_dispatched_mask()
+                        | drv.shadow().enable_unproven_mask()
+                        | drv.shadow().enable_attempt_id(),
+                    0,
+                    "driver with stages_own_write_results()==true must not also expose post-call enable masks or attempt id"
+                );
                 let count = dof.min(MAX_CHANNELS);
                 let full_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
                 let prev_seen = self
                     .inner
                     .as_ref()
                     .map_or(0, |i| i.tap_buf.seen_enable_dispatched_mask());
-                let cur_en = drv.shadow().enable_dispatched_mask() & full_mask;
                 if kind == WriteKind::Enable {
                     if let Some(ref mut inner) = self.inner {
                         if matches!(res, Ok(TorqueProgress::Pending { .. })) {
-                            let dispatched_now = if drained_writes > 0 { full_mask } else { cur_en };
-                            inner.tap_buf.note_enable_dispatched(dispatched_now);
+                            if drained_writes > 0 {
+                                inner.tap_buf.note_enable_dispatched(full_mask);
+                            }
                         } else {
                             inner.tap_buf.reset_enable_dispatch_tracking();
                         }
                     }
                 }
                 let already_dispatched = match kind {
-                    WriteKind::Enable => ((cur_en | prev_seen) & full_mask) != 0,
+                    WriteKind::Enable => (prev_seen & full_mask) != 0,
                     WriteKind::DisableRequested | WriteKind::DisableProtective => {
                         drv.disable_frames_dispatched()
                             || ((drv.disable_dispatched_mask() & !prev_dispatched_mask) & full_mask) != 0

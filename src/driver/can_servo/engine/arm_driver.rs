@@ -1133,11 +1133,19 @@ impl<C: CanTransport> ShadowExt for DamiaoArmDriver<C> {
         self.rt_no_sleep
     }
 
+    fn stages_own_write_results(&self) -> bool {
+        !self.rt_no_sleep
+    }
+
+    fn enable_attempt_id(&self) -> u64 {
+        if self.rt_no_sleep { self.shadow_enable_attempt_id } else { 0 }
+    }
+
     fn enable_dispatched_mask(&self) -> u64 {
-        self.shadow_enable_dispatched_mask
+        if self.rt_no_sleep { self.shadow_enable_dispatched_mask } else { 0 }
     }
 
     fn enable_unproven_mask(&self) -> u64 {
-        self.shadow_enable_unproven_mask
+        if self.rt_no_sleep { self.shadow_enable_unproven_mask } else { 0 }
     }
 }

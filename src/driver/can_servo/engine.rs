@@ -213,6 +213,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             enable_lease_gen: None,
             enable_frames_sent_any: false,
             #[cfg(not(target_arch = "wasm32"))]
+            shadow_enable_attempt_id: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             shadow_enable_dispatched_mask: 0,
             #[cfg(not(target_arch = "wasm32"))]
             shadow_enable_unproven_mask: 0,
@@ -260,12 +262,13 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         }
     }
 
-    /// Reset attempt-scoped enable dispatch markers at the start of a new enable attempt.
+    /// Stamp a fresh shadow enable attempt id and reset per-attempt shadow masks before any early
+    /// guard check (shadow-only; does not alter live `enable_frames_sent_any` timing).
     #[inline]
-    pub(in crate::driver::can_servo) fn reset_enable_attempt_dispatch(&mut self) {
-        self.enable_frames_sent_any = false;
+    pub(in crate::driver::can_servo) fn begin_shadow_enable_attempt(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.shadow_enable_attempt_id = self.shadow_enable_attempt_id.wrapping_add(1).max(1);
             self.shadow_enable_dispatched_mask = 0;
             self.shadow_enable_unproven_mask = 0;
         }
@@ -1342,6 +1345,9 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) enable_lease_gen: Option<u64>,
     /// True once at least one `CMD_ENABLE` frame has been transmitted in the current enable attempt.
     pub(in crate::driver::can_servo) enable_frames_sent_any: bool,
+    /// Shadow-only monotonic attempt id stamped at the start of each enable attempt.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::driver::can_servo) shadow_enable_attempt_id: u64,
     /// Shadow-only per-attempt bitmask of axes whose `CMD_ENABLE` frame actually transmitted on CAN.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::driver::can_servo) shadow_enable_dispatched_mask: u64,

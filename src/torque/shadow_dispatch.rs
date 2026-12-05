@@ -1,21 +1,24 @@
-//! Gap 5: Per-family enable/write dispatch attribution contract (zero alloc, zero lock on RT).
+//! Gap 5 (Revision 2): Attempt-scoped enable/write dispatch attribution contract (zero alloc, zero lock on RT).
 //!
 //! Rules:
-//! 1. Dispatch evidence is emitted strictly ONCE per `(kind, attempt, axis)` across multi-tick
-//!    `Pending -> Pending -> Done` progressions; ACK/confirmation is recorded separately.
-//! 2. Drivers that stage their own `WriteResult` at send (`stages_own_write_results() == true`,
-//!    e.g. `SimArmDriver`) are never double-counted by the post-call tap, while early pre-send
-//!    errors before staging still produce one refusal record.
-//! 3. Zero-progress refusals (where `enable_dispatched_mask() == 0`) and batch-only families
-//!    (e.g. Feetech all-axis batch) record `DispatchAttribution::Batch` explicitly rather than
-//!    guessing a single refused axis.
-//! 4. Post-dispatch poll errors (all axes already dispatched) never fabricate a pre-send refusal.
+//! 1. A shadow dispatch record is `Sent` ONLY when the driver proves the frame left in THIS
+//!    attempt (`cur_attempt_id` stamped at attempt start before any early return, masks reset at
+//!    attempt start), emitted strictly ONCE per `(kind, attempt, axis)` across multi-tick
+//!    `Pending -> Pending -> Done` progressions.
+//! 2. Everything else — early rejection before reset (stale `attempt_id`), driver without attempt
+//!    proof (`attempt_id == 0`), short/unproven writes (`cur_unproven`), and legacy RS/FS paths —
+//!    records `MotorWriteOutcome::Unknown` for the affected axes, and the comparator marks that
+//!    interval unverifiable instead of comparing.
+//! 3. Single source of truth (no double counting): a driver either stages its own write results
+//!    (`stages_own_write_results() == true`, e.g. `SimArmDriver`, legacy `FeetechArmDriver`) OR
+//!    exposes post-call enable masks (`stages_own_write_results() == false`), never both
+//!    (`debug_assert!` enforced).
 
 use serde::{Deserialize, Serialize};
 
 use crate::driver::{ArmDriverError, TorqueProgress};
 use crate::torque::shadow_tap::map_driver_err_to_outcome;
-use crate::torque::MotorWriteOutcome;
+use crate::torque::{Event, MotorWriteOutcome};
 
 /// Whether a dispatch or refusal observation attributes individual axes or an all-axis batch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,8 +28,17 @@ pub enum DispatchAttribution {
     #[default]
     PerAxis,
     /// Batch-level attribution: either the driver only exposes an all-axis batch (e.g. Feetech,
-    /// Sim UDP datagram) or a zero-progress refusal cannot identify a single refused axis.
+    /// Sim UDP datagram) or a zero-progress / unknown-outcome observation covers the whole batch.
     Batch,
+}
+
+/// Per-tap attempt state tracking enable dispatch progress across multi-tick `Pending -> Done`
+/// progressions and detecting stale masks from prior attempts (zero alloc, `Copy`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnableTapState {
+    pub seen_mask: u64,
+    pub active_attempt_id: u64,
+    pub last_terminal_attempt_id: u64,
 }
 
 /// One planned write observation emitted by [`plan_enable_progress_tap`].
@@ -51,15 +63,36 @@ impl EnableTapPlan {
     }
 }
 
-/// Compute the exact write observation(s) for one post-call `WriteKind::Enable` progress tap.
+/// Returns `true` when `rec` carries an `Event::WriteResult` with at least one targeted axis
+/// classified as [`MotorWriteOutcome::Unknown`], requiring the comparator to mark the interval
+/// unverifiable instead of comparing.
+#[inline]
+pub fn record_has_unknown_write_outcome(rec: &crate::torque::shadow::ShadowRecord) -> bool {
+    let Some(Event::WriteResult(wr)) = rec.event else {
+        return false;
+    };
+    for c in wr.target_mask.iter() {
+        if wr.outcomes[c as usize] == MotorWriteOutcome::Unknown {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute the exact write observation(s) for one post-call `WriteKind::Enable` progress tap
+/// under the Revision 2 contract:
 ///
-/// Separates actual wire dispatch outcomes (`cur_proven` -> `Sent`, `cur_unproven` -> `Ambiguous`)
-/// from handshake completion (`Done`), so terminal `Done` never fabricates sends for axes that
-/// were not transmitted (e.g. Damiao already-enabled fast-path or Feetech `Done(Unconfirmed)`
-/// expired before transmission). Updates `*seen_mask` in place so each axis is emitted at most
-/// once per attempt, and resets `*seen_mask = 0` on terminal `Done` or `Err`.
+/// - `stages_own == true`: driver stages its own `WriteResult` at send and MUST NOT expose
+///   post-call enable masks or attempt id (`debug_assert!`).
+/// - `stages_own == false`: `Sent` is emitted ONLY when `cur_attempt_id` proves this attempt
+///   started fresh (nonzero, and either continuing `active_attempt_id` or distinct from
+///   `last_terminal_attempt_id`). Missing/stale attempt ids and unproven/short writes record
+///   [`MotorWriteOutcome::Unknown`] (never `Sent`), causing the comparator to mark the interval
+///   unverifiable instead of comparing.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_enable_progress_tap(
-    seen_mask: &mut u64,
+    state: &mut EnableTapState,
+    cur_attempt_id: u64,
     cur_proven: u64,
     cur_unproven: u64,
     full_mask: u64,
@@ -68,9 +101,14 @@ pub fn plan_enable_progress_tap(
     res: &Result<TorqueProgress, ArmDriverError>,
 ) -> EnableTapPlan {
     if stages_own {
-        let already_dispatched =
-            ((cur_proven | cur_unproven) & full_mask) != 0 || (*seen_mask & full_mask) != 0;
-        *seen_mask = 0;
+        debug_assert_eq!(
+            cur_proven | cur_unproven | cur_attempt_id,
+            0,
+            "driver with stages_own_write_results()==true must not also expose post-call enable masks or attempt id"
+        );
+        let already_dispatched = (state.seen_mask & full_mask) != 0;
+        state.seen_mask = 0;
+        state.active_attempt_id = 0;
         return match res {
             Ok(_) => EnableTapPlan::default(),
             Err(err) => {
@@ -94,11 +132,44 @@ pub fn plan_enable_progress_tap(
         };
     }
 
-    let prev_seen = *seen_mask & full_mask;
+    let attempt_fresh = cur_attempt_id != 0
+        && (cur_attempt_id == state.active_attempt_id
+            || cur_attempt_id != state.last_terminal_attempt_id);
+
+    if !attempt_fresh {
+        // Stale attempt id (early rejection before reset) or driver lacking attempt-scoped proof:
+        // never trust stale masks as `Sent`; record `Unknown` so comparator marks interval unverifiable.
+        if !matches!(res, Ok(TorqueProgress::Pending { .. })) {
+            state.active_attempt_id = 0;
+            state.seen_mask = 0;
+        }
+        return if full_mask == 0 {
+            EnableTapPlan::default()
+        } else {
+            EnableTapPlan {
+                writes: [
+                    Some(EnableTapWrite {
+                        target_mask: full_mask,
+                        sent_mask: 0,
+                        unsent_outcome: MotorWriteOutcome::Unknown,
+                        attribution: DispatchAttribution::Batch,
+                    }),
+                    None,
+                    None,
+                ],
+            }
+        };
+    }
+
+    let prev_seen = if cur_attempt_id == state.active_attempt_id {
+        state.seen_mask & full_mask
+    } else {
+        0
+    };
     let cur_sent = cur_proven & full_mask;
-    let cur_ambig = (cur_unproven & !cur_sent) & full_mask;
+    let cur_unk = (cur_unproven & !cur_sent) & full_mask;
     let new_sent = cur_sent & !prev_seen;
-    let new_ambig = cur_ambig & !prev_seen;
+    let new_unk = cur_unk & !prev_seen;
 
     let mut writes = [None; 3];
     let mut idx = 0usize;
@@ -111,11 +182,11 @@ pub fn plan_enable_progress_tap(
         });
         idx += 1;
     }
-    if new_ambig != 0 {
+    if new_unk != 0 {
         writes[idx] = Some(EnableTapWrite {
-            target_mask: new_ambig,
+            target_mask: new_unk,
             sent_mask: 0,
-            unsent_outcome: MotorWriteOutcome::Ambiguous,
+            unsent_outcome: MotorWriteOutcome::Unknown,
             attribution: driver_attr,
         });
         idx += 1;
@@ -123,18 +194,23 @@ pub fn plan_enable_progress_tap(
 
     match res {
         Ok(TorqueProgress::Pending { .. }) => {
-            *seen_mask = prev_seen | new_sent | new_ambig;
+            state.active_attempt_id = cur_attempt_id;
+            state.seen_mask = prev_seen | new_sent | new_unk;
             EnableTapPlan { writes }
         }
         Ok(TorqueProgress::Done(_)) => {
             // Never fabricate `Sent` for axes that were not actually transmitted on wire.
-            *seen_mask = 0;
+            state.last_terminal_attempt_id = cur_attempt_id;
+            state.active_attempt_id = 0;
+            state.seen_mask = 0;
             EnableTapPlan { writes }
         }
         Err(err) => {
-            let dispatched = prev_seen | cur_sent | cur_ambig;
+            let dispatched = prev_seen | cur_sent | cur_unk;
             let unsent = full_mask & !dispatched;
-            *seen_mask = 0;
+            state.last_terminal_attempt_id = cur_attempt_id;
+            state.active_attempt_id = 0;
+            state.seen_mask = 0;
             if unsent != 0 && idx < writes.len() {
                 let (tgt, attr) = if dispatched != 0 && driver_attr == DispatchAttribution::PerAxis
                 {

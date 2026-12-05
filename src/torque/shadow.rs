@@ -1321,8 +1321,7 @@ impl ShadowRuntime {
         self.enqueue_at(at, ShadowInputKind::RestEnvelopeUpdate { verdict: super::pr3_model::RestEnvelopeVerdict::from_rest_pose_gate(status) });
     }
 
-    /// Copy staged observations out of a driver (while the driver lock is ALREADY held) into
-    /// `pending_inputs` in exact arrival order. Zero reducer steps, zero SPSC pushes, zero allocs.
+    /// Copy staged observations out of a driver into `pending_inputs` in arrival order.
     #[inline]
     pub fn drain_driver_staging_into_fifo(
         &mut self,
@@ -1330,10 +1329,9 @@ impl ShadowRuntime {
     ) {
         if !self.enabled { return; }
         let mut writes = 0usize;
-        self.drain_driver_staging_into_fifo_inner(drain_fn, super::shadow_dispatch::DispatchAttribution::PerAxis, &mut writes);
+        self.drain_driver_staging_into_fifo_inner(drain_fn, super::shadow_dispatch::DispatchAttribution::PerAxis, true, &mut writes);
     }
 
-    /// Convenience wrapper draining staged observations directly from a locked `ArmDriver`.
     #[inline]
     pub fn drain_from_driver(&mut self, drv: &mut dyn crate::driver::ArmDriver) {
         let _ = self.drain_from_driver_counting_writes(drv);
@@ -1343,8 +1341,9 @@ impl ShadowRuntime {
     pub(super) fn drain_from_driver_counting_writes(&mut self, drv: &mut dyn crate::driver::ArmDriver) -> usize {
         if !self.enabled { return 0; }
         let attr = drv.shadow().enable_dispatch_attribution();
+        let stages_own = drv.shadow().stages_own_write_results();
         let mut writes = 0usize;
-        self.drain_driver_staging_into_fifo_inner(|buf| drv.shadow_mut().drain_shadow_observations(buf), attr, &mut writes);
+        self.drain_driver_staging_into_fifo_inner(|buf| drv.shadow_mut().drain_shadow_observations(buf), attr, stages_own, &mut writes);
         writes
     }
 
@@ -1365,6 +1364,7 @@ impl ShadowRuntime {
         &mut self,
         drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64),
         write_attr: super::shadow_dispatch::DispatchAttribution,
+        stages_own_writes: bool,
         write_count: &mut usize,
     ) {
         let Some(ref mut inner) = self.inner else { return; };
@@ -1374,6 +1374,7 @@ impl ShadowRuntime {
         for i in 0..count {
             let obs = self.inner.as_mut().and_then(|inner| inner.driver_scratch[i].take());
             if let Some(obs) = obs {
+                debug_assert!(stages_own_writes || !matches!(obs, ShadowDriverObs::WriteResult { kind: WriteKind::Enable, .. }), "non-staging driver must not stage WriteKind::Enable");
                 let is_write = matches!(obs, ShadowDriverObs::WriteResult { .. });
                 if is_write { *write_count += 1; }
                 let edge_ts = driver_obs_edge_instant(&obs);
@@ -2777,13 +2778,12 @@ impl ShadowRuntime {
                     WriteKind::DisableProtective => Some(DisableKind::Protective),
                     _ => None,
                 };
-                let mut sent_or_ambig = ChannelMask::EMPTY;
+                let (mut sent_or_ambig, mut any_fatal) = (ChannelMask::EMPTY, false);
                 for c in target_mask.iter() {
-                    if matches!(
-                        outcomes[c as usize],
-                        MotorWriteOutcome::Sent | MotorWriteOutcome::Ambiguous
-                    ) {
-                        sent_or_ambig.insert(c);
+                    match outcomes[c as usize] {
+                        MotorWriteOutcome::Sent | MotorWriteOutcome::Ambiguous => sent_or_ambig.insert(c),
+                        MotorWriteOutcome::Failed | MotorWriteOutcome::RejectedStale => any_fatal = true,
+                        _ => {}
                     }
                 }
                 let live_partial = live_disable_kind.is_some()
@@ -2810,6 +2810,7 @@ impl ShadowRuntime {
                     rt_actions,
                     LiveDecisionSummary {
                         comparable: is_comparable,
+                        live_refusal: (kind == WriteKind::Enable && any_fatal && !unmatched).then_some(LiveRefusalKind::EnableFailed),
                         live_intent,
                         live_enable_started: kind == WriteKind::Enable && !sent_or_ambig.is_empty(),
                         live_disable_kind,
@@ -3384,11 +3385,10 @@ impl TorqueShadowConsumer {
 
             let live_cutoff = Self::effective_atomic_cutoff(atomics);
             self.update_cutoff(live_cutoff, atomics, active_owner);
-
-            if self
-                .first_unverifiable_seq
-                .is_some_and(|cut| rec.seq >= cut)
-            {
+            if super::shadow_dispatch::record_has_unknown_write_outcome(&rec) {
+                self.update_cutoff(Some(rec.seq), atomics, active_owner);
+            }
+            if self.first_unverifiable_seq.is_some_and(|cut| rec.seq >= cut) {
                 self.last_state = ShadowLastState {
                     drive_state: rec.post_drive_state,
                     torque_intent: rec.post_intent,

@@ -546,7 +546,9 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             })
         } else {
             self.disable_dispatched_mask = 0;
+            self.rt.shadow_enable_attempt_id = self.rt.shadow_enable_attempt_id.wrapping_add(1).max(1);
             self.rt.shadow_enable_dispatched_mask = 0;
+            self.rt.shadow_enable_unproven_mask = self.axis_mask();
             let start_stamp = self.current_stop_stamp();
             for (idx, &id) in self.servo_ids.iter().enumerate() {
                 self.strict_stop_check(Some(start_stamp))?;
@@ -554,36 +556,10 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                 self.strict_stop_check(Some(start_stamp))?;
                 self.rest_pose_window[idx].reset();
                 self.transport.write_all(&pkt)?;
-                if idx < 64 {
-                    self.rt.shadow_enable_dispatched_mask |= 1u64 << idx;
-                }
             }
             self.strict_stop_check(Some(start_stamp))?;
             self.transport.flush()?;
             self.record_motion_write_done_all();
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.shadow_staging.is_enabled() {
-                let now = self.now();
-                let mut mask = crate::torque::ChannelMask::EMPTY;
-                let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
-                    crate::torque::MAX_CHANNELS];
-                for i in 0..self.servo_ids.len().min(crate::torque::MAX_CHANNELS) {
-                    mask.insert(i as u8);
-                    outcomes[i] = crate::torque::MotorWriteOutcome::Sent;
-                }
-                if !mask.is_empty() {
-                    self.shadow_staging
-                        .push(crate::torque::shadow::ShadowDriverObs::WriteResult {
-                            device: 0,
-                            kind: crate::torque::WriteKind::Enable,
-                            write_done: now,
-                            now,
-                            target_mask: mask,
-                            outcomes,
-                            ambiguous_gap: false,
-                        });
-                }
-            }
             Ok(())
         }
     }
@@ -1278,7 +1254,15 @@ impl<T: Transport> ShadowExt for FashionStarArmDriver<T> {
         count
     }
 
+    fn enable_attempt_id(&self) -> u64 {
+        self.rt.shadow_enable_attempt_id
+    }
+
     fn enable_dispatched_mask(&self) -> u64 {
         self.rt.shadow_enable_dispatched_mask
+    }
+
+    fn enable_unproven_mask(&self) -> u64 {
+        self.rt.shadow_enable_unproven_mask
     }
 }

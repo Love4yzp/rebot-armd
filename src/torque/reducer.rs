@@ -1968,7 +1968,7 @@ fn handle_disable_write_result(
     for r in matched_recipients.iter() {
         match wr.outcomes[r as usize] {
             MotorWriteOutcome::Sent => sent_mask.insert(r),
-            MotorWriteOutcome::Ambiguous => ambiguous_mask.insert(r),
+            MotorWriteOutcome::Ambiguous | MotorWriteOutcome::Unknown => ambiguous_mask.insert(r),
             MotorWriteOutcome::Failed => failed_mask.insert(r),
             MotorWriteOutcome::Deferred | MotorWriteOutcome::LockContended => {
                 deferred_mask.insert(r)

@@ -39,6 +39,10 @@ impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
         true
     }
 
+    fn stages_own_write_results(&self) -> bool {
+        !self.rt.active
+    }
+
     fn copy_line_quarantines_since(
         &self,
         seen_seq: u64,
@@ -102,6 +106,14 @@ impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
             }
         }
         (copied, cur_seen, dropped)
+    }
+
+    fn enable_attempt_id(&self) -> u64 {
+        if self.rt.active {
+            self.rt.shadow_enable_attempt_id
+        } else {
+            0
+        }
     }
 
     fn enable_dispatched_mask(&self) -> u64 {

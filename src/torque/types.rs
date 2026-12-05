@@ -1822,8 +1822,8 @@ pub enum MotorWriteOutcome {
     RejectedStale,
     /// Skipped due to lock contention (feeds 25-release stopped-hold contention escalation).
     LockContended,
-    /// Definitive pre-transmit failure (0 wire bytes).
-    Failed,
+    /// Definitive pre-transmit failure (0 wire bytes) or unproven/unknown dispatch outcome.
+    Failed, Unknown,
 }
 
 /// Per-motor write result returned by the emitter to the reducer.
