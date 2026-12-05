@@ -9,7 +9,10 @@ pub mod preview;
 pub mod types;
 
 pub use admission::{prepare_from_snapshot, IdentifyPlan};
-pub use capture::{audit_capture, slice_segment_samples, AxisCaptureStats, CaptureAudit};
+pub use capture::{
+    audit_capture, audit_capture_with_max_rx_age, slice_segment_samples, AxisCaptureStats,
+    CaptureAudit, DEFAULT_CAPTURE_MAX_RX_AGE_S,
+};
 pub use executor::begin_identify_executor_ws;
 pub use fit::{estimate_encoder_quantum, fit_joint, simulate_segment_response, JointFitInput};
 pub use preview::{build_report_and_preview, ProposalIdentity};

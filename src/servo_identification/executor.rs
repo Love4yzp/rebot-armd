@@ -25,7 +25,7 @@ use crate::rt_core::session::SessionId;
 use crate::supervisor::{ArmError, ArmSupervisor};
 
 use super::admission::{prepare_from_snapshot, IdentifyPlan};
-use super::capture::audit_capture;
+use super::capture::audit_capture_with_max_rx_age;
 use super::fit::{fit_joint, JointFitInput};
 use super::preview::build_report_and_preview;
 use super::types::{
@@ -747,7 +747,13 @@ async fn run_identify(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: Identi
 
     let plan_for_fit = plan.clone();
     let report: ServoIdentificationReport = tokio::task::spawn_blocking(move || {
-        let audit = audit_capture(&samples, dropped, &plan_for_fit.joints, tick_period_s);
+        let audit = audit_capture_with_max_rx_age(
+            &samples,
+            dropped,
+            &plan_for_fit.joints,
+            tick_period_s,
+            plan_for_fit.max_feedback_age.as_secs_f64(),
+        );
         let fe_budget = f64::from(
             plan_for_fit
                 .config
