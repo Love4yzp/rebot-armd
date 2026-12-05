@@ -186,7 +186,7 @@ fn is_zero_u64(v: &u64) -> bool {
 }
 
 /// Find the earliest `ShadowInput.seq` in `pending` that sorts strictly AFTER `max_kept_key`
-/// (or the earliest pending input if `max_kept_key` is `None`), clamped with `fallback_seq`.
+/// (returning `fallback_seq` when `max_kept_key` is `None`, preserving pre-loss backlog credit).
 /// Ensures a short staging drain or tap overflow marks all later queued inputs unverifiable
 /// BEFORE they can be compared.
 #[inline]
@@ -197,6 +197,9 @@ pub(super) fn earliest_seq_after_key(
     max_kept_key: Option<(Instant, u8, u64)>,
     fallback_seq: u64,
 ) -> u64 {
+    let Some(k) = max_kept_key else {
+        return fallback_seq;
+    };
     let cap = pending.len();
     if cap == 0 || len == 0 {
         return fallback_seq;
@@ -205,7 +208,7 @@ pub(super) fn earliest_seq_after_key(
         let idx = (head + i) % cap;
         if let Some(item) = pending[idx] {
             let item_key = (item.edge_instant, item.order_rank, item.order_seq);
-            if max_kept_key.is_none_or(|k| item_key > k) {
+            if item_key > k {
                 return item.seq.min(fallback_seq);
             }
         }

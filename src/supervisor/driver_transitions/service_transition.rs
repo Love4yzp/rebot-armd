@@ -409,6 +409,8 @@ impl SupervisorInner {
             }),
         );
         let retry_out = {
+            #[cfg(not(target_arch = "wasm32"))]
+            let shadow_rt = &mut self.torque_shadow;
             let d = self.driver.as_mut().expect("checked is_some");
             match d.try_with_mut(|drv| {
                 let retry_ctx = mint_spec.resolve_for_kind(retry_base, true, kind, drv.clock_now());
@@ -431,6 +433,8 @@ impl SupervisorInner {
                     &mut ages_buf,
                     &mut bounds_buf,
                 );
+                #[cfg(not(target_arch = "wasm32"))]
+                shadow_rt.drain_from_driver(drv);
                 (res, retry_ctx, handshake_pending, frames_dispatched, dispatched_mask, post_now, snap)
             }) {
                 Ok(v) => Ok(v),
