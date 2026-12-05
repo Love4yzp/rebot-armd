@@ -803,6 +803,130 @@ fn pr4a_item3_short_staging_drain_marks_later_inputs_unverifiable() {
     );
 }
 
+/// R1 Major 5:
+/// 1. Short staging drain with `scratch[..0]` discards all earlier observations before a queued
+///    Stop and must still cut off at the actual loss boundary (`Stop.comparisons == 0`).
+/// 2. Lost prefix from Feetech quarantine history ring overwrite (`copy_line_quarantines_since`
+///    dropping oldest entries) must conservatively cut off rather than crediting kept suffix
+///    entries or a queued Stop before `max_kept_key`.
+#[test]
+fn pr4a_item3_zero_slice_short_drain_and_feetech_quarantine_lost_prefix() {
+    // --- 1. `scratch[..0]` short staging drain before a queued Stop ---
+    {
+        let cfg = build_dm_config(true);
+        let clock = Arc::new(MockClock::new());
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+
+        let t0 = clock.now();
+        rt.enqueue_at(
+            t0 + Duration::from_millis(20),
+            ShadowInputKind::Stop {
+                kind: StopKind::Stop,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: true,
+            },
+        );
+
+        let mut staging = armd::torque::shadow::ShadowDriverStaging::new(true);
+        staging.attach_overflow(Some(Arc::clone(rt.overflow_atomics())));
+        for ms in 10..15u64 {
+            staging.push(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: t0 + Duration::from_millis(ms),
+            });
+        }
+        rt.drain_driver_staging_into_fifo(|scratch| staging.drain_into(&mut scratch[..0]));
+        rt.flush_and_drain_sync();
+
+        let snap = hub.snapshot();
+        assert!(snap.ring.interval_unverifiable, "scratch[..0] short drain must latch unverifiable: {snap:?}");
+        assert_eq!(snap.ring.short_staging_drain_dropped, 5);
+        assert_eq!(snap.ring.short_staging_drain_events, 1);
+        assert_eq!(
+            snap.ring.first_unverifiable_seq,
+            Some(1),
+            "scratch[..0] must cut off at the queued Stop (seq=1), not after it: {snap:?}"
+        );
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::Stop)
+                .comparisons,
+            0,
+            "Stop after scratch[..0] loss must NOT be credited: {snap:?}"
+        );
+    }
+
+    // --- 2. Feetech quarantine ring lost prefix (`copy_line_quarantines_since` drops oldest 8) ---
+    {
+        struct DummyFt(Arc<MockClock>);
+        impl Transport for DummyFt {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { Ok(d.len()) }
+            fn write_all(&mut self, _: &[u8]) -> Result<(), TransportError> { Ok(()) }
+            fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> { Err(TransportError::WouldBlock) }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.0.clone() as Arc<dyn DriverClock>) }
+        }
+
+        let clock = Arc::new(MockClock::new());
+        let mut drv = FeetechArmDriver::new(DummyFt(clock.clone()), vec![1, 2]);
+        drv.set_shadow_enabled(true);
+
+        let cfg = build_feetech_6dof_config(true);
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+
+        // Trigger 40 quarantines (> LINE_QUARANTINE_HISTORY_CAP = 32) without polling shadow so the
+        // circular quarantine ring overwrites its oldest 8 entries (lost prefix at t0+5..40 ms!).
+        let t0 = clock.now();
+        for _ in 0..40u64 {
+            clock.advance(Duration::from_millis(5));
+            drv.testing_enter_line_quarantine();
+        }
+        // Confirm real Feetech quarantine history reports a lost prefix (`copied=32, dropped=8`).
+        let mut probe = [(None, 0u64); 32];
+        let (copied_probe, _, dropped_probe) = drv.copy_line_quarantines_since(0, &mut probe);
+        assert_eq!(
+            (copied_probe, dropped_probe),
+            (32, 8),
+            "Feetech quarantine ring must overflow and drop 8-entry prefix"
+        );
+
+        // Queue a Stop at t0 + 100 ms (STRICTLY BEFORE max_kept quarantine timestamp at t0 + 200 ms!),
+        // then pull driver quarantines via post-call tap and flush.
+        rt.enqueue_at(
+            t0 + Duration::from_millis(100),
+            ShadowInputKind::Stop {
+                kind: StopKind::Stop,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: true,
+            },
+        );
+        rt.tap_driver_quarantines_post_call(&drv);
+        rt.flush_and_drain_sync();
+
+        let snap = hub.snapshot();
+        assert!(snap.ring.interval_unverifiable, "quarantine prefix loss must latch unverifiable: {snap:?}");
+        assert!(snap.ring.staging_dropped_records >= dropped_probe);
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::Stop)
+                .comparisons,
+            0,
+            "Stop queued before max_kept quarantine must NOT be credited after lost prefix: {snap:?}"
+        );
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+                .comparisons,
+            0,
+            "kept quarantine suffix after lost prefix must NOT be credited: {snap:?}"
+        );
+    }
+}
+
 /// Item 4: `ShadowRecord` provenance (`enforced: false`, `dispatch_attempt_id`, `dispatch_attribution`),
 /// `GET /api/v1/diagnostics/shadow-blackbox` new counters + `tail_unverifiable`, and
 /// `scripts/torque_shadow_report.py` text, JSON, and `--strict` reporting.

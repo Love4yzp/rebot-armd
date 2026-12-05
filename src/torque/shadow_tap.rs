@@ -143,6 +143,11 @@ pub struct ReleaseTapBuffer {
     buf: [Option<OrderedTapRecord>; RELEASE_TAP_BUF_CAP],
     len: usize,
     dropped: u64,
+    /// True when any circular driver-history getter (`quarantines`, `missing_rx`, `rx_rejects`,
+    /// `disable_dispatches`) dropped a lost prefix of older entries before `seen_seq`.
+    prefix_dropped: bool,
+    /// Earliest `(timestamp, order_rank, source_seq)` key dropped on `ReleaseTapBuffer` overflow.
+    first_suffix_drop_key: Option<(Instant, u8, u64)>,
     next_source_seq: u64,
     last_axis_feedback_at: [Option<Instant>; MAX_CHANNELS],
     feedback_scratch: Vec<Option<Instant>>,
@@ -161,6 +166,8 @@ impl ReleaseTapBuffer {
             buf: [None; RELEASE_TAP_BUF_CAP],
             len: 0,
             dropped: 0,
+            prefix_dropped: false,
+            first_suffix_drop_key: None,
             next_source_seq: 1,
             last_axis_feedback_at: [None; MAX_CHANNELS],
             feedback_scratch: Vec::with_capacity(MAX_CHANNELS),
@@ -201,6 +208,8 @@ impl ReleaseTapBuffer {
         self.last_isolated_mask = 0;
         self.len = 0;
         self.dropped = 0;
+        self.prefix_dropped = false;
+        self.first_suffix_drop_key = None;
         self.buf = [None; RELEASE_TAP_BUF_CAP];
     }
 
@@ -256,6 +265,9 @@ impl ReleaseTapBuffer {
             });
             self.len += 1;
         } else {
+            let key = (timestamp, order_rank, source_seq);
+            self.first_suffix_drop_key =
+                Some(self.first_suffix_drop_key.map_or(key, |prev| prev.min(key)));
             self.dropped = self.dropped.saturating_add(1);
         }
     }
@@ -263,6 +275,16 @@ impl ReleaseTapBuffer {
     #[inline]
     pub fn record_dropped(&mut self, count: u64) {
         self.dropped = self.dropped.saturating_add(count);
+    }
+
+    /// Record a lost prefix from a circular driver history ring whose oldest entries were
+    /// overwritten before being observed.
+    #[inline]
+    pub fn record_prefix_dropped(&mut self, count: u64) {
+        if count > 0 {
+            self.prefix_dropped = true;
+            self.dropped = self.dropped.saturating_add(count);
+        }
     }
 
     /// Sort staged records in-place by `(timestamp, order_rank, source_seq)` (zero alloc) and
@@ -278,8 +300,17 @@ impl ReleaseTapBuffer {
     /// drain complete `OrderedTapRecord` entries in order.
     pub fn sort_and_drain_records(
         &mut self,
-        mut emit: impl FnMut(OrderedTapRecord),
+        emit: impl FnMut(OrderedTapRecord),
     ) -> u64 {
+        self.sort_and_drain_records_with_loss(emit).0
+    }
+
+    /// Sort staged records in-place and drain them, returning
+    /// `(dropped_count, prefix_dropped, first_suffix_drop_key)`.
+    pub(super) fn sort_and_drain_records_with_loss(
+        &mut self,
+        mut emit: impl FnMut(OrderedTapRecord),
+    ) -> (u64, bool, Option<(Instant, u8, u64)>) {
         let n = self.len;
         // Insertion sort on <= 64 items: O(n) when already ordered, 0 allocations, stable.
         for i in 1..n {
@@ -302,7 +333,10 @@ impl ReleaseTapBuffer {
             }
         }
         self.len = 0;
-        std::mem::replace(&mut self.dropped, 0)
+        let dropped = std::mem::replace(&mut self.dropped, 0);
+        let prefix_dropped = std::mem::replace(&mut self.prefix_dropped, false);
+        let first_suffix_drop_key = self.first_suffix_drop_key.take();
+        (dropped, prefix_dropped, first_suffix_drop_key)
     }
 
     /// Pull any newly recorded serial line quarantines from pure read-only driver getter.
@@ -319,7 +353,7 @@ impl ReleaseTapBuffer {
             .copy_line_quarantines_since(self.seen_quarantine_seq, &mut q_buf);
         self.seen_quarantine_seq = new_seen;
         if dropped > 0 {
-            self.record_dropped(dropped);
+            self.record_prefix_dropped(dropped);
         }
         for &(at_opt, _q_seq) in q_buf.iter().take(copied) {
             if let Some(at) = at_opt {
@@ -351,7 +385,7 @@ impl ReleaseTapBuffer {
             .copy_missing_rx_stamps_since(self.seen_missing_rx_seq, &mut m_buf);
         self.seen_missing_rx_seq = new_seen;
         if dropped > 0 {
-            self.record_dropped(dropped);
+            self.record_prefix_dropped(dropped);
         }
         for &(axis, at_opt, _m_seq) in m_buf.iter().take(copied) {
             if let Some(decode_now) = at_opt {
@@ -413,7 +447,7 @@ impl ReleaseTapBuffer {
             .copy_rx_rejects_since(self.seen_rx_reject_seq, &mut r_buf);
         self.seen_rx_reject_seq = new_seen;
         if dropped > 0 {
-            self.record_dropped(dropped);
+            self.record_prefix_dropped(dropped);
         }
         for item in r_buf.iter().take(copied).flatten() {
             let axis_idx = usize::from(item.axis);
@@ -509,7 +543,7 @@ impl ReleaseTapBuffer {
             .copy_disable_dispatches_since(self.seen_disable_dispatch_seq, &mut d_buf);
         self.seen_disable_dispatch_seq = new_seen;
         if dropped > 0 {
-            self.record_dropped(dropped);
+            self.record_prefix_dropped(dropped);
         }
         let count = dof.min(MAX_CHANNELS);
         #[cfg(any(test, feature = "testing"))]
@@ -991,12 +1025,13 @@ impl crate::torque::shadow::ShadowRuntime {
         }
         let mut staged = [None; RELEASE_TAP_BUF_CAP];
         let mut count = 0usize;
-        let dropped = self.inner.as_mut().map_or(0, |inner| {
-            inner.tap_buf.sort_and_drain_records(|rec| {
-                staged[count] = Some(rec);
-                count += 1;
-            })
-        });
+        let (dropped, prefix_dropped, first_suffix_drop_key) =
+            self.inner.as_mut().map_or((0, false, None), |inner| {
+                inner.tap_buf.sort_and_drain_records_with_loss(|rec| {
+                    staged[count] = Some(rec);
+                    count += 1;
+                })
+            });
         let mut max_kept_key: Option<(Instant, u8, u64)> = None;
         for slot in staged.iter_mut().take(count) {
             if let Some(rec) = slot.take() {
@@ -1012,7 +1047,17 @@ impl crate::torque::shadow::ShadowRuntime {
             }
         }
         if dropped > 0 {
-            self.record_external_staging_loss_after(dropped, max_kept_key);
+            let boundary = if prefix_dropped {
+                super::shadow_staging::LossBoundary::ConservativeEarliestPending
+            } else if let Some(k) = first_suffix_drop_key {
+                super::shadow_staging::LossBoundary::AtOrAfterKey(k)
+            } else {
+                max_kept_key.map_or(
+                    super::shadow_staging::LossBoundary::ConservativeEarliestPending,
+                    super::shadow_staging::LossBoundary::AfterKey,
+                )
+            };
+            self.record_external_staging_loss_at(dropped, boundary);
         }
     }
 

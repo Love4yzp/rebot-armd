@@ -1349,29 +1349,13 @@ impl ShadowRuntime {
     }
 
     #[inline]
-    pub(super) fn record_external_staging_loss_after(
-        &mut self,
-        dropped: u64,
-        max_kept_key: Option<(Instant, u8, u64)>,
-    ) {
-        if !self.enabled || dropped == 0 {
-            return;
-        }
+    pub(super) fn record_external_staging_loss_at(&mut self, dropped: u64, boundary: super::shadow_staging::LossBoundary) {
+        if !self.enabled || dropped == 0 { return; }
         let first_lost = self.alloc_seq();
-        self.next_input_seq = self
-            .next_input_seq
-            .saturating_add(dropped.saturating_sub(1));
-        self.overflow
-            .last_allocated_seq
-            .fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
+        self.next_input_seq = self.next_input_seq.saturating_add(dropped.saturating_sub(1));
+        self.overflow.last_allocated_seq.fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
         let cutoff = self.inner.as_ref().map_or(first_lost, |inner| {
-            super::shadow_staging::earliest_seq_after_key(
-                &inner.pending_inputs,
-                self.pending_head,
-                self.pending_len,
-                max_kept_key,
-                first_lost,
-            )
+            super::shadow_staging::loss_cutoff_seq(&inner.pending_inputs, self.pending_head, self.pending_len, boundary, first_lost)
         });
         self.overflow.record_staging_loss(cutoff, dropped);
     }
@@ -1384,6 +1368,7 @@ impl ShadowRuntime {
         write_count: &mut usize,
     ) {
         let Some(ref mut inner) = self.inner else { return; };
+        self.overflow.reset_drain_loss_boundary();
         let (count, driver_dropped) = drain_fn(&mut inner.driver_scratch);
         let mut max_kept_key: Option<(Instant, u8, u64)> = None;
         for i in 0..count {
@@ -1399,8 +1384,10 @@ impl ShadowRuntime {
                 self.insert_ordered_input_attributed(edge_ts, super::shadow_tap::ORDER_RANK_NORMAL, order_seq, ShadowInputKind::DriverObs(obs), attr);
             }
         }
+        let ov_boundary = self.overflow.take_drain_loss_boundary();
         if driver_dropped > 0 {
-            self.record_external_staging_loss_after(driver_dropped, max_kept_key);
+            let boundary = ov_boundary.unwrap_or_else(|| max_kept_key.map_or(super::shadow_staging::LossBoundary::AtFallbackSeq, super::shadow_staging::LossBoundary::AfterKey));
+            self.record_external_staging_loss_at(driver_dropped, boundary);
         }
     }
 

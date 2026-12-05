@@ -8,9 +8,9 @@
 //!   publication, so off-thread reclaim can never miss a staging loss regardless of drop/reclaim
 //!   interleaving.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,12 @@ pub struct ShadowOverflowAtomics {
     pub short_staging_drain_events: AtomicU64,
     /// Latched when driver-staging exit loss renders the retired tail interval unverifiable.
     pub tail_unverifiable: AtomicBool,
+    /// Fixed monotonic anchor for lock-free nanosecond loss-boundary handoff from staging drain.
+    epoch_anchor: Instant,
+    /// Earliest dropped observation timestamp relative to `epoch_anchor` (`i64::MAX` = none).
+    pending_loss_min_ns: AtomicI64,
+    /// True when a staging drain discarded observations whose order relative to pending inputs is unknown.
+    pending_loss_unknown_order: AtomicBool,
     /// Lock-free mirror of unexplained divergences total (written by comparator, read by `bb.jsonl`).
     pub unexplained_divergences_mirror: AtomicU64,
     /// Lock-free mirror of invariant violations total (written by comparator, read by `bb.jsonl`).
@@ -75,6 +81,9 @@ impl ShadowOverflowAtomics {
             short_staging_drain_dropped: AtomicU64::new(0),
             short_staging_drain_events: AtomicU64::new(0),
             tail_unverifiable: AtomicBool::new(false),
+            epoch_anchor: Instant::now(),
+            pending_loss_min_ns: AtomicI64::new(i64::MAX),
+            pending_loss_unknown_order: AtomicBool::new(false),
             unexplained_divergences_mirror: AtomicU64::new(0),
             invariant_violations_mirror: AtomicU64::new(0),
             interval_unverifiable_mirror: AtomicBool::new(false),
@@ -146,6 +155,39 @@ impl ShadowOverflowAtomics {
             .store(true, Ordering::Release);
     }
 
+    #[inline]
+    pub(super) fn reset_drain_loss_boundary(&self) {
+        self.pending_loss_min_ns.store(i64::MAX, Ordering::Release);
+        self.pending_loss_unknown_order.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn note_drain_loss_instant(&self, ts: Instant) {
+        let delta = instant_delta_ns(self.epoch_anchor, ts);
+        self.pending_loss_min_ns.fetch_min(delta, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(super) fn note_drain_loss_unknown_order(&self) {
+        self.pending_loss_unknown_order.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn take_drain_loss_boundary(&self) -> Option<LossBoundary> {
+        let unknown = self.pending_loss_unknown_order.swap(false, Ordering::AcqRel);
+        let delta = self.pending_loss_min_ns.swap(i64::MAX, Ordering::AcqRel);
+        if unknown {
+            Some(LossBoundary::ConservativeEarliestPending)
+        } else if delta != i64::MAX {
+            match instant_from_delta_ns(self.epoch_anchor, delta) {
+                Some(ts) => Some(LossBoundary::AtOrAfterInstant(ts)),
+                None => Some(LossBoundary::ConservativeEarliestPending),
+            }
+        } else {
+            None
+        }
+    }
+
     /// Compact summary piggybacked onto existing `bb.jsonl` lines ONLY when non-zero
     /// (`None` when clean, keeping clean `bb.jsonl` lines byte-identical).
     #[inline]
@@ -185,35 +227,113 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// Find the earliest `ShadowInput.seq` in `pending` that sorts strictly AFTER `max_kept_key`
-/// (returning `fallback_seq` when `max_kept_key` is `None`, preserving pre-loss backlog credit).
-/// Ensures a short staging drain or tap overflow marks all later queued inputs unverifiable
-/// BEFORE they can be compared.
 #[inline]
-pub(super) fn earliest_seq_after_key(
+fn instant_delta_ns(anchor: Instant, ts: Instant) -> i64 {
+    if ts >= anchor {
+        ts.saturating_duration_since(anchor)
+            .as_nanos()
+            .min((i64::MAX - 1) as u128) as i64
+    } else {
+        -(anchor
+            .saturating_duration_since(ts)
+            .as_nanos()
+            .min(i64::MAX as u128) as i64)
+    }
+}
+
+#[inline]
+fn instant_from_delta_ns(anchor: Instant, delta: i64) -> Option<Instant> {
+    if delta == i64::MAX {
+        return None;
+    }
+    if delta >= 0 {
+        anchor.checked_add(Duration::from_nanos(delta as u64))
+    } else {
+        anchor.checked_sub(Duration::from_nanos(delta.unsigned_abs()))
+    }
+}
+
+#[inline]
+fn obs_edge_instant(obs: &ShadowDriverObs) -> Instant {
+    match obs {
+        ShadowDriverObs::CausalSample { decode_now, .. } => *decode_now,
+        ShadowDriverObs::WriteResult { now, .. }
+        | ShadowDriverObs::ModeVerified { now, .. }
+        | ShadowDriverObs::TimeoutReadback { now, .. }
+        | ShadowDriverObs::SerialTimeout { now, .. } => *now,
+    }
+}
+
+/// Describes the causal position of lost observations relative to currently queued `pending_inputs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LossBoundary {
+    /// Exact earliest timestamp of discarded observations (e.g. short staging drain including
+    /// `scratch[..0]`, or staging push overflow).
+    AtOrAfterInstant(Instant),
+    /// Exact earliest `(timestamp, order_rank, source_seq)` key of discarded tap records.
+    AtOrAfterKey((Instant, u8, u64)),
+    /// Discarded suffix strictly after the highest retained key.
+    AfterKey((Instant, u8, u64)),
+    /// Lost prefix (e.g. circular quarantine/dispatch/reject history overwrite of oldest entries)
+    /// or unknown order: conservatively cut off at the earliest pending input.
+    ConservativeEarliestPending,
+    /// Terminal loss after already-queued backlog when no staging timestamp is available.
+    AtFallbackSeq,
+}
+
+/// Compute the verifiable cutoff sequence for a loss event given `boundary` and `fallback_seq`.
+#[inline]
+pub(super) fn loss_cutoff_seq(
     pending: &[Option<ShadowInput>],
     head: usize,
     len: usize,
-    max_kept_key: Option<(Instant, u8, u64)>,
+    boundary: LossBoundary,
     fallback_seq: u64,
 ) -> u64 {
-    let Some(k) = max_kept_key else {
-        return fallback_seq;
-    };
     let cap = pending.len();
     if cap == 0 || len == 0 {
         return fallback_seq;
     }
-    for i in 0..len {
-        let idx = (head + i) % cap;
-        if let Some(item) = pending[idx] {
-            let item_key = (item.edge_instant, item.order_rank, item.order_seq);
-            if item_key > k {
-                return item.seq.min(fallback_seq);
+    match boundary {
+        LossBoundary::AtFallbackSeq => fallback_seq,
+        LossBoundary::ConservativeEarliestPending => pending[head]
+            .map_or(fallback_seq, |item| item.seq.min(fallback_seq)),
+        LossBoundary::AtOrAfterInstant(ts) => {
+            for i in 0..len {
+                let idx = (head + i) % cap;
+                if let Some(item) = pending[idx] {
+                    if item.edge_instant >= ts {
+                        return item.seq.min(fallback_seq);
+                    }
+                }
             }
+            fallback_seq
+        }
+        LossBoundary::AtOrAfterKey(k) => {
+            for i in 0..len {
+                let idx = (head + i) % cap;
+                if let Some(item) = pending[idx] {
+                    let item_key = (item.edge_instant, item.order_rank, item.order_seq);
+                    if item_key >= k {
+                        return item.seq.min(fallback_seq);
+                    }
+                }
+            }
+            fallback_seq
+        }
+        LossBoundary::AfterKey(k) => {
+            for i in 0..len {
+                let idx = (head + i) % cap;
+                if let Some(item) = pending[idx] {
+                    let item_key = (item.edge_instant, item.order_rank, item.order_seq);
+                    if item_key > k {
+                        return item.seq.min(fallback_seq);
+                    }
+                }
+            }
+            fallback_seq
         }
     }
-    fallback_seq
 }
 
 /// Atomically subtract up to `max` from `atom`, returning the exact amount claimed (lock-free).
@@ -348,6 +468,8 @@ pub struct ShadowDriverStaging {
     sample_seq: u64,
     /// Deduplicates identical pre-transport refusal spins within a single driver guard call.
     last_refusal: Option<(WriteKind, ChannelMask, MotorWriteOutcome)>,
+    /// Earliest timestamp of any observation dropped on push overflow since the last drain.
+    first_dropped_instant: Option<Instant>,
     /// Preallocated fixed-capacity heap slice when enabled (`None` when disabled -> 0 bytes allocated).
     buf: Option<Box<DriverStagingBuf>>,
 }
@@ -392,6 +514,7 @@ impl ShadowDriverStaging {
             dropped: 0,
             sample_seq: 0,
             last_refusal: None,
+            first_dropped_instant: None,
             buf,
         }
     }
@@ -452,6 +575,7 @@ impl ShadowDriverStaging {
             }
             self.len = 0;
             self.dropped = 0;
+            self.first_dropped_instant = None;
         }
     }
 
@@ -475,6 +599,8 @@ impl ShadowDriverStaging {
             self.last_refusal = None;
         }
         let Some(ref mut inner) = self.buf else {
+            let ts = obs_edge_instant(&obs);
+            self.first_dropped_instant = Some(self.first_dropped_instant.map_or(ts, |p| p.min(ts)));
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
@@ -485,6 +611,8 @@ impl ShadowDriverStaging {
                 ov.staging_live_undrained.fetch_add(1, Ordering::Release);
             }
         } else {
+            let ts = obs_edge_instant(&obs);
+            self.first_dropped_instant = Some(self.first_dropped_instant.map_or(ts, |p| p.min(ts)));
             self.dropped = self.dropped.saturating_add(1);
             if let Some(ref ov) = inner.owner_overflow {
                 ov.staging_live_dropped.fetch_add(1, Ordering::Release);
@@ -512,6 +640,8 @@ impl ShadowDriverStaging {
         }
         self.last_refusal = Some(key);
         let Some(ref mut inner) = self.buf else {
+            let ts = obs_edge_instant(&obs);
+            self.first_dropped_instant = Some(self.first_dropped_instant.map_or(ts, |p| p.min(ts)));
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
@@ -522,6 +652,8 @@ impl ShadowDriverStaging {
                 ov.staging_live_undrained.fetch_add(1, Ordering::Release);
             }
         } else {
+            let ts = obs_edge_instant(&obs);
+            self.first_dropped_instant = Some(self.first_dropped_instant.map_or(ts, |p| p.min(ts)));
             self.dropped = self.dropped.saturating_add(1);
             if let Some(ref ov) = inner.owner_overflow {
                 ov.staging_live_dropped.fetch_add(1, Ordering::Release);
@@ -538,6 +670,7 @@ impl ShadowDriverStaging {
             self.len = 0;
             self.dropped = 0;
             self.last_refusal = None;
+            self.first_dropped_instant = None;
             return (0, dropped);
         };
         let prev_len = self.len;
@@ -547,17 +680,28 @@ impl ShadowDriverStaging {
         for (dst, src) in out.iter_mut().zip(inner.buf.iter_mut()).take(count) {
             *dst = src.take();
         }
+        let mut first_lost_ts = self.first_dropped_instant.take();
         for slot in inner.buf.iter_mut().take(prev_len).skip(count) {
-            *slot = None;
+            if let Some(obs) = slot.take() {
+                let ts = obs_edge_instant(&obs);
+                first_lost_ts = Some(first_lost_ts.map_or(ts, |p| p.min(ts)));
+            }
         }
+        let dropped = prev_dropped.saturating_add(overflow_from_small_out);
         if let Some(ref ov) = inner.owner_overflow {
             let _ = claim_up_to(&ov.staging_live_undrained, prev_len as u64);
             let _ = claim_up_to(&ov.staging_live_dropped, prev_dropped);
             if overflow_from_small_out > 0 {
                 ov.record_short_staging_drain(overflow_from_small_out);
             }
+            if dropped > 0 {
+                if let Some(ts) = first_lost_ts {
+                    ov.note_drain_loss_instant(ts);
+                } else {
+                    ov.note_drain_loss_unknown_order();
+                }
+            }
         }
-        let dropped = prev_dropped.saturating_add(overflow_from_small_out);
         self.len = 0;
         self.dropped = 0;
         self.last_refusal = None;
