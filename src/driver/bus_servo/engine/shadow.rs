@@ -13,6 +13,13 @@ impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
         self.shadow_staging.set_enabled(enabled);
     }
 
+    fn attach_shadow_overflow(
+        &mut self,
+        overflow: Option<std::sync::Arc<crate::torque::shadow::ShadowOverflowAtomics>>,
+    ) {
+        self.shadow_staging.attach_overflow(overflow);
+    }
+
     fn drain_shadow_observations(
         &mut self,
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],

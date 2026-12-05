@@ -421,3 +421,146 @@ fn pr4a_gap5_sim_multi_tick_enable_early_error_and_poll_error() {
         "Sim post-dispatch poll error must NOT fabricate a pre-send refusal: {post_kinds:?}"
     );
 }
+
+/// Gap 6: Undrained driver staging records (plus already-dropped records) at exit must mark
+/// the owner's tail interval unverifiable BEFORE any runtime tail replay — across both
+/// drop/reclaim interleavings (runtime drops before driver; driver drops + another hub reclaims
+/// before runtime drops).
+#[test]
+fn pr4a_gap6_driver_staging_undrained_at_exit_and_interleaving() {
+    let cfg = build_dm_config(true);
+
+    // --- Interleaving 1: runtime drops & reclaims BEFORE driver staging drops (with overflowed records too) ---
+    {
+        let clock = Arc::new(MockClock::new());
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+        rt.enqueue_at(
+            clock.now(),
+            ShadowInputKind::Release {
+                release_seq: 1,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: true,
+            },
+        );
+        rt.flush_and_drain_sync();
+        assert!(!hub.snapshot().ring.interval_unverifiable);
+        assert!(!hub.snapshot().ring.tail_unverifiable);
+        assert_eq!(hub.snapshot().events_processed, 1);
+
+        let mut staging = armd::torque::shadow::ShadowDriverStaging::new(true);
+        staging.attach_overflow(Some(Arc::clone(rt.overflow_atomics())));
+        // Fill all DRIVER_SHADOW_STAGING_CAP slots + 2 already-dropped overflow records.
+        for i in 0..(DRIVER_SHADOW_STAGING_CAP + 2) {
+            staging.push(ShadowDriverObs::SerialTimeout {
+                device: (i % 4) as u8,
+                now: clock.now(),
+            });
+        }
+        clock.advance(Duration::from_millis(5));
+        rt.enqueue_at(
+            clock.now(),
+            ShadowInputKind::Stop {
+                kind: StopKind::Stop,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: true,
+            },
+        );
+
+        // Runtime drops and hub drains BEFORE staging drops!
+        drop(rt);
+        hub.drain_now();
+        let mid_snap = hub.snapshot();
+        assert_eq!(
+            mid_snap.ring.driver_staging_undrained_at_exit,
+            DRIVER_SHADOW_STAGING_CAP as u64,
+            "owner runtime retirement must carry undrained staging count before publication: {mid_snap:?}"
+        );
+        assert!(mid_snap.ring.tail_unverifiable);
+        assert!(mid_snap.ring.interval_unverifiable);
+        assert_eq!(
+            mid_snap.ring.staging_dropped_records,
+            (DRIVER_SHADOW_STAGING_CAP + 2) as u64,
+            "already-dropped staging records must also be carried into retirement: {mid_snap:?}"
+        );
+        assert_eq!(
+            mid_snap
+                .comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::Stop)
+                .comparisons,
+            0,
+            "tail Stop must NOT be compared as verifiable after driver staging loss: {mid_snap:?}"
+        );
+
+        // Now drop staging and drain again: must NOT double-count!
+        drop(staging);
+        hub.drain_now();
+        let after_snap = hub.snapshot();
+        assert_eq!(
+            after_snap.ring.driver_staging_undrained_at_exit,
+            DRIVER_SHADOW_STAGING_CAP as u64,
+            "subsequent staging reclaim must not double-count already-claimed exit loss: {after_snap:?}"
+        );
+        assert_eq!(
+            after_snap.ring.staging_dropped_records,
+            (DRIVER_SHADOW_STAGING_CAP + 2) as u64
+        );
+    }
+
+    // --- Interleaving 2: driver staging drops FIRST, unrelated hub2 drains global stack, THEN runtime drops ---
+    {
+        let clock = Arc::new(MockClock::new());
+        let (mut rt1, hub1) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+        let (_rt2, hub2) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+
+        let mut staging = armd::torque::shadow::ShadowDriverStaging::new(true);
+        staging.attach_overflow(Some(Arc::clone(rt1.overflow_atomics())));
+        for ch in 0..3u8 {
+            staging.push(ShadowDriverObs::SerialTimeout {
+                device: ch,
+                now: clock.now(),
+            });
+        }
+        clock.advance(Duration::from_millis(5));
+        rt1.enqueue_at(
+            clock.now(),
+            ShadowInputKind::Stop {
+                kind: StopKind::Stop,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: true,
+            },
+        );
+
+        // Driver staging drops FIRST; unrelated hub2 runs reclaim_retired_driver_staging() BEFORE rt1 drops!
+        drop(staging);
+        hub2.drain_now();
+        let snap2 = hub2.snapshot();
+        assert_eq!(
+            snap2.ring.driver_staging_undrained_at_exit, 0,
+            "unrelated hub2 must NOT absorb hub1's staging loss"
+        );
+        assert!(!snap2.ring.tail_unverifiable);
+
+        // Now rt1 drops and hub1 drains: hub1's tail Stop MUST still be marked unverifiable BEFORE replay!
+        drop(rt1);
+        hub1.drain_now();
+        let snap1 = hub1.snapshot();
+        assert_eq!(snap1.ring.driver_staging_undrained_at_exit, 3, "hub1 must receive exact undrained count: {snap1:?}");
+        assert!(snap1.ring.tail_unverifiable, "hub1 tail must be unverifiable: {snap1:?}");
+        assert!(snap1.ring.interval_unverifiable, "hub1 interval must be unverifiable: {snap1:?}");
+        assert_eq!(
+            snap1
+                .comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::Stop)
+                .comparisons,
+            0,
+            "hub1 tail Stop must NOT be compared as verifiable even when hub2 reclaimed staging first: {snap1:?}"
+        );
+    }
+}
+

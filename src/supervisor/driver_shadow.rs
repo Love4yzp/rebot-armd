@@ -410,7 +410,11 @@ impl SupervisorInner {
         self.torque_intent = crate::supervisor::TorqueIntent::On;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            driver.shadow_mut().set_shadow_enabled(self.torque_shadow.is_enabled());
+            let sh_on = self.torque_shadow.is_enabled();
+            driver.shadow_mut().set_shadow_enabled(sh_on);
+            driver.shadow_mut().attach_shadow_overflow(
+                sh_on.then(|| Arc::clone(self.torque_shadow.overflow_atomics())),
+            );
             let boot_sync = crate::torque::shadow::LiveBootSync {
                 live_is_torqued: self.is_torqued,
                 live_stopped: self.safety.state().is_stopped(),

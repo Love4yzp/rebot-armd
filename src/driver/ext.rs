@@ -1142,6 +1142,14 @@ pub trait ShadowExt {
     /// Enable or disable inline fixed-capacity shadow observation staging inside the driver.
     fn set_shadow_enabled(&mut self, _enabled: bool) {}
 
+    /// Attach or detach the owning `ShadowOverflowAtomics` off-RT so retired driver staging
+    /// attributes exit loss to the exact owner hub (default no-op).
+    fn attach_shadow_overflow(
+        &mut self,
+        _overflow: Option<std::sync::Arc<crate::torque::shadow::ShadowOverflowAtomics>>,
+    ) {
+    }
+
     /// Drain staged shadow observations into `out` while the caller ALREADY holds the driver lock.
     /// Returns `(copied, dropped_count)` with zero heap allocations.
     fn drain_shadow_observations(

@@ -438,6 +438,10 @@ pub struct ShadowRingDiagnostics {
     pub staging_overflow_events: u64,
     pub first_unverifiable_seq: Option<u64>,
     pub interval_unverifiable: bool,
+    #[serde(default)]
+    pub driver_staging_undrained_at_exit: u64,
+    #[serde(default)]
+    pub tail_unverifiable: bool,
     pub blackbox_written: u64,
     pub blackbox_dropped: u64,
 }
