@@ -25,6 +25,7 @@
 
 pub mod ids;
 pub mod jog_fence;
+pub mod probe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod publish;
 #[cfg(not(target_arch = "wasm32"))]

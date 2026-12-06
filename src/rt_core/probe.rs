@@ -1,0 +1,1109 @@
+//! Measurement-only RT release probe for stop-class release slack (PR4a-2 step 1).
+//!
+//! Compiled strictly behind `--features rt-probe` (excluded from release builds).
+//! When compiled in with `--rt-probe` off (the default), each control release performs
+//! a single relaxed atomic bool load (`PROBE_ENABLED`) and zero clock reads or memory writes.
+//! When enabled, a preallocated fixed-size SPSC ring (`RING_CAPACITY = 8192`) captures one
+//! fixed-size `Copy` [`ProbeRecord`] per release on the RT thread (zero allocations, zero locks),
+//! drained by a normal-priority non-RT background thread (`armd-rt-probe`) and served by
+//! `GET /api/v1/diagnostics/rt-probe`.
+
+#[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+mod imp {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread;
+    use std::time::Duration;
+
+    use rtrb::{Consumer, Producer, PushError, RingBuffer};
+    use serde::{Deserialize, Serialize};
+
+    /// Fixed capacity of the preallocated RT -> non-RT SPSC probe ring (>= 8192).
+    pub const RING_CAPACITY: usize = 8192;
+
+    /// Bounded non-RT retention buffer capacity (65 536 releases ~= 21.8 min at 50 Hz).
+    pub const DRAIN_BUFFER_CAPACITY: usize = 65_536;
+
+    /// Non-RT background drain poll interval (normal thread priority, zero RT wakeup syscalls).
+    const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+    // ---- Skip-reason bitflags (why shadow work was skipped on a release) ----
+    pub const SKIP_STEP_ERR: u32 = 1 << 0;
+    pub const SKIP_POST_OUTPUT_FAILURE: u32 = 1 << 1;
+    pub const SKIP_STOPPED_THIS_RELEASE: u32 = 1 << 2;
+    pub const SKIP_WAKE_SHADOW_URGENT: u32 = 1 << 3;
+    pub const SKIP_RELEASE_FLAGS: u32 = 1 << 4;
+    pub const SKIP_CONTROL_STOP: u32 = 1 << 5;
+    pub const SKIP_PROGRESS_TRIPPED: u32 = 1 << 6;
+    pub const SKIP_SAFE_HOLD_REQUESTED: u32 = 1 << 7;
+    pub const SKIP_ESTOP_LATCHED: u32 = 1 << 8;
+    pub const SKIP_NO_SHADOW_WINDOW: u32 = 1 << 9;
+    pub const SKIP_SHADOW_DISABLED: u32 = 1 << 10;
+    pub const SKIP_BUDGET_EXPIRED: u32 = 1 << 11;
+    pub const SKIP_FEETECH_SHUTDOWN_PROOF: u32 = 1 << 12;
+
+    // ---- TX outcome / path bitflags ----
+    pub const TX_SENT: u32 = 1 << 0;
+    pub const TX_MISSING: u32 = 1 << 1;
+    pub const TX_REFUSED: u32 = 1 << 2;
+    pub const TX_SUB_RELEASE_WAKE: u32 = 1 << 3;
+    pub const TX_DRIVER_TAIL: u32 = 1 << 4;
+
+    /// Release event classification for per-class slack & budget analysis.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ProbeEventClass {
+        #[default]
+        Periodic = 0,
+        Urgent = 1,
+        Stop = 2,
+        StopLeaseLoss = 3,
+        Estop = 4,
+        SafeHold = 5,
+    }
+
+    impl ProbeEventClass {
+        #[inline]
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Periodic => "periodic",
+                Self::Urgent => "urgent",
+                Self::Stop => "stop",
+                Self::StopLeaseLoss => "stop_lease_loss",
+                Self::Estop => "estop",
+                Self::SafeHold => "safe_hold",
+            }
+        }
+
+        /// Returns the higher-precedence class (`SafeHold > Estop > StopLeaseLoss > Stop > Urgent > Periodic`).
+        #[inline]
+        pub const fn escalate(self, next: Self) -> Self {
+            if (next as u8) > (self as u8) {
+                next
+            } else {
+                self
+            }
+        }
+    }
+
+    /// Fixed-size `Copy` record written once per release into the preallocated SPSC ring.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ProbeRecord {
+        pub release_seq: u64,
+        pub period_ns: u64,
+        pub event_class: ProbeEventClass,
+        pub skip_reason_bits: u32,
+        pub tx_flags: u32,
+        pub repeated_hold: bool,
+        pub feetech_shutdown_proof: bool,
+        pub shadow_ran: bool,
+        pub t_scheduled_ns: u64,
+        pub t_wake_ns: u64,
+        pub t_urgent_accepted_ns: u64,
+        pub t_last_tx_done_ns: u64,
+        pub t_sub_wake_enter_ns: u64,
+        pub t_sub_wake_done_ns: u64,
+        pub t_driver_tail_enter_ns: u64,
+        pub t_driver_tail_done_ns: u64,
+        pub t_slot_enter_ns: u64,
+        pub t_slot_done_ns: u64,
+        pub t_release_end_ns: u64,
+        pub t_next_planned_ns: u64,
+        pub t_next_wake_ns: u64,
+        pub wake_skipped: u64,
+        pub overrun_skipped: u64,
+        pub next_wake_skipped: u64,
+        pub shadow_queue_depth_before: u32,
+        pub shadow_queue_depth_after: u32,
+        pub shadow_staging_drain_ns: u64,
+        pub shadow_staging_drain_items: u32,
+        pub shadow_tap_commit_ns: u64,
+        pub shadow_tap_commit_items: u32,
+        pub shadow_latch_scan_ns: u64,
+        pub shadow_latch_scan_items: u32,
+        pub shadow_reducer_ns: u64,
+        pub shadow_reducer_cpu_ns: u64,
+        pub shadow_reducer_items: u32,
+        pub shadow_reducer_max_item_ns: u64,
+        pub shadow_total_cpu_ns: u64,
+    }
+
+    const _: () = {
+        const fn assert_copy<T: Copy>() {}
+        assert_copy::<ProbeRecord>();
+    };
+
+    /// Lock-free, zero-allocation SPSC producer end for [`ProbeRecord`].
+    pub struct ProbeProducer {
+        tx: Producer<ProbeRecord>,
+        dropped: Arc<AtomicU64>,
+    }
+
+    impl ProbeProducer {
+        /// Pushes one record without allocating or blocking; increments drop counter on overflow.
+        #[inline]
+        pub fn try_push(&mut self, rec: ProbeRecord) -> bool {
+            match self.tx.push(rec) {
+                Ok(()) => true,
+                Err(PushError::Full(_)) => {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            }
+        }
+
+        #[inline]
+        pub fn dropped(&self) -> u64 {
+            self.dropped.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Lock-free SPSC consumer end for [`ProbeRecord`].
+    pub struct ProbeConsumer {
+        rx: Consumer<ProbeRecord>,
+        dropped: Arc<AtomicU64>,
+    }
+
+    impl ProbeConsumer {
+        #[inline]
+        pub fn try_pop(&mut self) -> Option<ProbeRecord> {
+            self.rx.pop().ok()
+        }
+
+        pub fn drain_into(&mut self, out: &mut Vec<ProbeRecord>) -> usize {
+            let mut n = 0;
+            while let Ok(rec) = self.rx.pop() {
+                out.push(rec);
+                n += 1;
+            }
+            n
+        }
+
+        #[inline]
+        pub fn dropped(&self) -> u64 {
+            self.dropped.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Allocates a fixed-size SPSC ring of `capacity` records and its shared drop counter.
+    pub fn probe_ring(capacity: usize) -> (ProbeProducer, ProbeConsumer) {
+        let cap = capacity.max(1);
+        let (tx, rx) = RingBuffer::<ProbeRecord>::new(cap);
+        let dropped = Arc::new(AtomicU64::new(0));
+        (
+            ProbeProducer {
+                tx,
+                dropped: Arc::clone(&dropped),
+            },
+            ProbeConsumer { rx, dropped },
+        )
+    }
+
+    /// Monotonic nanoseconds matching `control_loop::mono_now_ns()` (`CLOCK_MONOTONIC` on Linux).
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub fn mono_ns() -> u64 {
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[inline]
+    pub fn mono_ns() -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+
+    #[inline]
+    pub fn thread_cpu_ns() -> u64 {
+        crate::diagnostics::tick::thread_cpu_ns()
+    }
+
+    /// Global runtime toggle controlled by `--rt-probe` (default off).
+    static PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+    /// Single relaxed atomic bool load; returns `false` when `--rt-probe` is not enabled.
+    #[inline]
+    pub fn is_enabled() -> bool {
+        PROBE_ENABLED.load(Ordering::Relaxed)
+    }
+
+    struct DrainStore {
+        records: VecDeque<ProbeRecord>,
+        total_drained: u64,
+        store_evicted: u64,
+    }
+
+    impl DrainStore {
+        fn new() -> Self {
+            Self {
+                records: VecDeque::with_capacity(RING_CAPACITY),
+                total_drained: 0,
+                store_evicted: 0,
+            }
+        }
+    }
+
+    struct ProbeHub {
+        /// Taken ONCE by `control_loop::run` before entering the RT loop and returned on exit.
+        /// Never locked during any RT release.
+        producer_slot: Mutex<Option<ProbeProducer>>,
+        /// Non-RT consumer drained continuously by `"armd-rt-probe"` and on-demand by HTTP reads.
+        consumer: Mutex<ProbeConsumer>,
+        dropped: Arc<AtomicU64>,
+        store: Mutex<DrainStore>,
+        drain_started: AtomicBool,
+    }
+
+    impl ProbeHub {
+        fn new() -> Self {
+            let (prod, cons) = probe_ring(RING_CAPACITY);
+            let dropped = Arc::clone(&prod.dropped);
+            Self {
+                producer_slot: Mutex::new(Some(prod)),
+                consumer: Mutex::new(cons),
+                dropped,
+                store: Mutex::new(DrainStore::new()),
+                drain_started: AtomicBool::new(false),
+            }
+        }
+
+        fn ensure_drain_thread(hub: &'static Self) {
+            if hub
+                .drain_started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let _ = thread::Builder::new()
+                    .name("armd-rt-probe".into())
+                    .spawn(move || loop {
+                        hub.drain_now();
+                        thread::sleep(DRAIN_POLL_INTERVAL);
+                    });
+            }
+        }
+
+        fn drain_now(&self) -> usize {
+            let mut cons = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut drained = 0usize;
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(rec) = cons.try_pop() {
+                if store.records.len() >= DRAIN_BUFFER_CAPACITY {
+                    store.records.pop_front();
+                    store.store_evicted = store.store_evicted.saturating_add(1);
+                }
+                store.records.push_back(rec);
+                store.total_drained = store.total_drained.saturating_add(1);
+                drained += 1;
+            }
+            drained
+        }
+
+        fn take_producer(&self) -> Option<ProbeProducer> {
+            self.producer_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        }
+
+        fn return_producer(&self, prod: ProbeProducer) {
+            *self.producer_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(prod);
+        }
+    }
+
+    static GLOBAL_HUB: OnceLock<ProbeHub> = OnceLock::new();
+
+    fn global_hub() -> &'static ProbeHub {
+        GLOBAL_HUB.get_or_init(ProbeHub::new)
+    }
+
+    /// Preallocates the 8192-record SPSC ring, spawns the normal-priority non-RT drain thread,
+    /// and enables runtime probing. Safe to call repeatedly.
+    pub fn enable() {
+        let hub = global_hub();
+        ProbeHub::ensure_drain_thread(hub);
+        PROBE_ENABLED.store(true, Ordering::Release);
+    }
+
+    /// Disables runtime probing (flag off: subsequent releases execute only one relaxed bool load).
+    pub fn disable() {
+        PROBE_ENABLED.store(false, Ordering::Release);
+    }
+
+    /// Snapshot returned by the non-RT drain endpoint (`GET /api/v1/diagnostics/rt-probe`).
+    #[derive(Debug, Clone)]
+    pub struct ProbeSnapshot {
+        pub enabled: bool,
+        pub ring_capacity: usize,
+        pub ring_dropped: u64,
+        pub store_evicted: u64,
+        pub total_drained: u64,
+        pub records: Vec<ProbeRecord>,
+    }
+
+    /// Drains any pending SPSC records into the non-RT store and returns a snapshot.
+    /// If `clear` is true, clears the retained non-RT store after copying.
+    pub fn snapshot(clear: bool) -> ProbeSnapshot {
+        let enabled = is_enabled();
+        let Some(hub) = GLOBAL_HUB.get() else {
+            return ProbeSnapshot {
+                enabled,
+                ring_capacity: RING_CAPACITY,
+                ring_dropped: 0,
+                store_evicted: 0,
+                total_drained: 0,
+                records: Vec::new(),
+            };
+        };
+        hub.drain_now();
+        let mut store = hub.store.lock().unwrap_or_else(|e| e.into_inner());
+        let records: Vec<ProbeRecord> = if clear {
+            store.records.drain(..).collect()
+        } else {
+            store.records.iter().copied().collect()
+        };
+        ProbeSnapshot {
+            enabled,
+            ring_capacity: RING_CAPACITY,
+            ring_dropped: hub.dropped.load(Ordering::Relaxed),
+            store_evicted: store.store_evicted,
+            total_drained: store.total_drained,
+            records,
+        }
+    }
+
+    /// Test helper: drains SPSC ring and clears stored records + drop counter.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn reset_for_test() {
+        if let Some(hub) = GLOBAL_HUB.get() {
+            hub.drain_now();
+            let mut store = hub.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.records.clear();
+            store.total_drained = 0;
+            store.store_evicted = 0;
+            hub.dropped.store(0, Ordering::Relaxed);
+        }
+    }
+
+    // ---- Per-thread RT scratch (zero alloc, zero lock) ----
+    thread_local! {
+        static ACTIVE_ON: Cell<bool> = const { Cell::new(false) };
+        static ACTIVE_REC: Cell<ProbeRecord> = const {
+            Cell::new(ProbeRecord {
+                release_seq: 0,
+                period_ns: 0,
+                event_class: ProbeEventClass::Periodic,
+                skip_reason_bits: 0,
+                tx_flags: 0,
+                repeated_hold: false,
+                feetech_shutdown_proof: false,
+                shadow_ran: false,
+                t_scheduled_ns: 0,
+                t_wake_ns: 0,
+                t_urgent_accepted_ns: 0,
+                t_last_tx_done_ns: 0,
+                t_sub_wake_enter_ns: 0,
+                t_sub_wake_done_ns: 0,
+                t_driver_tail_enter_ns: 0,
+                t_driver_tail_done_ns: 0,
+                t_slot_enter_ns: 0,
+                t_slot_done_ns: 0,
+                t_release_end_ns: 0,
+                t_next_planned_ns: 0,
+                t_next_wake_ns: 0,
+                wake_skipped: 0,
+                overrun_skipped: 0,
+                next_wake_skipped: 0,
+                shadow_queue_depth_before: 0,
+                shadow_queue_depth_after: 0,
+                shadow_staging_drain_ns: 0,
+                shadow_staging_drain_items: 0,
+                shadow_tap_commit_ns: 0,
+                shadow_tap_commit_items: 0,
+                shadow_latch_scan_ns: 0,
+                shadow_latch_scan_items: 0,
+                shadow_reducer_ns: 0,
+                shadow_reducer_cpu_ns: 0,
+                shadow_reducer_items: 0,
+                shadow_reducer_max_item_ns: 0,
+                shadow_total_cpu_ns: 0,
+            })
+        };
+        static SLOT_CPU_START_NS: Cell<u64> = const { Cell::new(0) };
+        static REDUCER_PHASE_START_NS: Cell<u64> = const { Cell::new(0) };
+        static REDUCER_PHASE_CPU_START_NS: Cell<u64> = const { Cell::new(0) };
+        static REDUCER_MAX_ITEM_NS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[inline]
+    pub fn is_release_active() -> bool {
+        ACTIVE_ON.with(Cell::get)
+    }
+
+    #[inline]
+    fn with_active_rec(f: impl FnOnce(&mut ProbeRecord)) {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        ACTIVE_REC.with(|c| {
+            let mut rec = c.get();
+            f(&mut rec);
+            c.set(rec);
+        });
+    }
+
+    /// Stack-owned RT control-loop session guard.
+    /// Acquires the preallocated SPSC producer ONCE before the RT loop starts and returns it
+    /// on drop after flushing any final pending record.
+    pub struct ProbeSession {
+        producer: Option<ProbeProducer>,
+        pending_prev: Option<ProbeRecord>,
+    }
+
+    impl ProbeSession {
+        /// Enters a control-loop probe session. When `--rt-probe` is off, allocates nothing.
+        pub fn enter() -> Self {
+            let producer = if is_enabled() {
+                global_hub().take_producer()
+            } else {
+                None
+            };
+            Self {
+                producer,
+                pending_prev: None,
+            }
+        }
+
+        /// Starts a release. Performs ONE relaxed atomic bool load when `--rt-probe` is off.
+        #[inline]
+        pub fn begin_release(
+            &mut self,
+            release_seq: u64,
+            period_ns: u64,
+            t_scheduled_ns: u64,
+            t_wake_ns: u64,
+            wake_skipped: u64,
+            t_next_planned_ns: u64,
+        ) {
+            if !is_enabled() {
+                return;
+            }
+            if let Some(mut prev) = self.pending_prev.take() {
+                prev.t_next_wake_ns = t_wake_ns;
+                prev.next_wake_skipped = wake_skipped;
+                if let Some(prod) = self.producer.as_mut() {
+                    prod.try_push(prev);
+                }
+            }
+            ACTIVE_REC.with(|c| {
+                c.set(ProbeRecord {
+                    release_seq,
+                    period_ns,
+                    event_class: ProbeEventClass::Periodic,
+                    t_scheduled_ns,
+                    t_wake_ns,
+                    t_next_planned_ns,
+                    wake_skipped,
+                    ..ProbeRecord::default()
+                });
+            });
+            ACTIVE_ON.with(|c| c.set(true));
+        }
+
+        /// Finishes the current release strictly after completion seal.
+        #[inline]
+        pub fn finish_release(
+            &mut self,
+            planned_before_overrun_ns: u64,
+            next_after_overrun_ns: u64,
+            period_ns: u64,
+        ) {
+            if !ACTIVE_ON.with(Cell::get) {
+                return;
+            }
+            let end_ns = mono_ns();
+            let mut rec = ACTIVE_REC.with(Cell::get);
+            ACTIVE_ON.with(|c| c.set(false));
+            rec.t_release_end_ns = end_ns;
+            rec.t_next_planned_ns = planned_before_overrun_ns;
+            if period_ns > 0 && next_after_overrun_ns > planned_before_overrun_ns {
+                rec.overrun_skipped =
+                    next_after_overrun_ns.saturating_sub(planned_before_overrun_ns) / period_ns;
+            }
+            if rec.event_class != ProbeEventClass::Periodic
+                && (rec.tx_flags & TX_SENT) == 0
+                && (rec.tx_flags & TX_REFUSED) == 0
+            {
+                rec.tx_flags |= TX_MISSING;
+            }
+            self.pending_prev = Some(rec);
+        }
+    }
+
+    impl Drop for ProbeSession {
+        fn drop(&mut self) {
+            ACTIVE_ON.with(|c| c.set(false));
+            if let Some(prev) = self.pending_prev.take() {
+                if let Some(prod) = self.producer.as_mut() {
+                    prod.try_push(prev);
+                }
+            }
+            if let Some(prod) = self.producer.take() {
+                if let Some(hub) = GLOBAL_HUB.get() {
+                    hub.return_producer(prod);
+                }
+            }
+        }
+    }
+
+    // ---- Zero-alloc RT call-site recorders (no-op unless ACTIVE_ON) ----
+
+    #[inline]
+    pub fn mark_urgent_accepted(class: ProbeEventClass) {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let now = mono_ns();
+        with_active_rec(|rec| {
+            rec.event_class = rec.event_class.escalate(class);
+            if rec.t_urgent_accepted_ns == 0 {
+                rec.t_urgent_accepted_ns = now;
+            }
+        });
+    }
+
+    #[inline]
+    pub fn mark_tx_done() {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let now = mono_ns();
+        with_active_rec(|rec| {
+            rec.tx_flags |= TX_SENT;
+            rec.t_last_tx_done_ns = now;
+        });
+    }
+
+    #[inline]
+    pub fn mark_tx_refused() {
+        with_active_rec(|rec| {
+            rec.tx_flags |= TX_REFUSED;
+        });
+    }
+
+    #[inline]
+    pub fn mark_sub_wake_enter(t_ns: u64) {
+        with_active_rec(|rec| {
+            rec.tx_flags |= TX_SUB_RELEASE_WAKE;
+            if rec.t_sub_wake_enter_ns == 0 {
+                rec.t_sub_wake_enter_ns = t_ns;
+            }
+        });
+    }
+
+    #[inline]
+    pub fn mark_sub_wake_done(t_ns: u64, published: bool) {
+        with_active_rec(|rec| {
+            rec.t_sub_wake_done_ns = t_ns;
+            if published {
+                rec.event_class = rec.event_class.escalate(ProbeEventClass::Urgent);
+            }
+        });
+    }
+
+    #[inline]
+    pub fn mark_driver_tail_enter() {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let now = mono_ns();
+        with_active_rec(|rec| {
+            rec.tx_flags |= TX_DRIVER_TAIL;
+            rec.t_driver_tail_enter_ns = now;
+        });
+    }
+
+    #[inline]
+    pub fn mark_driver_tail_done() {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let now = mono_ns();
+        with_active_rec(|rec| {
+            rec.t_driver_tail_done_ns = now;
+        });
+    }
+
+    #[inline]
+    pub fn mark_feetech_shutdown_proof() {
+        with_active_rec(|rec| {
+            rec.feetech_shutdown_proof = true;
+            rec.skip_reason_bits |= SKIP_FEETECH_SHUTDOWN_PROOF;
+        });
+    }
+
+    #[inline]
+    pub fn mark_budget_expired() {
+        with_active_rec(|rec| {
+            rec.skip_reason_bits |= SKIP_BUDGET_EXPIRED;
+        });
+    }
+
+    #[inline]
+    pub fn mark_slot_enter(
+        core: &crate::supervisor::SupervisorInner,
+        step_err: bool,
+        post_output_fail: bool,
+        stopped_this_release: bool,
+        wake_shadow_urgent: bool,
+        step_release_flags: u32,
+        control_stop: bool,
+        progress_tripped: bool,
+        no_shadow_window: bool,
+    ) {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let now = mono_ns();
+        let cpu_now = thread_cpu_ns();
+        SLOT_CPU_START_NS.with(|c| c.set(cpu_now));
+        let safe_hold_req = core.sessions.is_safe_hold_requested();
+        let estop_latched = core.estop_state.is_latched();
+        let shadow_enabled = core.torque_shadow.is_enabled();
+        let q_before = core.torque_shadow.pending_len().min(u32::MAX as usize) as u32;
+        let is_stopped_state = core.safety.state().is_stopped();
+
+        let mut bits = 0u32;
+        if step_err {
+            bits |= SKIP_STEP_ERR;
+        }
+        if post_output_fail {
+            bits |= SKIP_POST_OUTPUT_FAILURE;
+        }
+        if stopped_this_release {
+            bits |= SKIP_STOPPED_THIS_RELEASE;
+        }
+        if wake_shadow_urgent {
+            bits |= SKIP_WAKE_SHADOW_URGENT;
+        }
+        if step_release_flags != 0 {
+            bits |= SKIP_RELEASE_FLAGS;
+        }
+        if control_stop {
+            bits |= SKIP_CONTROL_STOP;
+        }
+        if progress_tripped {
+            bits |= SKIP_PROGRESS_TRIPPED;
+        }
+        if safe_hold_req {
+            bits |= SKIP_SAFE_HOLD_REQUESTED;
+        }
+        if estop_latched {
+            bits |= SKIP_ESTOP_LATCHED;
+        }
+        if no_shadow_window {
+            bits |= SKIP_NO_SHADOW_WINDOW;
+        }
+        if !shadow_enabled {
+            bits |= SKIP_SHADOW_DISABLED;
+        }
+
+        with_active_rec(|rec| {
+            rec.t_slot_enter_ns = now;
+            rec.skip_reason_bits |= bits;
+            rec.shadow_queue_depth_before = q_before;
+            if post_output_fail || safe_hold_req || progress_tripped {
+                rec.event_class = rec.event_class.escalate(ProbeEventClass::SafeHold);
+            } else if estop_latched
+                || (step_release_flags & crate::diagnostics::tick::RELEASE_FLAG_ESTOP_APPLIED) != 0
+            {
+                rec.event_class = rec.event_class.escalate(ProbeEventClass::Estop);
+            } else if stopped_this_release {
+                rec.event_class = rec.event_class.escalate(ProbeEventClass::Stop);
+            } else if wake_shadow_urgent {
+                rec.event_class = rec.event_class.escalate(ProbeEventClass::Urgent);
+            }
+            if is_stopped_state && rec.event_class == ProbeEventClass::Periodic {
+                rec.repeated_hold = true;
+            }
+        });
+    }
+
+    #[inline]
+    pub fn mark_slot_done(core: &crate::supervisor::SupervisorInner, shadow_ran: bool) {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let now = mono_ns();
+        let cpu_ns = if shadow_ran {
+            thread_cpu_ns().saturating_sub(SLOT_CPU_START_NS.with(Cell::get))
+        } else {
+            0
+        };
+        let q_after = core.torque_shadow.pending_len().min(u32::MAX as usize) as u32;
+        with_active_rec(|rec| {
+            rec.t_slot_done_ns = now;
+            rec.shadow_ran = shadow_ran;
+            rec.shadow_queue_depth_after = q_after;
+            rec.shadow_total_cpu_ns = cpu_ns;
+        });
+    }
+
+    #[inline]
+    pub fn phase_start() -> u64 {
+        if ACTIVE_ON.with(Cell::get) {
+            mono_ns()
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn mark_staging_drain(start_ns: u64, items: usize) {
+        if start_ns == 0 || !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let elapsed = mono_ns().saturating_sub(start_ns);
+        let n = items.min(u32::MAX as usize) as u32;
+        with_active_rec(|rec| {
+            rec.shadow_staging_drain_ns = rec.shadow_staging_drain_ns.saturating_add(elapsed);
+            rec.shadow_staging_drain_items = rec.shadow_staging_drain_items.saturating_add(n);
+        });
+    }
+
+    #[inline]
+    pub fn mark_tap_commit(start_ns: u64, items: usize) {
+        if start_ns == 0 || !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let elapsed = mono_ns().saturating_sub(start_ns);
+        let n = items.min(u32::MAX as usize) as u32;
+        with_active_rec(|rec| {
+            rec.shadow_tap_commit_ns = rec.shadow_tap_commit_ns.saturating_add(elapsed);
+            rec.shadow_tap_commit_items = rec.shadow_tap_commit_items.saturating_add(n);
+        });
+    }
+
+    #[inline]
+    pub fn mark_latch_scan(start_ns: u64, items: u32) {
+        if start_ns == 0 || !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let elapsed = mono_ns().saturating_sub(start_ns);
+        with_active_rec(|rec| {
+            rec.shadow_latch_scan_ns = rec.shadow_latch_scan_ns.saturating_add(elapsed);
+            rec.shadow_latch_scan_items = rec.shadow_latch_scan_items.saturating_add(items);
+        });
+    }
+
+    #[inline]
+    pub fn mark_reducer_begin() {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        REDUCER_PHASE_START_NS.with(|c| c.set(mono_ns()));
+        REDUCER_PHASE_CPU_START_NS.with(|c| c.set(thread_cpu_ns()));
+        REDUCER_MAX_ITEM_NS.with(|c| c.set(0));
+    }
+
+    #[inline]
+    pub fn mark_reducer_item_done(item_start_ns: u64) {
+        if item_start_ns == 0 || !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let elapsed = mono_ns().saturating_sub(item_start_ns);
+        REDUCER_MAX_ITEM_NS.with(|c| {
+            if elapsed > c.get() {
+                c.set(elapsed);
+            }
+        });
+    }
+
+    #[inline]
+    pub fn mark_reducer_end(processed: usize) {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        let start = REDUCER_PHASE_START_NS.with(|c| c.replace(0));
+        if start == 0 {
+            return;
+        }
+        let wall = mono_ns().saturating_sub(start);
+        let cpu = thread_cpu_ns().saturating_sub(REDUCER_PHASE_CPU_START_NS.with(|c| c.replace(0)));
+        let max_item = REDUCER_MAX_ITEM_NS.with(|c| c.replace(0));
+        let n = processed.min(u32::MAX as usize) as u32;
+        with_active_rec(|rec| {
+            rec.shadow_reducer_ns = rec.shadow_reducer_ns.saturating_add(wall);
+            rec.shadow_reducer_cpu_ns = rec.shadow_reducer_cpu_ns.saturating_add(cpu);
+            rec.shadow_reducer_items = rec.shadow_reducer_items.saturating_add(n);
+            if max_item > rec.shadow_reducer_max_item_ns {
+                rec.shadow_reducer_max_item_ns = max_item;
+            }
+        });
+    }
+
+    /// Formats a [`ProbeSnapshot`] as JSON Lines: first line is a metadata header object
+    /// (`{"type":"meta", ...}` including `drops`), followed by one JSON record per line.
+    pub fn format_jsonl(snap: &ProbeSnapshot) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(256 + snap.records.len().saturating_mul(320));
+        let _ = writeln!(
+            out,
+            "{{\"type\":\"meta\",\"enabled\":{},\"ring_capacity\":{},\"drops\":{},\"store_evicted\":{},\"total_drained\":{},\"count\":{}}}",
+            snap.enabled,
+            snap.ring_capacity,
+            snap.ring_dropped,
+            snap.store_evicted,
+            snap.total_drained,
+            snap.records.len(),
+        );
+        for rec in &snap.records {
+            if let Ok(line) = serde_json::to_string(rec) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+#[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+pub use imp::*;
+
+#[cfg(not(all(feature = "rt-probe", not(target_arch = "wasm32"))))]
+#[inline]
+pub const fn is_enabled() -> bool {
+    false
+}
+
+// ---- Compile-to-nothing call-site macros when `rt-probe` feature is off ----
+
+#[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __rt_probe_session_enter {
+    () => {
+        $crate::rt_core::probe::ProbeSession::enter()
+    };
+}
+
+#[cfg(not(all(feature = "rt-probe", not(target_arch = "wasm32"))))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __rt_probe_session_enter {
+    () => {
+        ()
+    };
+}
+
+#[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __rt_probe_phase_start {
+    () => {
+        $crate::rt_core::probe::phase_start()
+    };
+}
+
+#[cfg(not(all(feature = "rt-probe", not(target_arch = "wasm32"))))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __rt_probe_phase_start {
+    () => {
+        ()
+    };
+}
+
+#[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __rt_probe_mark {
+    (begin_release, $sess:expr, $seq:expr, $period:expr, $sched:expr, $wake:expr, $wskip:expr, $next_plan:expr) => {
+        ($sess).begin_release($seq, $period, $sched, $wake, $wskip, $next_plan)
+    };
+    (finish_release, $sess:expr, $planned:expr, $after:expr, $period:expr) => {
+        ($sess).finish_release($planned, $after, $period)
+    };
+    (urgent_accepted, $class:ident) => {
+        $crate::rt_core::probe::mark_urgent_accepted($crate::rt_core::probe::ProbeEventClass::$class)
+    };
+    (tx_done) => {
+        $crate::rt_core::probe::mark_tx_done()
+    };
+    (tx_refused) => {
+        $crate::rt_core::probe::mark_tx_refused()
+    };
+    (sub_wake_enter, $t:expr) => {
+        $crate::rt_core::probe::mark_sub_wake_enter($t)
+    };
+    (sub_wake_done, $t:expr, $pub:expr) => {
+        $crate::rt_core::probe::mark_sub_wake_done($t, $pub)
+    };
+    (driver_tail_enter) => {
+        $crate::rt_core::probe::mark_driver_tail_enter()
+    };
+    (driver_tail_done) => {
+        $crate::rt_core::probe::mark_driver_tail_done()
+    };
+    (feetech_shutdown_proof) => {
+        $crate::rt_core::probe::mark_feetech_shutdown_proof()
+    };
+    (budget_expired) => {
+        $crate::rt_core::probe::mark_budget_expired()
+    };
+    (slot_enter, $core:expr, $step_err:expr, $pof:expr, $stopped:expr, $wsu:expr, $rflags:expr, $cstop:expr, $ptrip:expr, $nosw:expr) => {
+        $crate::rt_core::probe::mark_slot_enter($core, $step_err, $pof, $stopped, $wsu, $rflags, $cstop, $ptrip, $nosw)
+    };
+    (slot_done, $core:expr, $ran:expr) => {
+        $crate::rt_core::probe::mark_slot_done($core, $ran)
+    };
+    (staging_drain, $t0:expr, $n:expr) => {
+        $crate::rt_core::probe::mark_staging_drain($t0, $n)
+    };
+    (tap_commit, $t0:expr, $n:expr) => {
+        $crate::rt_core::probe::mark_tap_commit($t0, $n)
+    };
+    (latch_scan, $t0:expr, $n:expr) => {
+        $crate::rt_core::probe::mark_latch_scan($t0, $n)
+    };
+    (reducer_begin) => {
+        $crate::rt_core::probe::mark_reducer_begin()
+    };
+    (reducer_item_done, $t0:expr) => {
+        $crate::rt_core::probe::mark_reducer_item_done($t0)
+    };
+    (reducer_end, $n:expr) => {
+        $crate::rt_core::probe::mark_reducer_end($n)
+    };
+}
+
+#[cfg(not(all(feature = "rt-probe", not(target_arch = "wasm32"))))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __rt_probe_mark {
+    ($($tt:tt)*) => {{}};
+}
+
+pub use crate::__rt_probe_mark as mark;
+pub use crate::__rt_probe_phase_start as phase_start;
+pub use crate::__rt_probe_session_enter as session_enter;
+
+#[cfg(all(test, feature = "rt-probe", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_wrap_and_drop_count_are_exact() {
+        let (mut prod, mut cons) = probe_ring(8);
+        assert_eq!(prod.dropped(), 0);
+        // Push 8 (full), then 3 overflow -> 3 drops
+        for seq in 1..=11u64 {
+            let ok = prod.try_push(ProbeRecord {
+                release_seq: seq,
+                ..ProbeRecord::default()
+            });
+            assert_eq!(ok, seq <= 8);
+        }
+        assert_eq!(prod.dropped(), 3);
+        assert_eq!(cons.dropped(), 3);
+
+        // Drain 4 to force ring wrap-around on subsequent pushes
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(cons.try_pop().unwrap().release_seq);
+        }
+        assert_eq!(got, vec![1, 2, 3, 4]);
+
+        // Push 6 more: 4 succeed (wrapping), 2 drop
+        for seq in 100..106u64 {
+            let ok = prod.try_push(ProbeRecord {
+                release_seq: seq,
+                ..ProbeRecord::default()
+            });
+            assert_eq!(ok, seq < 104);
+        }
+        assert_eq!(prod.dropped(), 5);
+
+        let mut rest = Vec::new();
+        let n = cons.drain_into(&mut rest);
+        assert_eq!(n, 8);
+        let seqs: Vec<u64> = rest.iter().map(|r| r.release_seq).collect();
+        assert_eq!(seqs, vec![5, 6, 7, 8, 100, 101, 102, 103]);
+    }
+
+    #[test]
+    fn default_ring_capacity_meets_design_minimum() {
+        assert!(RING_CAPACITY >= 8192);
+        let (mut prod, mut cons) = probe_ring(RING_CAPACITY);
+        for seq in 1..=(RING_CAPACITY as u64) {
+            assert!(prod.try_push(ProbeRecord {
+                release_seq: seq,
+                ..ProbeRecord::default()
+            }));
+        }
+        assert!(!prod.try_push(ProbeRecord::default()));
+        assert_eq!(prod.dropped(), 1);
+        assert_eq!(cons.try_pop().unwrap().release_seq, 1);
+    }
+
+    #[test]
+    fn event_class_escalation_and_jsonl_roundtrip() {
+        assert_eq!(
+            ProbeEventClass::Periodic.escalate(ProbeEventClass::Stop),
+            ProbeEventClass::Stop
+        );
+        assert_eq!(
+            ProbeEventClass::Stop.escalate(ProbeEventClass::Urgent),
+            ProbeEventClass::Stop
+        );
+        assert_eq!(
+            ProbeEventClass::Stop.escalate(ProbeEventClass::StopLeaseLoss),
+            ProbeEventClass::StopLeaseLoss
+        );
+        assert_eq!(
+            ProbeEventClass::StopLeaseLoss.escalate(ProbeEventClass::Estop),
+            ProbeEventClass::Estop
+        );
+        assert_eq!(
+            ProbeEventClass::Estop.escalate(ProbeEventClass::SafeHold),
+            ProbeEventClass::SafeHold
+        );
+
+        let rec = ProbeRecord {
+            release_seq: 42,
+            period_ns: 20_000_000,
+            event_class: ProbeEventClass::Stop,
+            skip_reason_bits: SKIP_STOPPED_THIS_RELEASE,
+            tx_flags: TX_SENT,
+            t_urgent_accepted_ns: 1_000,
+            t_last_tx_done_ns: 2_500,
+            t_slot_enter_ns: 3_000,
+            t_slot_done_ns: 3_000,
+            t_release_end_ns: 4_000,
+            t_next_planned_ns: 20_000_000,
+            t_next_wake_ns: 20_100_000,
+            ..ProbeRecord::default()
+        };
+        let snap = ProbeSnapshot {
+            enabled: true,
+            ring_capacity: RING_CAPACITY,
+            ring_dropped: 2,
+            store_evicted: 0,
+            total_drained: 1,
+            records: vec![rec],
+        };
+        let body = format_jsonl(&snap);
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let meta: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(meta["type"], "meta");
+        assert_eq!(meta["drops"], 2);
+        assert_eq!(meta["count"], 1);
+        let decoded: ProbeRecord = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(decoded, rec);
+    }
+}

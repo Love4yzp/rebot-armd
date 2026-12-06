@@ -17,6 +17,8 @@ struct CliArgs {
     operator_pin_file: Option<String>,
     no_operator_auth: bool,
     feetech_qualification: bool,
+    #[cfg(feature = "rt-probe")]
+    rt_probe: bool,
     test_fail_executor_startup: bool,
 }
 
@@ -53,6 +55,7 @@ where
                 --no-operator-auth           disable operator auth (unsafe on real hardware; mock/sim default is disabled)\n\
                 --feetech-qualification     enable SO-ARM100 startup checks on Linux (or ARMD_FEETECH_QUALIFICATION=1)\n\
                                              Both options are no-ops for SO-ARM101, which always uses the startup checks\n\
+                --rt-probe                  enable measurement-only RT release probe (rt-probe feature builds only; default off)\n\
                 --test-fail-executor-startup ATTENDED TEST ONLY: fail the RT executor's control-thread spawn before locking or opening the hardware device (rebot-dm with owner executor only; never in a service config)\n\
                 --help                       Print help\n\n\
                 Leader-following is not implemented. Hardware failures never fall back to mock.");
@@ -73,6 +76,11 @@ where
         }
         if arg == "--feetech-qualification" {
             cli.feetech_qualification = true;
+            continue;
+        }
+        #[cfg(feature = "rt-probe")]
+        if arg == "--rt-probe" {
+            cli.rt_probe = true;
             continue;
         }
         if !matches!(
