@@ -334,6 +334,33 @@ mod imp {
         PROBE_ENABLED.store(false, Ordering::Release);
     }
 
+    /// Status payload returned by `POST /api/v1/diagnostics/rt-probe`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ProbeStatus {
+        pub enabled: bool,
+        pub drops: u64,
+        pub records: usize,
+    }
+
+    /// Drains any pending SPSC records into the non-RT store and returns current status counts.
+    pub fn status() -> ProbeStatus {
+        let enabled = is_enabled();
+        let Some(hub) = GLOBAL_HUB.get() else {
+            return ProbeStatus {
+                enabled,
+                drops: 0,
+                records: 0,
+            };
+        };
+        hub.drain_now();
+        let store = hub.store.lock().unwrap_or_else(|e| e.into_inner());
+        ProbeStatus {
+            enabled,
+            drops: hub.dropped.load(Ordering::Relaxed),
+            records: store.records.len(),
+        }
+    }
+
     /// Snapshot returned by the non-RT drain endpoint (`GET /api/v1/diagnostics/rt-probe`).
     #[derive(Debug, Clone)]
     pub struct ProbeSnapshot {
@@ -465,20 +492,17 @@ mod imp {
     }
 
     impl ProbeSession {
-        /// Enters a control-loop probe session. When `--rt-probe` is off, allocates nothing.
+        /// Enters a control-loop probe session. Always pre-acquires the preallocated SPSC producer
+        /// once before the RT loop begins so runtime `POST /api/v1/diagnostics/rt-probe` toggles
+        /// perform zero allocations and zero locks on the RT control thread.
         pub fn enter() -> Self {
-            let producer = if is_enabled() {
-                global_hub().take_producer()
-            } else {
-                None
-            };
             Self {
-                producer,
+                producer: global_hub().take_producer(),
                 pending_prev: None,
             }
         }
 
-        /// Starts a release. Performs ONE relaxed atomic bool load when `--rt-probe` is off.
+        /// Starts a release. Performs ONE relaxed atomic bool load when disabled.
         #[inline]
         pub fn begin_release(
             &mut self,
@@ -490,6 +514,15 @@ mod imp {
             t_next_planned_ns: u64,
         ) {
             if !is_enabled() {
+                // Flush the final record from an ON -> OFF transition with its exact next-wake
+                // timestamp so it does not stall in `pending_prev` until a later ON block.
+                if let Some(mut prev) = self.pending_prev.take() {
+                    prev.t_next_wake_ns = t_wake_ns;
+                    prev.next_wake_skipped = wake_skipped;
+                    if let Some(prod) = self.producer.as_mut() {
+                        prod.try_push(prev);
+                    }
+                }
                 return;
             }
             if let Some(mut prev) = self.pending_prev.take() {

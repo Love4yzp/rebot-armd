@@ -231,3 +231,137 @@ async fn probe_executor_flag_on_zero_alloc_zero_lock_captures_stop_and_periodic(
     );
     assert!(!stop_rec.shadow_ran, "stop-class release must still skip shadow flush");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_runtime_http_toggle_off_to_on_to_off_zero_alloc_zero_lock() {
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    probe::disable();
+    probe::reset_for_test();
+
+    let clock = ScriptedClock::new();
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::default()));
+    sup.set_lease_enabled(false).await;
+    sup.start_dispatcher().unwrap();
+
+    let auth = armd::OperatorAuth::enforced("135790", 1800);
+    let (token, _) = auth.unlock("135790").unwrap();
+    let router = armd::create_router_with_auth(sup.clone(), auth);
+
+    let hooks = PersistTestHooks {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let period_ns = 20_000_000u64;
+    let lock_before = rt_gate::rt_lock_attempts();
+    let handle = sup
+        .start_executor_with_hooks(alloc_cfg(Duration::from_nanos(period_ns)), hooks)
+        .await
+        .unwrap();
+
+    // 1. Flag starts OFF: 4 releases emit 0 probe records and 0 allocs/locks.
+    clock.run_steps(period_ns, 4);
+    assert_eq!(probe::status().records, 0);
+    assert!(!probe::is_enabled());
+    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO);
+
+    // 2. Unauthorized POST rejected (403) and keeps probe OFF.
+    let unauth = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/diagnostics/rt-probe")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::FORBIDDEN);
+    assert!(!probe::is_enabled());
+
+    // 3. Authorized POST enabled=true -> subsequent releases emit records with 0 RT allocs/locks.
+    let on_resp = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/diagnostics/rt-probe")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(on_resp.status(), StatusCode::OK);
+    let on_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(on_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(on_json["enabled"], true);
+    assert_eq!(on_json["drops"], 0);
+
+    clock.run_steps(period_ns, 5);
+    handle.stop_requests().request();
+    clock.run_steps(period_ns, 2);
+
+    // 4. Authorized POST enabled=false -> flush transition record on next wake, then no new records.
+    let off_resp = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/diagnostics/rt-probe")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(off_resp.status(), StatusCode::OK);
+    let off_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(off_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(off_json["enabled"], false);
+    assert_eq!(off_json["drops"], 0);
+
+    // Step 1 release to flush pending_prev from the final ON release, then record count must freeze.
+    clock.run_steps(period_ns, 1);
+    let after_off_count = probe::status().records;
+    assert_eq!(
+        after_off_count, 7,
+        "expected exactly the 7 ON-block releases to be recorded, got {after_off_count}"
+    );
+
+    // Step 5 more releases while OFF -> zero new records!
+    clock.run_steps(period_ns, 5);
+    assert_eq!(
+        probe::status().records,
+        after_off_count,
+        "no new records may appear after POST enabled=false"
+    );
+
+    // Verify 0 RT heap allocations and 0 RT lock attempts across the entire toggle lifecycle!
+    assert_eq!(
+        handle.stats().total_allocs(),
+        AllocCounts::ZERO,
+        "runtime HTTP toggle must perform strictly 0 RT heap allocations"
+    );
+    assert_eq!(
+        rt_gate::rt_lock_attempts() - lock_before,
+        0,
+        "runtime HTTP toggle must perform 0 RT lock attempts"
+    );
+
+    handle.stop_and_join();
+
+    let snap = probe::snapshot(true);
+    assert_eq!(snap.ring_dropped, 0);
+    assert_eq!(snap.records.len(), 7);
+    assert!(
+        snap.records.iter().any(|r| r.event_class == ProbeEventClass::Stop),
+        "ON block must capture the stop release"
+    );
+    assert!(
+        snap.records.iter().all(|r| r.t_next_wake_ns > 0),
+        "ON->OFF transition must stamp t_next_wake_ns on the final ON release"
+    );
+}

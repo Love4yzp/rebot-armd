@@ -7,6 +7,7 @@ use axum::{
     extract::Query,
     http::{header, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use serde::Deserialize;
 
@@ -16,6 +17,30 @@ use crate::rt_core::probe;
 pub struct RtProbeQuery {
     /// When `1`, clears the non-RT retention store after snapshotting.
     pub clear: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RtProbeToggleRequest {
+    pub enabled: bool,
+}
+
+/// `POST /api/v1/diagnostics/rt-probe`: runtime toggle (`{"enabled": true|false}`, operator-only).
+/// Sets the relaxed atomic bool without allocating or locking on the RT control thread.
+pub async fn post_rt_probe(Json(req): Json<RtProbeToggleRequest>) -> Response {
+    let enable = req.enabled;
+    match tokio::task::spawn_blocking(move || {
+        if enable {
+            probe::enable();
+        } else {
+            probe::disable();
+        }
+        probe::status()
+    })
+    .await
+    {
+        Ok(status) => Json(status).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "rt-probe toggle failed").into_response(),
+    }
 }
 
 /// `GET /api/v1/diagnostics/rt-probe[?clear=1]`
@@ -127,5 +152,72 @@ mod tests {
         assert!(meta["ring_capacity"].as_u64().unwrap() >= 8192);
 
         probe::disable();
+    }
+
+    #[tokio::test]
+    async fn rt_probe_post_toggle_requires_operator_auth_and_flips_atomic() {
+        let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::default()));
+        let auth = OperatorAuth::enforced("246810", 1800);
+        let (token, _) = auth.unlock("246810").unwrap();
+        let router = create_router_with_auth(supervisor, auth);
+
+        probe::disable();
+        probe::reset_for_test();
+
+        // Without operator token -> 403 OPERATOR_REQUIRED
+        let unauth = router
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/diagnostics/rt-probe")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"enabled":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::FORBIDDEN);
+        assert!(!probe::is_enabled(), "unauthorized POST must not flip atomic");
+
+        // With valid operator token -> 200 OK, enables probe
+        let on_resp = router
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/diagnostics/rt-probe")
+                    .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"enabled":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(on_resp.status(), StatusCode::OK);
+        let on_body = axum::body::to_bytes(on_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let on_json: serde_json::Value = serde_json::from_slice(&on_body).unwrap();
+        assert_eq!(on_json["enabled"], true);
+        assert_eq!(on_json["drops"], 0);
+        assert!(on_json["records"].is_u64());
+        assert!(probe::is_enabled());
+
+        // Turn back off with valid operator token -> 200 OK, disables probe
+        let off_resp = router
+            .oneshot(
+                Request::post("/api/v1/diagnostics/rt-probe")
+                    .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(off_resp.status(), StatusCode::OK);
+        let off_body = axum::body::to_bytes(off_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let off_json: serde_json::Value = serde_json::from_slice(&off_body).unwrap();
+        assert_eq!(off_json["enabled"], false);
+        assert_eq!(off_json["drops"], 0);
+        assert!(!probe::is_enabled());
     }
 }
