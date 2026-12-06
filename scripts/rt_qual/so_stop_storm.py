@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""Office-Pi stop-storm scenario for PR4a-2 RT probe measurement (stdlib only).
+
+Drives N cycles of:
+    short joint move -> urgent /api/v1/motion/stop mid-motion (varied phase) -> 1 s wait
+then parks the arm via /api/v1/motion/unload and fetches /api/v1/diagnostics/rt-probe
+and /api/v1/diagnostics/tick into --output-dir.
+
+Safety invariants:
+  - Refuses to start if the arm has any active fault or safety_state != "Idle".
+  - NEVER clears faults (never calls /api/v1/safety/clear_fault).
+  - Stops immediately on any fault/E-stop detected during the run, still collects diagnostics.
+  - Parks the arm (/api/v1/motion/unload) at the end of a clean run before releasing the lease.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+DEFAULT_J1_DELTA_RAD = 0.12
+MAX_J1_DELTA_RAD = 0.30
+HEARTBEAT_INTERVAL_S = 0.12
+
+
+def utc_stamp() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def http_get_bytes(base_url: str, path: str, token: str | None = None, timeout: float = 10.0) -> tuple[bytes, dict[str, str]]:
+    url = base_url.rstrip("/") + path
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        return resp.read(), hdrs
+
+
+def http_get_json(base_url: str, path: str, token: str | None = None, timeout: float = 10.0) -> Any:
+    raw, _ = http_get_bytes(base_url, path, token=token, timeout=timeout)
+    return json.loads(raw.decode("utf-8"))
+
+
+def extract_safety_and_fault(obs: dict[str, Any]) -> tuple[str, Any]:
+    raw_state = obs.get("safety_state")
+    if isinstance(raw_state, dict):
+        state = next(iter(raw_state.keys()), str(raw_state))
+    elif raw_state is None:
+        state = "Unknown"
+    else:
+        state = str(raw_state)
+    fault = obs.get("fault")
+    if fault is None and state in ("Fault", "EStop", "E_STOP", "FAULT"):
+        fault = f"safety_state={state}"
+    return state, fault
+
+
+class SimpleWsClient:
+    """Minimal RFC 6455 text WebSocket client over stdlib socket (zero external deps)."""
+
+    def __init__(self, base_url: str, path: str = "/api/v1/ws", timeout: float = 5.0) -> None:
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._buf = bytearray()
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        origin = f"{parsed.scheme or 'http'}://{host}:{port}"
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Origin: {origin}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(req.encode("ascii"))
+
+        header_end = -1
+        while header_end < 0:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("WebSocket handshake closed unexpectedly")
+            self._buf.extend(chunk)
+            header_end = self._buf.find(b"\r\n\r\n")
+        raw_hdr = bytes(self._buf[:header_end]).decode("latin1")
+        del self._buf[: header_end + 4]
+        status_line = raw_hdr.splitlines()[0]
+        if "101" not in status_line:
+            raise RuntimeError(f"WebSocket upgrade rejected: {status_line}")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        if expected_accept not in raw_hdr:
+            raise RuntimeError("WebSocket Sec-WebSocket-Accept mismatch")
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def close_abrupt(self) -> None:
+        """Drop TCP socket immediately without sending release_lease (for stop_lease_loss runs)."""
+        try:
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        n = len(payload)
+        hdr = bytearray([0x80 | opcode])
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack("!Q", n))
+        hdr.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(hdr) + masked)
+
+    def send_json(self, obj: dict[str, Any]) -> None:
+        self._send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+    def _read_exact(self, n: int, deadline: float) -> bytes:
+        while len(self._buf) < n:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("WebSocket read timed out")
+            r, _, _ = select.select([self._sock], [], [], rem)
+            if not r:
+                raise TimeoutError("WebSocket read timed out")
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("WebSocket closed by peer")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def recv_json(self, timeout_s: float = 2.0) -> dict[str, Any] | None:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                head = self._read_exact(2, deadline)
+            except TimeoutError:
+                return None
+            opcode = head[0] & 0x0F
+            masked = (head[1] & 0x80) != 0
+            length = head[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2, deadline))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8, deadline))[0]
+            mask = self._read_exact(4, deadline) if masked else b""
+            payload = self._read_exact(length, deadline)
+            if masked:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x9:  # Ping -> Pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x8:  # Close
+                raise EOFError("WebSocket closed by peer")
+            if opcode == 0x1:  # Text
+                return json.loads(payload.decode("utf-8"))
+
+
+class StopStormSession:
+    def __init__(self, base_url: str, token: str | None) -> None:
+        self.base_url = base_url
+        self.token = token
+        self.ws = SimpleWsClient(base_url)
+        self.req_id = 0
+        self.seq = 0
+        self.generation = 0
+        self.epoch_id = 0
+        self.last_hb = 0.0
+        self.last_fault: Any = None
+        self.last_safety_state: str = "Unknown"
+
+    def close(self, abrupt: bool = False) -> None:
+        if abrupt:
+            self.ws.close_abrupt()
+        else:
+            if self.generation > 0:
+                try:
+                    self.ws.send_json({"type": "release_lease", "generation": self.generation})
+                except OSError:
+                    pass
+            self.ws.close()
+
+    def authenticate_and_acquire(self) -> None:
+        obs = http_get_json(self.base_url, "/api/v1/observation", token=self.token)
+        self.epoch_id = int(obs.get("epoch_id", 1))
+        if self.token:
+            self.ws.send_json({"type": "auth", "token": self.token})
+            self._wait_for(lambda m: m.get("type") in ("auth_ok", "auth_error"), timeout_s=3.0)
+        self.seq += 1
+        self.ws.send_json({"type": "acquire_lease", "client_id": "so_stop_storm", "seq": self.seq})
+        msg = self._wait_for(lambda m: m.get("type") in ("lease_granted", "lease_denied"), timeout_s=3.0)
+        if msg is None or msg.get("type") != "lease_granted":
+            raise RuntimeError(f"Failed to acquire lease: {msg}")
+        self.generation = int(msg["generation"])
+        self.send_heartbeat()
+
+    def send_heartbeat(self) -> None:
+        if self.generation > 0:
+            self.ws.send_json({
+                "type": "heartbeat",
+                "generation": self.generation,
+                "epoch_id": self.epoch_id,
+            })
+            self.last_hb = time.monotonic()
+
+    def _note_msg(self, msg: dict[str, Any]) -> None:
+        if "epoch_id" in msg and isinstance(msg["epoch_id"], int):
+            self.epoch_id = msg["epoch_id"]
+        if msg.get("type") == "observation":
+            st, flt = extract_safety_and_fault(msg)
+            self.last_safety_state = st
+            if flt is not None:
+                self.last_fault = flt
+        elif "safety_state" in msg:
+            st, flt = extract_safety_and_fault(msg)
+            self.last_safety_state = st
+            if flt is not None:
+                self.last_fault = flt
+
+    def _wait_for(self, pred: Any, timeout_s: float) -> dict[str, Any] | None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self.generation > 0 and (time.monotonic() - self.last_hb) >= HEARTBEAT_INTERVAL_S:
+                self.send_heartbeat()
+            rem = min(0.05, max(0.005, deadline - time.monotonic()))
+            msg = self.ws.recv_json(timeout_s=rem)
+            if msg is None:
+                continue
+            self._note_msg(msg)
+            if pred(msg):
+                return msg
+        return None
+
+    def sleep_with_heartbeat(self, duration_s: float, stop_flag: list[bool]) -> bool:
+        """Sleep `duration_s` while keeping lease alive and watching for faults/signals.
+        Returns False if interrupted or faulted."""
+        end = time.monotonic() + max(0.0, duration_s)
+        while time.monotonic() < end:
+            if stop_flag[0] or self.last_fault is not None:
+                return False
+            if self.generation > 0 and (time.monotonic() - self.last_hb) >= HEARTBEAT_INTERVAL_S:
+                self.send_heartbeat()
+            rem = min(0.04, max(0.002, end - time.monotonic()))
+            msg = self.ws.recv_json(timeout_s=rem)
+            if msg is not None:
+                self._note_msg(msg)
+        return self.last_fault is None and not stop_flag[0]
+
+    def send_command(self, path: str, body: dict[str, Any], timeout_s: float = 5.0) -> dict[str, Any]:
+        self.req_id += 1
+        rid = self.req_id
+        self.ws.send_json({
+            "type": "command",
+            "request_id": rid,
+            "generation": self.generation,
+            "epoch_id": self.epoch_id,
+            "path": path,
+            "body": body,
+        })
+        reply = self._wait_for(
+            lambda m: m.get("type") in ("command_ack", "command_reject") and m.get("request_id") == rid,
+            timeout_s=timeout_s,
+        )
+        if reply is None:
+            raise RuntimeError(f"Timed out waiting for reply to {path} (request_id={rid})")
+        return reply
+
+    def wait_action_terminal(self, action_id: int, timeout_s: float = 15.0) -> dict[str, Any] | None:
+        return self._wait_for(
+            lambda m: m.get("type") == "action_terminal"
+            and isinstance(m.get("action"), dict)
+            and m["action"].get("id") == action_id,
+            timeout_s=timeout_s,
+        )
+
+
+def collect_diagnostics(base_url: str, output_dir: Path, token: str | None, tag: str = "final") -> dict[str, Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result: dict[str, Any] = {}
+    try:
+        tick = http_get_json(base_url, "/api/v1/diagnostics/tick", token=token)
+        (output_dir / f"tick_{tag}.json").write_text(json.dumps(tick, indent=2) + "\n", encoding="utf-8")
+        result["tick_rt_probe"] = tick.get("rt_probe")
+        result["tick_releases_total"] = tick.get("releases_total")
+        result["tick_releases_over_20ms"] = tick.get("releases_over_20ms")
+    except Exception as exc:
+        result["tick_error"] = str(exc)
+
+    if tag == "final":
+        try:
+            raw, hdrs = http_get_bytes(base_url, "/api/v1/diagnostics/rt-probe", token=token, timeout=20.0)
+            (output_dir / "rt_probe.jsonl").write_bytes(raw)
+            result["rt_probe_bytes"] = len(raw)
+            result["rt_probe_drops_header"] = hdrs.get("x-rt-probe-drops")
+        except urllib.error.HTTPError as exc:
+            result["rt_probe_http_status"] = exc.code
+            result["rt_probe_error"] = str(exc)
+        except Exception as exc:
+            result["rt_probe_error"] = str(exc)
+    return result
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="SO-ARM101 stop-storm scenario for PR4a-2 RT probe measurement.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--url", default="http://127.0.0.1:8765", help="armd base URL")
+    p.add_argument("--cycles", type=int, default=300, help="Number of move -> stop -> wait cycles")
+    p.add_argument("--lease-loss-cycles", type=int, default=0, help="Optional exploratory stop_lease_loss cycles")
+    p.add_argument("--output-dir", type=Path, default=None, help="Output directory for rt-probe and tick dumps")
+    p.add_argument("--wait-s", type=float, default=1.0, help="Idle wait after each stop (seconds)")
+    p.add_argument("--move-duration", type=float, default=1.2, help="Short joint move duration (seconds)")
+    p.add_argument("--stop-delay", type=float, default=0.18, help="Base mid-motion delay before stop (seconds)")
+    p.add_argument("--j1-delta", type=float, default=DEFAULT_J1_DELTA_RAD, help="J1 excursion radius (rad, capped at 0.30)")
+    p.add_argument("--token", default=os.environ.get("ARMD_OPERATOR_TOKEN"), help="Optional operator bearer token")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.cycles < 0 or args.lease_loss_cycles < 0:
+        print("Error: --cycles and --lease-loss-cycles must be >= 0", file=sys.stderr)
+        return 2
+    j1_delta = min(abs(args.j1_delta), MAX_J1_DELTA_RAD)
+    out_dir = args.output_dir or Path(f"rt-probe-stop-storm-{utc_stamp()}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Hard pre-flight safety check: MUST be Idle with no fault. Never clear faults!
+    obs0 = http_get_json(args.url, "/api/v1/observation", token=args.token)
+    state0, fault0 = extract_safety_and_fault(obs0)
+    if fault0 is not None or state0 != "Idle":
+        print(
+            f"Refusing to run: arm must be Idle with no fault at start "
+            f"(got safety_state={state0!r}, fault={fault0!r}). Never clearing faults.",
+            file=sys.stderr,
+        )
+        return 1
+
+    base_positions = list(obs0.get("positions") or [])
+    if not base_positions:
+        print("Refusing to run: observation has empty positions", file=sys.stderr)
+        return 1
+
+    start_diag = collect_diagnostics(args.url, out_dir, args.token, tag="start")
+    interrupted = [False]
+
+    def _sig_handler(_signum: int, _frame: Any) -> None:
+        interrupted[0] = True
+
+    signal.signal(signal.SIGINT, _sig_handler)
+    signal.signal(signal.SIGTERM, _sig_handler)
+
+    cycles_done = 0
+    lease_loss_done = 0
+    stop_reason = "completed"
+    session: StopStormSession | None = None
+
+    try:
+        session = StopStormSession(args.url, args.token)
+        session.authenticate_and_acquire()
+
+        ack = session.send_command("/api/v1/torque", {"enable": True}, timeout_s=10.0)
+        if ack.get("type") != "command_ack":
+            raise RuntimeError(f"Torque enable rejected: {ack}")
+        if not session.sleep_with_heartbeat(0.3, interrupted):
+            stop_reason = "fault" if session.last_fault else "interrupted"
+
+        # Anchor around post-enable measured position
+        obs_en = http_get_json(args.url, "/api/v1/observation", token=args.token)
+        anchor = list(obs_en["positions"])
+
+        for i in range(args.cycles):
+            if interrupted[0] or session.last_fault is not None:
+                stop_reason = "fault" if session.last_fault else "interrupted"
+                break
+            sign = 1.0 if (i % 2 == 0) else -1.0
+            target = list(anchor)
+            target[0] = anchor[0] + sign * j1_delta
+            jog_ack = session.send_command(
+                "/api/v1/motion/jog",
+                {"target_positions": target, "duration_secs": args.move_duration},
+                timeout_s=5.0,
+            )
+            if jog_ack.get("type") != "command_ack":
+                stop_reason = f"jog_rejected:{jog_ack.get('code')}"
+                break
+            action_id = jog_ack.get("action_id")
+
+            # Sweep stop phase across a 20 ms control period (0..19 ms in 1 ms steps)
+            phase_s = (i % 20) * 0.001
+            if not session.sleep_with_heartbeat(args.stop_delay + phase_s, interrupted):
+                stop_reason = "fault" if session.last_fault else "interrupted"
+                break
+
+            stop_ack = session.send_command("/api/v1/motion/stop", {}, timeout_s=5.0)
+            if stop_ack.get("type") != "command_ack":
+                stop_reason = f"stop_rejected:{stop_ack.get('code')}"
+                break
+            if isinstance(action_id, int):
+                session.wait_action_terminal(action_id, timeout_s=3.0)
+
+            # Check observation for fault after stop
+            obs_chk = http_get_json(args.url, "/api/v1/observation", token=args.token)
+            st_chk, flt_chk = extract_safety_and_fault(obs_chk)
+            if flt_chk is not None or st_chk in ("Fault", "EStop"):
+                session.last_fault = flt_chk or st_chk
+                stop_reason = "fault"
+                break
+
+            cycles_done += 1
+            if not session.sleep_with_heartbeat(args.wait_s, interrupted):
+                stop_reason = "fault" if session.last_fault else "interrupted"
+                break
+
+        # Optional exploratory stop_lease_loss cycles: start jog, drop WS abruptly, reconnect.
+        for j in range(args.lease_loss_cycles):
+            if interrupted[0] or stop_reason != "completed":
+                break
+            sign = 1.0 if (j % 2 == 0) else -1.0
+            target = list(anchor)
+            target[0] = anchor[0] + sign * j1_delta
+            jog_ack = session.send_command(
+                "/api/v1/motion/jog",
+                {"target_positions": target, "duration_secs": args.move_duration},
+                timeout_s=5.0,
+            )
+            if jog_ack.get("type") != "command_ack":
+                stop_reason = f"lease_loss_jog_rejected:{jog_ack.get('code')}"
+                break
+            phase_s = (j % 20) * 0.001
+            if not session.sleep_with_heartbeat(args.stop_delay + phase_s, interrupted):
+                stop_reason = "fault" if session.last_fault else "interrupted"
+                break
+            session.close(abrupt=True)
+            session = None
+            time.sleep(args.wait_s)
+            obs_chk = http_get_json(args.url, "/api/v1/observation", token=args.token)
+            st_chk, flt_chk = extract_safety_and_fault(obs_chk)
+            if flt_chk is not None or st_chk in ("Fault", "EStop"):
+                stop_reason = "fault"
+                break
+            lease_loss_done += 1
+            session = StopStormSession(args.url, args.token)
+            session.authenticate_and_acquire()
+
+        # Park cleanly at the end if no fault occurred (never clear faults!)
+        if session is not None and session.last_fault is None:
+            park_ack = session.send_command("/api/v1/motion/unload", {}, timeout_s=10.0)
+            if park_ack.get("type") == "command_ack" and isinstance(park_ack.get("action_id"), int):
+                session.wait_action_terminal(park_ack["action_id"], timeout_s=20.0)
+            session.sleep_with_heartbeat(0.5, [False])
+    except Exception as exc:
+        stop_reason = f"error:{exc}"
+        print(f"Error during stop storm: {exc}", file=sys.stderr)
+    finally:
+        if session is not None:
+            session.close(abrupt=False)
+
+    final_diag = collect_diagnostics(args.url, out_dir, args.token, tag="final")
+    final_obs = None
+    try:
+        final_obs = http_get_json(args.url, "/api/v1/observation", token=args.token)
+    except Exception:
+        pass
+    final_state, final_fault = extract_safety_and_fault(final_obs or {})
+
+    meta = {
+        "url": args.url,
+        "cycles_requested": args.cycles,
+        "cycles_done": cycles_done,
+        "lease_loss_requested": args.lease_loss_cycles,
+        "lease_loss_done": lease_loss_done,
+        "stop_reason": stop_reason,
+        "final_safety_state": final_state,
+        "final_fault": final_fault,
+        "start_diag": start_diag,
+        "final_diag": final_diag,
+    }
+    (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(meta, indent=2))
+    return 0 if stop_reason == "completed" and final_fault is None else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
