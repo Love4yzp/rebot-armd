@@ -105,6 +105,7 @@ mod tests {
             .await
             .unwrap();
         let tick_off_json: serde_json::Value = serde_json::from_slice(&tick_off_bytes).unwrap();
+        assert_eq!(tick_off_json["rt_probe_compiled"], serde_json::Value::Bool(true));
         assert_eq!(tick_off_json["rt_probe"], serde_json::Value::Bool(false));
 
         // Flag on -> tick reports rt_probe: true and /diagnostics/rt-probe serves JSONL + drops
@@ -124,6 +125,7 @@ mod tests {
             .await
             .unwrap();
         let tick_on_json: serde_json::Value = serde_json::from_slice(&tick_on_bytes).unwrap();
+        assert_eq!(tick_on_json["rt_probe_compiled"], serde_json::Value::Bool(true));
         assert_eq!(tick_on_json["rt_probe"], serde_json::Value::Bool(true));
 
         let probe_resp = router

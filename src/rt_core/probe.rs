@@ -50,19 +50,30 @@ mod imp {
     pub const TX_REFUSED: u32 = 1 << 2;
     pub const TX_SUB_RELEASE_WAKE: u32 = 1 << 3;
     pub const TX_DRIVER_TAIL: u32 = 1 << 4;
+    pub const TX_URGENT_SENT: u32 = 1 << 5;
+    pub const TX_PERIODIC_SENT: u32 = 1 << 6;
+    pub const TX_SUB_WAKE_URGENT_STOP: u32 = 1 << 7;
 
     /// Release event classification for per-class slack & budget analysis.
+    ///
+    /// First release of a stop-class episode is classified as `Stop` / `StopLeaseLoss` / `Estop` /
+    /// `SafeHold`; subsequent held releases while remaining stopped/latched are classified as
+    /// `*_hold` (`repeated_hold = true`) so repeated holds never inflate event counts.
     #[repr(u8)]
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum ProbeEventClass {
         #[default]
         Periodic = 0,
-        Urgent = 1,
-        Stop = 2,
-        StopLeaseLoss = 3,
-        Estop = 4,
-        SafeHold = 5,
+        StopHold = 1,
+        StopLeaseLossHold = 2,
+        EstopHold = 3,
+        SafeHoldHold = 4,
+        Urgent = 5,
+        Stop = 6,
+        StopLeaseLoss = 7,
+        Estop = 8,
+        SafeHold = 9,
     }
 
     impl ProbeEventClass {
@@ -70,6 +81,10 @@ mod imp {
         pub const fn as_str(self) -> &'static str {
             match self {
                 Self::Periodic => "periodic",
+                Self::StopHold => "stop_hold",
+                Self::StopLeaseLossHold => "stop_lease_loss_hold",
+                Self::EstopHold => "estop_hold",
+                Self::SafeHoldHold => "safe_hold_hold",
                 Self::Urgent => "urgent",
                 Self::Stop => "stop",
                 Self::StopLeaseLoss => "stop_lease_loss",
@@ -78,7 +93,29 @@ mod imp {
             }
         }
 
-        /// Returns the higher-precedence class (`SafeHold > Estop > StopLeaseLoss > Stop > Urgent > Periodic`).
+        /// True for first-episode stop/urgent event releases (excludes periodic & repeated holds).
+        #[inline]
+        pub const fn is_event(self) -> bool {
+            matches!(
+                self,
+                Self::Urgent | Self::Stop | Self::StopLeaseLoss | Self::Estop | Self::SafeHold
+            )
+        }
+
+        /// Maps a triggering event class to its repeated-hold counterpart.
+        #[inline]
+        pub const fn to_hold(self) -> Option<Self> {
+            match self {
+                Self::Stop => Some(Self::StopHold),
+                Self::StopLeaseLoss => Some(Self::StopLeaseLossHold),
+                Self::Estop => Some(Self::EstopHold),
+                Self::SafeHold => Some(Self::SafeHoldHold),
+                _ => None,
+            }
+        }
+
+        /// Returns the higher-precedence class
+        /// (`SafeHold > Estop > StopLeaseLoss > Stop > Urgent > *_Hold > Periodic`).
         #[inline]
         pub const fn escalate(self, next: Self) -> Self {
             if (next as u8) > (self as u8) {
@@ -472,6 +509,7 @@ mod imp {
         static REDUCER_PHASE_START_NS: Cell<u64> = const { Cell::new(0) };
         static REDUCER_PHASE_CPU_START_NS: Cell<u64> = const { Cell::new(0) };
         static REDUCER_MAX_ITEM_NS: Cell<u64> = const { Cell::new(0) };
+        static ACTIVE_EPISODE_HOLD: Cell<Option<ProbeEventClass>> = const { Cell::new(None) };
     }
 
     #[inline]
@@ -504,6 +542,7 @@ mod imp {
         /// so runtime `POST /api/v1/diagnostics/rt-probe` toggles perform zero allocations and
         /// zero locks on the RT control thread.
         pub fn enter() -> Self {
+            ACTIVE_EPISODE_HOLD.with(|c| c.set(None));
             Self {
                 producer: global_hub().take_producer(),
                 recording: false,
@@ -571,8 +610,8 @@ mod imp {
                 rec.overrun_skipped =
                     next_after_overrun_ns.saturating_sub(planned_before_overrun_ns) / period_ns;
             }
-            if rec.event_class != ProbeEventClass::Periodic
-                && (rec.tx_flags & TX_SENT) == 0
+            if rec.event_class.is_event()
+                && (rec.tx_flags & TX_URGENT_SENT) == 0
                 && (rec.tx_flags & TX_REFUSED) == 0
             {
                 rec.tx_flags |= TX_MISSING;
@@ -587,6 +626,7 @@ mod imp {
         fn drop(&mut self) {
             self.recording = false;
             ACTIVE_ON.with(|c| c.set(false));
+            ACTIVE_EPISODE_HOLD.with(|c| c.set(None));
             if let Some(prod) = self.producer.take() {
                 if let Some(hub) = GLOBAL_HUB.get() {
                     hub.return_producer(prod);
@@ -611,16 +651,24 @@ mod imp {
         });
     }
 
+    /// Stamps a successful transport write at the driver transport boundary (`Ok(())` only).
+    /// Attributes urgent vs periodic writes; only urgent writes update `t_last_tx_done_ns`.
     #[inline]
-    pub fn mark_tx_done() {
+    pub fn mark_transport_tx_ok(is_urgent: bool) {
         if !ACTIVE_ON.with(Cell::get) {
             return;
         }
-        let now = mono_ns();
-        with_active_rec(|rec| {
-            rec.tx_flags |= TX_SENT;
-            rec.t_last_tx_done_ns = now;
-        });
+        if is_urgent {
+            let now = mono_ns();
+            with_active_rec(|rec| {
+                rec.tx_flags |= TX_SENT | TX_URGENT_SENT;
+                rec.t_last_tx_done_ns = now;
+            });
+        } else {
+            with_active_rec(|rec| {
+                rec.tx_flags |= TX_SENT | TX_PERIODIC_SENT;
+            });
+        }
     }
 
     #[inline]
@@ -630,6 +678,8 @@ mod imp {
         });
     }
 
+    /// Records refusal/expiration bits from high-level `TickOutput` without stamping `t_last_tx_done_ns`
+    /// (successful TX completion is stamped strictly at the transport boundary).
     #[inline]
     pub(crate) fn mark_tick_output(out: &crate::supervisor::types::TickOutput, cap_expired: bool) {
         if !ACTIVE_ON.with(Cell::get) {
@@ -637,27 +687,17 @@ mod imp {
         }
         use crate::supervisor::types::TickOutput;
         match out {
-            TickOutput::Complete { sent_mask, .. } | TickOutput::Deferred { sent_mask, .. } => {
-                if *sent_mask != 0 {
-                    mark_tx_done();
-                }
-            }
-            TickOutput::Expired { sent_mask, .. } | TickOutput::Error { sent_mask, .. } => {
-                if *sent_mask != 0 {
-                    mark_tx_done();
-                }
-                mark_tx_refused();
-            }
-            TickOutput::EstopInhibited { .. }
+            TickOutput::Expired { .. }
+            | TickOutput::Error { .. }
+            | TickOutput::EstopInhibited { .. }
             | TickOutput::LeaseFenced
             | TickOutput::ActionDeadlineRefused { .. } => {
                 mark_tx_refused();
             }
-            TickOutput::None => {
-                if cap_expired {
-                    mark_tx_refused();
-                }
+            TickOutput::None if cap_expired => {
+                mark_tx_refused();
             }
+            TickOutput::Complete { .. } | TickOutput::Deferred { .. } | TickOutput::None => {}
         }
     }
 
@@ -671,11 +711,15 @@ mod imp {
         });
     }
 
+    /// Records sub-release wake completion; only `urgent_stop_progressed` marks urgent-stop
+    /// progress (`TX_SUB_WAKE_URGENT_STOP` + `Urgent` escalation), keeping ordinary transition
+    /// or lifecycle wakes distinct.
     #[inline]
-    pub fn mark_sub_wake_done(t_ns: u64, published: bool) {
+    pub fn mark_sub_wake_done(t_ns: u64, urgent_stop_progressed: bool) {
         with_active_rec(|rec| {
             rec.t_sub_wake_done_ns = t_ns;
-            if published {
+            if urgent_stop_progressed {
+                rec.tx_flags |= TX_SUB_WAKE_URGENT_STOP;
                 rec.event_class = rec.event_class.escalate(ProbeEventClass::Urgent);
             }
         });
@@ -778,25 +822,92 @@ mod imp {
             bits |= SKIP_SHADOW_DISABLED;
         }
 
+        let prev_hold = ACTIVE_EPISODE_HOLD.with(Cell::get);
+        let safe_hold_active = post_output_fail || safe_hold_req || progress_tripped;
+        let estop_applied_now =
+            (step_release_flags & crate::diagnostics::tick::RELEASE_FLAG_ESTOP_APPLIED) != 0;
+        let is_torqued = core.is_torqued;
+
         with_active_rec(|rec| {
             rec.t_slot_enter_ns = now;
             rec.skip_reason_bits |= bits;
             rec.shadow_queue_depth_before = q_before;
-            if post_output_fail || safe_hold_req || progress_tripped {
+            classify_release_episode(
+                rec,
+                prev_hold,
+                safe_hold_active,
+                estop_applied_now,
+                estop_latched,
+                stopped_this_release,
+                is_stopped_state,
+                is_torqued,
+            );
+            let next_hold = next_episode_hold_state(
+                rec.event_class,
+                prev_hold,
+                is_stopped_state,
+                is_torqued,
+                estop_latched,
+            );
+            ACTIVE_EPISODE_HOLD.with(|c| c.set(next_hold));
+        });
+    }
+
+    /// Pure episode classifier separating first-release events (`Stop`, `StopLeaseLoss`, `Estop`,
+    /// `SafeHold`) from repeated hold releases (`*_hold`, `repeated_hold = true`).
+    #[inline]
+    pub(crate) fn classify_release_episode(
+        rec: &mut ProbeRecord,
+        prev_hold: Option<ProbeEventClass>,
+        safe_hold_active: bool,
+        estop_applied_now: bool,
+        estop_latched: bool,
+        stopped_this_release: bool,
+        is_stopped_state: bool,
+        is_torqued: bool,
+    ) {
+        if safe_hold_active {
+            if prev_hold == Some(ProbeEventClass::SafeHoldHold) {
+                rec.event_class = rec.event_class.escalate(ProbeEventClass::SafeHoldHold);
+                rec.repeated_hold = true;
+            } else {
                 rec.event_class = rec.event_class.escalate(ProbeEventClass::SafeHold);
-            } else if estop_latched
-                || (step_release_flags & crate::diagnostics::tick::RELEASE_FLAG_ESTOP_APPLIED) != 0
-            {
-                rec.event_class = rec.event_class.escalate(ProbeEventClass::Estop);
-            } else if stopped_this_release {
-                rec.event_class = rec.event_class.escalate(ProbeEventClass::Stop);
-            } else if wake_shadow_urgent {
-                rec.event_class = rec.event_class.escalate(ProbeEventClass::Urgent);
             }
-            if is_stopped_state && rec.event_class == ProbeEventClass::Periodic {
+        } else if estop_applied_now {
+            rec.event_class = rec.event_class.escalate(ProbeEventClass::Estop);
+        } else if estop_latched && rec.event_class != ProbeEventClass::Estop {
+            rec.event_class = rec.event_class.escalate(ProbeEventClass::EstopHold);
+            rec.repeated_hold = true;
+        } else if stopped_this_release {
+            rec.event_class = rec.event_class.escalate(ProbeEventClass::Stop);
+        } else if is_stopped_state && is_torqued && rec.event_class == ProbeEventClass::Periodic {
+            if let Some(hold_cls) = prev_hold {
+                rec.event_class = hold_cls;
                 rec.repeated_hold = true;
             }
-        });
+        }
+        if rec.event_class.is_event() {
+            rec.repeated_hold = false;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn next_episode_hold_state(
+        class: ProbeEventClass,
+        prev_hold: Option<ProbeEventClass>,
+        is_stopped_state: bool,
+        is_torqued: bool,
+        estop_latched: bool,
+    ) -> Option<ProbeEventClass> {
+        if let Some(hold_cls) = class.to_hold() {
+            Some(hold_cls)
+        } else if estop_latched {
+            Some(ProbeEventClass::EstopHold)
+        } else if is_stopped_state && is_torqued {
+            prev_hold
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -1001,9 +1112,9 @@ macro_rules! __rt_probe_mark {
             $crate::rt_core::probe::mark_urgent_accepted($crate::rt_core::probe::ProbeEventClass::$class);
         }
     };
-    (tx_done) => {
+    (transport_tx_ok, $urgent:expr) => {
         if $crate::rt_core::probe::is_release_active() {
-            $crate::rt_core::probe::mark_tx_done();
+            $crate::rt_core::probe::mark_transport_tx_ok($urgent);
         }
     };
     (tx_refused) => {
@@ -1021,9 +1132,9 @@ macro_rules! __rt_probe_mark {
             $crate::rt_core::probe::mark_sub_wake_enter($t);
         }
     };
-    (sub_wake_done, $t:expr, $pub:expr) => {
+    (sub_wake_done, $t:expr, $urgent_progressed:expr) => {
         if $crate::rt_core::probe::is_release_active() {
-            $crate::rt_core::probe::mark_sub_wake_done($t, $pub);
+            $crate::rt_core::probe::mark_sub_wake_done($t, $urgent_progressed);
         }
     };
     (driver_tail_enter) => {
@@ -1269,5 +1380,88 @@ mod tests {
         assert_eq!(snap.records[0].release_seq, 3);
         assert!(snap.records[0].t_release_end_ns > 0, "ON->OFF mid-release must finish completely");
         assert_eq!(snap.records[0].t_sub_wake_enter_ns, 123_456);
+    }
+
+    #[test]
+    fn transport_tx_attribution_and_sub_wake_distinction() {
+        enable();
+        reset_for_test();
+        let mut sess = ProbeSession::enter();
+
+        // Release 1: periodic write + non-urgent transition wake -> stays Periodic, t_last_tx_done_ns == 0
+        sess.begin_release(10, 20_000_000, 1000, 1010, 0, 20_001_000);
+        crate::rt_core::probe::mark!(transport_tx_ok, false);
+        crate::rt_core::probe::mark!(sub_wake_done, 5000, false);
+        crate::rt_core::probe::mark!(finish_release, &mut sess, 20_001_000, 20_001_000, 20_000_000);
+
+        // Release 2: urgent write + urgent-stop sub-wake -> Urgent, TX_URGENT_SENT, t_last_tx_done_ns > 0
+        sess.begin_release(11, 20_000_000, 20_001_000, 20_001_010, 0, 40_001_000);
+        crate::rt_core::probe::mark!(transport_tx_ok, true);
+        crate::rt_core::probe::mark!(sub_wake_done, 25_000_000, true);
+        crate::rt_core::probe::mark!(finish_release, &mut sess, 40_001_000, 40_001_000, 20_000_000);
+        drop(sess);
+        disable();
+
+        let snap = snapshot(true);
+        assert_eq!(snap.records.len(), 2);
+        let r1 = snap.records[0];
+        assert_eq!(r1.event_class, ProbeEventClass::Periodic);
+        assert_ne!(r1.tx_flags & TX_PERIODIC_SENT, 0);
+        assert_eq!(r1.tx_flags & TX_URGENT_SENT, 0);
+        assert_eq!(r1.tx_flags & TX_SUB_WAKE_URGENT_STOP, 0);
+        assert_eq!(r1.t_last_tx_done_ns, 0);
+
+        let r2 = snap.records[1];
+        assert_eq!(r2.event_class, ProbeEventClass::Urgent);
+        assert_ne!(r2.tx_flags & TX_URGENT_SENT, 0);
+        assert_ne!(r2.tx_flags & TX_SUB_WAKE_URGENT_STOP, 0);
+        assert!(r2.t_last_tx_done_ns > 0);
+    }
+
+    #[test]
+    fn event_class_first_episode_vs_repeated_hold_separation() {
+        // 1. Stop episode: first release is Stop (not repeated_hold), next held release is StopHold.
+        let mut r1 = ProbeRecord::default();
+        classify_release_episode(&mut r1, None, false, false, false, true, true, true);
+        assert_eq!(r1.event_class, ProbeEventClass::Stop);
+        assert!(!r1.repeated_hold);
+        let h1 = next_episode_hold_state(r1.event_class, None, true, true, false);
+        assert_eq!(h1, Some(ProbeEventClass::StopHold));
+
+        let mut r2 = ProbeRecord::default();
+        classify_release_episode(&mut r2, h1, false, false, false, false, true, true);
+        assert_eq!(r2.event_class, ProbeEventClass::StopHold);
+        assert!(r2.repeated_hold);
+
+        // Resuming motion clears active hold episode back to Periodic.
+        let h_moving = next_episode_hold_state(ProbeEventClass::Periodic, h1, false, true, false);
+        assert_eq!(h_moving, None);
+
+        // 2. E-stop episode: first release with estop_applied_now is Estop; subsequent latched
+        //    releases are EstopHold (never inflating Estop event count).
+        let mut e1 = ProbeRecord::default();
+        classify_release_episode(&mut e1, None, false, true, true, true, true, true);
+        assert_eq!(e1.event_class, ProbeEventClass::Estop);
+        assert!(!e1.repeated_hold);
+        let eh1 = next_episode_hold_state(e1.event_class, None, true, true, true);
+        assert_eq!(eh1, Some(ProbeEventClass::EstopHold));
+
+        let mut e2 = ProbeRecord::default();
+        classify_release_episode(&mut e2, eh1, false, false, true, false, true, true);
+        assert_eq!(e2.event_class, ProbeEventClass::EstopHold);
+        assert!(e2.repeated_hold);
+
+        // 3. Safe-hold episode: triggering release is SafeHold; subsequent is SafeHoldHold.
+        let mut s1 = ProbeRecord::default();
+        classify_release_episode(&mut s1, None, true, false, false, false, true, true);
+        assert_eq!(s1.event_class, ProbeEventClass::SafeHold);
+        assert!(!s1.repeated_hold);
+        let sh1 = next_episode_hold_state(s1.event_class, None, true, true, false);
+        assert_eq!(sh1, Some(ProbeEventClass::SafeHoldHold));
+
+        let mut s2 = ProbeRecord::default();
+        classify_release_episode(&mut s2, sh1, true, false, false, false, true, true);
+        assert_eq!(s2.event_class, ProbeEventClass::SafeHoldHold);
+        assert!(s2.repeated_hold);
     }
 }

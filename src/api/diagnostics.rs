@@ -108,10 +108,12 @@ pub async fn get_tick(axum::extract::State(supervisor): axum::extract::State<std
         struct TickWithProbe {
             #[serde(flatten)]
             tick: crate::diagnostics::tick::TickSnapshot,
+            rt_probe_compiled: bool,
             rt_probe: bool,
         }
         axum::Json(TickWithProbe {
             tick: supervisor.tick_stats(),
+            rt_probe_compiled: true,
             rt_probe: crate::rt_core::probe::is_enabled(),
         })
         .into_response()

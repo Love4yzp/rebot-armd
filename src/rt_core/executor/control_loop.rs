@@ -641,6 +641,10 @@ pub(super) fn run(
                                                     tokio::runtime::Handle::try_current().is_err(),
                                                     "RT executor thread must never enter a Tokio runtime during a sub-release wake"
                                                 );
+                                                #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+                                                let probe_wake_before = crate::rt_core::probe::is_release_active().then(|| {
+                                                    (report.stopped, core.applied_estop_count, core.current_stop_gen())
+                                                });
                                                 let published =
                                                     engine.service_wake_with_clock_opts(
                                                         &mut *core,
@@ -657,7 +661,16 @@ pub(super) fn run(
                                                 if published {
                                                     publish_gen += 1;
                                                 }
-                                                crate::rt_core::probe::mark!(sub_wake_done, now_ns_fn(), published);
+                                                #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+                                                if let Some((stopped_before, estop_before, stop_gen_before)) = probe_wake_before {
+                                                    crate::rt_core::probe::mark!(
+                                                        sub_wake_done,
+                                                        now_ns_fn(),
+                                                        (!stopped_before && report.stopped)
+                                                            || core.applied_estop_count > estop_before
+                                                            || core.current_stop_gen() != stop_gen_before
+                                                    );
+                                                }
                                                 if published || urgent_flushed {
                                                     hub.wake();
                                                 }
