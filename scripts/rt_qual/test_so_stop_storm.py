@@ -50,7 +50,7 @@ class _FakeClient:
     def get_tick_stats(self) -> dict[str, Any]:
         return {"releases_total": self.releases_total, "rt_probe_compiled": True, "rt_probe": self._arm.probe_enabled}
 
-    def request(self, method: str, path: str, json: Any = None, timeout: float = 5.0) -> _FakeHttpResp:  # noqa: A002
+    def request(self, method: str, path: str, json: Any = None, params: Any = None, timeout: float = 5.0) -> _FakeHttpResp:  # noqa: A002
         if method == "POST" and path == "/api/v1/diagnostics/rt-probe":
             self._arm.probe_enabled = bool(json["enabled"])
             self.toggles.append((self._arm.probe_enabled, self._arm.torqued, self._arm.safety_state))
@@ -67,6 +67,8 @@ class _FakeClient:
                 "count": len(self.probe_records),
             }
             lines = [__import__("json").dumps(meta)] + [__import__("json").dumps(r) for r in self.probe_records]
+            if params and params.get("clear") == "1":
+                self.probe_records = []
             return _FakeHttpResp(200, "\n".join(lines) + "\n")
         return _FakeHttpResp(404, {"error": "not_found"})
 

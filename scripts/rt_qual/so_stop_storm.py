@@ -71,12 +71,20 @@ def _jog_target(positions: list[float], schema: Any) -> list[float]:
     return q3
 
 
+_RECORD_LINES: list[str] = []
+
+
 def _probe_meta(arm: Any) -> dict[str, Any]:
-    res = arm.client.request("GET", "/api/v1/diagnostics/rt-probe", timeout=10.0)
+    # Drain with clear=1 so each fetch carries only records since the previous one: a growing
+    # store (27 MB after 250 cycles) made armd serialise the whole JSONL on the device at every
+    # block boundary, and the SDK lost its lease during one such fetch (2026-12-06 L1 run).
+    res = arm.client.request("GET", "/api/v1/diagnostics/rt-probe", params={"clear": "1"}, timeout=30.0)
     res.raise_for_status()
-    first = res.text.splitlines()[0] if res.text else ""
-    obj = json.loads(first) if first else {}
-    return obj if isinstance(obj, dict) and obj.get("type") == "meta" else {}
+    lines = res.text.splitlines() if res.text else []
+    obj = json.loads(lines[0]) if lines else {}
+    meta = obj if isinstance(obj, dict) and obj.get("type") == "meta" else {}
+    _RECORD_LINES.extend(lines[1:] if meta else lines)
+    return meta
 
 
 def _set_rt_probe(arm: Any, enabled: bool) -> dict[str, Any]:
@@ -112,10 +120,11 @@ def _run_jog_stop(arm: Any, target: list[float], phase_s: float) -> tuple[bool, 
 def _save_diag(arm: Any, out_dir: Path, boundaries: list[dict[str, Any]]) -> None:
     try:
         (out_dir / "tick_final.json").write_text(json.dumps(arm.client.get_tick_stats(), indent=2) + "\n", encoding="utf-8")
-        res = arm.client.request("GET", "/api/v1/diagnostics/rt-probe", timeout=20.0)
-        res.raise_for_status()
+        meta = _probe_meta(arm)
         prefix = "".join(json.dumps(b, separators=(",", ":")) + "\n" for b in boundaries)
-        (out_dir / "rt_probe.jsonl").write_text(prefix + res.text, encoding="utf-8")
+        head = (json.dumps(meta, separators=(",", ":")) + "\n") if meta else ""
+        body = "".join(line + "\n" for line in _RECORD_LINES)
+        (out_dir / "rt_probe.jsonl").write_text(prefix + head + body, encoding="utf-8")
     except Exception:
         pass
 
@@ -146,6 +155,7 @@ def main(argv: list[str] | None = None, *, arm_cls: Any = None) -> int:
         print("Error: --cycles must be >= 0 and --block >= 1", file=sys.stderr)
         return 2
     _ensure_rebot(args.sdk_dir)
+    _RECORD_LINES.clear()
     if not os.environ.get("REBOT_OPERATOR_PIN") and not sys.stdin.isatty():
         if pin := sys.stdin.readline().strip():
             os.environ["REBOT_OPERATOR_PIN"] = pin
