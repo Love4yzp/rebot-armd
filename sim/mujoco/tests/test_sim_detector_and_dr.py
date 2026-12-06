@@ -34,6 +34,18 @@ from rebot_sim.perception import (
 from rebot_sim.server import Simulator, main as sim_main
 
 
+def _close_rig_renderers(rig: CameraRig) -> None:
+    """Close EGL renderers on the thread that created them so cyclic GC never stalls on teardown."""
+    for attr in ("renderer", "seg_renderer"):
+        r = getattr(rig, attr, None)
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
+            setattr(rig, attr, None)
+
+
 def _quat_angle_deg(q1: np.ndarray, q2: np.ndarray) -> float:
     dot = float(np.clip(abs(np.dot(q1, q2)), 0.0, 1.0))
     return math.degrees(2.0 * math.acos(dot))
@@ -102,24 +114,27 @@ class _InProcessRigHarness:
 
         def _cam_loop():
             try:
-                self.rig.setup()
-            except BaseException as exc:
-                self._cam_err.append(exc)
+                try:
+                    self.rig.setup()
+                except BaseException as exc:
+                    self._cam_err.append(exc)
+                    self._cam_ready.set()
+                    return
                 self._cam_ready.set()
-                return
-            self._cam_ready.set()
-            period = 1.0 / self.rig.fps
-            while not self._stop.is_set():
-                if self._step_physics.is_set():
-                    self.rig.process_once()
-                else:
-                    self.rig._flush_delayed()
-                if self.rig.delayed:
-                    lat_s = self.rig._effective_latency_ms() / 1000.0
-                    rem = max(0.002, lat_s - (time.monotonic() - self.rig.delayed[0][2]))
-                    time.sleep(min(period, rem))
-                else:
-                    time.sleep(period * 0.5)
+                period = 1.0 / self.rig.fps
+                while not self._stop.is_set():
+                    if self._step_physics.is_set():
+                        self.rig.process_once()
+                    else:
+                        self.rig._flush_delayed()
+                    due_t = self.rig._next_delayed_due_t()
+                    if due_t is not None:
+                        rem = max(0.002, due_t - time.perf_counter())
+                        time.sleep(min(period, rem))
+                    else:
+                        time.sleep(period * 0.5)
+            finally:
+                _close_rig_renderers(self.rig)
 
         self._sim_thread = threading.Thread(target=_sim_loop, daemon=True)
         self._cam_thread = threading.Thread(target=_cam_loop, daemon=True)
@@ -152,6 +167,12 @@ class _InProcessRigHarness:
         if hasattr(self, "srv"):
             self.srv.httpd.shutdown()
             self.srv.httpd.server_close()
+            self.srv.httpd.app = None
+        if hasattr(self, "rig") and hasattr(self.rig, "link") and self.rig.link.conn is not None:
+            try:
+                self.rig.link.conn.close()
+            except Exception:
+                pass
         self.sim.close()
 
 
@@ -665,15 +686,18 @@ def test_real_detector_depth_and_noise_do_not_leak_ground_truth(monkeypatch):
 
     def _cam_loop():
         try:
-            rig.setup()
-        except BaseException as exc:
-            cam_err.append(exc)
+            try:
+                rig.setup()
+            except BaseException as exc:
+                cam_err.append(exc)
+                cam_ready.set()
+                return
             cam_ready.set()
-            return
-        cam_ready.set()
-        while not stop.is_set():
-            rig.process_once()
-            time.sleep(0.02)
+            while not stop.is_set():
+                rig.process_once()
+                time.sleep(0.02)
+        finally:
+            _close_rig_renderers(rig)
 
     st_t = threading.Thread(target=_sim_loop, daemon=True)
     ct_t = threading.Thread(target=_cam_loop, daemon=True)
@@ -707,6 +731,11 @@ def test_real_detector_depth_and_noise_do_not_leak_ground_truth(monkeypatch):
         if srv is not None:
             srv.httpd.shutdown()
             srv.httpd.server_close()
+            srv.httpd.app = None
+        try:
+            child_conn.close()
+        except Exception:
+            pass
         sim.close()
 
 
