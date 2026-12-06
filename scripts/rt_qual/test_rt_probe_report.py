@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rt_probe_report as rep  # noqa: E402
+import so_stop_storm as storm  # noqa: E402
 
 
 def _make_record(
@@ -169,9 +170,57 @@ def test_synthetic_report_and_budget_formula() -> None:
         assert "drops=0" in text
 
 
+def test_stop_storm_blocks_and_tick_deltas() -> None:
+    on_blks = storm.build_probe_blocks(60, "on", 25)
+    assert on_blks == [{"block_index": 0, "probe_enabled": True, "cycles": 60}]
+
+    off_blks = storm.build_probe_blocks(60, "off", 25)
+    assert off_blks == [{"block_index": 0, "probe_enabled": False, "cycles": 60}]
+
+    inter = storm.build_probe_blocks(60, "interleave", 25)
+    assert inter == [
+        {"block_index": 0, "probe_enabled": False, "cycles": 25},
+        {"block_index": 1, "probe_enabled": True, "cycles": 25},
+        {"block_index": 2, "probe_enabled": False, "cycles": 10},
+    ]
+
+    before = {
+        "releases_started": 100,
+        "releases_total": 100,
+        "releases_over_10ms": 1,
+        "releases_over_20ms": 0,
+        "skipped_releases": 0,
+        "rt_probe": True,
+        "release_us": {"p50": 5000, "p99": 9000, "max": 11000},
+    }
+    after = {
+        "releases_started": 350,
+        "releases_total": 350,
+        "releases_over_10ms": 3,
+        "releases_over_20ms": 0,
+        "skipped_releases": 0,
+        "rt_probe": True,
+        "release_us": {"p50": 5100, "p99": 9200, "max": 11500},
+    }
+    summary = storm.summarize_tick_block(before, after)
+    assert summary["has_cumulative_deltas"] is True
+    assert summary["deltas"]["releases_total"] == 250
+    assert summary["deltas"]["releases_over_10ms"] == 2
+    assert summary["deltas"]["releases_over_20ms"] == 0
+    assert summary["window_stats"]["rt_probe"] is True
+    assert summary["window_stats"]["release_us"]["p99"] == 9200
+
+    # Fallback when no cumulative counters exist: window stats still preserved
+    win_only = storm.summarize_tick_block({"release_us": {"p50": 100}}, {"release_us": {"p50": 120}, "window": 100})
+    assert win_only["has_cumulative_deltas"] is False
+    assert win_only["deltas"] == {}
+    assert win_only["window_stats"]["window"] == 100
+
+
 def run_all() -> None:
     test_synthetic_report_and_budget_formula()
-    print("rt_probe_report.py unit tests PASSED (1/1)")
+    test_stop_storm_blocks_and_tick_deltas()
+    print("rt_probe_report.py unit tests PASSED (2/2)")
 
 
 if __name__ == "__main__":
