@@ -53,6 +53,17 @@ mod imp {
     pub const TX_URGENT_SENT: u32 = 1 << 5;
     pub const TX_PERIODIC_SENT: u32 = 1 << 6;
     pub const TX_SUB_WAKE_URGENT_STOP: u32 = 1 << 7;
+    pub const TX_PROTECTION_SENT: u32 = 1 << 8;
+
+    /// Active urgent-TX provenance context on the RT thread (managed by [`UrgentTxGuard`]).
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub enum UrgentTxContext {
+        #[default]
+        None = 0,
+        Urgent = 1,
+        Protection = 2,
+    }
 
     /// Release event classification for per-class slack & budget analysis.
     ///
@@ -526,8 +537,38 @@ mod imp {
         static REDUCER_PHASE_CPU_START_NS: Cell<u64> = const { Cell::new(0) };
         static REDUCER_MAX_ITEM_NS: Cell<u64> = const { Cell::new(0) };
         static ACTIVE_EPISODE_HOLD: Cell<Option<ProbeEventClass>> = const { Cell::new(None) };
-        /// Release-local urgent-TX provenance set by executor sub-wake / driver-tail context.
-        static URGENT_TX_CONTEXT: Cell<bool> = const { Cell::new(false) };
+        /// Release-local urgent/protection TX provenance managed strictly via [`UrgentTxGuard`].
+        static URGENT_TX_CONTEXT: Cell<UrgentTxContext> = const { Cell::new(UrgentTxContext::None) };
+    }
+
+    /// Stack-only RAII guard for [`URGENT_TX_CONTEXT`]. Restores the previous context on drop,
+    /// including when a panic unwinds through `catch_unwind`. Zero allocations, zero locks.
+    pub struct UrgentTxGuard {
+        prev: UrgentTxContext,
+        active: bool,
+    }
+
+    impl UrgentTxGuard {
+        #[inline]
+        pub fn enter(ctx: UrgentTxContext) -> Self {
+            if !ACTIVE_ON.with(Cell::get) {
+                return Self {
+                    prev: UrgentTxContext::None,
+                    active: false,
+                };
+            }
+            let prev = URGENT_TX_CONTEXT.with(|c| c.replace(ctx));
+            Self { prev, active: true }
+        }
+    }
+
+    impl Drop for UrgentTxGuard {
+        #[inline]
+        fn drop(&mut self) {
+            if self.active {
+                URGENT_TX_CONTEXT.with(|c| c.set(self.prev));
+            }
+        }
     }
 
     #[inline]
@@ -562,7 +603,7 @@ mod imp {
         /// zero locks on the RT control thread.
         pub fn enter() -> Self {
             ACTIVE_EPISODE_HOLD.with(|c| c.set(None));
-            URGENT_TX_CONTEXT.with(|c| c.set(false));
+            URGENT_TX_CONTEXT.with(|c| c.set(UrgentTxContext::None));
             let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed) + 1;
             Self {
                 producer: global_hub().take_producer(),
@@ -600,7 +641,7 @@ mod imp {
             if !on {
                 return;
             }
-            URGENT_TX_CONTEXT.with(|c| c.set(false));
+            URGENT_TX_CONTEXT.with(|c| c.set(UrgentTxContext::None));
             ACTIVE_REC.with(|c| {
                 c.set(ProbeRecord {
                     session_id: self.session_id,
@@ -632,7 +673,7 @@ mod imp {
             }
             self.recording = false;
             ACTIVE_ON.with(|c| c.set(false));
-            URGENT_TX_CONTEXT.with(|c| c.set(false));
+            URGENT_TX_CONTEXT.with(|c| c.set(UrgentTxContext::None));
             let end_ns = mono_ns();
             let mut rec = ACTIVE_REC.with(Cell::get);
             rec.t_release_end_ns = end_ns;
@@ -642,7 +683,7 @@ mod imp {
                     next_after_overrun_ns.saturating_sub(planned_before_overrun_ns) / period_ns;
             }
             if rec.event_class.is_event()
-                && (rec.tx_flags & TX_URGENT_SENT) == 0
+                && (rec.tx_flags & (TX_URGENT_SENT | TX_PROTECTION_SENT)) == 0
                 && (rec.tx_flags & TX_REFUSED) == 0
             {
                 rec.tx_flags |= TX_MISSING;
@@ -658,7 +699,7 @@ mod imp {
             self.recording = false;
             ACTIVE_ON.with(|c| c.set(false));
             ACTIVE_EPISODE_HOLD.with(|c| c.set(None));
-            URGENT_TX_CONTEXT.with(|c| c.set(false));
+            URGENT_TX_CONTEXT.with(|c| c.set(UrgentTxContext::None));
             if let Some(prod) = self.producer.take() {
                 if let Some(hub) = GLOBAL_HUB.get() {
                     hub.return_producer(prod);
@@ -684,19 +725,26 @@ mod imp {
     }
 
     /// Stamps a successful transport write at the driver transport boundary (`Ok(())` only).
-    /// Urgent vs periodic provenance comes strictly from the executor's release context
-    /// (urgent sub-wake, urgent driver tail, or stop-class release), not inferred from frame kind.
+    /// Urgent/protection vs periodic provenance comes strictly from [`UrgentTxGuard`] or an
+    /// already-accepted stop-class release, not inferred from frame kind.
     #[inline]
     pub fn mark_transport_tx_ok() {
         if !ACTIVE_ON.with(Cell::get) {
             return;
         }
-        let is_urgent = URGENT_TX_CONTEXT.with(Cell::get)
-            || ACTIVE_REC.with(|c| c.get().event_class.is_event());
+        let ctx = URGENT_TX_CONTEXT.with(Cell::get);
+        let is_protection = ctx == UrgentTxContext::Protection;
+        let is_urgent =
+            ctx != UrgentTxContext::None || ACTIVE_REC.with(|c| c.get().event_class.is_event());
         if is_urgent {
             let now = mono_ns();
+            let extra = if is_protection {
+                TX_URGENT_SENT | TX_PROTECTION_SENT
+            } else {
+                TX_URGENT_SENT
+            };
             with_active_rec(|rec| {
-                rec.tx_flags |= TX_SENT | TX_URGENT_SENT;
+                rec.tx_flags |= TX_SENT | extra;
                 rec.t_last_tx_done_ns = now;
             });
         } else {
@@ -737,11 +785,10 @@ mod imp {
     }
 
     #[inline]
-    pub fn mark_sub_wake_enter(t_ns: u64, urgent_stop: bool) {
+    pub fn mark_sub_wake_enter(t_ns: u64) {
         if !ACTIVE_ON.with(Cell::get) {
             return;
         }
-        URGENT_TX_CONTEXT.with(|c| c.set(urgent_stop));
         with_active_rec(|rec| {
             rec.tx_flags |= TX_SUB_RELEASE_WAKE;
             if rec.t_sub_wake_enter_ns == 0 {
@@ -755,7 +802,6 @@ mod imp {
     /// or lifecycle wakes distinct.
     #[inline]
     pub fn mark_sub_wake_done(t_ns: u64, urgent_stop_progressed: bool) {
-        URGENT_TX_CONTEXT.with(|c| c.set(false));
         with_active_rec(|rec| {
             rec.t_sub_wake_done_ns = t_ns;
             if urgent_stop_progressed {
@@ -766,11 +812,10 @@ mod imp {
     }
 
     #[inline]
-    pub fn mark_driver_tail_enter(urgent_release: bool) {
+    pub fn mark_driver_tail_enter() {
         if !ACTIVE_ON.with(Cell::get) {
             return;
         }
-        URGENT_TX_CONTEXT.with(|c| c.set(urgent_release));
         let now = mono_ns();
         with_active_rec(|rec| {
             rec.tx_flags |= TX_DRIVER_TAIL;
@@ -780,7 +825,6 @@ mod imp {
 
     #[inline]
     pub fn mark_driver_tail_done() {
-        URGENT_TX_CONTEXT.with(|c| c.set(false));
         if !ACTIVE_ON.with(Cell::get) {
             return;
         }
@@ -1141,6 +1185,39 @@ macro_rules! __rt_probe_phase_start {
 #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
 #[macro_export]
 #[doc(hidden)]
+macro_rules! __rt_probe_urgent_tx_guard {
+    (urgent_if, $cond:expr) => {
+        if $crate::rt_core::probe::is_release_active() && ($cond) {
+            Some($crate::rt_core::probe::UrgentTxGuard::enter(
+                $crate::rt_core::probe::UrgentTxContext::Urgent,
+            ))
+        } else {
+            None
+        }
+    };
+    (protection) => {
+        if $crate::rt_core::probe::is_release_active() {
+            Some($crate::rt_core::probe::UrgentTxGuard::enter(
+                $crate::rt_core::probe::UrgentTxContext::Protection,
+            ))
+        } else {
+            None
+        }
+    };
+}
+
+#[cfg(not(all(feature = "rt-probe", not(target_arch = "wasm32"))))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __rt_probe_urgent_tx_guard {
+    ($($tt:tt)*) => {
+        ()
+    };
+}
+
+#[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+#[macro_export]
+#[doc(hidden)]
 macro_rules! __rt_probe_mark {
     (begin_release, $sess:expr, $seq:expr, $period:expr, $sched:expr, $wake:expr, $wskip:expr, $next_plan:expr) => {
         ($sess).begin_release($seq, $period, $sched, $wake, $wskip, $next_plan)
@@ -1170,9 +1247,9 @@ macro_rules! __rt_probe_mark {
             $crate::rt_core::probe::mark_tick_output($out, $cap_exp);
         }
     };
-    (sub_wake_enter, $t:expr, $urgent_stop:expr) => {
+    (sub_wake_enter, $t:expr) => {
         if $crate::rt_core::probe::is_release_active() {
-            $crate::rt_core::probe::mark_sub_wake_enter($t, $urgent_stop);
+            $crate::rt_core::probe::mark_sub_wake_enter($t);
         }
     };
     (sub_wake_done, $t:expr, $urgent_progressed:expr) => {
@@ -1180,9 +1257,9 @@ macro_rules! __rt_probe_mark {
             $crate::rt_core::probe::mark_sub_wake_done($t, $urgent_progressed);
         }
     };
-    (driver_tail_enter, $urgent_release:expr) => {
+    (driver_tail_enter) => {
         if $crate::rt_core::probe::is_release_active() {
-            $crate::rt_core::probe::mark_driver_tail_enter($urgent_release);
+            $crate::rt_core::probe::mark_driver_tail_enter();
         }
     };
     (driver_tail_done) => {
@@ -1252,6 +1329,7 @@ macro_rules! __rt_probe_mark {
 pub use crate::__rt_probe_mark as mark;
 pub use crate::__rt_probe_phase_start as phase_start;
 pub use crate::__rt_probe_session_enter as session_enter;
+pub use crate::__rt_probe_urgent_tx_guard as urgent_tx_guard;
 
 #[cfg(all(test, feature = "rt-probe", not(target_arch = "wasm32")))]
 mod tests {
@@ -1394,7 +1472,7 @@ mod tests {
         sess.begin_release(1, 20_000_000, 1_000, 1_010, 0, 20_001_000);
         assert!(!sess.is_recording());
         assert!(!is_release_active());
-        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock(), true);
+        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock());
         crate::rt_core::probe::mark!(sub_wake_done, counting_clock(), true);
         crate::rt_core::probe::mark!(finish_release, &mut sess, counting_clock(), counting_clock(), 20_000_000);
         assert_eq!(
@@ -1408,7 +1486,7 @@ mod tests {
         sess.begin_release(2, 20_000_000, 20_001_000, 20_001_020, 0, 40_001_000);
         assert!(!sess.is_recording());
         enable();
-        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock(), false);
+        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock());
         assert_eq!(clock_reads.load(Ordering::Relaxed), 0);
         crate::rt_core::probe::mark!(finish_release, &mut sess, 40_001_000, 40_001_000, 20_000_000);
         assert_eq!(status().records, 0, "OFF->ON mid-release must not half-publish");
@@ -1417,7 +1495,7 @@ mod tests {
         sess.begin_release(3, 20_000_000, 40_001_000, 40_001_050, 0, 60_001_000);
         assert!(sess.is_recording());
         disable();
-        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock(), false);
+        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock());
         assert_eq!(clock_reads.load(Ordering::Relaxed), 1);
         crate::rt_core::probe::mark!(finish_release, &mut sess, 60_001_000, 60_001_000, 20_000_000);
 
@@ -1445,16 +1523,22 @@ mod tests {
         // -> stays Periodic, TX_PERIODIC_SENT only, t_last_tx_done_ns == 0.
         sess.begin_release(10, 20_000_000, 1000, 1010, 0, 20_001_000);
         crate::rt_core::probe::mark!(transport_tx_ok);
-        crate::rt_core::probe::mark!(sub_wake_enter, 4000, false);
-        crate::rt_core::probe::mark!(transport_tx_ok);
+        crate::rt_core::probe::mark!(sub_wake_enter, 4000);
+        {
+            let _g = crate::rt_core::probe::urgent_tx_guard!(urgent_if, false);
+            crate::rt_core::probe::mark!(transport_tx_ok);
+        }
         crate::rt_core::probe::mark!(sub_wake_done, 5000, false);
         crate::rt_core::probe::mark!(finish_release, &mut sess, 20_001_000, 20_001_000, 20_000_000);
 
-        // Release 2: urgent sub-wake context -> TX_URGENT_SENT + t_last_tx_done_ns > 0,
-        // and cleared after sub_wake_done.
+        // Release 2: urgent sub-wake guard -> TX_URGENT_SENT + t_last_tx_done_ns > 0,
+        // and cleared immediately when guard drops.
         sess.begin_release(11, 20_000_000, 20_001_000, 20_001_010, 0, 40_001_000);
-        crate::rt_core::probe::mark!(sub_wake_enter, 24_000_000, true);
-        crate::rt_core::probe::mark!(transport_tx_ok);
+        crate::rt_core::probe::mark!(sub_wake_enter, 24_000_000);
+        {
+            let _g = crate::rt_core::probe::urgent_tx_guard!(urgent_if, true);
+            crate::rt_core::probe::mark!(transport_tx_ok);
+        }
         crate::rt_core::probe::mark!(sub_wake_done, 25_000_000, true);
         crate::rt_core::probe::mark!(finish_release, &mut sess, 40_001_000, 40_001_000, 20_000_000);
 
@@ -1523,6 +1607,88 @@ mod tests {
         assert_eq!(snap.records[2].t_next_wake_ns, 120_000_120); // paired within session 2
         assert_eq!(snap.records[3].session_id, id2);
         assert_eq!(snap.records[3].t_next_wake_ns, 0);
+    }
+
+    #[test]
+    fn goal_protection_torque_off_on_periodic_release_records_protection_tx_and_no_tx_missing() {
+        let _lock = TEST_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        enable();
+        reset_for_test();
+        let mut sess = ProbeSession::enter();
+
+        // Normal periodic release where neither `stopped` nor `progress.tripped()` is set,
+        // yet Feetech goal-drift protection sends a protective torque-off in the driver tail
+        // before returning `FeetechGoalMismatch` (which later classifies the release SafeHold).
+        sess.begin_release(1, 20_000_000, 1_000, 1_010, 0, 20_001_000);
+        crate::rt_core::probe::mark!(driver_tail_enter);
+        {
+            let _tail_g = crate::rt_core::probe::urgent_tx_guard!(urgent_if, false);
+            {
+                let _prot_g = crate::rt_core::probe::urgent_tx_guard!(protection);
+                crate::rt_core::probe::mark!(transport_tx_ok);
+            }
+        }
+        crate::rt_core::probe::mark!(driver_tail_done);
+        // Simulate `post_output_failure = Some(FeetechGoalMismatch)` escalating release to SafeHold.
+        crate::rt_core::probe::mark!(urgent_accepted, SafeHold);
+        crate::rt_core::probe::mark!(finish_release, &mut sess, 20_001_000, 20_001_000, 20_000_000);
+
+        // Next periodic release must NOT inherit protection context.
+        sess.begin_release(2, 20_000_000, 20_001_000, 20_001_010, 0, 40_001_000);
+        crate::rt_core::probe::mark!(transport_tx_ok);
+        crate::rt_core::probe::mark!(finish_release, &mut sess, 40_001_000, 40_001_000, 20_000_000);
+        drop(sess);
+        disable();
+
+        let snap = snapshot(true);
+        assert_eq!(snap.records.len(), 2);
+        let r1 = snap.records[0];
+        assert_eq!(r1.event_class, ProbeEventClass::SafeHold);
+        assert_ne!(r1.tx_flags & TX_URGENT_SENT, 0);
+        assert_ne!(r1.tx_flags & TX_PROTECTION_SENT, 0);
+        assert_eq!(r1.tx_flags & TX_MISSING, 0, "successful goal-protection TX must not set TX_MISSING");
+        assert!(r1.t_last_tx_done_ns > 0);
+
+        let r2 = snap.records[1];
+        assert_eq!(r2.event_class, ProbeEventClass::Periodic);
+        assert_ne!(r2.tx_flags & TX_PERIODIC_SENT, 0);
+        assert_eq!(r2.tx_flags & (TX_URGENT_SENT | TX_PROTECTION_SENT), 0);
+        assert_eq!(r2.t_last_tx_done_ns, 0);
+    }
+
+    #[test]
+    fn urgent_tx_guard_clears_context_on_caught_panic() {
+        let _lock = TEST_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        enable();
+        reset_for_test();
+        let mut sess = ProbeSession::enter();
+
+        sess.begin_release(1, 20_000_000, 1_000, 1_010, 0, 20_001_000);
+        let res_urgent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = crate::rt_core::probe::urgent_tx_guard!(urgent_if, true);
+            panic!("simulated panic inside urgent guarded scope");
+        }));
+        assert!(res_urgent.is_err());
+
+        let res_prot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = crate::rt_core::probe::urgent_tx_guard!(protection);
+            panic!("simulated panic inside protection guarded scope");
+        }));
+        assert!(res_prot.is_err());
+
+        // After both caught panics, TLS context must be cleared so a periodic write stays periodic.
+        crate::rt_core::probe::mark!(transport_tx_ok);
+        crate::rt_core::probe::mark!(finish_release, &mut sess, 20_001_000, 20_001_000, 20_000_000);
+        drop(sess);
+        disable();
+
+        let snap = snapshot(true);
+        assert_eq!(snap.records.len(), 1);
+        let r = snap.records[0];
+        assert_eq!(r.event_class, ProbeEventClass::Periodic);
+        assert_ne!(r.tx_flags & TX_PERIODIC_SENT, 0);
+        assert_eq!(r.tx_flags & (TX_URGENT_SENT | TX_PROTECTION_SENT), 0);
+        assert_eq!(r.t_last_tx_done_ns, 0);
     }
 
     #[test]

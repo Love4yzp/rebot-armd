@@ -628,7 +628,7 @@ pub(super) fn run(
                                     .post_sleep_allow_transition_poll(post_now, urgent_stop_now)
                                 {
                                     let poll_t0_ns = now_ns_fn();
-                                    crate::rt_core::probe::mark!(sub_wake_enter, poll_t0_ns, urgent_stop_now);
+                                    crate::rt_core::probe::mark!(sub_wake_enter, poll_t0_ns);
                                     let wake_res = {
                                         // Declared FIRST -> drops LAST, after ALL wake locals drop!
                                         let _wake_alloc_scope =
@@ -645,7 +645,11 @@ pub(super) fn run(
                                                 let probe_wake_before = crate::rt_core::probe::is_release_active().then(|| {
                                                     (report.stopped, core.applied_estop_count, core.current_stop_gen())
                                                 });
-                                                let published =
+                                                let published = {
+                                                    let _probe_wake_urgent_guard = crate::rt_core::probe::urgent_tx_guard!(
+                                                        urgent_if,
+                                                        urgent_stop_now
+                                                    );
                                                     engine.service_wake_with_clock_opts(
                                                         &mut *core,
                                                         &now_inst,
@@ -653,7 +657,8 @@ pub(super) fn run(
                                                         publish_gen + 1,
                                                         allow_transition_poll,
                                                         &mut report,
-                                                    );
+                                                    )
+                                                };
                                                 let urgent_flushed = engine
                                                     .take_urgent_replies_flushed()
                                                     || engine.take_lifecycle_replies_flushed()
@@ -728,12 +733,18 @@ pub(super) fn run(
             let step_res = if core.core.adapter_release.is_some() {
                 let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _guard = ReleaseGuard::enter();
-                    crate::rt_core::probe::mark!(driver_tail_enter, stopped_this_release || progress.tripped());
+                    crate::rt_core::probe::mark!(driver_tail_enter);
                     let deferred_shutdown_can_read = state.deferred_shutdown_can_read(core);
-                    let result = driver_release::end_executor_release(
-                        core, &mut engine, step_res.is_ok(), stopped_this_release || progress.tripped(),
-                        deferred_shutdown_can_read, &control_stop, &mut || now_inst(),
-                    );
+                    let result = {
+                        let _probe_tail_urgent_guard = crate::rt_core::probe::urgent_tx_guard!(
+                            urgent_if,
+                            stopped_this_release || progress.tripped()
+                        );
+                        driver_release::end_executor_release(
+                            core, &mut engine, step_res.is_ok(), stopped_this_release || progress.tripped(),
+                            deferred_shutdown_can_read, &control_stop, &mut || now_inst(),
+                        )
+                    };
                     crate::rt_core::probe::mark!(driver_tail_done);
                     if matches!(result, Ok(Ok(true))) && step_sample.is_some() && !progress.tripped() {
                         state.complete_deferred_commit_in_tail(core, &engine, now_inst());
