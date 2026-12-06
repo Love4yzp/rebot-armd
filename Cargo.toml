@@ -352,6 +352,11 @@ path = "tests/test_rt_p_alloc/main.rs"
 required-features = ["testing"]
 
 [[test]]
+name = "test_rt_probe_alloc"
+path = "tests/test_rt_probe_alloc/main.rs"
+required-features = ["testing", "rt-probe"]
+
+[[test]]
 name = "test_rt_pf1_replies"
 path = "tests/test_rt_pf1_replies/main.rs"
 required-features = ["testing"]

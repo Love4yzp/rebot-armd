@@ -1749,3 +1749,12 @@ fn pr4a_four_driver_wire_and_state_parity_matches_v166_fixture() {
     assert_eq!(actual.robstride_prod_enable_shadow_off, expected.robstride_prod_enable_shadow_off, "RobStride prod enable (shadow off) drifted from v1.6.6");
     assert_eq!(actual.robstride_prod_enable_shadow_on, expected.robstride_prod_enable_shadow_on, "RobStride prod enable (shadow on) drifted from v1.6.6");
 }
+
+#[cfg(feature = "rt-probe")]
+#[test]
+fn pr4a_four_driver_wire_and_state_parity_matches_v166_fixture_with_rt_probe_on() {
+    armd::rt_core::probe::enable();
+    armd::rt_core::probe::reset_for_test();
+    pr4a_four_driver_wire_and_state_parity_matches_v166_fixture();
+    armd::rt_core::probe::disable();
+}
