@@ -257,10 +257,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         self.rt.protective_attempts += u16::from(protective);
         match result {
             Ok(()) => {
-                crate::rt_core::probe::mark!(
-                    transport_tx_ok,
-                    matches!(output, Output::Hold(_) | Output::Disable { .. })
-                );
+                crate::rt_core::probe::mark!(transport_tx_ok);
                 Ok(true)
             }
             Err(TransportError::WouldBlock | TransportError::NoBufferSpace) => Ok(false),

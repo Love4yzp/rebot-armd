@@ -392,16 +392,7 @@ impl<T: Transport> Line<T> {
         };
         match self.transport.write_bounded_fenced(packet, deadline, &mut check_fence) {
             Ok(()) => {
-                crate::rt_core::probe::mark!(
-                    transport_tx_ok,
-                    matches!(
-                        req.class,
-                        TxClass::Hold
-                            | TxClass::TorqueOffRequested
-                            | TxClass::TorqueOffProtective
-                            | TxClass::TorqueOffShutdownRest
-                    )
-                );
+                crate::rt_core::probe::mark!(transport_tx_ok);
                 mark_started(self, validated.exchange.as_ref());
                 self.record_accepted(req, packet, wire_budget, started_at, deadline, total, validated.exchange, protective, explicit_close, strict_byte_gate)
             }

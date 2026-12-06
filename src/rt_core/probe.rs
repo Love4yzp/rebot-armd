@@ -129,6 +129,7 @@ mod imp {
     /// Fixed-size `Copy` record written once per release into the preallocated SPSC ring.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ProbeRecord {
+        pub session_id: u64,
         pub release_seq: u64,
         pub period_ns: u64,
         pub event_class: ProbeEventClass,
@@ -263,6 +264,15 @@ mod imp {
     /// Global runtime toggle controlled by `--rt-probe` (default off).
     static PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
 
+    /// Monotonically increasing executor session counter (incremented once per `ProbeSession::enter`).
+    static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+
+    /// Returns the most recently started executor session id (0 before any session starts).
+    #[inline]
+    pub fn current_session_id() -> u64 {
+        NEXT_SESSION_ID.load(Ordering::Relaxed)
+    }
+
     /// Single relaxed atomic bool load; returns `false` when `--rt-probe` is not enabled.
     #[inline]
     pub fn is_enabled() -> bool {
@@ -331,6 +341,7 @@ mod imp {
             while let Some(rec) = cons.try_pop() {
                 if let Some(prev) = store.records.back_mut() {
                     if prev.t_next_wake_ns == 0
+                        && prev.session_id == rec.session_id
                         && prev.release_seq.wrapping_add(1) == rec.release_seq
                     {
                         prev.t_next_wake_ns = rec.t_wake_ns;
@@ -410,6 +421,7 @@ mod imp {
     #[derive(Debug, Clone)]
     pub struct ProbeSnapshot {
         pub enabled: bool,
+        pub session_id: u64,
         pub ring_capacity: usize,
         pub ring_dropped: u64,
         pub store_evicted: u64,
@@ -421,9 +433,11 @@ mod imp {
     /// If `clear` is true, clears the retained non-RT store after copying.
     pub fn snapshot(clear: bool) -> ProbeSnapshot {
         let enabled = is_enabled();
+        let session_id = current_session_id();
         let Some(hub) = GLOBAL_HUB.get() else {
             return ProbeSnapshot {
                 enabled,
+                session_id,
                 ring_capacity: RING_CAPACITY,
                 ring_dropped: 0,
                 store_evicted: 0,
@@ -440,6 +454,7 @@ mod imp {
         };
         ProbeSnapshot {
             enabled,
+            session_id,
             ring_capacity: RING_CAPACITY,
             ring_dropped: hub.dropped.load(Ordering::Relaxed),
             store_evicted: store.store_evicted,
@@ -466,6 +481,7 @@ mod imp {
         static ACTIVE_ON: Cell<bool> = const { Cell::new(false) };
         static ACTIVE_REC: Cell<ProbeRecord> = const {
             Cell::new(ProbeRecord {
+                session_id: 0,
                 release_seq: 0,
                 period_ns: 0,
                 event_class: ProbeEventClass::Periodic,
@@ -510,6 +526,8 @@ mod imp {
         static REDUCER_PHASE_CPU_START_NS: Cell<u64> = const { Cell::new(0) };
         static REDUCER_MAX_ITEM_NS: Cell<u64> = const { Cell::new(0) };
         static ACTIVE_EPISODE_HOLD: Cell<Option<ProbeEventClass>> = const { Cell::new(None) };
+        /// Release-local urgent-TX provenance set by executor sub-wake / driver-tail context.
+        static URGENT_TX_CONTEXT: Cell<bool> = const { Cell::new(false) };
     }
 
     #[inline]
@@ -534,6 +552,7 @@ mod imp {
     /// on drop. Per-release recording is decided once at `begin_release` via one relaxed bool load.
     pub struct ProbeSession {
         producer: Option<ProbeProducer>,
+        session_id: u64,
         recording: bool,
     }
 
@@ -543,10 +562,19 @@ mod imp {
         /// zero locks on the RT control thread.
         pub fn enter() -> Self {
             ACTIVE_EPISODE_HOLD.with(|c| c.set(None));
+            URGENT_TX_CONTEXT.with(|c| c.set(false));
+            let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed) + 1;
             Self {
                 producer: global_hub().take_producer(),
+                session_id,
                 recording: false,
             }
+        }
+
+        /// Monotonic session id assigned to this executor session.
+        #[inline]
+        pub fn session_id(&self) -> u64 {
+            self.session_id
         }
 
         /// True iff the current release is actively recording (decided once at `begin_release`).
@@ -572,8 +600,10 @@ mod imp {
             if !on {
                 return;
             }
+            URGENT_TX_CONTEXT.with(|c| c.set(false));
             ACTIVE_REC.with(|c| {
                 c.set(ProbeRecord {
+                    session_id: self.session_id,
                     release_seq,
                     period_ns,
                     event_class: ProbeEventClass::Periodic,
@@ -602,6 +632,7 @@ mod imp {
             }
             self.recording = false;
             ACTIVE_ON.with(|c| c.set(false));
+            URGENT_TX_CONTEXT.with(|c| c.set(false));
             let end_ns = mono_ns();
             let mut rec = ACTIVE_REC.with(Cell::get);
             rec.t_release_end_ns = end_ns;
@@ -627,6 +658,7 @@ mod imp {
             self.recording = false;
             ACTIVE_ON.with(|c| c.set(false));
             ACTIVE_EPISODE_HOLD.with(|c| c.set(None));
+            URGENT_TX_CONTEXT.with(|c| c.set(false));
             if let Some(prod) = self.producer.take() {
                 if let Some(hub) = GLOBAL_HUB.get() {
                     hub.return_producer(prod);
@@ -652,12 +684,15 @@ mod imp {
     }
 
     /// Stamps a successful transport write at the driver transport boundary (`Ok(())` only).
-    /// Attributes urgent vs periodic writes; only urgent writes update `t_last_tx_done_ns`.
+    /// Urgent vs periodic provenance comes strictly from the executor's release context
+    /// (urgent sub-wake, urgent driver tail, or stop-class release), not inferred from frame kind.
     #[inline]
-    pub fn mark_transport_tx_ok(is_urgent: bool) {
+    pub fn mark_transport_tx_ok() {
         if !ACTIVE_ON.with(Cell::get) {
             return;
         }
+        let is_urgent = URGENT_TX_CONTEXT.with(Cell::get)
+            || ACTIVE_REC.with(|c| c.get().event_class.is_event());
         if is_urgent {
             let now = mono_ns();
             with_active_rec(|rec| {
@@ -702,7 +737,11 @@ mod imp {
     }
 
     #[inline]
-    pub fn mark_sub_wake_enter(t_ns: u64) {
+    pub fn mark_sub_wake_enter(t_ns: u64, urgent_stop: bool) {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        URGENT_TX_CONTEXT.with(|c| c.set(urgent_stop));
         with_active_rec(|rec| {
             rec.tx_flags |= TX_SUB_RELEASE_WAKE;
             if rec.t_sub_wake_enter_ns == 0 {
@@ -716,6 +755,7 @@ mod imp {
     /// or lifecycle wakes distinct.
     #[inline]
     pub fn mark_sub_wake_done(t_ns: u64, urgent_stop_progressed: bool) {
+        URGENT_TX_CONTEXT.with(|c| c.set(false));
         with_active_rec(|rec| {
             rec.t_sub_wake_done_ns = t_ns;
             if urgent_stop_progressed {
@@ -726,10 +766,11 @@ mod imp {
     }
 
     #[inline]
-    pub fn mark_driver_tail_enter() {
+    pub fn mark_driver_tail_enter(urgent_release: bool) {
         if !ACTIVE_ON.with(Cell::get) {
             return;
         }
+        URGENT_TX_CONTEXT.with(|c| c.set(urgent_release));
         let now = mono_ns();
         with_active_rec(|rec| {
             rec.tx_flags |= TX_DRIVER_TAIL;
@@ -739,6 +780,7 @@ mod imp {
 
     #[inline]
     pub fn mark_driver_tail_done() {
+        URGENT_TX_CONTEXT.with(|c| c.set(false));
         if !ACTIVE_ON.with(Cell::get) {
             return;
         }
@@ -1030,8 +1072,9 @@ mod imp {
         let mut out = String::with_capacity(256 + snap.records.len().saturating_mul(320));
         let _ = writeln!(
             out,
-            "{{\"type\":\"meta\",\"enabled\":{},\"ring_capacity\":{},\"drops\":{},\"store_evicted\":{},\"total_drained\":{},\"count\":{}}}",
+            "{{\"type\":\"meta\",\"enabled\":{},\"session_id\":{},\"ring_capacity\":{},\"drops\":{},\"store_evicted\":{},\"total_drained\":{},\"count\":{}}}",
             snap.enabled,
+            snap.session_id,
             snap.ring_capacity,
             snap.ring_dropped,
             snap.store_evicted,
@@ -1112,9 +1155,9 @@ macro_rules! __rt_probe_mark {
             $crate::rt_core::probe::mark_urgent_accepted($crate::rt_core::probe::ProbeEventClass::$class);
         }
     };
-    (transport_tx_ok, $urgent:expr) => {
+    (transport_tx_ok) => {
         if $crate::rt_core::probe::is_release_active() {
-            $crate::rt_core::probe::mark_transport_tx_ok($urgent);
+            $crate::rt_core::probe::mark_transport_tx_ok();
         }
     };
     (tx_refused) => {
@@ -1127,9 +1170,9 @@ macro_rules! __rt_probe_mark {
             $crate::rt_core::probe::mark_tick_output($out, $cap_exp);
         }
     };
-    (sub_wake_enter, $t:expr) => {
+    (sub_wake_enter, $t:expr, $urgent_stop:expr) => {
         if $crate::rt_core::probe::is_release_active() {
-            $crate::rt_core::probe::mark_sub_wake_enter($t);
+            $crate::rt_core::probe::mark_sub_wake_enter($t, $urgent_stop);
         }
     };
     (sub_wake_done, $t:expr, $urgent_progressed:expr) => {
@@ -1137,9 +1180,9 @@ macro_rules! __rt_probe_mark {
             $crate::rt_core::probe::mark_sub_wake_done($t, $urgent_progressed);
         }
     };
-    (driver_tail_enter) => {
+    (driver_tail_enter, $urgent_release:expr) => {
         if $crate::rt_core::probe::is_release_active() {
-            $crate::rt_core::probe::mark_driver_tail_enter();
+            $crate::rt_core::probe::mark_driver_tail_enter($urgent_release);
         }
     };
     (driver_tail_done) => {
@@ -1213,6 +1256,11 @@ pub use crate::__rt_probe_session_enter as session_enter;
 #[cfg(all(test, feature = "rt-probe", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Serializes unit tests that mutate the process-global `PROBE_ENABLED` / `GLOBAL_HUB`
+    /// so `cargo test --lib` (multi-threaded) is as deterministic as `cargo nextest`.
+    static TEST_PROBE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn ring_wrap_and_drop_count_are_exact() {
@@ -1292,6 +1340,7 @@ mod tests {
         );
 
         let rec = ProbeRecord {
+            session_id: 7,
             release_seq: 42,
             period_ns: 20_000_000,
             event_class: ProbeEventClass::Stop,
@@ -1308,6 +1357,7 @@ mod tests {
         };
         let snap = ProbeSnapshot {
             enabled: true,
+            session_id: 7,
             ring_capacity: RING_CAPACITY,
             ring_dropped: 2,
             store_evicted: 0,
@@ -1319,6 +1369,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let meta: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(meta["type"], "meta");
+        assert_eq!(meta["session_id"], 7);
         assert_eq!(meta["drops"], 2);
         assert_eq!(meta["count"], 1);
         let decoded: ProbeRecord = serde_json::from_str(lines[1]).unwrap();
@@ -1328,6 +1379,7 @@ mod tests {
     #[test]
     fn toggle_off_marks_evaluate_zero_argument_clock_reads_and_mid_release_toggle_stays_coherent() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = TEST_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         disable();
         reset_for_test();
@@ -1342,7 +1394,7 @@ mod tests {
         sess.begin_release(1, 20_000_000, 1_000, 1_010, 0, 20_001_000);
         assert!(!sess.is_recording());
         assert!(!is_release_active());
-        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock());
+        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock(), true);
         crate::rt_core::probe::mark!(sub_wake_done, counting_clock(), true);
         crate::rt_core::probe::mark!(finish_release, &mut sess, counting_clock(), counting_clock(), 20_000_000);
         assert_eq!(
@@ -1356,7 +1408,7 @@ mod tests {
         sess.begin_release(2, 20_000_000, 20_001_000, 20_001_020, 0, 40_001_000);
         assert!(!sess.is_recording());
         enable();
-        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock());
+        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock(), false);
         assert_eq!(clock_reads.load(Ordering::Relaxed), 0);
         crate::rt_core::probe::mark!(finish_release, &mut sess, 40_001_000, 40_001_000, 20_000_000);
         assert_eq!(status().records, 0, "OFF->ON mid-release must not half-publish");
@@ -1365,7 +1417,7 @@ mod tests {
         sess.begin_release(3, 20_000_000, 40_001_000, 40_001_050, 0, 60_001_000);
         assert!(sess.is_recording());
         disable();
-        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock());
+        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock(), false);
         assert_eq!(clock_reads.load(Ordering::Relaxed), 1);
         crate::rt_core::probe::mark!(finish_release, &mut sess, 60_001_000, 60_001_000, 20_000_000);
 
@@ -1384,26 +1436,38 @@ mod tests {
 
     #[test]
     fn transport_tx_attribution_and_sub_wake_distinction() {
+        let _lock = TEST_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         enable();
         reset_for_test();
         let mut sess = ProbeSession::enter();
 
-        // Release 1: periodic write + non-urgent transition wake -> stays Periodic, t_last_tx_done_ns == 0
+        // Release 1: periodic release (even a hold/disable frame) + non-urgent transition wake
+        // -> stays Periodic, TX_PERIODIC_SENT only, t_last_tx_done_ns == 0.
         sess.begin_release(10, 20_000_000, 1000, 1010, 0, 20_001_000);
-        crate::rt_core::probe::mark!(transport_tx_ok, false);
+        crate::rt_core::probe::mark!(transport_tx_ok);
+        crate::rt_core::probe::mark!(sub_wake_enter, 4000, false);
+        crate::rt_core::probe::mark!(transport_tx_ok);
         crate::rt_core::probe::mark!(sub_wake_done, 5000, false);
         crate::rt_core::probe::mark!(finish_release, &mut sess, 20_001_000, 20_001_000, 20_000_000);
 
-        // Release 2: urgent write + urgent-stop sub-wake -> Urgent, TX_URGENT_SENT, t_last_tx_done_ns > 0
+        // Release 2: urgent sub-wake context -> TX_URGENT_SENT + t_last_tx_done_ns > 0,
+        // and cleared after sub_wake_done.
         sess.begin_release(11, 20_000_000, 20_001_000, 20_001_010, 0, 40_001_000);
-        crate::rt_core::probe::mark!(transport_tx_ok, true);
+        crate::rt_core::probe::mark!(sub_wake_enter, 24_000_000, true);
+        crate::rt_core::probe::mark!(transport_tx_ok);
         crate::rt_core::probe::mark!(sub_wake_done, 25_000_000, true);
         crate::rt_core::probe::mark!(finish_release, &mut sess, 40_001_000, 40_001_000, 20_000_000);
+
+        // Release 3: stop-class release (urgent_accepted) -> transport TX stamped urgent.
+        sess.begin_release(12, 20_000_000, 40_001_000, 40_001_010, 0, 60_001_000);
+        crate::rt_core::probe::mark!(urgent_accepted, Stop);
+        crate::rt_core::probe::mark!(transport_tx_ok);
+        crate::rt_core::probe::mark!(finish_release, &mut sess, 60_001_000, 60_001_000, 20_000_000);
         drop(sess);
         disable();
 
         let snap = snapshot(true);
-        assert_eq!(snap.records.len(), 2);
+        assert_eq!(snap.records.len(), 3);
         let r1 = snap.records[0];
         assert_eq!(r1.event_class, ProbeEventClass::Periodic);
         assert_ne!(r1.tx_flags & TX_PERIODIC_SENT, 0);
@@ -1416,6 +1480,49 @@ mod tests {
         assert_ne!(r2.tx_flags & TX_URGENT_SENT, 0);
         assert_ne!(r2.tx_flags & TX_SUB_WAKE_URGENT_STOP, 0);
         assert!(r2.t_last_tx_done_ns > 0);
+
+        let r3 = snap.records[2];
+        assert_eq!(r3.event_class, ProbeEventClass::Stop);
+        assert_ne!(r3.tx_flags & TX_URGENT_SENT, 0);
+        assert!(r3.t_last_tx_done_ns > 0);
+    }
+
+    #[test]
+    fn session_id_monotonic_and_drain_does_not_pair_across_sessions() {
+        let _lock = TEST_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        enable();
+        reset_for_test();
+
+        let mut s1 = ProbeSession::enter();
+        let id1 = s1.session_id();
+        s1.begin_release(1, 20_000_000, 1_000, 1_010, 0, 20_001_000);
+        crate::rt_core::probe::mark!(finish_release, &mut s1, 20_001_000, 20_001_000, 20_000_000);
+        s1.begin_release(2, 20_000_000, 20_001_000, 20_001_050, 0, 40_001_000);
+        crate::rt_core::probe::mark!(finish_release, &mut s1, 40_001_000, 40_001_000, 20_000_000);
+        drop(s1);
+
+        // Simulated executor restart: release_seq restarts at 3 (or 1), but session_id increments.
+        // Even if the new session emits seq == prev_seq + 1 (3), drain must NOT link t_next_wake_ns.
+        let mut s2 = ProbeSession::enter();
+        let id2 = s2.session_id();
+        assert!(id2 > id1, "session_id must be strictly monotonic across restarts");
+        s2.begin_release(3, 20_000_000, 100_000_000, 100_000_090, 0, 120_000_000);
+        crate::rt_core::probe::mark!(finish_release, &mut s2, 120_000_000, 120_000_000, 20_000_000);
+        s2.begin_release(4, 20_000_000, 120_000_000, 120_000_120, 0, 140_000_000);
+        crate::rt_core::probe::mark!(finish_release, &mut s2, 140_000_000, 140_000_000, 20_000_000);
+        drop(s2);
+        disable();
+
+        let snap = snapshot(true);
+        assert_eq!(snap.records.len(), 4);
+        assert_eq!(snap.records[0].session_id, id1);
+        assert_eq!(snap.records[0].t_next_wake_ns, 20_001_050); // paired within session 1
+        assert_eq!(snap.records[1].session_id, id1);
+        assert_eq!(snap.records[1].t_next_wake_ns, 0); // NOT paired across session boundary
+        assert_eq!(snap.records[2].session_id, id2);
+        assert_eq!(snap.records[2].t_next_wake_ns, 120_000_120); // paired within session 2
+        assert_eq!(snap.records[3].session_id, id2);
+        assert_eq!(snap.records[3].t_next_wake_ns, 0);
     }
 
     #[test]

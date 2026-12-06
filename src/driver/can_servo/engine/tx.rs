@@ -606,20 +606,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
             }
             if res.is_ok() {
-                crate::rt_core::probe::mark!(
-                    transport_tx_ok,
-                    is_cmd_disable
-                        || matches!(
-                            kind,
-                            TxKind::Hold
-                                | TxKind::RollbackHold(_)
-                                | TxKind::MeasuredHold(_)
-                                | TxKind::DisableRequested { .. }
-                                | TxKind::MitRecoveryDisable { .. }
-                                | TxKind::ClientParkDisable { .. }
-                                | TxKind::DisableProtective { .. }
-                        )
-                );
+                crate::rt_core::probe::mark!(transport_tx_ok);
                 self.last_tx_mark = Some((tx_seq_mark, tx_started_mark));
                 if let Some(axis) = startup_hold_axis {
                     self.mark_startup_hold_tx(axis, tx_seq_mark, tx_started_mark, tx_offset_ns_mark);
