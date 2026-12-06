@@ -751,9 +751,7 @@ pub(super) fn run(
                 stopped_this_release, wake_shadow_urgent, step_release_flags,
                 control_stop.load(Ordering::Acquire), progress.tripped(), step_shadow_window.is_none()
             );
-            #[allow(unused_variables, unused_assignments)]
-            let mut probe_shadow_ran = false;
-            if step_res.is_ok()
+            let _probe_shadow_ran = if step_res.is_ok()
                 && post_output_failure.is_none()
                 && !stopped_this_release
                 && !wake_shadow_urgent
@@ -773,10 +771,14 @@ pub(super) fn run(
                         optional_margin,
                     );
                     step_shadow_flush_ns = now_ns_fn().saturating_sub(shadow_t0_ns);
-                    probe_shadow_ran = true;
+                    true
+                } else {
+                    false
                 }
-            }
-            crate::rt_core::probe::mark!(slot_done, core, probe_shadow_ran);
+            } else {
+                false
+            };
+            crate::rt_core::probe::mark!(slot_done, core, _probe_shadow_ran);
             step_res
         };
         let tail_alloc_start = crate::diagnostics::alloc::snapshot_counts();

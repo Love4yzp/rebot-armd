@@ -102,7 +102,24 @@ pub async fn get_shadow_blackbox(
 /// `GET /api/v1/diagnostics/tick`: control tick timing over the last 1000 ticks plus monotonic
 /// process-lifetime peaks/thresholds and optional baseline marker deltas.
 pub async fn get_tick(axum::extract::State(supervisor): axum::extract::State<std::sync::Arc<crate::supervisor::ArmSupervisor>>) -> Response {
-    axum::Json(supervisor.tick_stats()).into_response()
+    #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+    {
+        #[derive(serde::Serialize)]
+        struct TickWithProbe {
+            #[serde(flatten)]
+            tick: crate::diagnostics::tick::TickSnapshot,
+            rt_probe: bool,
+        }
+        axum::Json(TickWithProbe {
+            tick: supervisor.tick_stats(),
+            rt_probe: crate::rt_core::probe::is_enabled(),
+        })
+        .into_response()
+    }
+    #[cfg(not(all(feature = "rt-probe", not(target_arch = "wasm32"))))]
+    {
+        axum::Json(supervisor.tick_stats()).into_response()
+    }
 }
 
 /// `POST /api/v1/diagnostics/tick/mark`: request a coherent control-thread baseline marker for
