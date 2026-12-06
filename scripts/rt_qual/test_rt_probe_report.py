@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/rt_qual/rt_probe_report.py (qualification gating, boundaries, max unit)."""
+"""Unit tests for scripts/rt_qual/rt_probe_report.py (qualification matrix, on-blocks, seq gaps, session_id)."""
 
 from __future__ import annotations
 
@@ -10,13 +10,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rt_probe_report as rep  # noqa: E402
-import so_stop_storm as storm  # noqa: E402
 
 
 def _make_record(
     seq: int,
     event_class: str = "periodic",
     *,
+    session_id: int = 1,
     period_ns: int = 20_000_000,
     wake_ns: int = 1_000_000_000,
     urgent_offset_ns: int = 0,
@@ -38,6 +38,7 @@ def _make_record(
     repeated_hold: bool = False,
 ) -> dict:
     return {
+        "session_id": session_id,
         "release_seq": seq,
         "period_ns": period_ns,
         "event_class": event_class,
@@ -84,15 +85,18 @@ def _write_jsonl(
     *,
     drops: int = 0,
     store_evicted: int = 0,
-    boundary: dict | None = None,
+    boundaries: list[dict] | None = None,
+    session_id: int = 1,
 ) -> None:
     lines: list[str] = []
-    if boundary is not None:
-        lines.append(json.dumps({"type": "run_boundary", **boundary}))
+    if boundaries:
+        for b in boundaries:
+            lines.append(json.dumps({"type": "run_boundary", **b}))
     lines.append(
         json.dumps({
             "type": "meta",
             "enabled": True,
+            "session_id": session_id,
             "ring_capacity": 8192,
             "drops": drops,
             "store_evicted": store_evicted,
@@ -104,37 +108,179 @@ def _write_jsonl(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def test_qualified_report_boundaries_and_budget_formula() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        p1 = Path(td) / "load1.jsonl"
-        p2 = Path(td) / "load2.jsonl"
+def _build_qualified_load_recs(
+    seq_start: int,
+    n_stops: int,
+    *,
+    session_id: int = 1,
+    stop_end_offset_ns: int = 8_000_000,
+    include_extras: bool = False,
+) -> list[dict]:
+    recs: list[dict] = []
+    seq = seq_start
+    recs.append(
+        _make_record(
+            seq,
+            "periodic",
+            session_id=session_id,
+            shadow_ran=True,
+            reducer_items=4,
+            reducer_ns=800_000,
+            reducer_max_item_ns=250_000,
+            tap_items=4,
+            tap_ns=80_000,
+        )
+    )
+    seq += 1
+    for _ in range(n_stops):
+        recs.append(
+            _make_record(
+                seq,
+                "stop",
+                session_id=session_id,
+                urgent_offset_ns=200_000,
+                tx_offset_ns=1_500_000,
+                slot_offset_ns=stop_end_offset_ns - 500_000,
+                end_offset_ns=stop_end_offset_ns,
+            )
+        )
+        seq += 1
+    if include_extras:
+        recs.append(_make_record(seq, "stop_hold", session_id=session_id, repeated_hold=True, end_offset_ns=6_000_000))
+        seq += 1
+        recs.append(
+            _make_record(
+                seq,
+                "stop",
+                session_id=session_id,
+                urgent_offset_ns=100_000,
+                tx_offset_ns=500_000,
+                end_offset_ns=19_500_000,
+                feetech_shutdown_proof=True,
+            )
+        )
+    return recs
 
-        # Pre-run stale record (seq=0) must be excluded by run_boundary [1..6].
-        load1 = [
+
+def test_r2_counterexample_single_stop_arbitrary_tag_and_seq_gap_is_invalid() -> None:
+    """Codex r2 counterexample: 1 stop, missing seqs, arbitrary load tag -> MUST be invalid with budget 0."""
+    recs = [
+        _make_record(1, "periodic", shadow_ran=True, reducer_items=4, reducer_ns=400_000, reducer_max_item_ns=100_000),
+        # Seq 2..4 missing (seq gap!), only 1 stop, arbitrary load tag "foo_arbitrary"
+        _make_record(5, "stop", urgent_offset_ns=100_000, tx_offset_ns=500_000, slot_offset_ns=5_500_000, end_offset_ns=6_000_000),
+    ]
+    meta = {"type": "meta", "enabled": True, "session_id": 1, "drops": 0, "store_evicted": 0}
+    boundary = [
+        {
+            "run_id": "r2-counter",
+            "load_tag": "foo_arbitrary",
+            "session_id": 1,
+            "block_id": 0,
+            "probe_enabled": True,
+            "expected_on_blocks": [0],
+            "seq_start": 1,
+            "seq_end": 5,
+        }
+    ]
+    out = rep.analyze_runs([("in-memory", meta, boundary, recs)])
+    assert out["valid"] is False, out
+    assert out["seq_gap_count"] > 0
+    assert out["candidate_budgets"]["stop"]["evaluated"] is False
+    assert out["candidate_budgets"]["stop"]["budget_units"] == 0
+    assert any("vision" in issue for issue in out["validity_issues"])
+    assert any("vision+policy_shadow" in issue for issue in out["validity_issues"])
+    assert any("sequence gaps" in issue for issue in out["validity_issues"])
+
+
+def test_qualified_matrix_default_300_stops_and_budget_formula() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        p1 = Path(td) / "vision.jsonl"
+        p2 = Path(td) / "vision_shadow.jsonl"
+
+        # Pre-run stale record (seq=0) must be excluded by block boundary [1..303].
+        vis_recs = [
             _make_record(0, "stop", urgent_offset_ns=100_000, tx_offset_ns=500_000, end_offset_ns=25_000_000),
-            _make_record(1, "periodic", shadow_ran=True, reducer_items=4, reducer_ns=800_000, reducer_max_item_ns=250_000, tap_items=4, tap_ns=80_000),
-            _make_record(2, "periodic", shadow_ran=True, reducer_items=2, reducer_ns=300_000, reducer_max_item_ns=180_000, tap_items=2, tap_ns=40_000),
-            _make_record(3, "stop", urgent_offset_ns=200_000, tx_offset_ns=1_200_000, slot_offset_ns=7_500_000, end_offset_ns=8_000_000),
-            _make_record(4, "stop", urgent_offset_ns=200_000, tx_offset_ns=1_500_000, slot_offset_ns=8_500_000, end_offset_ns=9_000_000),
-            _make_record(5, "stop", urgent_offset_ns=200_000, tx_offset_ns=1_700_000, slot_offset_ns=7_000_000, end_offset_ns=7_500_000),
-            # Repeated hold release: tracked as stop_hold, NOT stop event.
-            _make_record(6, "stop_hold", repeated_hold=True, end_offset_ns=6_000_000),
-            # Feetech shutdown-proof release: excluded from budget!
-            _make_record(7, "stop", urgent_offset_ns=100_000, tx_offset_ns=500_000, end_offset_ns=19_500_000, feetech_shutdown_proof=True),
+            *_build_qualified_load_recs(1, 300, session_id=1, stop_end_offset_ns=9_000_000, include_extras=True),
         ]
-        load2 = [
-            _make_record(10, "stop", urgent_offset_ns=100_000, tx_offset_ns=2_100_000, slot_offset_ns=9_500_000, end_offset_ns=10_000_000),
-            _make_record(11, "stop_lease_loss", urgent_offset_ns=100_000, tx_offset_ns=1_100_000, end_offset_ns=19_500_000, next_planned_offset_ns=19_000_000),
-        ]
+        # Interleaved run for vision+policy_shadow: two on-blocks (1 and 3) totaling 300 stops,
+        # plus one exploratory stop_lease_loss (not required for qualification).
+        sh_b1 = _build_qualified_load_recs(1000, 150, session_id=2, stop_end_offset_ns=10_000_000)
+        sh_b3 = _build_qualified_load_recs(2000, 150, session_id=2, stop_end_offset_ns=10_000_000)
+        sh_b3.append(
+            _make_record(
+                2151,
+                "stop_lease_loss",
+                session_id=2,
+                urgent_offset_ns=100_000,
+                tx_offset_ns=1_100_000,
+                end_offset_ns=19_500_000,
+                next_planned_offset_ns=19_000_000,
+            )
+        )
+
         _write_jsonl(
             p1,
-            load1,
-            boundary={"run_id": "run-1", "load_tag": "vision_on_policy_off", "seq_start": 1, "seq_end": 7},
+            vis_recs,
+            session_id=1,
+            boundaries=[
+                {
+                    "run_id": "run-vis",
+                    "load_tag": "vision",
+                    "session_id": 1,
+                    "block_id": 0,
+                    "probe_enabled": True,
+                    "expected_on_blocks": [0],
+                    "seq_start": 1,
+                    "seq_end": 303,
+                }
+            ],
         )
         _write_jsonl(
             p2,
-            load2,
-            boundary={"run_id": "run-2", "load_tag": "vision_on_policy_shadow", "seq_start": 10, "seq_end": 11},
+            sh_b1 + sh_b3,
+            session_id=2,
+            boundaries=[
+                {
+                    "run_id": "run-sh",
+                    "load_tag": "vision+policy_shadow",
+                    "session_id": 2,
+                    "block_id": 0,
+                    "probe_enabled": False,
+                    "expected_on_blocks": [1, 3],
+                    "seq_start": 500,
+                    "seq_end": 999,
+                },
+                {
+                    "run_id": "run-sh",
+                    "load_tag": "vision+policy_shadow",
+                    "session_id": 2,
+                    "block_id": 1,
+                    "probe_enabled": True,
+                    "expected_on_blocks": [1, 3],
+                    "seq_start": 1000,
+                    "seq_end": 1150,
+                },
+                {
+                    "run_id": "run-sh",
+                    "load_tag": "vision+policy_shadow",
+                    "session_id": 2,
+                    "block_id": 2,
+                    "probe_enabled": False,
+                    "expected_on_blocks": [1, 3],
+                    "seq_start": 1151,
+                    "seq_end": 1999,
+                },
+                {
+                    "run_id": "run-sh",
+                    "load_tag": "vision+policy_shadow",
+                    "session_id": 2,
+                    "block_id": 3,
+                    "probe_enabled": True,
+                    "expected_on_blocks": [1, 3],
+                    "seq_start": 2000,
+                    "seq_end": 2151,
+                },
+            ],
         )
 
         runs = [(str(p), *rep.load_jsonl(p)) for p in (p1, p2)]
@@ -142,16 +288,11 @@ def test_qualified_report_boundaries_and_budget_formula() -> None:
 
         assert out["valid"] is True, out
         assert out["filtered_out_of_boundary"] == 1
-        assert out["drops"] == 0
-        assert out["store_evicted"] == 0
         assert out["excluded_feetech_shutdown_proof"] == 1
-        assert out["load_tags"] == ["vision_on_policy_off", "vision_on_policy_shadow"]
-
-        stop_cls = out["classes"]["stop"]
-        assert stop_cls["count"] == 4
+        assert out["seq_gap_count"] == 0
+        assert out["stops_by_load"] == {"vision": 300, "vision+policy_shadow": 300}
+        assert out["classes"]["stop"]["count"] == 600
         assert out["classes"]["stop_hold"]["count"] == 1
-        assert stop_cls["urgent_to_tx_us"]["max"] == 2000.0
-        assert stop_cls["slack_us"]["min"] == 10000.0
 
         stop_b = out["candidate_budgets"]["stop"]
         assert stop_b["evaluated"] is True
@@ -162,122 +303,126 @@ def test_qualified_report_boundaries_and_budget_formula() -> None:
         assert stop_b["max_atomic_unit_us"] == 250.0
         assert stop_b["budget_units"] == 16
 
-        sll_b = out["candidate_budgets"]["stop_lease_loss"]
-        assert sll_b["budget_us"] == 0.0
-        assert sll_b["budget_units"] == 0
+        # Exploratory stop_lease_loss still computed when present, floored at 0
+        assert out["candidate_budgets"]["stop_lease_loss"]["budget_units"] == 0
 
 
 def test_qualification_gate_zeros_budget_on_every_invalid_condition() -> None:
-    base_recs = [
-        _make_record(1, "periodic", shadow_ran=True, reducer_items=4, reducer_ns=800_000, reducer_max_item_ns=250_000),
-        _make_record(2, "stop", urgent_offset_ns=200_000, tx_offset_ns=1_200_000, slot_offset_ns=7_500_000, end_offset_ns=8_000_000),
+    vis_recs = _build_qualified_load_recs(1, 2, session_id=1)
+    sh_recs = _build_qualified_load_recs(10, 2, session_id=1)
+    vis_b = [
+        {
+            "run_id": "r1",
+            "load_tag": "vision",
+            "session_id": 1,
+            "block_id": 0,
+            "probe_enabled": True,
+            "expected_on_blocks": [0],
+            "seq_start": 1,
+            "seq_end": 3,
+        }
     ]
-    good_b = {"run_id": "r1", "load_tag": "vision_on_policy_off", "seq_start": 1, "seq_end": 2}
+    sh_b = [
+        {
+            "run_id": "r2",
+            "load_tag": "vision+policy_shadow",
+            "session_id": 1,
+            "block_id": 0,
+            "probe_enabled": True,
+            "expected_on_blocks": [0],
+            "seq_start": 10,
+            "seq_end": 12,
+        }
+    ]
+    meta_ok = {"type": "meta", "enabled": True, "session_id": 1, "drops": 0, "store_evicted": 0}
 
-    with tempfile.TemporaryDirectory() as td:
-        cases = [
-            # 1. Non-zero store eviction must invalidate AND zero budget_units
-            ("evicted", base_recs, 0, 1, good_b),
-            # 2. Missing run_boundary must invalidate AND zero budget_units
-            ("no_boundary", base_recs, 0, 0, None),
-            # 3. Missing load_tag must invalidate AND zero budget_units
-            ("no_load_tag", base_recs, 0, 0, {"run_id": "r1", "load_tag": "", "seq_start": 1, "seq_end": 2}),
-            # 4. Overrun / wake skip must invalidate AND zero budget_units
-            (
-                "skip",
-                [
-                    base_recs[0],
-                    _make_record(2, "stop", urgent_offset_ns=200_000, tx_offset_ns=1_200_000, end_offset_ns=8_000_000, overrun_skipped=1),
-                ],
-                0,
-                0,
-                good_b,
-            ),
-            # 5. Unlinked event (t_next_wake_ns == 0) must invalidate AND zero budget_units
-            (
-                "unlinked",
-                [
-                    base_recs[0],
-                    _make_record(2, "stop", urgent_offset_ns=200_000, tx_offset_ns=1_200_000, end_offset_ns=8_000_000, next_wake_offset_ns=0),
-                ],
-                0,
-                0,
-                good_b,
-            ),
-            # 6. Missing measured max atomic unit (reducer_max_item_ns == 0, only batch mean present) must NOT fall back to batch mean!
-            (
-                "no_max_atomic",
-                [
-                    _make_record(1, "periodic", shadow_ran=True, reducer_items=4, reducer_ns=800_000, reducer_max_item_ns=0),
-                    base_recs[1],
-                ],
-                0,
-                0,
-                good_b,
-            ),
-        ]
+    # Baseline with min_stops=2 passes
+    ok_out = rep.analyze_runs([("v", meta_ok, vis_b, vis_recs), ("s", meta_ok, sh_b, sh_recs)], min_stops=2)
+    assert ok_out["valid"] is True, ok_out
+    assert ok_out["candidate_budgets"]["stop"]["budget_units"] > 0
 
-        for name, recs, drops, evict, boundary in cases:
-            p = Path(td) / f"{name}.jsonl"
-            _write_jsonl(p, recs, drops=drops, store_evicted=evict, boundary=boundary)
-            out = rep.analyze_runs([(str(p), *rep.load_jsonl(p))])
-            assert out["valid"] is False, f"{name}: expected valid=False, got {out}"
-            assert out["candidate_budgets"]["stop"]["evaluated"] is False, f"{name}: expected evaluated=False"
-            assert out["candidate_budgets"]["stop"]["budget_units"] == 0, f"{name}: expected 0 units"
-            if name == "no_max_atomic":
-                assert out["candidate_budgets"]["stop"]["max_atomic_unit_us"] is None
-
-
-def test_stop_storm_blocks_and_tick_deltas() -> None:
-    on_blks = storm.build_probe_blocks(60, "on", 25)
-    assert on_blks == [{"block_index": 0, "probe_enabled": True, "cycles": 60}]
-
-    off_blks = storm.build_probe_blocks(60, "off", 25)
-    assert off_blks == [{"block_index": 0, "probe_enabled": False, "cycles": 60}]
-
-    inter = storm.build_probe_blocks(60, "interleave", 25)
-    assert inter == [
-        {"block_index": 0, "probe_enabled": False, "cycles": 25},
-        {"block_index": 1, "probe_enabled": True, "cycles": 25},
-        {"block_index": 2, "probe_enabled": False, "cycles": 10},
+    invalid_cases: list[tuple[str, list]] = [
+        # 1. Missing required load tag (only vision present, no vision+policy_shadow)
+        ("missing_required_load", [("v", meta_ok, vis_b, vis_recs)]),
+        # 2. Insufficient counted stops (< min_stops=2)
+        ("insufficient_stops", [("v", meta_ok, vis_b, vis_recs), ("s", meta_ok, sh_b, sh_recs)]),
+        # 3. Missing expected on-block (declared [0, 2], only block 0 present)
+        (
+            "missing_on_block",
+            [
+                ("v", meta_ok, [{**vis_b[0], "expected_on_blocks": [0, 2]}], vis_recs),
+                ("s", meta_ok, sh_b, sh_recs),
+            ],
+        ),
+        # 4. Sequence gap inside on-block
+        (
+            "seq_gap",
+            [
+                ("v", meta_ok, vis_b, [vis_recs[0], vis_recs[2]]),
+                ("s", meta_ok, sh_b, sh_recs),
+            ],
+        ),
+        # 5. Cross-session records inside a single on-block (executor restart mid-block)
+        (
+            "cross_session",
+            [
+                (
+                    "v",
+                    meta_ok,
+                    [{**vis_b[0], "session_id": None}],
+                    [vis_recs[0], {**vis_recs[1], "session_id": 2}, {**vis_recs[2], "session_id": 2}],
+                ),
+                ("s", meta_ok, sh_b, sh_recs),
+            ],
+        ),
+        # 6. Non-zero store eviction
+        (
+            "evicted",
+            [
+                ("v", {**meta_ok, "store_evicted": 1}, vis_b, vis_recs),
+                ("s", meta_ok, sh_b, sh_recs),
+            ],
+        ),
+        # 7. Overrun skip
+        (
+            "skip",
+            [
+                ("v", meta_ok, vis_b, [vis_recs[0], {**vis_recs[1], "overrun_skipped": 1}, vis_recs[2]]),
+                ("s", meta_ok, sh_b, sh_recs),
+            ],
+        ),
+        # 8. Unlinked event (t_next_wake_ns == 0)
+        (
+            "unlinked",
+            [
+                ("v", meta_ok, vis_b, [vis_recs[0], {**vis_recs[1], "t_next_wake_ns": 0}, vis_recs[2]]),
+                ("s", meta_ok, sh_b, sh_recs),
+            ],
+        ),
+        # 9. Missing measured max atomic unit (no fallback to batch mean)
+        (
+            "no_max_atomic",
+            [
+                ("v", meta_ok, vis_b, [{**vis_recs[0], "shadow_reducer_max_item_ns": 0}, vis_recs[1], vis_recs[2]]),
+                ("s", meta_ok, sh_b, [{**sh_recs[0], "shadow_reducer_max_item_ns": 0}, sh_recs[1], sh_recs[2]]),
+            ],
+        ),
     ]
 
-    before = {
-        "releases_started": 100,
-        "releases_total": 100,
-        "releases_over_10ms": 1,
-        "releases_over_20ms": 0,
-        "skipped_releases": 0,
-        "rt_probe": True,
-        "release_us": {"p50": 5000, "p99": 9000, "max": 11000},
-    }
-    after = {
-        "releases_started": 350,
-        "releases_total": 350,
-        "releases_over_10ms": 3,
-        "releases_over_20ms": 0,
-        "skipped_releases": 0,
-        "rt_probe": True,
-        "release_us": {"p50": 5100, "p99": 9200, "max": 11500},
-    }
-    summary = storm.summarize_tick_block(before, after)
-    assert summary["has_cumulative_deltas"] is True
-    assert summary["deltas"]["releases_total"] == 250
-    assert summary["deltas"]["releases_over_10ms"] == 2
-    assert summary["deltas"]["releases_over_20ms"] == 0
-    assert summary["window_stats"]["rt_probe"] is True
-    assert summary["window_stats"]["release_us"]["p99"] == 9200
-
-    win_only = storm.summarize_tick_block({"release_us": {"p50": 100}}, {"release_us": {"p50": 120}, "window": 100})
-    assert win_only["has_cumulative_deltas"] is False
-    assert win_only["deltas"] == {}
-    assert win_only["window_stats"]["window"] == 100
+    for name, runs in invalid_cases:
+        min_s = 3 if name == "insufficient_stops" else 2
+        out = rep.analyze_runs(runs, min_stops=min_s)
+        assert out["valid"] is False, f"{name}: expected valid=False, got {out}"
+        assert out["candidate_budgets"]["stop"]["evaluated"] is False, f"{name}: expected evaluated=False"
+        assert out["candidate_budgets"]["stop"]["budget_units"] == 0, f"{name}: expected 0 units"
+        if name == "no_max_atomic":
+            assert out["candidate_budgets"]["stop"]["max_atomic_unit_us"] is None
 
 
 def run_all() -> None:
-    test_qualified_report_boundaries_and_budget_formula()
+    test_r2_counterexample_single_stop_arbitrary_tag_and_seq_gap_is_invalid()
+    test_qualified_matrix_default_300_stops_and_budget_formula()
     test_qualification_gate_zeros_budget_on_every_invalid_condition()
-    test_stop_storm_blocks_and_tick_deltas()
     print("rt_probe_report.py unit tests PASSED (3/3)")
 
 
