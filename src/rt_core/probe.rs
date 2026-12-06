@@ -1071,7 +1071,7 @@ mod tests {
 
     #[test]
     fn default_ring_capacity_meets_design_minimum() {
-        assert!(RING_CAPACITY >= 8192);
+        const { assert!(RING_CAPACITY >= 8192) };
         let (mut prod, mut cons) = probe_ring(RING_CAPACITY);
         for seq in 1..=(RING_CAPACITY as u64) {
             assert!(prod.try_push(ProbeRecord {

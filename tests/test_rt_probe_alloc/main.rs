@@ -36,7 +36,7 @@ fn alloc_cfg(period: Duration) -> ExecutorConfig {
 #[test]
 fn probe_ring_wrap_drop_and_zero_alloc_zero_lock() {
     let (mut prod, mut cons) = probe::probe_ring(8);
-    assert!(RING_CAPACITY >= 8192);
+    const { assert!(RING_CAPACITY >= 8192) };
 
     let jh = thread::spawn(move || {
         alloc::time_this_thread();
