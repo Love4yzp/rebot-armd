@@ -1949,6 +1949,7 @@ impl SupervisorInner {
             crate::rt_core::ops::stop_diag().record_park_ignored(self.core.id(), 0.0, 0.0);
             return false;
         }
+        crate::rt_core::probe::mark!(urgent_accepted, Stop);
         if self.gravity_comp.is_some() {
             if self.rt_executor_owned {
                 self.exit_gravity_comp_rt("STOPPED", "Stop command");

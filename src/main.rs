@@ -406,6 +406,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         armd::rt_core::sched::MemoryLock::Locked => info!("Process memory locked (mlockall MCL_CURRENT|MCL_FUTURE)"),
         m => warn!("Process memory not locked ({}); MIT tracking, when configured, is refused", m.describe()),
     }
+    #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+    if cli.rt_probe {
+        armd::rt_core::probe::enable();
+        info!("RT release probe enabled (--rt-probe)");
+    }
     let follower = cli.follower.as_deref().unwrap_or("mock");
     #[cfg(not(unix))]
     if follower == "sim" {

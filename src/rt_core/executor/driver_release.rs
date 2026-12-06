@@ -256,6 +256,7 @@ pub(crate) fn end_executor_release(
         let mut ctx_guard =
             crate::supervisor::RequestedDisableContextGuard::install(drv, req_disable_ctx);
         if scheduled_shutdown_pending {
+            crate::rt_core::probe::mark!(feetech_shutdown_proof);
             if !deferred_shutdown_can_read || !estop_latched || blocked || cutoff.is_none() {
                 release.post_output_pending = false;
                 return Ok(false);

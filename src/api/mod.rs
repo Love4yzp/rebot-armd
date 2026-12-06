@@ -1,6 +1,8 @@
 pub mod assets;
 pub mod commissioning;
 pub mod diagnostics;
+#[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+pub mod rt_probe;
 pub mod proxy;
 pub mod rest;
 pub mod routes;

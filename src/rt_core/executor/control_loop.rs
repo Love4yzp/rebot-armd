@@ -21,6 +21,8 @@ pub(super) fn run(
     estop_state: Arc<crate::rt_core::urgent::EstopState>,
     hub: Arc<StateHub>,
     mut state: ControlState,
+    #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+    mut probe_session: crate::rt_core::probe::ProbeSession,
 ) {
     let progress = &lifecycle.safe_hold.progress;
     let clock_hook = state.hooks.clock.clone();
@@ -130,6 +132,16 @@ pub(super) fn run(
             step_num = stats.steps.fetch_add(1, Ordering::Relaxed) + 1;
             let dt = elapsed.as_secs_f64();
             let next_release_ns = releases.next_ns();
+            crate::rt_core::probe::mark!(
+                begin_release,
+                &mut probe_session,
+                step_num,
+                releases.period_ns,
+                scheduled_ns,
+                actual_ns,
+                wake_skipped,
+                next_release_ns
+            );
             let remaining_ns = next_release_ns.saturating_sub(now_ns_fn());
             let release_deadline = now_inst() + Duration::from_nanos(remaining_ns);
             publish_gen += 1;
@@ -616,6 +628,7 @@ pub(super) fn run(
                                     .post_sleep_allow_transition_poll(post_now, urgent_stop_now)
                                 {
                                     let poll_t0_ns = now_ns_fn();
+                                    crate::rt_core::probe::mark!(sub_wake_enter, poll_t0_ns);
                                     let wake_res = {
                                         // Declared FIRST -> drops LAST, after ALL wake locals drop!
                                         let _wake_alloc_scope =
@@ -628,7 +641,15 @@ pub(super) fn run(
                                                     tokio::runtime::Handle::try_current().is_err(),
                                                     "RT executor thread must never enter a Tokio runtime during a sub-release wake"
                                                 );
-                                                let published =
+                                                #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+                                                let probe_wake_before = crate::rt_core::probe::is_release_active().then(|| {
+                                                    (report.stopped, core.applied_estop_count, core.current_stop_gen())
+                                                });
+                                                let published = {
+                                                    let _probe_wake_urgent_guard = crate::rt_core::probe::urgent_tx_guard!(
+                                                        urgent_if,
+                                                        urgent_stop_now
+                                                    );
                                                     engine.service_wake_with_clock_opts(
                                                         &mut *core,
                                                         &now_inst,
@@ -636,13 +657,24 @@ pub(super) fn run(
                                                         publish_gen + 1,
                                                         allow_transition_poll,
                                                         &mut report,
-                                                    );
+                                                    )
+                                                };
                                                 let urgent_flushed = engine
                                                     .take_urgent_replies_flushed()
                                                     || engine.take_lifecycle_replies_flushed()
                                                     || engine.take_servo_closes_flushed();
                                                 if published {
                                                     publish_gen += 1;
+                                                }
+                                                #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+                                                if let Some((stopped_before, estop_before, stop_gen_before)) = probe_wake_before {
+                                                    crate::rt_core::probe::mark!(
+                                                        sub_wake_done,
+                                                        now_ns_fn(),
+                                                        (!stopped_before && report.stopped)
+                                                            || core.applied_estop_count > estop_before
+                                                            || core.current_stop_gen() != stop_gen_before
+                                                    );
                                                 }
                                                 if published || urgent_flushed {
                                                     hub.wake();
@@ -701,11 +733,19 @@ pub(super) fn run(
             let step_res = if core.core.adapter_release.is_some() {
                 let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _guard = ReleaseGuard::enter();
+                    crate::rt_core::probe::mark!(driver_tail_enter);
                     let deferred_shutdown_can_read = state.deferred_shutdown_can_read(core);
-                    let result = driver_release::end_executor_release(
-                        core, &mut engine, step_res.is_ok(), stopped_this_release || progress.tripped(),
-                        deferred_shutdown_can_read, &control_stop, &mut || now_inst(),
-                    );
+                    let result = {
+                        let _probe_tail_urgent_guard = crate::rt_core::probe::urgent_tx_guard!(
+                            urgent_if,
+                            stopped_this_release || progress.tripped()
+                        );
+                        driver_release::end_executor_release(
+                            core, &mut engine, step_res.is_ok(), stopped_this_release || progress.tripped(),
+                            deferred_shutdown_can_read, &control_stop, &mut || now_inst(),
+                        )
+                    };
+                    crate::rt_core::probe::mark!(driver_tail_done);
                     if matches!(result, Ok(Ok(true))) && step_sample.is_some() && !progress.tripped() {
                         state.complete_deferred_commit_in_tail(core, &engine, now_inst());
                     }
@@ -730,7 +770,12 @@ pub(super) fn run(
             // Single shadow sort & flush point per release cycle (normal releases only, shared
             // <= 64 input and time-margin budget; zero flush on stop / E-stop / safe-hold / urgent
             // cycles), strictly inside BOTH `WholeReleaseAllocGuard` and `ReleaseGuard`.
-            if step_res.is_ok()
+            crate::rt_core::probe::mark!(
+                slot_enter, core, step_res.is_err(), post_output_failure.is_some(),
+                stopped_this_release, wake_shadow_urgent, step_release_flags,
+                control_stop.load(Ordering::Acquire), progress.tripped(), step_shadow_window.is_none()
+            );
+            let _probe_shadow_ran = if step_res.is_ok()
                 && post_output_failure.is_none()
                 && !stopped_this_release
                 && !wake_shadow_urgent
@@ -750,8 +795,14 @@ pub(super) fn run(
                         optional_margin,
                     );
                     step_shadow_flush_ns = now_ns_fn().saturating_sub(shadow_t0_ns);
+                    true
+                } else {
+                    false
                 }
-            }
+            } else {
+                false
+            };
+            crate::rt_core::probe::mark!(slot_done, core, _probe_shadow_ran);
             step_res
         };
         let tail_alloc_start = crate::diagnostics::alloc::snapshot_counts();
@@ -925,6 +976,8 @@ pub(super) fn run(
         // exact timestamp, updates all breach/peak/skip/drop/marker counters, and publishes
         // `releases_total` + `stats_seq` last; `completed_releases` follows with Release ordering
         // for direct B2 alloc readers.
+        #[allow(unused_variables)]
+        let planned_before_overrun_ns = releases.next_ns();
         let (_seal_end_ns, release_ns) = stats.commit_release_outcome_with_clock(
             actual_ns,
             wake_lateness_ns,
@@ -973,6 +1026,13 @@ pub(super) fn run(
             }
         }
         stats.completed_releases.fetch_add(1, Ordering::Release);
+        crate::rt_core::probe::mark!(
+            finish_release,
+            &mut probe_session,
+            planned_before_overrun_ns,
+            releases.next_ns(),
+            releases.period_ns
+        );
         progress.enter(Phase::Release);
 
         if let Err(err) = step_res {

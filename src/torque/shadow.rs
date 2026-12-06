@@ -1368,6 +1368,7 @@ impl ShadowRuntime {
         write_count: &mut usize,
     ) {
         let Some(ref mut inner) = self.inner else { return; };
+        let _probe_drain_t0 = crate::rt_core::probe::phase_start!();
         self.overflow.reset_drain_loss_boundary();
         let (count, driver_dropped) = drain_fn(&mut inner.driver_scratch);
         let mut max_kept_key: Option<(Instant, u8, u64)> = None;
@@ -1386,6 +1387,7 @@ impl ShadowRuntime {
             }
         }
         let ov_boundary = self.overflow.take_drain_loss_boundary();
+        crate::rt_core::probe::mark!(staging_drain, _probe_drain_t0, count);
         if driver_dropped > 0 {
             let boundary = ov_boundary.unwrap_or_else(|| max_kept_key.map_or(super::shadow_staging::LossBoundary::AtFallbackSeq, super::shadow_staging::LossBoundary::AfterKey));
             self.record_external_staging_loss_at(driver_dropped, boundary);
@@ -1422,6 +1424,7 @@ impl ShadowRuntime {
             return 0;
         }
         let mut processed = 0usize;
+        crate::rt_core::probe::mark!(reducer_begin);
         while processed < max_inputs && self.pending_len > 0 {
             if stop_at.is_some_and(|dl| now_fn() > dl) {
                 break;
@@ -1434,10 +1437,13 @@ impl ShadowRuntime {
                 item
             });
             if let Some(input) = input {
+                let _probe_item_t0 = crate::rt_core::probe::phase_start!();
                 self.process_one_input(input);
+                crate::rt_core::probe::mark!(reducer_item_done, _probe_item_t0);
                 processed += 1;
             }
         }
+        crate::rt_core::probe::mark!(reducer_end, processed);
         processed
     }
 

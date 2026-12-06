@@ -29,7 +29,7 @@ mod workspace;
 mod admission;
 mod state_init;
 mod terminal_plumbing;
-mod types;
+pub(crate) mod types;
 mod driver_shadow;
 mod legacy_loop;
 mod mode_switch;
@@ -2139,6 +2139,7 @@ impl SupervisorInner {
         } else {
             self.tracking.invalidate();
         }
+        crate::rt_core::probe::mark!(tx_output, &tick_output, output_tx_cap_expired);
 
         if self.config.joint_tracking.as_ref().is_some_and(|jt| jt.enabled) {
             self.note_tracking_position_sample();

@@ -429,6 +429,10 @@ static REST_ROUTES: &[RestRouteEntry] = &[
     rr!(GET    "/api/v1/diagnostics/boots",         diagnostics::get_boots,             OwnerAgnostic,   None,      None,              Allowed, Allowed),
     rr!(GET    "/api/v1/diagnostics/blackbox",      diagnostics::get_blackbox,          OwnerAgnostic,   None,      None,              Allowed, Allowed),
     rr!(GET    "/api/v1/diagnostics/shadow-blackbox", diagnostics::get_shadow_blackbox, OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+    rr!(GET    "/api/v1/diagnostics/rt-probe",      super::rt_probe::get_rt_probe,      OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+    rr!(POST   "/api/v1/diagnostics/rt-probe",      super::rt_probe::post_rt_probe,     OwnerAgnostic,   Required,  None,              Fenced, Fenced),
     rr!(GET    "/api/v1/diagnostics/tick",          diagnostics::get_tick,              ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(POST   "/api/v1/diagnostics/tick/mark",     diagnostics::post_tick_mark,        ExecutorRequest, Required,  None,              Fenced, Fenced),
     rr!(GET    "/api/v1/diagnostics/power",         diagnostics::get_power,             ExecutorRequest, None,      None,              Allowed, Allowed),

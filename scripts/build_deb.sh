@@ -24,6 +24,7 @@ set -euo pipefail
 #                      -> dist/armd-lite_<VERSION>_riscv64.tar.gz
 #                      VERSION default: Cargo.toml
 #   --dry-run          print the cargo build command for the selected flavor and exit 0
+#   ARMD_EXTRA_FEATURES  optional comma-separated Cargo features appended to --features (default empty)
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -141,8 +142,17 @@ cd "${REPO_ROOT}"
 # between compilation and the copy into the package.
 TARGET_DIR="${CUSTOM_TARGET_DIR:-${REPO_ROOT}/target/deb-${FLAVOR}}"
 CARGO_ARGS=(build --release --target "${TARGET_TRIPLE}" --target-dir "${TARGET_DIR}")
+FEATURES_LIST=()
 if [ "$FLAVOR" = "recamera" ]; then
-    CARGO_ARGS+=(--features xthead-ncc)
+    FEATURES_LIST+=(xthead-ncc)
+fi
+EXTRA_FEATURES_CLEAN="$(printf '%s' "${ARMD_EXTRA_FEATURES:-}" | tr -d '[:space:]' | sed -E 's/,+/,/g; s/^,//; s/,$//')"
+if [ -n "${EXTRA_FEATURES_CLEAN}" ]; then
+    FEATURES_LIST+=("${EXTRA_FEATURES_CLEAN}")
+fi
+if [ "${#FEATURES_LIST[@]}" -gt 0 ]; then
+    FEATURES_ARG="$(IFS=,; echo "${FEATURES_LIST[*]}")"
+    CARGO_ARGS+=(--features "${FEATURES_ARG}")
 fi
 echo "      + cargo ${CARGO_ARGS[*]}"
 if [ "$DRY_RUN" -eq 1 ]; then

@@ -1062,6 +1062,7 @@ impl crate::torque::shadow::ShadowRuntime {
         if !has_any {
             return;
         }
+        let _probe_tap_t0 = crate::rt_core::probe::phase_start!();
         let mut staged = [None; RELEASE_TAP_BUF_CAP];
         let mut count = 0usize;
         let (dropped, prefix_dropped, first_suffix_drop_key) =
@@ -1098,6 +1099,7 @@ impl crate::torque::shadow::ShadowRuntime {
             };
             self.record_external_staging_loss_at(dropped, boundary);
         }
+        crate::rt_core::probe::mark!(tap_commit, _probe_tap_t0, count);
     }
 
     /// Post-call executor tap after a driver feedback read (`read_joint_states_budgeted`).

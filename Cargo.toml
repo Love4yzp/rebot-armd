@@ -14,6 +14,8 @@ publish = false
 [features]
 # Opt in to integration-only test hooks.
 testing = []
+# Measurement-only RT probe for stop-class release slack (PR4a-2 step 1).
+rt-probe = []
 # The device build carries the policy runtime with both backends (RMLP and tract ONNX);
 # the package manifest picks the backend. `--no-default-features` builds armd without it.
 default = ["policy-tract"]
@@ -348,6 +350,11 @@ required-features = ["testing"]
 name = "test_rt_p_alloc"
 path = "tests/test_rt_p_alloc/main.rs"
 required-features = ["testing"]
+
+[[test]]
+name = "test_rt_probe_alloc"
+path = "tests/test_rt_probe_alloc/main.rs"
+required-features = ["testing", "rt-probe"]
 
 [[test]]
 name = "test_rt_pf1_replies"
