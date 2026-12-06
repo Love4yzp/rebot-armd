@@ -256,6 +256,7 @@ pub(crate) fn end_executor_release(
         let mut ctx_guard =
             crate::supervisor::RequestedDisableContextGuard::install(drv, req_disable_ctx);
         if scheduled_shutdown_pending {
+            crate::rt_core::probe::mark!(feetech_shutdown_proof);
             if !deferred_shutdown_can_read || !estop_latched || blocked || cutoff.is_none() {
                 release.post_output_pending = false;
                 return Ok(false);
@@ -321,6 +322,7 @@ pub(crate) fn end_executor_release(
     });
     let known = baseline.unwrap_or_default();
     engine.charge_adapter_release_usage((totals.0.max(known.0), totals.1.max(known.1)), tail);
+    if tail.1 > 0 { crate::rt_core::probe::mark!(tx_done); }
     #[cfg(not(target_arch = "wasm32"))]
     let shadow_enabled = core.torque_shadow.is_enabled();
     #[cfg(not(target_arch = "wasm32"))]

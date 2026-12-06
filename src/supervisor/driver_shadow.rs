@@ -509,6 +509,7 @@ impl SupervisorInner {
                 return 0;
             };
             if now_fn() > stop_at {
+                crate::rt_core::probe::mark!(budget_expired);
                 return 0;
             }
             self.sync_shadow_fault_latches();
@@ -551,13 +552,16 @@ impl SupervisorInner {
             if !self.torque_shadow.is_enabled() {
                 return;
             }
+            let _probe_latch_t0 = crate::rt_core::probe::phase_start!();
             let cur = self.safety.latched_fault_kinds();
             if cur == 0 {
                 self.torque_shadow.tap_tracker_mut().reset_faults(0);
+                crate::rt_core::probe::mark!(latch_scan, _probe_latch_t0, 0);
                 return;
             }
             let newly = cur & !self.torque_shadow.tap_tracker().observed_fault_kinds;
             if newly == 0 {
+                crate::rt_core::probe::mark!(latch_scan, _probe_latch_t0, 0);
                 return;
             }
             self.torque_shadow.tap_tracker_mut().mark_fault_bit(newly);
@@ -697,6 +701,7 @@ impl SupervisorInner {
                     }
                 }
             }
+            crate::rt_core::probe::mark!(latch_scan, _probe_latch_t0, newly.count_ones());
         }
     }
 
@@ -728,6 +733,7 @@ impl SupervisorInner {
         cause: crate::torque::shadow::ShadowStopCause,
         lease_gen: u64,
     ) {
+        crate::rt_core::probe::mark!(urgent_accepted, Stop);
         if self.torque_shadow.is_enabled() {
             self.sync_shadow_fault_latches();
             if !self
@@ -751,6 +757,7 @@ impl SupervisorInner {
 
     #[inline]
     pub(crate) fn shadow_record_estop(&mut self) {
+        crate::rt_core::probe::mark!(urgent_accepted, Estop);
         #[cfg(not(target_arch = "wasm32"))]
         if self.torque_shadow.is_enabled() {
             let lease_gen = self.shadow_current_lease_gen();
@@ -799,6 +806,7 @@ impl SupervisorInner {
         cause: crate::torque::shadow::ShadowLeaseLossCause,
         lease_gen: u64,
     ) {
+        crate::rt_core::probe::mark!(urgent_accepted, StopLeaseLoss);
         if self.torque_shadow.is_enabled() {
             self.sync_shadow_fault_latches();
             if !self

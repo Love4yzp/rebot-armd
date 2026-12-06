@@ -596,6 +596,37 @@ mod imp {
     }
 
     #[inline]
+    pub(crate) fn mark_tick_output(out: &crate::supervisor::types::TickOutput, cap_expired: bool) {
+        if !ACTIVE_ON.with(Cell::get) {
+            return;
+        }
+        use crate::supervisor::types::TickOutput;
+        match out {
+            TickOutput::Complete { sent_mask, .. } | TickOutput::Deferred { sent_mask, .. } => {
+                if *sent_mask != 0 {
+                    mark_tx_done();
+                }
+            }
+            TickOutput::Expired { sent_mask, .. } | TickOutput::Error { sent_mask, .. } => {
+                if *sent_mask != 0 {
+                    mark_tx_done();
+                }
+                mark_tx_refused();
+            }
+            TickOutput::EstopInhibited { .. }
+            | TickOutput::LeaseFenced
+            | TickOutput::ActionDeadlineRefused { .. } => {
+                mark_tx_refused();
+            }
+            TickOutput::None => {
+                if cap_expired {
+                    mark_tx_refused();
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub fn mark_sub_wake_enter(t_ns: u64) {
         with_active_rec(|rec| {
             rec.tx_flags |= TX_SUB_RELEASE_WAKE;
@@ -936,6 +967,9 @@ macro_rules! __rt_probe_mark {
     };
     (tx_refused) => {
         $crate::rt_core::probe::mark_tx_refused()
+    };
+    (tx_output, $out:expr, $cap_exp:expr) => {
+        $crate::rt_core::probe::mark_tick_output($out, $cap_exp)
     };
     (sub_wake_enter, $t:expr) => {
         $crate::rt_core::probe::mark_sub_wake_enter($t)
