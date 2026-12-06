@@ -638,6 +638,8 @@ fn control_thread_main_inner(
     // caller AFTER `StartupGate::try_settle_ready` wins (R5 Major 2 / M2).
     use super::writer_monitor::Phase;
     let progress = &lifecycle.safe_hold.progress;
+    #[allow(unused_variables)]
+    let probe_session = crate::rt_core::probe::session_enter!();
     let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let core = core_slot.as_deref_mut().expect("core owned during startup init");
         if let Some(ref gate) = hooks.pause_in_startup_init {
@@ -1134,6 +1136,8 @@ fn control_thread_main_inner(
         estop_state,
         hub,
         state,
+        #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+        probe_session,
     );
 }
 

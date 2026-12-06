@@ -21,6 +21,8 @@ pub(super) fn run(
     estop_state: Arc<crate::rt_core::urgent::EstopState>,
     hub: Arc<StateHub>,
     mut state: ControlState,
+    #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+    mut probe_session: crate::rt_core::probe::ProbeSession,
 ) {
     let progress = &lifecycle.safe_hold.progress;
     let clock_hook = state.hooks.clock.clone();
@@ -82,8 +84,6 @@ pub(super) fn run(
             const fn assert_copy<T: Copy>() {}
             assert_copy::<(TickSample, u64, (super::ops::ReleaseReport, Instant, u64, SubReleaseBudget))>();
         };
-        #[allow(unused_mut, unused_variables)]
-        let mut probe_session = crate::rt_core::probe::session_enter!();
 
         loop {
         let scheduled_ns = match wait_for_next_release(

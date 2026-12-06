@@ -292,6 +292,14 @@ mod imp {
             let mut drained = 0usize;
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             while let Some(rec) = cons.try_pop() {
+                if let Some(prev) = store.records.back_mut() {
+                    if prev.t_next_wake_ns == 0
+                        && prev.release_seq.wrapping_add(1) == rec.release_seq
+                    {
+                        prev.t_next_wake_ns = rec.t_wake_ns;
+                        prev.next_wake_skipped = rec.wake_skipped;
+                    }
+                }
                 if store.records.len() >= DRAIN_BUFFER_CAPACITY {
                     store.records.pop_front();
                     store.store_evicted = store.store_evicted.saturating_add(1);
@@ -484,25 +492,32 @@ mod imp {
     }
 
     /// Stack-owned RT control-loop session guard.
-    /// Acquires the preallocated SPSC producer ONCE before the RT loop starts and returns it
-    /// on drop after flushing any final pending record.
+    /// Acquires the preallocated SPSC producer ONCE before applying `SCHED_FIFO` and returns it
+    /// on drop. Per-release recording is decided once at `begin_release` via one relaxed bool load.
     pub struct ProbeSession {
         producer: Option<ProbeProducer>,
-        pending_prev: Option<ProbeRecord>,
+        recording: bool,
     }
 
     impl ProbeSession {
-        /// Enters a control-loop probe session. Always pre-acquires the preallocated SPSC producer
-        /// once before the RT loop begins so runtime `POST /api/v1/diagnostics/rt-probe` toggles
-        /// perform zero allocations and zero locks on the RT control thread.
+        /// Enters a control-loop probe session. Must be called BEFORE `SCHED_FIFO` is applied
+        /// so runtime `POST /api/v1/diagnostics/rt-probe` toggles perform zero allocations and
+        /// zero locks on the RT control thread.
         pub fn enter() -> Self {
             Self {
                 producer: global_hub().take_producer(),
-                pending_prev: None,
+                recording: false,
             }
         }
 
-        /// Starts a release. Performs ONE relaxed atomic bool load when disabled.
+        /// True iff the current release is actively recording (decided once at `begin_release`).
+        #[inline]
+        pub fn is_recording(&self) -> bool {
+            self.recording
+        }
+
+        /// Starts a release. Decides recording ONCE from a single relaxed atomic bool load.
+        /// When disabled, performs zero TLS writes, zero clock reads, and zero ring operations.
         #[inline]
         pub fn begin_release(
             &mut self,
@@ -513,24 +528,10 @@ mod imp {
             wake_skipped: u64,
             t_next_planned_ns: u64,
         ) {
-            if !is_enabled() {
-                // Flush the final record from an ON -> OFF transition with its exact next-wake
-                // timestamp so it does not stall in `pending_prev` until a later ON block.
-                if let Some(mut prev) = self.pending_prev.take() {
-                    prev.t_next_wake_ns = t_wake_ns;
-                    prev.next_wake_skipped = wake_skipped;
-                    if let Some(prod) = self.producer.as_mut() {
-                        prod.try_push(prev);
-                    }
-                }
+            let on = is_enabled();
+            self.recording = on;
+            if !on {
                 return;
-            }
-            if let Some(mut prev) = self.pending_prev.take() {
-                prev.t_next_wake_ns = t_wake_ns;
-                prev.next_wake_skipped = wake_skipped;
-                if let Some(prod) = self.producer.as_mut() {
-                    prod.try_push(prev);
-                }
             }
             ACTIVE_REC.with(|c| {
                 c.set(ProbeRecord {
@@ -548,6 +549,8 @@ mod imp {
         }
 
         /// Finishes the current release strictly after completion seal.
+        /// Uses the per-release `self.recording` decision (never re-reads the global atomic) so
+        /// a toggle mid-release always finishes the started record cleanly and never half-publishes.
         #[inline]
         pub fn finish_release(
             &mut self,
@@ -555,12 +558,13 @@ mod imp {
             next_after_overrun_ns: u64,
             period_ns: u64,
         ) {
-            if !ACTIVE_ON.with(Cell::get) {
+            if !self.recording {
                 return;
             }
+            self.recording = false;
+            ACTIVE_ON.with(|c| c.set(false));
             let end_ns = mono_ns();
             let mut rec = ACTIVE_REC.with(Cell::get);
-            ACTIVE_ON.with(|c| c.set(false));
             rec.t_release_end_ns = end_ns;
             rec.t_next_planned_ns = planned_before_overrun_ns;
             if period_ns > 0 && next_after_overrun_ns > planned_before_overrun_ns {
@@ -573,18 +577,16 @@ mod imp {
             {
                 rec.tx_flags |= TX_MISSING;
             }
-            self.pending_prev = Some(rec);
+            if let Some(prod) = self.producer.as_mut() {
+                prod.try_push(rec);
+            }
         }
     }
 
     impl Drop for ProbeSession {
         fn drop(&mut self) {
+            self.recording = false;
             ACTIVE_ON.with(|c| c.set(false));
-            if let Some(prev) = self.pending_prev.take() {
-                if let Some(prod) = self.producer.as_mut() {
-                    prod.try_push(prev);
-                }
-            }
             if let Some(prod) = self.producer.take() {
                 if let Some(hub) = GLOBAL_HUB.get() {
                     hub.return_producer(prod);
@@ -990,61 +992,99 @@ macro_rules! __rt_probe_mark {
         ($sess).begin_release($seq, $period, $sched, $wake, $wskip, $next_plan)
     };
     (finish_release, $sess:expr, $planned:expr, $after:expr, $period:expr) => {
-        ($sess).finish_release($planned, $after, $period)
+        if ($sess).is_recording() {
+            ($sess).finish_release($planned, $after, $period);
+        }
     };
     (urgent_accepted, $class:ident) => {
-        $crate::rt_core::probe::mark_urgent_accepted($crate::rt_core::probe::ProbeEventClass::$class)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_urgent_accepted($crate::rt_core::probe::ProbeEventClass::$class);
+        }
     };
     (tx_done) => {
-        $crate::rt_core::probe::mark_tx_done()
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_tx_done();
+        }
     };
     (tx_refused) => {
-        $crate::rt_core::probe::mark_tx_refused()
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_tx_refused();
+        }
     };
     (tx_output, $out:expr, $cap_exp:expr) => {
-        $crate::rt_core::probe::mark_tick_output($out, $cap_exp)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_tick_output($out, $cap_exp);
+        }
     };
     (sub_wake_enter, $t:expr) => {
-        $crate::rt_core::probe::mark_sub_wake_enter($t)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_sub_wake_enter($t);
+        }
     };
     (sub_wake_done, $t:expr, $pub:expr) => {
-        $crate::rt_core::probe::mark_sub_wake_done($t, $pub)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_sub_wake_done($t, $pub);
+        }
     };
     (driver_tail_enter) => {
-        $crate::rt_core::probe::mark_driver_tail_enter()
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_driver_tail_enter();
+        }
     };
     (driver_tail_done) => {
-        $crate::rt_core::probe::mark_driver_tail_done()
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_driver_tail_done();
+        }
     };
     (feetech_shutdown_proof) => {
-        $crate::rt_core::probe::mark_feetech_shutdown_proof()
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_feetech_shutdown_proof();
+        }
     };
     (budget_expired) => {
-        $crate::rt_core::probe::mark_budget_expired()
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_budget_expired();
+        }
     };
     (slot_enter, $core:expr, $step_err:expr, $pof:expr, $stopped:expr, $wsu:expr, $rflags:expr, $cstop:expr, $ptrip:expr, $nosw:expr) => {
-        $crate::rt_core::probe::mark_slot_enter($core, $step_err, $pof, $stopped, $wsu, $rflags, $cstop, $ptrip, $nosw)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_slot_enter($core, $step_err, $pof, $stopped, $wsu, $rflags, $cstop, $ptrip, $nosw);
+        }
     };
     (slot_done, $core:expr, $ran:expr) => {
-        $crate::rt_core::probe::mark_slot_done($core, $ran)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_slot_done($core, $ran);
+        }
     };
     (staging_drain, $t0:expr, $n:expr) => {
-        $crate::rt_core::probe::mark_staging_drain($t0, $n)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_staging_drain($t0, $n);
+        }
     };
     (tap_commit, $t0:expr, $n:expr) => {
-        $crate::rt_core::probe::mark_tap_commit($t0, $n)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_tap_commit($t0, $n);
+        }
     };
     (latch_scan, $t0:expr, $n:expr) => {
-        $crate::rt_core::probe::mark_latch_scan($t0, $n)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_latch_scan($t0, $n);
+        }
     };
     (reducer_begin) => {
-        $crate::rt_core::probe::mark_reducer_begin()
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_reducer_begin();
+        }
     };
     (reducer_item_done, $t0:expr) => {
-        $crate::rt_core::probe::mark_reducer_item_done($t0)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_reducer_item_done($t0);
+        }
     };
     (reducer_end, $n:expr) => {
-        $crate::rt_core::probe::mark_reducer_end($n)
+        if $crate::rt_core::probe::is_release_active() {
+            $crate::rt_core::probe::mark_reducer_end($n);
+        }
     };
 }
 
@@ -1172,5 +1212,62 @@ mod tests {
         assert_eq!(meta["count"], 1);
         let decoded: ProbeRecord = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(decoded, rec);
+    }
+
+    #[test]
+    fn toggle_off_marks_evaluate_zero_argument_clock_reads_and_mid_release_toggle_stays_coherent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        disable();
+        reset_for_test();
+        let mut sess = ProbeSession::enter();
+
+        // 1. Toggle OFF: mark macros must NOT evaluate argument expressions (zero clock reads).
+        let clock_reads = AtomicUsize::new(0);
+        let counting_clock = || -> u64 {
+            clock_reads.fetch_add(1, Ordering::Relaxed);
+            123_456
+        };
+        sess.begin_release(1, 20_000_000, 1_000, 1_010, 0, 20_001_000);
+        assert!(!sess.is_recording());
+        assert!(!is_release_active());
+        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock());
+        crate::rt_core::probe::mark!(sub_wake_done, counting_clock(), true);
+        crate::rt_core::probe::mark!(finish_release, &mut sess, counting_clock(), counting_clock(), 20_000_000);
+        assert_eq!(
+            clock_reads.load(Ordering::Relaxed),
+            0,
+            "toggle-off release must evaluate zero clock arguments at mark sites"
+        );
+        assert_eq!(status().records, 0);
+
+        // 2. Toggle OFF -> ON mid-release: current release still records nothing, never half-publishes.
+        sess.begin_release(2, 20_000_000, 20_001_000, 20_001_020, 0, 40_001_000);
+        assert!(!sess.is_recording());
+        enable();
+        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock());
+        assert_eq!(clock_reads.load(Ordering::Relaxed), 0);
+        crate::rt_core::probe::mark!(finish_release, &mut sess, 40_001_000, 40_001_000, 20_000_000);
+        assert_eq!(status().records, 0, "OFF->ON mid-release must not half-publish");
+
+        // 3. Toggle ON -> OFF mid-release: started record completes cleanly with t_release_end_ns > 0.
+        sess.begin_release(3, 20_000_000, 40_001_000, 40_001_050, 0, 60_001_000);
+        assert!(sess.is_recording());
+        disable();
+        crate::rt_core::probe::mark!(sub_wake_enter, counting_clock());
+        assert_eq!(clock_reads.load(Ordering::Relaxed), 1);
+        crate::rt_core::probe::mark!(finish_release, &mut sess, 60_001_000, 60_001_000, 20_000_000);
+
+        // Next release is OFF -> emits nothing and does not push anything.
+        sess.begin_release(4, 20_000_000, 60_001_000, 60_001_060, 0, 80_001_000);
+        assert!(!sess.is_recording());
+        crate::rt_core::probe::mark!(finish_release, &mut sess, 80_001_000, 80_001_000, 20_000_000);
+        drop(sess);
+
+        let snap = snapshot(true);
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.records[0].release_seq, 3);
+        assert!(snap.records[0].t_release_end_ns > 0, "ON->OFF mid-release must finish completely");
+        assert_eq!(snap.records[0].t_sub_wake_enter_ns, 123_456);
     }
 }
