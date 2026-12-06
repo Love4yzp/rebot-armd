@@ -325,9 +325,9 @@ def mask_cross_section(
         return 0.0, 0.0, 0.0
 
     gx, gy = float(px.mean()), float(py.mean())
-    mask_pts = set(zip(np.round(xs).astype(int), np.round(ys).astype(int)))
     qx, qy = int(round(gx / scale_x)), int(round(gy / scale_y))
-    if (qx, qy) not in mask_pts:
+    in_mask = bool(np.any((np.round(xs).astype(int) == qx) & (np.round(ys).astype(int) == qy)))
+    if not in_mask:
         dists_sq = (px - gx) ** 2 + (py - gy) ** 2
         best_idx = int(np.argmin(dists_sq))
         gx, gy = float(px[best_idx]), float(py[best_idx])
