@@ -40,16 +40,25 @@ mod servo;
 #[allow(unused_imports)]
 use servo::*;
 pub(crate) mod tool_io;
+mod reject;
+#[allow(unused_imports)]
+use reject::*;
 pub(crate) mod dispatch;
 mod urgent_stop;
 #[cfg(test)]
 mod urgent_estop_tests;
 use urgent_stop::{CancelSignal, InFlightStopState};
 mod writer;
-use writer::{extract_lease_loss_gen, extract_lease_loss_gen_value, flush_urgent_then_fatal_and_close, write_ws_frame_bounded, WriteErr};
+#[allow(unused_imports)]
+use writer::InFlightUrgentGuard;
+use writer::{
+    channel_depth, extract_lease_loss_gen, extract_lease_loss_gen_value,
+    flush_urgent_then_fatal_and_close, value_frame_kind, write_ws_frame_bounded, BoundedWriteErr,
+    FatalClose, WsWriterHandle,
+};
 use dispatch::{
     AdmissionClass, AuthRequirement, DispatchHandler, ExecutorWsRoute, FrameKind, LeaseFreeCtx,
-    LeaseRequirement, OwnerDispatchCtx, ReplyPolicy, UrgentEStopCtx, UrgentStopCtx,
+    LeaseRequirement, UrgentEStopCtx, UrgentStopCtx,
 };
 
 /// Initialises the WS dispatch tables ahead of the first connection (see
@@ -100,18 +109,6 @@ pub use test_hooks::{
     test_ws_writer_blocked_count,
     run_test_managed_park_worker,
 };
-
-fn sleep_cancellable_ms(delay_ms: u64, cancel: &AtomicBool) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_millis(delay_ms);
-    while std::time::Instant::now() < deadline {
-        if cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-        std::thread::sleep(rem.min(Duration::from_millis(5)));
-    }
-    !cancel.load(Ordering::Acquire)
-}
 
 fn ws_write_timeout(_connection_id: &str) -> Duration {
     #[cfg(any(test, feature = "testing"))]
@@ -228,31 +225,6 @@ fn runs_during_macro_check(value: &Value) -> bool {
         .is_some_and(|e| e.admission == AdmissionClass::OrdinarySession)
 }
 
-/// The reply to a message cancelled by a stop / e-stop before it ran (`code` STOPPED /
-/// ESTOP_ACTIVE). None for messages that are not acknowledged.
-/// Preserves the legacy cancellation precedence (`command` > `preset` > `servo::is_servo_frame`),
-/// including mixed-field lease frames carrying `positions` or `mode: "cartesian_joint_stream"`.
-fn cancelled_reply(value: &Value, code: &str, epoch: Option<u64>) -> Option<Value> {
-    let raw_kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-    let mut reply = json!({"status":409, "code":code, "error":code, "message":"Cancelled by a stop before it began"});
-    if let Some(ep) = epoch {
-        reply["epoch_id"] = json!(ep);
-    }
-    if raw_kind == "command" {
-        reply["type"] = json!("command_reject");
-        reply["request_id"] = value.get("request_id").cloned().unwrap_or(Value::Null);
-    } else if raw_kind == "preset" {
-        reply["type"] = json!("preset_reject");
-        reply["name"] = value.get("name").cloned().unwrap_or(Value::Null);
-    } else if servo::is_servo_frame(raw_kind, value) {
-        reply["type"] = json!("servo_reject");
-        reply["reason"] = json!("stopped");
-    } else {
-        return None;
-    }
-    Some(reply)
-}
-
 pub(super) fn validate_command_body_common(body: &Value) -> Result<(), &'static str> {
     if !body.is_object() { return Err("Command body must be an object"); }
     if body.get("duration_secs").filter(|v| !v.is_null()).is_some_and(|d| d.as_f64().is_none()) {
@@ -261,299 +233,8 @@ pub(super) fn validate_command_body_common(body: &Value) -> Result<(), &'static 
     Ok(())
 }
 
-fn ws_status_reject(value: &Value, status: u16, code: &str, msg: &str, servo_reason: &str) -> Option<Value> {
-    let (kind, entry) = dispatch::classify(value);
-    match (kind, entry.map(|e| e.reply)) {
-        (FrameKind::AcquireLease, Some(ReplyPolicy::LeaseReply)) => {
-            let mut r = json!({"type":"lease_rejected", "status":status, "code":code, "error":code, "message":msg});
-            if let Some(s) = value.get("seq").and_then(Value::as_u64) { r["seq"] = json!(s); }
-            Some(r)
-        }
-        (FrameKind::ReleaseLease, Some(ReplyPolicy::LeaseReply)) => {
-            Some(json!({"type":"lease_released", "success":false, "status":status, "code":code, "error":code, "message":msg}))
-        }
-        (FrameKind::Command, _) => {
-            Some(json!({"type":"command_reject", "request_id":value.get("request_id"), "status":status, "code":code, "error":code, "message":msg}))
-        }
-        (FrameKind::Preset, Some(ReplyPolicy::PresetReply)) => {
-            Some(json!({"type":"preset_reject", "name":value.get("name"), "status":status, "code":code, "error":code, "message":msg}))
-        }
-        (FrameKind::Servo | FrameKind::ImplicitServo, Some(ReplyPolicy::ServoRejectOnly)) => {
-            Some(json!({"type":"servo_reject", "reason":servo_reason, "status":status, "code":code, "error":code, "message":msg}))
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod routing_tests;
-
-fn owner_routing_reject(
-    value: &Value,
-    supervisor: &ArmSupervisor,
-    connection: &str,
-    generation: u64,
-) -> Option<Value> {
-    if supervisor.startup_bus_silent() {
-        return arm_silent_routing_reject(value);
-    }
-    let owner_mode = supervisor.owner_mode();
-    if owner_mode == crate::supervisor::OWNER_EXECUTOR {
-        if let Some(reply) = dispatch::executor_unrecognized_reply(value, supervisor, connection, generation) {
-            return Some(reply);
-        }
-    }
-    executor_routing_reject(value, owner_mode)
-}
-
-fn arm_silent_routing_reject(value: &Value) -> Option<Value> {
-    ws_status_reject(
-        value,
-        503,
-        "ARM_SILENT",
-        crate::rt_core::executor::start_state::ARM_SILENT,
-        "arm_silent",
-    )
-}
-
-fn executor_routing_reject(value: &Value, owner_mode: u8) -> Option<Value> {
-    let (code, msg) = if owner_mode == crate::supervisor::OWNER_EXECUTOR {
-        ("EXECUTOR_ROUTING_PENDING", "WebSocket message is not yet routed through the RT executor")
-    } else {
-        ("EXECUTOR_UNAVAILABLE", "RT executor ownership is transitioning or unavailable")
-    };
-    ws_status_reject(value, 503, code, msg, "executor_routing_pending")
-}
-
-fn backlog_full_reject(value: &Value) -> Option<Value> {
-    ws_status_reject(value, 503, "BACKLOG_FULL", "WebSocket ordinary message backlog is full", "backlog_full")
-}
-
-#[derive(Debug, Clone)]
-struct FatalClose {
-    code: &'static str,
-    message: &'static str,
-}
-
-impl FatalClose {
-    fn outbound_queue_full() -> Self {
-        Self {
-            code: "OUTBOUND_QUEUE_FULL",
-            message: "WebSocket outbound control reply queue saturated; closing connection",
-        }
-    }
-
-    fn urgent_queue_full() -> Self {
-        Self {
-            code: "URGENT_QUEUE_FULL",
-            message: "WebSocket urgent reply queue saturated; closing connection",
-        }
-    }
-
-    fn write_timeout() -> Self {
-        Self {
-            code: "WRITE_TIMEOUT",
-            message: "WebSocket write timed out; closing connection",
-        }
-    }
-
-    fn error_value(&self, estop_latched: bool) -> Value {
-        let mut v = json!({
-            "type": "error",
-            "status": 503,
-            "code": self.code,
-            "error": self.code,
-            "message": self.message,
-        });
-        if estop_latched {
-            v["estop_latched"] = json!(true);
-        }
-        v
-    }
-
-    fn close_frame(&self, estop_latched: bool) -> CloseFrame {
-        let reason = if estop_latched {
-            format!("ESTOP_LATCHED:{}", self.code)
-        } else {
-            self.code.to_string()
-        };
-        CloseFrame {
-            code: 1013,
-            reason: reason.into(),
-        }
-    }
-}
-
-struct InFlightUrgentGuard {
-    counter: Arc<AtomicUsize>,
-    notify: Arc<tokio::sync::Notify>,
-}
-
-impl Drop for InFlightUrgentGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
-        self.notify.notify_waiters();
-    }
-}
-
-#[derive(Clone)]
-struct WsWriterHandle {
-    estop_tx: mpsc::Sender<Value>,
-    stop_tx: mpsc::Sender<Value>,
-    auth_tx: mpsc::Sender<Value>,
-    ordinary_tx: mpsc::Sender<Value>,
-    fatal_tx: mpsc::Sender<FatalClose>,
-    fatal_triggered: Arc<AtomicBool>,
-    fatal_notify: Arc<tokio::sync::Notify>,
-    estop_admitted_count: Arc<AtomicU64>,
-    in_flight_estops: Arc<AtomicUsize>,
-    in_flight_stops: Arc<AtomicUsize>,
-    urgent_done_notify: Arc<tokio::sync::Notify>,
-}
-
-impl WsWriterHandle {
-    fn trigger_fatal(&self, fatal: FatalClose) {
-        self.fatal_triggered.store(true, Ordering::Release);
-        self.fatal_notify.notify_waiters();
-        let _ = self.fatal_tx.try_send(fatal);
-    }
-
-    fn is_fatal(&self) -> bool {
-        self.fatal_triggered.load(Ordering::Acquire)
-    }
-
-    /// True only once `writer_task` has dropped its receivers and closed the outbound pipeline.
-    fn is_writer_closed(&self) -> bool {
-        self.estop_tx.is_closed()
-    }
-
-    fn mark_estop_admitted(&self) {
-        self.estop_admitted_count.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn enter_in_flight_estop(&self) -> InFlightUrgentGuard {
-        self.in_flight_estops.fetch_add(1, Ordering::SeqCst);
-        InFlightUrgentGuard {
-            counter: self.in_flight_estops.clone(),
-            notify: self.urgent_done_notify.clone(),
-        }
-    }
-
-    fn enter_in_flight_stop(&self) -> InFlightUrgentGuard {
-        self.in_flight_stops.fetch_add(1, Ordering::SeqCst);
-        InFlightUrgentGuard {
-            counter: self.in_flight_stops.clone(),
-            notify: self.urgent_done_notify.clone(),
-        }
-    }
-
-    /// `auth_ack` send from the off-reader auth task via its dedicated reserved queue.
-    /// On overflow, signals the shared fatal close path (`fatal_triggered = true` before sending
-    /// `FatalClose`) so `writer_task` owns the urgent flush and close without ever aborting the reader.
-    async fn send_auth(&self, reply: Value) -> bool {
-        if self.is_fatal() {
-            return false;
-        }
-        match self.auth_tx.try_send(reply) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(reply)) => {
-                tokio::task::yield_now().await;
-                if self.is_fatal() {
-                    return false;
-                }
-                match self.auth_tx.try_send(reply) {
-                    Ok(()) => true,
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        self.trigger_fatal(FatalClose::outbound_queue_full());
-                        false
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => false,
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-        }
-    }
-
-    /// Non-blocking ordinary control reply send (reader / immediate reject). Never drops
-    /// silently: if the ordinary queue is full, triggers connection close with an error frame.
-    fn try_send_ordinary_control(&self, reply: Value) -> bool {
-        if self.is_fatal() {
-            return false;
-        }
-        match self.ordinary_tx.try_send(reply) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.trigger_fatal(FatalClose::outbound_queue_full());
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-        }
-    }
-
-    /// Non-blocking ordinary control send distinguishing channel saturation (`Full`) from a closed
-    /// or fatal socket (`Closed`), used by the per-connection `ActionReplyRouter` WS sink so
-    /// router reply credits remain held across backpressure and release on enqueue or close.
-    fn try_send_ordinary_control_result(&self, reply: Value) -> Result<(), mpsc::error::TrySendError<()>> {
-        if self.is_fatal() {
-            return Err(mpsc::error::TrySendError::Closed(()));
-        }
-        self.ordinary_tx.try_send(reply).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => mpsc::error::TrySendError::Full(()),
-            mpsc::error::TrySendError::Closed(_) => mpsc::error::TrySendError::Closed(()),
-        })
-    }
-
-    /// Ordinary control reply send from async worker / cancellation tasks. Tries non-blocking
-    /// first; yields once if the writer task simply hasn't been polled yet in a tight burst,
-    /// then closes the connection with an explicit error frame if still full. Never drops.
-    async fn send_ordinary_control(&self, reply: Value) -> bool {
-        if self.is_fatal() {
-            return false;
-        }
-        match self.ordinary_tx.try_send(reply) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(reply)) => {
-                tokio::task::yield_now().await;
-                if self.is_fatal() {
-                    return false;
-                }
-                match self.ordinary_tx.try_send(reply) {
-                    Ok(()) => true,
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        self.trigger_fatal(FatalClose::outbound_queue_full());
-                        false
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => false,
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-        }
-    }
-
-    fn try_reserve_estop(&self) -> Result<mpsc::OwnedPermit<Value>, mpsc::error::TrySendError<()>> {
-        self.estop_tx.clone().try_reserve_owned().map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => mpsc::error::TrySendError::Full(()),
-            mpsc::error::TrySendError::Closed(_) => mpsc::error::TrySendError::Closed(()),
-        })
-    }
-
-    /// Fallback delivery for an E-stop reply whose initial non-blocking urgent reservation hit
-    /// capacity: waits for the next freed urgent slot so an E-stop reply is never dropped.
-    async fn send_estop_blocking(&self, reply: Value) -> bool {
-        self.estop_tx.send(reply).await.is_ok()
-    }
-
-    fn try_reserve_stop(&self) -> Result<mpsc::OwnedPermit<Value>, mpsc::error::TrySendError<()>> {
-        self.stop_tx.clone().try_reserve_owned().map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => mpsc::error::TrySendError::Full(()),
-            mpsc::error::TrySendError::Closed(_) => mpsc::error::TrySendError::Closed(()),
-        })
-    }
-
-    fn try_send_stop_best_effort(&self, reply: Value) -> bool {
-        self.stop_tx.try_send(reply).is_ok()
-    }
-}
 
 /// Per-connection RAII gate pausing `subscribe_action_terminals` delivery for this connection
 /// while `worker_task` executes an immediate owner command and enqueues its reply on `ordinary_tx`.
@@ -567,15 +248,6 @@ pub(super) struct CommandReplyGateGuard {
 }
 
 impl CommandReplyGateGuard {
-    pub(super) fn enter(active: &Arc<AtomicBool>, hub: &Arc<crate::rt_core::publish::StateHub>) -> Self {
-        active.store(true, Ordering::Release);
-        Self {
-            active: Arc::clone(active),
-            hub: Arc::clone(hub),
-            ack_tracker: None,
-        }
-    }
-
     /// Enters both `command_reply_pending` and the per-socket `WsWireAckTracker` ACK barrier so
     /// neither the router sink nor telemetry/lag-resync frames can emit a newly-started action's
     /// terminal before `command_ack` is enqueued onto `ordinary_out_tx`.
@@ -739,6 +411,7 @@ struct QueuedOrdinary {
     value: Value,
     stamp: crate::supervisor::AdmissionStamp,
     received_at: Instant,
+    jog_reply_tag: Option<servo::JogReplyTag>,
 }
 
 struct OrdinaryQueueInner {
@@ -768,16 +441,11 @@ impl OrdinaryQueue {
         value: Value,
         stamp: crate::supervisor::AdmissionStamp,
         received_at: Instant,
+        jog_reply_tag: Option<servo::JogReplyTag>,
     ) -> Result<(), Value> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.closed || g.items.len() >= ORDINARY_IN_CAPACITY {
-            return Err(value);
-        }
-        g.items.push_back(QueuedOrdinary {
-            value,
-            stamp,
-            received_at,
-        });
+        if g.closed || g.items.len() >= ORDINARY_IN_CAPACITY { return Err(value); }
+        g.items.push_back(QueuedOrdinary { value, stamp, received_at, jog_reply_tag });
         drop(g);
         self.notify.notify_one();
         Ok(())
@@ -825,7 +493,7 @@ impl OrdinaryQueue {
                         && (matches!(raw_kind, "command" | "preset")
                             || servo::is_servo_frame(raw_kind, &item.value));
                     if cancellable {
-                        to_cancel.push(item.value);
+                        to_cancel.push((item.value, item.jog_reply_tag));
                     } else {
                         g.items.push_back(item);
                     }
@@ -834,7 +502,7 @@ impl OrdinaryQueue {
         }
         to_cancel
             .into_iter()
-            .filter_map(|v| cancelled_reply(&v, code, epoch))
+            .filter_map(|(v, tag)| cancelled_reply(&v, tag, code, epoch))
             .collect()
     }
 
@@ -856,17 +524,6 @@ pub(super) struct AckSnapshot {
     pub(super) safety_state: crate::safety::SafetyState,
     pub(super) is_torqued: bool,
     pub(super) control_mode: &'static str,
-}
-
-impl AckSnapshot {
-    pub(super) fn from_inner(inner: &SupervisorInner) -> Self {
-        Self {
-            epoch_id: inner.safety.epoch_id(),
-            safety_state: inner.safety.state().clone(),
-            is_torqued: inner.is_torqued,
-            control_mode: if inner.gravity_comp_active() { "gravity_comp" } else { "position" },
-        }
-    }
 }
 
 pub(super) fn command_ack_from_snap(snap: &AckSnapshot, request_id: &Value, started: Started) -> Value {
@@ -1391,6 +1048,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
     // replies BEFORE fatal error + Close), and bounded write timeout.
     let writer_connection = connection.clone();
     let writer_supervisor = supervisor.clone();
+    let writer_client_label = client_label.clone();
+    let writer_generation = connection_generation.clone();
     let writer_fatal_triggered = fatal_triggered.clone();
     let writer_fatal_notify = fatal_notify.clone();
     let writer_estop_admitted = estop_admitted_count.clone();
@@ -1410,6 +1069,37 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
         let mut pending_latest_telemetry: Option<crate::model::ArmObservation> = None;
         let (mut rev_closed, mut estop_closed, mut stop_closed, mut auth_closed, mut ord_closed) =
             (false, false, false, false, false);
+        macro_rules! flush_fatal {
+            ($fatal:expr) => {{
+                let client_id = writer_client_label
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let lease_generation = match writer_generation.load(Ordering::SeqCst) {
+                    0 => None,
+                    g => Some(g),
+                };
+                flush_urgent_then_fatal_and_close(
+                    &writer_connection,
+                    &mut sender,
+                    $fatal,
+                    client_id.as_deref(),
+                    lease_generation,
+                    &writer_fatal_triggered,
+                    &writer_fatal_notify,
+                    &mut last_wire_epoch,
+                    &mut estop_out_rx,
+                    &mut stop_out_rx,
+                    &writer_estop_admitted,
+                    &mut estop_replies_delivered,
+                    &writer_in_flight_estops,
+                    &writer_in_flight_stops,
+                    &writer_urgent_notify,
+                    &mut refusal_log,
+                )
+                .await;
+            }};
+        }
         loop {
             if rev_closed && estop_closed && stop_closed && auth_closed && ord_closed {
                 break;
@@ -1421,35 +1111,19 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         if let Some(loss_gen) = extract_lease_loss_gen(&msg).filter(|&g| g > max_granted_gen) {
                             // Causal order: hold any lease_lost until its lease_granted is written.
                             if deferred_losses.len() >= ORDINARY_OUT_CAPACITY {
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection,
-                                    &mut sender,
-                                    &FatalClose::outbound_queue_full(),
-                                    &writer_fatal_triggered,
-                                    &writer_fatal_notify,
-                                    &mut last_wire_epoch,
-                                    &mut estop_out_rx,
-                                    &mut stop_out_rx,
-                                    &writer_estop_admitted,
-                                    &mut estop_replies_delivered,
-                                    &writer_in_flight_estops,
-                                    &writer_in_flight_stops,
-                                    &writer_urgent_notify,
-                                    &mut refusal_log,
-                                )
-                                .await;
+                                let fatal = FatalClose::outbound_queue_full_for_message(
+                                    deferred_losses.len(),
+                                    "lease_lost",
+                                    &msg,
+                                );
+                                flush_fatal!(&fatal);
                                 break;
                             }
                             deferred_losses.push_back((loss_gen, msg));
-                        } else if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, msg, ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                            if e == WriteErr::Timeout {
-                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                    &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                    &mut estop_replies_delivered, &writer_in_flight_estops,
-                                    &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                ).await;
+                        } else if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, msg, "lease_lost", ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                            if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                flush_fatal!(&fatal);
                             }
                             break;
                         }
@@ -1460,17 +1134,13 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     Some(mut val) => {
                         enforce_monotonic_epoch(&mut last_wire_epoch, &mut val);
                         refusal_log.note(&writer_connection, &val);
-                        match write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                        let kind = value_frame_kind(&val);
+                        match write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), kind.as_ref(), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
                             Ok(()) => { estop_replies_delivered += 1; }
                             Err(e) => {
-                                if e == WriteErr::Timeout {
-                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                    flush_urgent_then_fatal_and_close(
-                                        &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                        &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                        &mut estop_replies_delivered, &writer_in_flight_estops,
-                                        &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                    ).await;
+                                if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                    flush_fatal!(&fatal);
                                 }
                                 break;
                             }
@@ -1482,15 +1152,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     Some(mut val) => {
                         enforce_monotonic_epoch(&mut last_wire_epoch, &mut val);
                         refusal_log.note(&writer_connection, &val);
-                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                            if e == WriteErr::Timeout {
-                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                    &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                    &mut estop_replies_delivered, &writer_in_flight_estops,
-                                    &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                ).await;
+                        let kind = value_frame_kind(&val);
+                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), kind.as_ref(), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                            if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                flush_fatal!(&fatal);
                             }
                             break;
                         }
@@ -1499,38 +1165,18 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 },
                 fatal = fatal_rx.recv() => match fatal {
                     Some(fatal) => {
-                        flush_urgent_then_fatal_and_close(
-                            &writer_connection,
-                            &mut sender,
-                            &fatal,
-                            &writer_fatal_triggered,
-                            &writer_fatal_notify,
-                            &mut last_wire_epoch,
-                            &mut estop_out_rx,
-                            &mut stop_out_rx,
-                            &writer_estop_admitted,
-                            &mut estop_replies_delivered,
-                            &writer_in_flight_estops,
-                            &writer_in_flight_stops,
-                            &writer_urgent_notify,
-                            &mut refusal_log,
-                        )
-                        .await;
+                        flush_fatal!(&fatal);
                         break;
                     }
                     None => break,
                 },
                 reply = auth_out_rx.recv(), if !auth_closed => match reply {
                     Some(val) => {
-                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                            if e == WriteErr::Timeout {
-                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                    &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                    &mut estop_replies_delivered, &writer_in_flight_estops,
-                                    &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                ).await;
+                        let kind = value_frame_kind(&val);
+                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), kind.as_ref(), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                            if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                flush_fatal!(&fatal);
                             }
                             break;
                         }
@@ -1543,23 +1189,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         // worker_task follow the exact same causal rule as revocation_rx.
                         if let Some(loss_gen) = extract_lease_loss_gen_value(&val).filter(|&g| g > max_granted_gen) {
                             if deferred_losses.len() >= ORDINARY_OUT_CAPACITY {
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection,
-                                    &mut sender,
-                                    &FatalClose::outbound_queue_full(),
-                                    &writer_fatal_triggered,
-                                    &writer_fatal_notify,
-                                    &mut last_wire_epoch,
-                                    &mut estop_out_rx,
-                                    &mut stop_out_rx,
-                                    &writer_estop_admitted,
-                                    &mut estop_replies_delivered,
-                                    &writer_in_flight_estops,
-                                    &writer_in_flight_stops,
-                                    &writer_urgent_notify,
-                                    &mut refusal_log,
-                                )
-                                .await;
+                                let fatal = FatalClose::outbound_queue_full_for_value(
+                                    deferred_losses.len(),
+                                    &val,
+                                );
+                                flush_fatal!(&fatal);
                                 break;
                             }
                             deferred_losses.push_back((loss_gen, Message::Text(val.to_string().into())));
@@ -1580,15 +1214,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             enforce_monotonic_epoch(&mut last_wire_epoch, &mut val);
                             refusal_log.note(&writer_connection, &val);
                         }
-                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                            if e == WriteErr::Timeout {
-                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                flush_urgent_then_fatal_and_close(
-                                    &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                    &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                    &mut estop_replies_delivered, &writer_in_flight_estops,
-                                    &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                ).await;
+                        let kind = value_frame_kind(&val);
+                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(val.to_string().into()), kind.as_ref(), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                            if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                flush_fatal!(&fatal);
                             }
                             break;
                         }
@@ -1603,7 +1233,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             for _ in 0..n {
                                 if let Some((lg, lmsg)) = deferred_losses.pop_front() {
                                     if lg <= max_granted_gen {
-                                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, lmsg, ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                                        if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, lmsg, "lease_lost", ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
                                             write_failed = Some(e);
                                             break;
                                         }
@@ -1613,14 +1243,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 }
                             }
                             if let Some(e) = write_failed {
-                                if e == WriteErr::Timeout {
-                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                    flush_urgent_then_fatal_and_close(
-                                        &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                        &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                        &mut estop_replies_delivered, &writer_in_flight_estops,
-                                        &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                    ).await;
+                                if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                    flush_fatal!(&fatal);
                                 }
                                 break;
                             }
@@ -1656,16 +1281,15 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         writer_ack_tracker.redact_obs(&mut obs);
                         writer_supervisor.stamp_motor_settings_publish_age(&mut obs);
                         writer_supervisor.attach_tool_io_off_rt(&mut obs);
+                        writer_supervisor.hub().kin_model().filter_sampled(
+                            &mut obs.model_rev,
+                            writer_supervisor.owner_mode() == crate::supervisor::OWNER_EXECUTOR,
+                        );
                         if let Some(text) = boot::observation_text(&obs) {
-                            if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(text.into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
-                                if e == WriteErr::Timeout {
-                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());
-                                    flush_urgent_then_fatal_and_close(
-                                        &writer_connection, &mut sender, &fatal, &writer_fatal_triggered, &writer_fatal_notify, &mut last_wire_epoch,
-                                        &mut estop_out_rx, &mut stop_out_rx, &writer_estop_admitted,
-                                        &mut estop_replies_delivered, &writer_in_flight_estops,
-                                        &writer_in_flight_stops, &writer_urgent_notify, &mut refusal_log,
-                                    ).await;
+                            if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(text.into()), "observation", ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
+                                if let BoundedWriteErr::Timeout { frame_kind, bytes, elapsed_ms } = e {
+                                    let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout_with(frame_kind, bytes, elapsed_ms));
+                                    flush_fatal!(&fatal);
                                 }
                                 break;
                             }
@@ -1784,6 +1408,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 continue;
             };
             let Ok(value) = serde_json::from_str::<Value>(&text) else { continue; };
+            let jog_reply_tag = servo::parse_jog_reply_tag(&value);
             let (_, entry) = dispatch::classify(&value);
             let admission = entry.map_or(AdmissionClass::Ordinary, |e| e.admission);
 
@@ -1802,8 +1427,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             if admission == AdmissionClass::Auth {
                 match reader_auth_in_tx.try_send(value) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        reader_writer.trigger_fatal(FatalClose::outbound_queue_full());
+                    Err(mpsc::error::TrySendError::Full(value)) => {
+                        reader_writer.trigger_fatal(FatalClose::outbound_queue_full_for_value(
+                            channel_depth(&reader_auth_in_tx),
+                            &value,
+                        ));
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         // Never exit reader just because auth_task stopped on reply-queue capacity;
@@ -1842,6 +1470,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             if let Some(DispatchHandler::UrgentStop(handler)) = entry.map(|e| e.handler) {
                 let mut ctx = UrgentStopCtx {
                     value: &value,
+                    jog_reply_tag,
                     reader_supervisor: &reader_supervisor,
                     reader_ws_auth: &reader_ws_auth,
                     reader_conn_id,
@@ -1872,7 +1501,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 } else {
                     executor_routing_reject(&value, crate::supervisor::OWNER_TRANSFERRING)
                 };
-                if let Some(reply) = reply {
+                if let Some(mut reply) = reply {
+                    servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                     reader_writer.try_send_ordinary_control(reply);
                 }
                 continue;
@@ -1895,8 +1525,12 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 request_id: crate::supervisor::next_admission_request_id(),
             };
             // Every other frame goes onto the connection's bounded ordinary queue (non-blocking).
-            if let Err(value) = reader_ordinary_queue.try_push(value, stamp, received_at) {
-                if let Some(reply) = backlog_full_reject(&value) {
+            if let Err(value) = reader_ordinary_queue.try_push(value, stamp, received_at, jog_reply_tag) {
+                if let Some(mut reply) = backlog_full_reject(&value) {
+                    servo::apply_ws_jog_reject_for_frame(
+                        &reader_supervisor, &value, &reader_generation, &reader_client_label,
+                        jog_reply_tag, crate::rt_core::jog_fence::OffRtAbortClass::BacklogFull, &mut reply,
+                    );
                     reader_writer.try_send_ordinary_control(reply);
                     if reader_writer.is_writer_closed() {
                         break;
@@ -1984,16 +1618,13 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     continue;
                 }
                 joined = async { (&mut macro_check.as_mut().expect("guarded by the precondition").rx).await }, if macro_active => {
-                    let MacroCheck { request_id, command_path, generation, stamp, executor, .. } = macro_check.take().expect("checked above");
+                    let MacroCheck { request_id, generation, stamp, .. } = macro_check.take().expect("checked above");
                     let Some((reply, macro_gate, macro_ack_guard)) = actions::complete_macro_check(
                         request_id,
-                        command_path,
                         generation,
                         stamp,
-                        executor,
                         joined,
                         &recv_supervisor,
-                        &recv_connection,
                         &recv_generation,
                         &recv_deps,
                         &worker_closing,
@@ -2038,11 +1669,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     None => break,
                 }
             };
-            let QueuedOrdinary {
-                value,
-                stamp,
-                received_at,
-            } = queued;
+            let QueuedOrdinary { value, stamp, received_at, jog_reply_tag } = queued;
             if worker_reg_rx.borrow().is_none() {
                 let _ = worker_reg_rx.wait_for(|v| v.is_some()).await;
             }
@@ -2064,6 +1691,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 if let Some(rid) = value.get("request_id").cloned() {
                     reply["request_id"] = rid;
                 }
+                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                 if !worker_writer.send_ordinary_control(reply).await {
                     break;
                 }
@@ -2072,6 +1700,19 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             // Unified table-bound async session handlers (`acquire_lease`, `release_lease`)
             // dispatched strictly through `entry.handler` (single authority in `dispatch.rs`).
             let owner_mode = recv_supervisor.owner_mode();
+            if owner_mode == crate::supervisor::OWNER_LEGACY
+                && servo::has_legacy_model_rev(entry, &value)
+            {
+                let mut reply = json!({
+                    "type": "servo_reject",
+                    "reason": "not_rt_executor",
+                });
+                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
+                if !worker_writer.send_ordinary_control(reply).await {
+                    break;
+                }
+                continue;
+            }
             if let Some(DispatchHandler::SessionAsync(handler)) = entry.map(|e| e.handler) {
                 if matches!(
                     owner_mode,
@@ -2093,7 +1734,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     if let Some((evicted_conn, evicted_gen)) = evicted_notify {
                         lease::notify_evicted(&evicted_conn, evicted_gen);
                     }
-                    if let Some(response) = response {
+                    if let Some(mut response) = response {
+                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut response);
                         if response.get("type").and_then(Value::as_str) == Some("lease_granted") {
                             if let Some(g) = response.get("generation").and_then(Value::as_u64) {
                                 streaming_servo.lease_granted(g);
@@ -2135,8 +1777,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             ) else {
                                 let req_id_val = value.get("request_id").unwrap_or(&Value::Null);
                                 let epoch_id = lease::current_reject_epoch(&recv_supervisor).await;
-                                let response =
+                                let mut response =
                                     lease::format_command_lease_lost(req_id_val, epoch_id);
+                                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut response);
                                 if !worker_writer.send_ordinary_control(response).await {
                                     break;
                                 }
@@ -2153,7 +1796,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     let operator = ws_auth.operator_grant();
                     #[cfg(any(test, feature = "testing"))]
                     maybe_pause_worker_before_lock(&recv_connection).await;
-                    let response = handler(dispatch::CommandAsyncCtx {
+                    let mut response = handler(dispatch::CommandAsyncCtx {
                         supervisor: &recv_supervisor,
                         value: &value,
                         stamp,
@@ -2164,6 +1807,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         last_ordinary_request: &mut last_ordinary_request,
                     })
                     .await;
+                    servo::tag_ws_reject_if_needed(jog_reply_tag, &mut response);
                     if !worker_writer.send_ordinary_control(response).await {
                         break;
                     }
@@ -2173,18 +1817,18 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             // Unified table-bound lease-free off-RT commands (depth measurement, teach episode /
             // recorder store): single request-ID ordering, operator auth, and dispatch path across
             // all owners permitted by the route registry's `ownership` classification.
-            if let Some((ownership, auth_req, DispatchHandler::LeaseFree(handler))) =
-                entry.map(|e| (e.ownership, e.auth, e.handler))
+            if let Some((auth_req, DispatchHandler::LeaseFree(handler))) =
+                entry.map(|e| (e.auth, e.handler))
             {
                 let allowed = owner_mode == crate::supervisor::OWNER_LEGACY
-                    || (owner_mode == crate::supervisor::OWNER_EXECUTOR
-                        && ownership != super::routes::RouteOwnership::LegacyOnly);
+                    || owner_mode == crate::supervisor::OWNER_EXECUTOR;
                 if allowed {
                     let request_id = value.get("request_id").and_then(Value::as_u64);
                     if request_id.is_none()
                         || last_ordinary_request.is_some_and(|last| request_id.unwrap() <= last)
                     {
-                        let reply = json!({"type":"command_reject", "request_id":value.get("request_id"), "status":400, "code":"INVALID_COMMAND", "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"});
+                        let mut reply = json!({"type":"command_reject", "request_id":value.get("request_id"), "status":400, "code":"INVALID_COMMAND", "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"});
+                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                         if !worker_writer.send_ordinary_control(reply).await {
                             break;
                         }
@@ -2199,6 +1843,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             .map_or_else(|_| recv_supervisor.estop_epoch(), |s| s.obs.epoch_id);
                         let mut reply = rejection(error, "command_reject", reject_epoch);
                         reply["request_id"] = value["request_id"].clone();
+                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                         if !worker_writer.send_ordinary_control(reply).await {
                             break;
                         }
@@ -2222,13 +1867,14 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 if owner_mode == crate::supervisor::OWNER_EXECUTOR {
                     if let Some(exec_route) = entry.map(|e| e.executor_route) {
                         match exec_route {
-                            ExecutorWsRoute::None | ExecutorWsRoute::Unified => {}
+                            ExecutorWsRoute::Unified => {}
                             ExecutorWsRoute::Servo => {
                                 if let Some(opt_reply) = servo::handle_executor_ws_servo(
                                     frame_kind,
                                     &value,
                                     stamp,
                                     received_at,
+                                    jog_reply_tag,
                                     recv_conn_id,
                                     &recv_connection,
                                     &recv_generation,
@@ -2270,7 +1916,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 )
                                 .await
                                 {
-                                    if let Some(reply) = opt_reply {
+                                    if let Some(mut reply) = opt_reply {
+                                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                         if !worker_writer.send_ordinary_control(reply).await {
                                             break;
                                         }
@@ -2326,10 +1973,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 if let Some(action_disp) = motion_or_action {
                                     match action_disp {
                                         actions::ExecutorActionDispatch::Reply {
-                                            reply,
+                                            mut reply,
                                             gate,
                                             ack_guard,
                                         } => {
+                                            servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                             if matches!(
                                                 reply.get("type").and_then(Value::as_str),
                                                 Some("command_ack" | "preset_ack")
@@ -2409,7 +2057,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 )
                                 .await
                                 {
-                                    if let Some(reply) = opt_reply {
+                                    if let Some(mut reply) = opt_reply {
+                                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                         if !worker_writer.send_ordinary_control(reply).await {
                                             break;
                                         }
@@ -2427,7 +2076,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                         || last_ordinary_request
                                             .is_some_and(|last| request_id.unwrap() <= last)
                                     {
-                                        let reply = json!({"type":"command_reject", "request_id":value.get("request_id"), "status":400, "code":"INVALID_COMMAND", "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"});
+                                        let mut reply = json!({"type":"command_reject", "request_id":value.get("request_id"), "status":400, "code":"INVALID_COMMAND", "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"});
+                                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                         if !worker_writer.send_ordinary_control(reply).await {
                                             break;
                                         }
@@ -2448,6 +2098,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                         let mut reply =
                                             rejection(error, "command_reject", reject_epoch);
                                         reply["request_id"] = value["request_id"].clone();
+                                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                         if !worker_writer.send_ordinary_control(reply).await {
                                             break;
                                         }
@@ -2468,10 +2119,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         }
                     }
                 }
-                if let Some(reply) = owner_routing_reject(
-                    &value,
-                    &recv_supervisor,
-                    &recv_connection,
+                if let Some(reply) = reject::owner_routing_reject(
+                    &value, jog_reply_tag, &recv_supervisor, &recv_connection,
                     recv_generation.load(Ordering::SeqCst),
                 ) {
                     if !worker_writer.send_ordinary_control(reply).await {
@@ -2480,93 +2129,23 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 }
                 continue;
             }
-            if frame_kind == FrameKind::Command
-                && value.get("path").and_then(Value::as_str) == Some(crate::measure_multiview::PATH)
-                && crate::vision_detector::has_pending_swap()
-            {
-                let _ = crate::vision_detector::reconcile_pending_swap(recv_deps.source.as_ref()).await;
-            }
-            let mut response: Option<Value>;
-            let mut response_sent = false;
-            let evicted_notify: Option<(String, u64)> = None;
-            let mut action_pending = actions::ActionPending {
-                plan: None,
-                macro_action: None,
-                replay: None,
-                #[cfg(feature = "policy-runtime")]
-                policy: None,
-                dry_run_grasp: None,
-            };
-            let mut pending_motion: Option<motion::PendingMotion> = None;
-            let mut pending_config_write: Option<config::PendingConfigJob> = None;
-            let mut pending_calibration: Option<(Value, CalibJob, u64, u64, bool)> = None;
             #[cfg(any(test, feature = "testing"))]
             maybe_pause_worker_before_lock(&recv_connection).await;
             let command_label: &'static str = entry
                 .and_then(|e| e.key.path)
                 .unwrap_or_else(|| frame_kind.as_static_str());
-            // Fetch cached legacy motion config (refreshing limits off-lock if a runtime limit
-            // commit bumped `motion_config_revision`) and pre-parse motion/preset requests strictly
-            // off `SupervisorLock` so Lock #1 performs zero `ArmConfig` clones and zero JSON parsing.
-            let cached_motion_cfg = if matches!(frame_kind, FrameKind::Preset)
-                || matches!(
-                    entry.and_then(|e| e.key.path),
-                    Some("/api/v1/motion/jog" | "/api/v1/motion/home" | "/api/v1/motion/unload")
-                ) {
-                recv_supervisor.get_fresh_legacy_motion_config().await
-            } else {
-                None
-            };
-            let mut preparsed_motion = motion::preparse_motion_frame(
-                frame_kind,
-                entry.and_then(|e| e.key.path),
-                &value,
-            );
-            let mut reply_gate_guard;
             let lock1_reply: Option<dispatch::OwnerReply> = {
                 let mut inner = recv_supervisor.inner().write().await;
                 inner.set_command(command_label);
                 if inner.detached {
                     drop(inner);
-                    if let Some(reply) = owner_routing_reject(
-                        &value,
-                        &recv_supervisor,
-                        &recv_connection,
+                    if let Some(reply) = reject::owner_routing_reject(
+                        &value, jog_reply_tag, &recv_supervisor, &recv_connection,
                         recv_generation.load(Ordering::SeqCst),
                     ) {
                         if !worker_writer.send_ordinary_control(reply).await { break; }
                     }
                     continue;
-                }
-                let prev_action_id = inner.last_action.as_ref().map(|a| a.id);
-                reply_gate_guard = Some(CommandReplyGateGuard::enter(
-                    &worker_command_reply_pending,
-                    recv_supervisor.hub(),
-                ));
-                macro_rules! call_owner {
-                    ($handler:expr, $path:expr, $epoch:expr, $gen:expr) => {{
-                        let mut ctx = OwnerDispatchCtx {
-                            inner: &mut inner,
-                            stamp,
-                            received_at,
-                            path: $path,
-                            value: &value,
-                            epoch: $epoch,
-                            local_generation: $gen,
-                            ws_auth: &ws_auth,
-                            recv_supervisor: &recv_supervisor,
-                            recv_deps: &recv_deps,
-                            recv_calib: &recv_calib,
-                            last_sequence: &mut last_sequence,
-                            action_pending: &mut action_pending,
-                            pending_motion: &mut pending_motion,
-                            cached_motion_cfg: cached_motion_cfg.as_ref(),
-                            preparsed_motion: &mut preparsed_motion,
-                            pending_config_write: &mut pending_config_write,
-                            pending_calibration: &mut pending_calibration,
-                        };
-                        ($handler)(&mut ctx)
-                    }};
                 }
                 let (local_generation, authorized) = lease::check_lease_authority(
                     &mut inner,
@@ -2581,7 +2160,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 let missing_gen = (entry.is_some_and(|e| e.lease == LeaseRequirement::RequiredExplicitGeneration)
                     && value.get("generation").and_then(Value::as_u64).is_none())
                     || servo::is_missing_generation(raw_kind, &value);
-                let out = if missing_gen {
+                if missing_gen {
                     Some(dispatch::OwnerReply::ServoRejectReason("missing_generation"))
                 } else if !authorized && !is_dry_run {
                     let reason = if raw_kind != "command" && raw_kind != "release_lease" && local_generation != 0 {
@@ -2615,17 +2194,15 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                     epoch: inner.safety.epoch_id(),
                                     error: auth_err,
                                 })
-                            } else if let Some(code) = calibration_busy_code(&inner, path) {
+                            } else if entry.is_some_and(|e| matches!(e.handler, DispatchHandler::ExecutorOnly)) {
                                 Some(dispatch::OwnerReply::CommandReject {
                                     epoch: inner.safety.epoch_id(),
                                     error: ApiError(
-                                        StatusCode::CONFLICT,
-                                        "a calibration apply, restore or motor zero is running".into(),
-                                        code.into(),
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        "RT executor ownership is required for this command".into(),
+                                        "EXECUTOR_UNAVAILABLE".into(),
                                     ),
                                 })
-                            } else if let Some(DispatchHandler::Owner(handler)) = entry.map(|e| e.handler) {
-                                call_owner!(handler, path, epoch, local_generation)
                             } else {
                                 let error = dispatch::unknown_command_error(value.get("path").and_then(Value::as_str), &value["body"]);
                                 Some(dispatch::OwnerReply::CommandReject {
@@ -2634,255 +2211,34 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 })
                             }
                         }
-                    } else if let Some(DispatchHandler::Owner(handler)) = entry.map(|e| e.handler) {
-                        call_owner!(handler, "", epoch, local_generation)
+                    } else if entry.is_some_and(|e| matches!(e.handler, DispatchHandler::ExecutorOnly)) {
+                        match frame_kind {
+                            FrameKind::Servo | FrameKind::ImplicitServo => {
+                                Some(dispatch::OwnerReply::ServoRejectReason("not_rt_executor"))
+                            }
+                            FrameKind::Preset => Some(dispatch::OwnerReply::PresetReject {
+                                epoch: inner.safety.epoch_id(),
+                                name: value.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                                error: ApiError(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "RT executor ownership is required for this command".into(),
+                                    "EXECUTOR_UNAVAILABLE".into(),
+                                ),
+                            }),
+                            _ => None,
+                        }
                     } else {
                         None
                     }
-                };
-                let started_action_id = match &out {
-                    Some(
-                        dispatch::OwnerReply::CommandAck {
-                            started: Some((aid, _)),
-                            ..
-                        }
-                        | dispatch::OwnerReply::CommandAckJob {
-                            started: Some((aid, _)),
-                            ..
-                        },
-                    ) => Some(*aid),
-                    _ => inner
-                        .last_action
-                        .as_ref()
-                        .map(|a| a.id)
-                        .filter(|&id| Some(id) != prev_action_id),
-                };
-                if let Some(aid) = started_action_id {
-                    inner.set_action_id(aid);
                 }
-                out
             };
-            // Write guard is now released; format every immediate WS reply strictly off-lock and
-            // enqueue it onto `ordinary_tx` while `reply_gate_guard` stays active so any terminal
-            // caused by this command cannot overtake its ACK on the wire.
-            response = lock1_reply.map(|r| {
-                r.into_value(
-                    raw_kind,
-                    frame_kind,
-                    &value,
-                    #[cfg(feature = "policy-runtime")]
-                    &pending_policy_loads,
-                )
-            });
-            if evicted_notify.is_none()
-                && response
-                    .as_ref()
-                    .is_some_and(|r| r.get("type").and_then(Value::as_str) != Some("lease_granted"))
-                && !worker_writer.is_fatal()
-            {
-                if let Some(reply) = response.take() {
-                    match worker_writer.ordinary_tx.try_send(reply) {
-                        Ok(()) => {
-                            response_sent = true;
-                        }
-                        Err(mpsc::error::TrySendError::Full(reply)) => {
-                            response = Some(reply);
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            drop(reply_gate_guard.take());
-                            break;
-                        }
-                    }
-                }
-            }
-            if response.is_none() {
-                drop(reply_gate_guard.take());
-            }
-
-            let allows_motion_deferred = entry.is_some_and(|e| matches!(e.reply, ReplyPolicy::CommandDeferred | ReplyPolicy::PresetReply));
-            if allows_motion_deferred {
-                if let Some(pending) = pending_motion.take() {
-                    let Some((next, gate)) = motion::complete_pending_motion(
-                        pending,
-                        stamp,
-                        &recv_supervisor,
-                        &recv_connection,
-                        &recv_generation,
-                        &worker_closing,
-                        &worker_command_reply_pending,
-                        &worker_tasks,
-                    ).await else { break; };
-                    reply_gate_guard = gate;
-                    response = next;
-                }
-            }
-
-            let allows_deferred = entry.is_some_and(|e| e.reply == ReplyPolicy::CommandDeferred);
-            if allows_deferred {
-                if let Some((plan, generation)) = action_pending.plan.take() {
-                    let Some((next, gate)) = actions::complete_pending_plan(
-                        plan,
-                        generation,
-                        stamp,
-                        &recv_supervisor,
-                        &recv_connection,
-                        &recv_generation,
-                        &worker_closing,
-                        &worker_command_reply_pending,
-                    ).await else { break; };
-                    reply_gate_guard = gate;
-                    response = next;
-                }
-
-                if let Some((request_id, pending, generation)) = action_pending.macro_action.take() {
-                    macro_check = Some(actions::spawn_macro_check(
-                        request_id,
-                        pending,
-                        generation,
-                        stamp,
-                        &recv_deps,
-                        &worker_closing,
-                        &recv_connection,
-                        &worker_tasks,
-                    ));
-                }
-
-                if let Some((request_id, input, generation)) = action_pending.replay.take() {
-                    let Some((next, gate)) = actions::complete_pending_replay(
-                        request_id,
-                        input,
-                        generation,
-                        stamp,
-                        &recv_supervisor,
-                        &recv_connection,
-                        &recv_generation,
-                        &worker_closing,
-                        &worker_command_reply_pending,
-                    ).await else { break; };
-                    reply_gate_guard = gate;
-                    response = next;
-                }
-                #[cfg(feature = "policy-runtime")]
-                if let Some((request_id, pending, generation, loading_guard)) = action_pending.policy.take() {
-                    policy::spawn_policy_start(
-                        request_id,
-                        pending,
-                        generation,
-                        loading_guard,
-                        recv_conn_id,
-                        &recv_supervisor,
-                        &recv_sandbox,
-                        &recv_deps,
-                        &recv_connection,
-                        &recv_generation,
-                        &ack_tx,
-                        &worker_ws_closed,
-                        &pending_policy_loads,
-                        &ws_auth,
-                        &worker_tasks,
-                    );
-                }
-                if let Some((request_id, body)) = action_pending.dry_run_grasp.take() {
-                    response = Some(actions::complete_dry_run_grasp(request_id, body, &recv_supervisor, &recv_deps).await);
-                }
-                // Calibration apply / restore: its own tracked task (HTTP to rebot-vision, file writes);
-                // this loop goes on (heartbeats, stop) and the reply comes back through ack_tx.
-                if let Some((request_id, job, generation, epoch, busy)) = pending_calibration.take() {
-                    calibration::spawn_calibration_job(
-                        request_id,
-                        job,
-                        generation,
-                        epoch,
-                        busy,
-                        stamp,
-                        recv_conn_id,
-                        &recv_supervisor,
-                        &recv_calib,
-                        &recv_connection,
-                        &recv_generation,
-                        &ack_tx,
-                        &ws_auth,
-                        &worker_tasks,
-                    );
-                }
-                // Atomic two-phase persist-before-commit config writes (PR C / A8, off-lock prepare + requests::config).
-                if let Some(job) = pending_config_write.take() {
-                    response = config::complete_or_spawn_config_write(
-                        job,
-                        recv_conn_id,
-                        &recv_supervisor,
-                        &recv_deps,
-                        &ack_tx,
-                        &ws_auth,
-                        &recv_connection,
-                        &recv_generation,
-                        &worker_tasks,
-                    )
-                    .await;
-                }
-            } else {
-                #[cfg(feature = "policy-runtime")]
-                let has_policy = action_pending.policy.is_some();
-                #[cfg(not(feature = "policy-runtime"))]
-                let has_policy = false;
-                let unexpected_deferred = action_pending.plan.is_some()
-                    || action_pending.macro_action.is_some()
-                    || action_pending.replay.is_some()
-                    || has_policy
-                    || action_pending.dry_run_grasp.is_some()
-                    || pending_motion.is_some()
-                    || pending_calibration.is_some()
-                    || pending_config_write.is_some();
-                debug_assert!(
-                    !unexpected_deferred,
-                    "non-CommandDeferred entry populated a deferred async slot"
-                );
-                if unexpected_deferred
-                    || (entry.is_some_and(|e| e.reply == ReplyPolicy::CommandImmediate)
-                        && response.is_none()
-                        && !response_sent)
-                {
-                    tracing::error!(
-                        "WS dispatch contract violation: immediate entry {:?} produced no immediate reply or populated deferred slot",
-                        entry.map(|e| e.key)
-                    );
-                    response = Some(json!({
-                        "type": "command_reject",
-                        "request_id": value.get("request_id"),
-                        "status": 500,
-                        "code": "INTERNAL_ERROR",
-                        "error": "INTERNAL_ERROR",
-                        "message": "Command handler violated immediate reply policy"
-                    }));
-                }
-            }
-            // Control replies are never silently dropped: saturation closes the connection with an error.
-            if let Some(response) = response {
-                if response.get("type").and_then(Value::as_str) == Some("lease_granted") {
-                    #[cfg(any(test, feature = "testing"))]
-                    {
-                        let delay_ms = TEST_LEASE_GRANTED_DELAY_MS.load(Ordering::Relaxed);
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                    }
-                } else if reply_gate_guard.is_some()
-                    && response.get("type").and_then(Value::as_str) == Some("command_ack")
-                {
-                    #[cfg(any(test, feature = "testing"))]
-                    {
-                        let delay_ms = TEST_DEFERRED_ACK_DELAY_MS.load(Ordering::Relaxed);
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                    }
-                }
+            // Write guard is now released; format every fail-closed fallback reply strictly off-lock.
+            if let Some(mut response) = lock1_reply.map(|r| r.into_value(raw_kind, frame_kind, &value)) {
+                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut response);
                 if !worker_writer.send_ordinary_control(response).await {
-                    drop(reply_gate_guard.take());
                     break;
                 }
             }
-            drop(reply_gate_guard.take());
         }
     });
     // Only the writer (fatal close after urgent flush, or socket error) and reader (client

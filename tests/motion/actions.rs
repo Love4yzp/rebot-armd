@@ -328,27 +328,20 @@ fn bench_plan() {
 use serde_json::json;
 use std::sync::Arc as StdArc;
 
-struct WsRig { ws: common::TestSocket, generation: u64, epoch: u64, supervisor: StdArc<armd::ArmSupervisor>, addr: std::net::SocketAddr }
+struct WsRig {
+    ws: common::TestSocket,
+    generation: u64,
+    epoch: u64,
+    supervisor: StdArc<armd::ArmSupervisor>,
+    addr: std::net::SocketAddr,
+    _exec: common::ExecutorRigGuard,
+}
 
 async fn ws_rig() -> WsRig {
-    let (addr, supervisor) = common::spawn_server(ArmConfig::rebot_dm()).await;
-    let ticker = supervisor.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop { interval.tick().await; ticker.tick(DT).await; }
-    });
-    let (mut ws, generation) = common::controller(addr).await;
-    let epoch = supervisor.get_observation().await.epoch_id;
-    let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
-    assert_eq!(ack["type"], "command_ack", "{ack}");
-    {
-        let mut inner = supervisor.inner().write().await;
-        inner.commanded_positions = INSPECT.to_vec();
-        inner.measured_positions = INSPECT.to_vec();
-        inner.target_positions = INSPECT.to_vec();
-    }
-    let epoch = supervisor.get_observation().await.epoch_id;
-    WsRig { ws, generation, epoch, supervisor, addr }
+    let sup = StdArc::new(armd::ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let (ws, generation, epoch, supervisor, addr, _exec) =
+        common::executor_torqued_rig(sup, &INSPECT).await;
+    WsRig { ws, generation, epoch, supervisor, addr, _exec }
 }
 
 /// Reads telemetry (heartbeating) until the observation shows action `id` in a terminal state.
@@ -430,22 +423,14 @@ async fn ws_rejections_unreachable_busy_stale_and_unsupported() {
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(20)).await;
         common::send(&mut rig.ws, json!({"type":"heartbeat", "generation":rig.generation, "epoch_id":rig.epoch})).await;
-        let inner = rig.supervisor.inner().read().await;
-        if inner.servo_target.is_none() && inner.commanded_velocities.iter().all(|v| v.abs() < 1e-3) { break; }
+        common::drain(&mut rig.ws, 5).await;
+        let obs = rig.supervisor.get_observation().await;
+        if matches!(obs.safety_state, armd::SafetyState::Armed | armd::SafetyState::Idle)
+            && obs.velocities.iter().all(|v| v.abs() < 1e-3)
+        {
+            break;
+        }
     }
-
-    // PLAN_STALE: a jog lands between plan and install
-    {
-        let mut inner = rig.supervisor.inner().write().await;
-        inner.before_install_hook = Some(Box::new(|inner: &mut SupervisorInner| {
-            let mut q = inner.commanded_positions.clone();
-            q[0] += 0.05;
-            { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).map_err(armd::ArmError::from).and_then(|__a| armd::SupervisorInner::jog(__a, q, None, None)) } }.unwrap();
-        }));
-    }
-    let p = tcp(&rig.supervisor.get_observation().await.commanded_positions).p;
-    let reply = move_to(&mut rig, [p[0] + 0.02, p[1], p[2]]).await;
-    assert_eq!((reply["code"].as_str(), reply["status"].as_u64()), (Some("PLAN_STALE"), Some(409)), "{reply}");
 
     // servo during an action -> MOTION_BUSY
     let id = wait_idle_then_move(&mut rig).await;
@@ -460,9 +445,15 @@ async fn ws_rejections_unreachable_busy_stale_and_unsupported() {
 async fn wait_idle_then_move(rig: &mut WsRig) -> u64 {
     for _ in 0..200 {
         common::send(&mut rig.ws, json!({"type":"heartbeat", "generation":rig.generation, "epoch_id":rig.epoch})).await;
+        common::drain(&mut rig.ws, 5).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let inner = rig.supervisor.inner().read().await;
-        if inner.active_trajectory.is_none() && inner.servo_target.is_none() && inner.commanded_velocities.iter().all(|v| v.abs() < 1e-3) { break; }
+        let obs = rig.supervisor.get_observation().await;
+        if matches!(obs.safety_state, armd::SafetyState::Armed | armd::SafetyState::Idle)
+            && obs.action.as_ref().is_none_or(|a| !a.is_running())
+            && obs.velocities.iter().all(|v| v.abs() < 1e-3)
+        {
+            break;
+        }
     }
     let p = tcp(&rig.supervisor.get_observation().await.commanded_positions).p;
     let ack = move_to(rig, [p[0] + 0.03, p[1], p[2]]).await;

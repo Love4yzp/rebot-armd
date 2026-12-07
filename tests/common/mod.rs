@@ -27,6 +27,15 @@ pub fn sim_at(config: ArmConfig, q: &[f32; 7]) -> SupervisorInner {
     inner
 }
 
+/// Builds a coherent [`ActionSnapshot`] from a direct `SupervisorInner` fixture.
+pub fn action_snapshot(inner: &SupervisorInner) -> armd::rt_core::requests::actions::ActionSnapshot {
+    armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        inner,
+        inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    )
+}
+
 pub type TestSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub async fn spawn_server(config: ArmConfig) -> (SocketAddr, Arc<ArmSupervisor>) {
@@ -38,25 +47,84 @@ pub async fn spawn_server(config: ArmConfig) -> (SocketAddr, Arc<ArmSupervisor>)
     (addr, supervisor)
 }
 
-/// Sends an HTTP request to `armd::api::routes::LEGACY_ONLY_REST_PROBE` against `base_url`
-/// (e.g. `http://127.0.0.1:12345`), choosing the HTTP verb and body from the centralized constant.
-pub async fn send_legacy_only_rest_probe(
-    http: &reqwest::Client,
-    base_url: &str,
-    bearer: Option<&str>,
-) -> reqwest::Response {
-    use armd::api::routes::{RestMethod, LEGACY_ONLY_REST_PROBE};
-    let (method, path) = LEGACY_ONLY_REST_PROBE;
-    let url = format!("{base_url}{path}");
-    let mut req = match method {
-        RestMethod::Get => http.get(&url),
-        RestMethod::Post => http.post(&url).json(&serde_json::json!({})),
-        RestMethod::Delete => http.delete(&url),
-    };
-    if let Some(tok) = bearer {
-        req = req.bearer_auth(tok);
+pub struct ExecutorRigGuard {
+    handle: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ExecutorRigGuard {
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Some(h) = self.handle.take() {
+            h.stop_and_join();
+        }
     }
-    req.send().await.unwrap()
+}
+
+pub async fn spawn_executor_server(
+    config: ArmConfig,
+) -> (SocketAddr, Arc<ArmSupervisor>, ExecutorRigGuard) {
+    spawn_executor_server_with_supervisor(Arc::new(ArmSupervisor::new(config))).await
+}
+
+pub async fn spawn_executor_server_with_supervisor(
+    supervisor: Arc<ArmSupervisor>,
+) -> (SocketAddr, Arc<ArmSupervisor>, ExecutorRigGuard) {
+    let handle = supervisor
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .expect("start RT executor");
+    let router = create_router(supervisor.clone(), OperatorAuth::disabled());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (
+        addr,
+        supervisor,
+        ExecutorRigGuard {
+            handle: Some(handle),
+            server,
+        },
+    )
+}
+
+pub async fn executor_torqued_rig(
+    supervisor: Arc<ArmSupervisor>,
+    q: &[f32],
+) -> (
+    TestSocket,
+    u64,
+    u64,
+    Arc<ArmSupervisor>,
+    SocketAddr,
+    ExecutorRigGuard,
+) {
+    {
+        let mut inner = supervisor.inner().write().await;
+        if inner.driver.is_none() {
+            inner.commanded_positions = q.to_vec();
+            inner.measured_positions = q.to_vec();
+            inner.target_positions = q.to_vec();
+        }
+    }
+    let (addr, supervisor, guard) = spawn_executor_server_with_supervisor(supervisor).await;
+    let (mut ws, generation) = controller(addr).await;
+    let epoch = supervisor.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    let ack = rpc(
+        &mut ws,
+        generation,
+        epoch,
+        "/api/v1/torque",
+        serde_json::json!({"enable": true}),
+    )
+    .await;
+    assert_eq!(ack["type"], "command_ack", "{ack}");
+    let epoch = supervisor.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    (ws, generation, epoch, supervisor, addr, guard)
 }
 
 pub async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>, message: serde_json::Value) {
@@ -162,6 +230,19 @@ impl ArmDriver for TestArm {
     fn is_feedback_valid(&self) -> bool { true }
     fn is_enabled(&self) -> bool { self.0.lock().unwrap().torqued }
     fn feedback_ages(&self) -> Vec<Option<Duration>> { vec![Some(Duration::ZERO); 7] }
+    fn has_driver_fresh_position_api(&self) -> bool { true }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        let s = self.0.lock().unwrap();
+        let mut q6 = [0.0; 6];
+        q6.copy_from_slice(&s.q[..6]);
+        let g = armd::compute_gravity_torques(&q6).unwrap();
+        out.clear();
+        out.extend((0..7).map(|i| JointState {
+            position: s.q[i], velocity: 0.0, temperature: 30.0,
+            torque: if i < 6 { g[i] + s.extra[i] } else { 0.0 },
+        }));
+        Some(())
+    }
     fn fresh_joint_positions_into(
         &self,
         indices: &[usize],
@@ -203,6 +284,9 @@ impl ArmDriver for TestArm {
         s.mit = false;
         Ok(())
     }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { Some(self) }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for TestArm {
@@ -210,5 +294,57 @@ impl armd::driver::JointModeExt for TestArm {
     fn set_joint_modes(&mut self, modes: &[JointMode], _hold: &[JointTarget]) -> Result<(), ArmDriverError> {
         self.0.lock().unwrap().mit = modes.iter().take(6).any(|m| *m == JointMode::Mit);
         Ok(())
+    }
+}
+impl armd::driver::rt_contract::RtDriverExt for TestArm {
+    fn startup_probe(
+        &mut self,
+        _deadline: std::time::Instant,
+        axes: &mut [armd::driver::rt_contract::AxisProbe],
+    ) -> armd::driver::rt_contract::ProbeReport {
+        use armd::driver::rt_contract::*;
+        let torqued = self.0.lock().unwrap().torqued;
+        axes.fill(AxisProbe::Answered {
+            torque: if torqued { TorqueReg::On } else { TorqueReg::Off },
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: std::time::Instant::now(),
+        });
+        ProbeReport::PASSIVE
+    }
+    fn rt_io_bounds(&self) -> armd::driver::rt_contract::RtIoBounds {
+        use armd::driver::rt_contract::*;
+        RtIoBounds {
+            unit: IoUnit::CanFrame,
+            max_tx_per_release: 16,
+            max_rx_per_release: 16,
+            worst_unit_time: Duration::from_micros(500),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(100),
+            evidence_reads_required: 1,
+            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+        }
+    }
+    fn begin_release(&mut self, _io: armd::driver::rt_contract::ReleaseIo) {}
+    fn end_release(&mut self) -> armd::driver::rt_contract::ReleaseIoUsed {
+        armd::driver::rt_contract::ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
+    }
+    fn torque_evidence_into(&self, out: &mut [armd::driver::rt_contract::TorqueEvidence]) -> usize {
+        use armd::driver::rt_contract::*;
+        let n = 7usize.min(out.len());
+        let state = if self.0.lock().unwrap().torqued { TorqueReg::On } else { TorqueReg::Off };
+        out[..n].fill(TorqueEvidence {
+            state,
+            request_seq: 1,
+            last_torque_tx_seq: 1,
+            at: Some(std::time::Instant::now()),
+            reads: 1,
+        });
+        n
+    }
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<armd::driver::rt_contract::StopOutput, ArmDriverError> {
+        let mask = (1u64 << hold.len()) - 1;
+        Ok(armd::driver::rt_contract::StopOutput::Sent { mask })
     }
 }

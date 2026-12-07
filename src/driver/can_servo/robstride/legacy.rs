@@ -15,12 +15,21 @@ use crate::transport::{CanFrame, CanRxTime, CanTransport, TransportError};
 
 #[path = "rt.rs"]
 mod rt;
+#[path = "telemetry.rs"]
+mod telemetry;
+
+const ROBSTRIDE_MISSING_RX_HISTORY_CAP: usize = 32;
+const _: () = assert!(ROBSTRIDE_MISSING_RX_HISTORY_CAP.is_power_of_two());
 
 pub struct RobStrideArmDriver<C: CanTransport> {
     can: C,
     motor_ids: Vec<u8>,
     master_id: u8,
-    limits: RobStrideLimits,
+    models: Vec<robstride::RobStrideModel>,
+    control_modes: Vec<crate::motor_mode::ControlMode>,
+    limits: Vec<RobStrideLimits>,
+    voltage_param_index: Vec<Option<u16>>,
+    watchdog: Option<robstride::RobStrideWatchdogConfig>,
     default_kp: f32,
     default_kd: f32,
     pub(in crate::driver) cached_states: Vec<JointState>,
@@ -52,6 +61,14 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     /// exhausted drain); fail-closed for the rest-pose disable gate until a drain completes.
     awaiting_rx_boundary: bool,
     fault_flags: Vec<u8>,
+    detailed_fault_bits: Vec<u32>,
+    detailed_warning_bits: Vec<u32>,
+    last_mode_status: Vec<Option<robstride::RobStrideModeStatus>>,
+    reset_detected_mask: u64,
+    bus_voltage_v: Vec<Option<f32>>,
+    bus_voltage_instant: Vec<Option<Instant>>,
+    last_param_reply: Vec<Option<(robstride::RobStrideParamReply, Instant)>>,
+    last_device_identity: Vec<Option<(robstride::RobStrideDeviceIdentity, Instant)>>,
     clock: Option<Arc<dyn crate::transport::DriverClock>>,
     abort_flag: Option<Arc<AtomicBool>>,
     estop_gate: Option<crate::rt_core::urgent::EstopGate>,
@@ -59,6 +76,12 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     rest_envelope: Option<RestPoseEnvelope>,
     tx_release_deadline: Option<Instant>,
     disable_dispatched_mask: u64,
+    missing_rx_stamp_history: [(u8, Option<Instant>, u64); ROBSTRIDE_MISSING_RX_HISTORY_CAP],
+    missing_rx_stamp_seq: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    rx_reject_history: [Option<crate::driver::ShadowRxReject>; ROBSTRIDE_MISSING_RX_HISTORY_CAP],
+    #[cfg(not(target_arch = "wasm32"))]
+    rx_reject_seq: u64,
     rt: rt::ReleaseState,
     #[cfg(not(target_arch = "wasm32"))]
     shadow_staging: crate::torque::shadow::ShadowDriverStaging,
@@ -71,8 +94,12 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         Self {
             can,
             motor_ids,
-            master_id: 0xFD,
-            limits: RobStrideLimits::default(),
+            master_id: robstride::DEFAULT_HOST_ID,
+            models: vec![robstride::RobStrideModel::Custom; dof],
+            control_modes: vec![crate::motor_mode::ControlMode::Impedance; dof],
+            limits: vec![RobStrideLimits::default(); dof],
+            voltage_param_index: vec![None; dof],
+            watchdog: None,
             default_kp: 40.0,
             default_kd: 1.0,
             cached_states: vec![JointState::default(); dof],
@@ -91,6 +118,14 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             last_read_drained: false,
             awaiting_rx_boundary: false,
             fault_flags: vec![0; dof],
+            detailed_fault_bits: vec![0; dof],
+            detailed_warning_bits: vec![0; dof],
+            last_mode_status: vec![None; dof],
+            reset_detected_mask: 0,
+            bus_voltage_v: vec![None; dof],
+            bus_voltage_instant: vec![None; dof],
+            last_param_reply: vec![None; dof],
+            last_device_identity: vec![None; dof],
             clock,
             abort_flag: None,
             estop_gate: None,
@@ -98,6 +133,12 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             rest_envelope: None,
             tx_release_deadline: None,
             disable_dispatched_mask: 0,
+            missing_rx_stamp_history: [(0, None, 0); ROBSTRIDE_MISSING_RX_HISTORY_CAP],
+            missing_rx_stamp_seq: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            rx_reject_history: [None; ROBSTRIDE_MISSING_RX_HISTORY_CAP],
+            #[cfg(not(target_arch = "wasm32"))]
+            rx_reject_seq: 0,
             rt: rt::ReleaseState::new(dof),
             #[cfg(not(target_arch = "wasm32"))]
             shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
@@ -147,6 +188,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
     }
 
     fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_evidence_check();
         let now = self.now();
         if let Some(env) = self.rest_envelope {
             return crate::driver::common::rest::envelope(
@@ -280,11 +323,23 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             match self.can.receive_with_rx_time() {
                 Ok((frame, rx_time)) => {
                     frames_processed += 1;
-                    if self.rt_active() && frame.id as u8 != self.master_id {
+                    if !frame.is_extended || frame.is_rtr || frame.dlc < 8 {
                         continue;
                     }
-                    if let Ok(feedback) = robstride::unpack_feedback_frame(&frame, &self.limits) {
-                        if let Some(idx) = self.motor_ids.iter().position(|&id| id == feedback.motor_id) {
+                    let comm_type = ((frame.id >> 24) & 0x1F) as u8;
+                    if comm_type != robstride::TYPE_FEEDBACK {
+                        self.handle_non_feedback_frame(&frame, rx_time, deadline, &mut survey);
+                        continue;
+                    }
+                    if (frame.id & 0xFF) as u8 != self.master_id {
+                        continue;
+                    }
+                    let motor_id = ((frame.id >> 8) & 0xFF) as u8;
+                    let Some(idx) = self.motor_ids.iter().position(|&id| id == motor_id) else {
+                        continue;
+                    };
+                    if let Ok(feedback) = robstride::unpack_feedback_frame(&frame, &self.limits[idx]) {
+                        {
                             let decode_now = self.now();
                             // Host dequeue time never counts; reject missing or future-dated
                             // timestamps completely (never clamp).
@@ -297,8 +352,18 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                 }
                                 self.feedback_continuity_epoch[idx] =
                                     self.feedback_continuity_epoch[idx].wrapping_add(1);
+                                // O(1) fixed-slot missing-timestamp history for pure read-only post-call shadow getter.
+                                if idx < crate::torque::MAX_CHANNELS {
+                                    self.missing_rx_stamp_seq =
+                                        self.missing_rx_stamp_seq.saturating_add(1);
+                                    let slot = (self.missing_rx_stamp_seq.wrapping_sub(1) as usize)
+                                        & (ROBSTRIDE_MISSING_RX_HISTORY_CAP - 1);
+                                    self.missing_rx_stamp_history[slot] =
+                                        (idx as u8, Some(decode_now), self.missing_rx_stamp_seq);
+                                }
                                 #[cfg(not(target_arch = "wasm32"))]
-                                if self.shadow_staging.is_enabled()
+                                if !self.rt_active()
+                                    && self.shadow_staging.is_enabled()
                                     && idx < crate::torque::MAX_CHANNELS
                                 {
                                     let sample_id = self.shadow_staging.next_sample_id();
@@ -331,26 +396,37 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                         self.whole_arm_rest_window.reset();
                                     }
                                     #[cfg(not(target_arch = "wasm32"))]
-                                    if self.shadow_staging.is_enabled()
-                                        && idx < crate::torque::MAX_CHANNELS
-                                    {
-                                        let sample_id = self.shadow_staging.next_sample_id();
-                                        self.shadow_staging.push(
-                                            crate::torque::shadow::ShadowDriverObs::CausalSample {
-                                                channel: idx as u8,
-                                                sample_id,
-                                                stamp: can_rx_reject_to_shadow_stamp(reject),
-                                                decode_now,
-                                                position_rad: feedback.position,
-                                                velocity_rad_s: Some(feedback.velocity),
-                                                temperature_c: Some(feedback.mos_temperature),
-                                                reported_enabled: None,
-                                                correlated_after_write_done: None,
-                                                poll_issued: None,
-                                                provenance:
-                                                    crate::torque::shadow::EvidenceProvenance::HardwareCausal,
+                                    if self.shadow_staging.is_enabled() {
+                                        let stamp = can_rx_reject_to_shadow_stamp(reject);
+                                        self.record_rx_reject(
+                                            idx,
+                                            match stamp {
+                                                crate::torque::shadow::RxStampKind::Future => {
+                                                    crate::driver::ShadowRxRejectKind::Future
+                                                }
+                                                _ => crate::driver::ShadowRxRejectKind::Unmappable,
                                             },
+                                            decode_now,
                                         );
+                                        if !self.rt_active() && idx < crate::torque::MAX_CHANNELS {
+                                            let sample_id = self.shadow_staging.next_sample_id();
+                                            self.shadow_staging.push(
+                                                crate::torque::shadow::ShadowDriverObs::CausalSample {
+                                                    channel: idx as u8,
+                                                    sample_id,
+                                                    stamp,
+                                                    decode_now,
+                                                    position_rad: feedback.position,
+                                                    velocity_rad_s: Some(feedback.velocity),
+                                                    temperature_c: Some(feedback.mos_temperature),
+                                                    reported_enabled: None,
+                                                    correlated_after_write_done: None,
+                                                    poll_issued: None,
+                                                    provenance:
+                                                        crate::torque::shadow::EvidenceProvenance::HardwareCausal,
+                                                },
+                                            );
+                                        }
                                     }
                                     continue;
                                 }
@@ -388,29 +464,30 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                     write_done_offset_ns: cur_off,
                                 });
                                 #[cfg(not(target_arch = "wasm32"))]
-                                if self.shadow_staging.is_enabled()
-                                    && idx < crate::torque::MAX_CHANNELS
-                                {
-                                    let sample_id = self.shadow_staging.next_sample_id();
-                                    self.shadow_staging.push(
-                                        crate::torque::shadow::ShadowDriverObs::CausalSample {
-                                            channel: idx as u8,
-                                            sample_id,
-                                            stamp:
-                                                crate::torque::shadow::RxStampKind::OffsetDrifted {
-                                                    rebased_settle: true,
-                                                },
-                                            decode_now,
-                                            position_rad: feedback.position,
-                                            velocity_rad_s: Some(feedback.velocity),
-                                            temperature_c: Some(feedback.mos_temperature),
-                                            reported_enabled: None,
-                                            correlated_after_write_done: None,
-                                            poll_issued: None,
-                                            provenance:
-                                                crate::torque::shadow::EvidenceProvenance::HardwareCausal,
-                                        },
-                                    );
+                                if self.shadow_staging.is_enabled() {
+                                    self.record_rx_reject(idx, crate::driver::ShadowRxRejectKind::OffsetDrifted, decode_now);
+                                    if !self.rt_active() && idx < crate::torque::MAX_CHANNELS {
+                                        let sample_id = self.shadow_staging.next_sample_id();
+                                        self.shadow_staging.push(
+                                            crate::torque::shadow::ShadowDriverObs::CausalSample {
+                                                channel: idx as u8,
+                                                sample_id,
+                                                stamp:
+                                                    crate::torque::shadow::RxStampKind::OffsetDrifted {
+                                                        rebased_settle: true,
+                                                    },
+                                                decode_now,
+                                                position_rad: feedback.position,
+                                                velocity_rad_s: Some(feedback.velocity),
+                                                temperature_c: Some(feedback.mos_temperature),
+                                                reported_enabled: None,
+                                                correlated_after_write_done: None,
+                                                poll_issued: None,
+                                                provenance:
+                                                    crate::torque::shadow::EvidenceProvenance::HardwareCausal,
+                                            },
+                                        );
+                                    }
                                 }
                                 continue;
                             }
@@ -421,6 +498,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                 temperature: feedback.mos_temperature,
                             };
                             self.fault_flags[idx] = feedback.fault_flags;
+                            self.observe_mode_status(idx, feedback.mode_status);
                             let prev_rx = self.last_feedback_instant[idx];
                             let prev_qb = self.feedback_queue_bound[idx];
                             if prev_rx.is_none_or(|p| rx_at.saturating_duration_since(p) > STOPPED_DISABLE_FEEDBACK_MAX_AGE)
@@ -429,6 +507,15 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                             {
                                 self.feedback_continuity_epoch[idx] =
                                     self.feedback_continuity_epoch[idx].wrapping_add(1);
+                                // O(1) fixed-slot missing-timestamp history for pure read-only post-call shadow getter.
+                                if idx < crate::torque::MAX_CHANNELS {
+                                    self.missing_rx_stamp_seq =
+                                        self.missing_rx_stamp_seq.saturating_add(1);
+                                    let slot = (self.missing_rx_stamp_seq.wrapping_sub(1) as usize)
+                                        & (ROBSTRIDE_MISSING_RX_HISTORY_CAP - 1);
+                                    self.missing_rx_stamp_history[slot] =
+                                        (idx as u8, Some(decode_now), self.missing_rx_stamp_seq);
+                                }
                             }
                             self.last_feedback_instant[idx] = Some(rx_at);
                             self.feedback_seq[idx] = self.feedback_seq[idx].wrapping_add(1);
@@ -492,6 +579,10 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                                 ) == WindowRecord::OffsetDrifted
                                                 {
                                                     window_offset_drifted = true;
+                                                    #[cfg(not(target_arch = "wasm32"))]
+                                                    if self.shadow_staging.is_enabled() {
+                                                        self.record_rx_reject(idx, crate::driver::ShadowRxRejectKind::OffsetDrifted, decode_now);
+                                                    }
                                                     let (cur_rx, cur_off) =
                                                         self.capture_rx_clock_sample(decode_now);
                                                     self.rest_pose_boundary[idx] = Some(RestPoseBoundary {
@@ -508,7 +599,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                 }
                             }
                             #[cfg(not(target_arch = "wasm32"))]
-                            if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS
+                            if !self.rt_active()
+                                && self.shadow_staging.is_enabled()
+                                && idx < crate::torque::MAX_CHANNELS
                             {
                                 let sample_id = self.shadow_staging.next_sample_id();
                                 let stamp = if window_offset_drifted {
@@ -670,13 +763,17 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         }
     }
 
+    fn is_doc_based_unqualified(&self) -> bool { true }
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }
-
     fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }
+
+    fn commissioning_ext(&self) -> Option<&dyn CommissioningExt> { Some(self) }
+
+    fn commissioning_ext_mut(&mut self) -> Option<&mut dyn CommissioningExt> { Some(self) }
 
     fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
         if self.rt_active() {
@@ -715,7 +812,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         }
     }
     fn motor_zero_support(&self) -> MotorZeroSupport {
-        MotorZeroSupport::unsupported("RobStride: src/protocol/robstride.rs has TYPE_SET_ZERO (communication type 6) but no \
+        MotorZeroSupport::unsupported_with_code("HW_ZERO_UNVERIFIED", "RobStride: src/protocol/robstride.rs has TYPE_SET_ZERO (communication type 6) but no \
             verified zero sequence: motorbridge, the SDK of the official reBotArm_control_py, lists RobStride zero calibration \
             as unresolved (device-side zero_sta / mechPos verification can fail), and whether type 6 persists without \
             type 22 (save parameters) is not checked")
@@ -942,7 +1039,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         if self.last_feedback_instant.is_empty() {
             return false;
         }
-        const FRESHNESS_LIMIT: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as FRESHNESS_LIMIT;
         self.last_feedback_instant
             .iter()
             .all(|opt| opt.is_some_and(|instant| self.since(instant) <= FRESHNESS_LIMIT))
@@ -977,16 +1074,46 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
     }
 
     fn check_hardware_status(&self) -> Result<(), ArmDriverError> {
-        for (i, &flags) in self.fault_flags.iter().enumerate() {
-            if flags != 0 {
-                let motor_id = self.motor_ids.get(i).copied().unwrap_or(0);
-                return Err(ArmDriverError::HardwareFault(format!(
-                    "RobStride Joint {} (CAN ID 0x{:X}) reported fault flags: 0x{:02X}",
-                    i, motor_id, flags
-                )));
-            }
+        if let Some(detail) = self.format_hardware_fault_detail() {
+            return Err(ArmDriverError::HardwareFault(detail));
         }
         Ok(())
+    }
+
+    fn hardware_fault_detail_bounded(
+        &self,
+        out: &mut crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
+    ) -> bool {
+        self.write_hardware_fault_detail_bounded(out)
+    }
+
+    fn motor_status(&self) -> Option<Vec<u8>> {
+        Some(self.fault_flags.clone())
+    }
+
+    fn motor_status_into(&self, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        out.extend_from_slice(&self.fault_flags);
+        true
+    }
+
+    fn decode_motor_error(&self, code: u8) -> Option<String> {
+        self.decode_driver_error(code)
+    }
+
+    fn decode_motor_error_static(&self, code: u8) -> Option<&'static str> {
+        self.decode_driver_error_static(code)
+    }
+
+    fn reconcile_startup_timeout(
+        &mut self,
+        _joint: usize,
+        _counts: u32,
+        _estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
+    ) -> Result<StartupTimeoutOutcome, ArmDriverError> {
+        Err(ArmDriverError::ProtocolStatic(
+            "RobStride startup watchdog restore is disabled until hardware verification",
+        ))
     }
 
     fn clear_fault_disables_joints(&self) -> Vec<usize> {
@@ -1002,7 +1129,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
     }
 
     fn has_hardware_fault(&self) -> bool {
-        self.fault_flags.iter().any(|&flags| flags != 0)
+        self.has_any_fault()
     }
 
     fn clear_fault(&mut self) -> Result<(), ArmDriverError> {
@@ -1078,6 +1205,14 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
             })
         } else {
             self.disable_dispatched_mask = 0;
+            self.reset_detected_mask = 0;
+            self.rt.shadow_enable_attempt_id = self.rt.shadow_enable_attempt_id.wrapping_add(1).max(1);
+            self.rt.shadow_enable_dispatched_mask = 0;
+            self.rt.shadow_enable_unproven_mask = if self.motor_ids.len() >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << self.motor_ids.len()) - 1
+            };
             let start_stamp = self.current_stop_stamp();
             for idx in 0..self.motor_ids.len() {
                 let id = self.motor_ids[idx];
@@ -1088,29 +1223,6 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
             }
             self.strict_stop_check(Some(start_stamp))?;
             self.can.flush()?;
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.shadow_staging.is_enabled() {
-                let now = self.now();
-                let mut mask = crate::torque::ChannelMask::EMPTY;
-                let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
-                    crate::torque::MAX_CHANNELS];
-                for i in 0..self.motor_ids.len().min(crate::torque::MAX_CHANNELS) {
-                    mask.insert(i as u8);
-                    outcomes[i] = crate::torque::MotorWriteOutcome::Sent;
-                }
-                if !mask.is_empty() {
-                    self.shadow_staging
-                        .push(crate::torque::shadow::ShadowDriverObs::WriteResult {
-                            device: 0,
-                            kind: crate::torque::WriteKind::Enable,
-                            write_done: now,
-                            now,
-                            target_mask: mask,
-                            outcomes,
-                            ambiguous_gap: false,
-                        });
-                }
-            }
             Ok(())
         }
     }
@@ -1249,7 +1361,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
                 kp,
                 kd,
                 torque,
-                &self.limits,
+                &self.limits[i],
             );
             self.pending_stop_check(Some(start_stamp))?;
             let t0 = Instant::now();
@@ -1327,6 +1439,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
                 actual: targets.len(),
             });
         }
+        self.rt.last_target_sent_mask = 0;
 
         for (i, target) in targets.iter().enumerate() {
             let kp = target.kp.unwrap_or(self.default_kp);
@@ -1341,7 +1454,7 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
                 kp,
                 kd,
                 torque,
-                &self.limits,
+                &self.limits[i],
             );
             self.rest_pose_window[i].reset();
             if self.rest_envelope.is_some_and(|e| e.is_arm_joint(i)) {
@@ -1366,6 +1479,9 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
                 );
             }
             res?;
+            if i < 64 {
+                self.rt.last_target_sent_mask |= 1u64 << i;
+            }
             let (write_done_rx_clock, write_done_offset_ns) =
                 self.capture_rx_clock_sample(write_done);
             self.rest_pose_boundary[i] = Some(RestPoseBoundary {
@@ -1401,26 +1517,10 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         let _ = self.drain_rx_bounded(64, None, Duration::from_micros(2000));
         Ok(self.cached_states.clone())
     }
+    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.rt_active().then_some(self) }
+    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { self.rt_active().then_some(self) }
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<C: CanTransport> ShadowExt for RobStrideArmDriver<C> {
-    fn shadow_vendor_kind(&self) -> crate::torque::VendorKind {
-        crate::torque::VendorKind::RobStride
-    }
-
-    fn set_shadow_enabled(&mut self, enabled: bool) {
-        self.shadow_staging.set_enabled(enabled);
-    }
-
-    fn drain_shadow_observations(
-        &mut self,
-        out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
-    ) -> (usize, u64) {
-        self.shadow_staging.drain_into(out)
-    }
 }

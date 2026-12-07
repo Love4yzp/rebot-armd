@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 
 #[cfg(all(target_os = "linux", feature = "testing"))]
 mod mock_startup_driver;
+mod main_rsfs;
 
 include!("main_cli.rs");
 
@@ -169,6 +170,10 @@ where
                         "Refused legacy final shutdown torque-off",
                         armd::supervisor::PANIC_DISABLE_TIMEOUT,
                     );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    supervisor
+                        .torque_shadow_hub()
+                        .stop_and_flush_bounded(Duration::from_millis(100));
                     return Err(format!(
                         "Final legacy shutdown recheck refused: hardware disable is not confirmed (torque-off: {outcome:?})"
                     ));
@@ -401,6 +406,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         armd::rt_core::sched::MemoryLock::Locked => info!("Process memory locked (mlockall MCL_CURRENT|MCL_FUTURE)"),
         m => warn!("Process memory not locked ({}); MIT tracking, when configured, is refused", m.describe()),
     }
+    #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+    if cli.rt_probe {
+        armd::rt_core::probe::enable();
+        info!("RT release probe enabled (--rt-probe)");
+    }
     let follower = cli.follower.as_deref().unwrap_or("mock");
     #[cfg(not(unix))]
     if follower == "sim" {
@@ -422,6 +432,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
     )?;
     validate_test_fail_executor_startup(cli.test_fail_executor_startup, follower)?;
+    match std::env::var(armd::grasp_select::snapshot::SIM_CHORD_ONLY_ENV) {
+        Ok(raw) => {
+            armd::grasp_select::snapshot::validate_sim_chord_only_env(follower, Some(&raw))?;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!(
+                "{} must be valid UTF-8 and is only permitted with '--follower sim'",
+                armd::grasp_select::snapshot::SIM_CHORD_ONLY_ENV
+            )
+            .into());
+        }
+    }
     let feetech_opt_in = cli.feetech_qualification
         || std::env::var_os("ARMD_FEETECH_QUALIFICATION").is_some_and(|value| value == "1");
     use armd::rt_core::executor::FollowerRefusal;
@@ -507,6 +530,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if follower == "mock" && cli.follower_port.is_some() {
         return Err("--follower-port requires a hardware follower".into());
     }
+    if let Ok(raw) = std::env::var(armd::supervisor::mock_servo::MOCK_SERVO_ENV) {
+        if !raw.trim().is_empty() {
+            if follower == "mock" {
+                let active = armd::supervisor::mock_servo::MockServoModel::parse(
+                    &raw,
+                    config.arm_dof(),
+                    &config.home_positions,
+                )
+                .map_err(|e| format!("Invalid {}: {e}", armd::supervisor::mock_servo::MOCK_SERVO_ENV))?;
+                if active.is_some() {
+                    info!("Mock follower servo model enabled ({}={})", armd::supervisor::mock_servo::MOCK_SERVO_ENV, raw.trim());
+                }
+            } else {
+                warn!("{} is ignored for non-mock follower '--follower {follower}'", armd::supervisor::mock_servo::MOCK_SERVO_ENV);
+            }
+        }
+    }
     let period = Duration::from_secs_f64(1.0 / f64::from(config.control_frequency_hz));
     let port = match cli.port {
         Some(port) => port,
@@ -518,7 +558,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     // Resolve hardware device path once so cell validation and driver mounting use the exact same device.
-    let resolved_hw_device = resolve_hardware_follower_device(follower, cli.follower_port.as_deref());
+    let resolved_hw_device = resolve_hardware_follower_device(follower, cli.follower_port.as_deref(), &config);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let validated_robstride = if follower == "rebot-rs" {
+        Some(main_rsfs::prepare_robstride_startup(&config)?)
+    } else {
+        None
+    };
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let validated_fashionstar = if matches!(follower, "fashionstar" | "star-arm102") {
+        Some(main_rsfs::prepare_fashionstar_startup(
+            follower,
+            &config,
+            cli.follower_port.as_deref(),
+        )?)
+    } else {
+        None
+    };
     // Validate optional multi-arm cell config before binding ports or mounting hardware.
     let cell_context = resolve_cell_context(
         &cli,
@@ -701,15 +757,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .await
                                     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                             } else {
-                                supervisor.try_mount_startup_driver(Box::new(armd::driver::RobStrideArmDriver::new(
-                                    open()?,
-                                    (1..=6).collect(),
-                                ))).await?;
+                                let rs_cfg = validated_robstride.expect("RobStride config validated before mount");
+                                let driver = main_rsfs::open_robstride_driver(port, rs_cfg)?;
+                                supervisor.try_mount_startup_driver(Box::new(driver)).await?;
                             }
                             info!("Mounted {} on {}", follower, port);
                         }
                         #[cfg(not(target_os = "linux"))]
                         return Err(format!("{follower} requires Linux SocketCAN").into());
+                    }
+                    "fashionstar" | "star-arm102" => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let fs_cfg = validated_fashionstar.expect("FashionStar config validated before mount");
+                            let port = fs_cfg.port.clone();
+                            let baud_rate = fs_cfg.baud_rate;
+                            let driver = main_rsfs::open_fashionstar_driver(follower, fs_cfg)?;
+                            supervisor.try_mount_startup_driver(Box::new(driver)).await?;
+                            info!("Mounted {follower} on {port} ({baud_rate} baud, doc_based_unqualified)");
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        return Err(format!("{follower} requires Linux bounded half-duplex serial transport").into());
                     }
                     #[cfg(target_os = "linux")]
                     "so-arm100" | "so-arm101" => {

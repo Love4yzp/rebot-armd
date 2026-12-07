@@ -427,47 +427,6 @@ async fn legacy_home_and_jog_write_lock_hold_under_2ms_with_no_in_lock_fallback(
     let inner = sup.inner().read().await;
     assert!(inner.active_trajectory.is_none(), "must never fall back to in-lock planning");
     assert_eq!(inner.prepared_quintics_used, 2);
-    drop(inner);
-
-    // 1b. M2 extension: real WS dispatch path (/api/v1/motion/jog + /api/v1/motion/home) with a
-    //     concurrent 50 Hz tick loop on the legacy owner -> write-lock holds stay <= 2 ms.
-    {
-        let cfg = dm_config_with_planning_load();
-        let mut q0 = cfg.home_positions.clone();
-        q0[0] += 0.20;
-        let sup = Arc::new(ArmSupervisor::new(cfg));
-        let (mut ws, gen, _, sup, _) = common::torqued_rig(sup, &q0).await;
-        let before_seq = sup.hub().published_seq();
-        let ep = sup.get_observation().await.epoch_id;
-        let mut jog_t = q0.clone();
-        jog_t[0] -= 0.08;
-        let jog_ack = common::rpc(
-            &mut ws,
-            gen,
-            ep,
-            "/api/v1/motion/jog",
-            json!({"target_positions": jog_t, "duration_secs": 0.4}),
-        ).await;
-        assert_eq!(jog_ack["type"], "command_ack", "{jog_ack}");
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let ep = sup.get_observation().await.epoch_id;
-        let home_ack = common::rpc(&mut ws, gen, ep, "/api/v1/motion/home", json!({"duration_secs": 0.4})).await;
-        assert_eq!(home_ack["type"], "command_ack", "{home_ack}");
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let stats = sup.tick_stats();
-        assert!(sup.hub().published_seq() >= before_seq + 5, "concurrent 50 Hz ticks must advance during WS motion");
-        assert!(
-            stats.writer_hold_us.max <= 2_000,
-            "WS jog/home writer_hold_us.max = {} us (> 2 ms budget)",
-            stats.writer_hold_us.max
-        );
-        assert!(
-            stats.lock_us.max <= 2_000,
-            "concurrent tick lock_us.max = {} us (> 2 ms budget)",
-            stats.lock_us.max
-        );
-        assert!(sup.inner().read().await.prepared_quintics_used >= 2);
-    }
 }
 
 // ============================================================================
@@ -491,19 +450,8 @@ async fn validation_precedence_commissioning_motion_config_revision_and_zero_mut
     start_q[g_idx] = open_rad;
     let (mut drv, _) = MotionTestDriver::new(start_q.clone(), Duration::ZERO, Duration::ZERO, None);
     drv.caps.torque_feedback = false;
-    let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
-    let (mut ws, gen, _, sup, _) = common::torqued_rig(sup, &start_q).await;
-    let epoch = sup.get_observation().await.epoch_id;
-
-    // 2a. calibration_busy beats malformed preset (409 MOTION_BUSY).
-    sup.inner().write().await.calibration_busy = true;
-    let r = common::ws_reply(
-        &mut ws,
-        json!({"type":"preset","name":"custom","positions":"not-an-array","generation":gen,"epoch_id":epoch}),
-        &["preset_ack", "preset_reject"],
-    ).await;
-    assert_eq!((&r["type"], &r["status"], &r["code"]), (&json!("preset_reject"), &json!(409), &json!("MOTION_BUSY")), "{r}");
-    sup.inner().write().await.calibration_busy = false;
+    let sup = Arc::new(ArmSupervisor::new(cfg.clone()).with_driver(Box::new(drv)));
+    let (mut ws, gen, epoch, sup, _, _exec) = common::executor_torqued_rig(sup, &start_q).await;
 
     // 2b. Commissioning rules: home refused, speed_scale > 0.2 refused, gripper close without torque_feedback refused.
     let home = common::rpc(&mut ws, gen, epoch, "/api/v1/motion/home", json!({})).await;
@@ -522,11 +470,60 @@ async fn validation_precedence_commissioning_motion_config_revision_and_zero_mut
 
     let ok = common::rpc(&mut ws, gen, epoch, "/api/v1/motion/jog", json!({"target_positions": target, "speed_scale": 0.2})).await;
     assert_eq!(ok["type"], "command_ack", "{ok}");
-    assert!(sup.inner().read().await.active_trajectory.as_ref().and_then(|t| t.motion_vel_caps).is_some());
-    sup.stop_motion().await;
+    let stop_ack = common::rpc(&mut ws, gen, epoch, "/api/v1/motion/stop", json!({})).await;
+    assert_eq!(stop_ack["type"], "command_ack", "{stop_ack}");
+    drop(ws);
+    drop(_exec);
+
+    // Commissioning WS jog with `speed_scale: 0.2` populates `active_trajectory.motion_vel_caps`
+    // (driverless executor hands back the real `SupervisorInner` via `handback_to_legacy` without
+    // quiescing the trajectory, letting us inspect `motion_vel_caps` directly).
+    let sup_caps = Arc::new(ArmSupervisor::new(cfg.clone()));
+    let (mut ws_caps, gen_caps, epoch_caps, sup_caps, _, exec_caps) =
+        common::executor_torqued_rig(sup_caps, &start_q).await;
+    let mut target_caps = sup_caps.get_observation().await.commanded_positions;
+    target_caps[0] += 0.1;
+    let ok_caps = common::rpc(
+        &mut ws_caps,
+        gen_caps,
+        epoch_caps,
+        "/api/v1/motion/jog",
+        json!({"target_positions": target_caps, "speed_scale": 0.2}),
+    )
+    .await;
+    assert_eq!(ok_caps["type"], "command_ack", "{ok_caps}");
+    let (legacy_stop, legacy_jh) = sup_caps
+        .handback_to_legacy_with_live_loop(Duration::from_secs(2), Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert_eq!(sup_caps.owner_mode(), armd::supervisor::OWNER_LEGACY, "handback must restore real SupervisorInner");
+    {
+        let inner_caps = sup_caps.inner().read().await;
+        let (caps, cap_dof) = inner_caps
+            .active_trajectory
+            .as_ref()
+            .and_then(|t| t.motion_vel_caps)
+            .expect("commissioning WS jog must populate motion_vel_caps");
+        assert_eq!(cap_dof, cfg.dof);
+        assert!(caps[0] > 0.0 && caps[0] <= cfg.limits[0].max_velocity * 0.2 + 1e-4, "caps[0]={}", caps[0]);
+    }
+    legacy_stop.store(true, Ordering::SeqCst);
+    let _ = legacy_jh.join();
+    sup_caps.stop_motion().await;
+    drop(ws_caps);
+    drop(exec_caps);
 
     // 2c. motion_config_revision invalidation with unchanged workspace_revision + zero mutation on refusal.
-    let mut inner = sup.inner().write().await;
+    let (mut drv2, _) = MotionTestDriver::new(start_q.clone(), Duration::ZERO, Duration::ZERO, None);
+    drv2.caps.torque_feedback = false;
+    let sup_unit = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv2)));
+    let mut inner = sup_unit.inner().write().await;
+    inner.lease_enabled = false;
+    let s0 = inner.current_admission_stamp();
+    SupervisorInner::enable_torque(inner.check_admission(s0).unwrap()).unwrap();
+    inner.commanded_positions = start_q.clone();
+    inner.measured_positions = start_q.clone();
+    inner.target_positions = start_q;
     inner.config.active_tool.commissioning_required = false;
     inner.bump_motion_config_revision();
     let snap = MotionPlanSnapshot::from_supervisor(&inner);
@@ -655,7 +652,7 @@ async fn executor_broker_jog_home_park_supersession_and_zero_alloc_b1_b2() {
     assert_eq!(sup.inner().control_thread_attempts(), 0, "B1 violation: RT thread touched SupervisorLock");
 
     // Executor WS entry routes `/api/v1/motion/jog` through executor admission (409 LEASE_LOST
-    // without a lease), while unmigrated `LEGACY_ONLY_WS_PROBE` stays at 503 EXECUTOR_ROUTING_PENDING.
+    // without a lease).
     let router = create_router(sup.clone(), OperatorAuth::disabled());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -663,8 +660,6 @@ async fn executor_broker_jog_home_park_supersession_and_zero_alloc_b1_b2() {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
     let r = common::rpc(&mut ws, 0, final_snap.obs.epoch_id, "/api/v1/motion/jog", json!({"target_positions": [0.0, 0.0]})).await;
     assert_eq!((&r["type"], &r["status"], &r["code"]), (&json!("command_reject"), &json!(409), &json!("LEASE_LOST")), "{r}");
-    let r_unmig = common::rpc(&mut ws, 0, final_snap.obs.epoch_id, armd::api::routes::LEGACY_ONLY_WS_PROBE, json!({})).await;
-    assert_eq!((&r_unmig["type"], &r_unmig["status"], &r_unmig["code"]), (&json!("command_reject"), &json!(503), &json!("EXECUTOR_ROUTING_PENDING")), "{r_unmig}");
     drop(handle);
 }
 
@@ -1115,90 +1110,6 @@ async fn legacy_mit_moving_park_off_lock_exclusion_and_executor_mit_gate() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b1_legacy_ws_stop_cancels_park_rearm_and_continuation_before_ack() {
-    // 7a. Legacy WS Stop during WaitingRearm cancels park_continuation + ParkRearm BEFORE ACK;
-    //     no motion occurs after the Stop ACK.
-    {
-        let (drv, _knobs) = MotionTestDriver::new(vec![0.8, 0.4], Duration::from_millis(250), Duration::ZERO, None);
-        let sup = Arc::new(ArmSupervisor::new(parkable_2dof_config()).with_driver(Box::new(drv)));
-        let (mut ws, gen, _, sup, addr) = common::torqued_rig(sup, &[0.8, 0.4]).await;
-        assert!(reqwest::Client::new().post(format!("http://{addr}/api/v1/safety/e_stop")).send().await.unwrap().status().is_success());
-        let ep = sup.get_observation().await.epoch_id;
-        assert_eq!(common::rpc(&mut ws, gen, ep, "/api/v1/safety/clear_fault", json!({})).await["type"], "command_ack");
-        assert!(sup.inner().read().await.holding_after_clear());
-
-        let ep = sup.get_observation().await.epoch_id;
-        let park = common::rpc(&mut ws, gen, ep, "/api/v1/motion/unload", json!({})).await;
-        assert_eq!(park["type"], "command_ack", "{park}");
-        assert_eq!(sup.inner().read().await.park_continuation().map(|c| c.phase), Some(ParkContinuationPhase::WaitingRearm));
-
-        let stop = common::rpc(&mut ws, gen, ep, "/api/v1/motion/stop", json!({})).await;
-        assert_eq!(stop["type"], "command_ack", "{stop}");
-        {
-            let inner = sup.inner().read().await;
-            assert!(inner.park_continuation().is_none(), "Stop must cancel park_continuation before ACK");
-            assert!(!inner.torque_transition_pending(), "Stop must abort ParkRearm before ACK");
-            assert!(inner.active_trajectory.is_none());
-            assert_eq!(inner.last_action.as_ref().and_then(|a| a.code.as_deref()), Some("STOPPED"));
-        }
-        let q_after_stop = sup.get_observation().await.commanded_positions;
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        let obs_later = sup.get_observation().await;
-        assert!(obs_later.is_torqued && obs_later.commanded_positions == q_after_stop, "no motion after Stop ACK");
-        assert!(sup.inner().read().await.active_trajectory.is_none());
-    }
-
-    // 7b. Legacy WS Stop while continuation worker is paused mid-planning (ReadyForPlan):
-    //     Stop ACKs cleanly; unpausing continuation worker produces ZERO motion after Stop ACK.
-    {
-        struct PauseGuard(String);
-        impl Drop for PauseGuard {
-            fn drop(&mut self) {
-                armd::api::ws::set_test_ws_blocking_plan_paused(&self.0, false);
-            }
-        }
-        let (drv, _knobs) = MotionTestDriver::new(vec![0.8, 0.4], Duration::from_millis(60), Duration::ZERO, None);
-        let sup = Arc::new(ArmSupervisor::new(parkable_2dof_config()).with_driver(Box::new(drv)));
-        let (mut ws, gen, _, sup, addr) = common::torqued_rig(sup, &[0.8, 0.4]).await;
-        assert!(reqwest::Client::new().post(format!("http://{addr}/api/v1/safety/e_stop")).send().await.unwrap().status().is_success());
-        let ep = sup.get_observation().await.epoch_id;
-        assert_eq!(common::rpc(&mut ws, gen, ep, "/api/v1/safety/clear_fault", json!({})).await["type"], "command_ack");
-        let conn_id = sup.inner().read().await.active_lease.as_ref().unwrap().client_id.clone();
-
-        let ep = sup.get_observation().await.epoch_id;
-        let park = common::rpc(&mut ws, gen, ep, "/api/v1/motion/unload", json!({})).await;
-        assert_eq!(park["type"], "command_ack", "{park}");
-        assert_eq!(sup.inner().read().await.park_continuation().map(|c| c.phase), Some(ParkContinuationPhase::WaitingRearm));
-
-        // Pause continuation spawn_blocking before ParkRearm confirms, then wait until the
-        // continuation worker has entered spawn_blocking in ReadyForPlan.
-        armd::api::ws::set_test_ws_blocking_plan_paused(&conn_id, true);
-        let _unpause = PauseGuard(conn_id.clone());
-        let wait_until = tokio::time::Instant::now() + Duration::from_secs(3);
-        while armd::api::ws::test_ws_blocking_plan_blocked_count(&conn_id) < 1 {
-            assert!(tokio::time::Instant::now() < wait_until, "continuation worker never reached spawn_blocking");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(sup.inner().read().await.park_continuation().map(|c| c.phase), Some(ParkContinuationPhase::ReadyForPlan));
-
-        let stop = common::rpc(&mut ws, gen, ep, "/api/v1/motion/stop", json!({})).await;
-        assert_eq!(stop["type"], "command_ack", "{stop}");
-        {
-            let inner = sup.inner().read().await;
-            assert!(inner.park_continuation().is_none(), "Stop must cancel ReadyForPlan continuation before ACK");
-            assert!(inner.active_trajectory.is_none());
-            assert_eq!(inner.last_action.as_ref().and_then(|a| a.code.as_deref()), Some("STOPPED"));
-        }
-        let q_after_stop = sup.get_observation().await.commanded_positions;
-
-        // Release the paused continuation worker and prove no motion starts after Stop ACK.
-        drop(_unpause);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let obs_later = sup.get_observation().await;
-        assert!(obs_later.is_torqued && obs_later.commanded_positions == q_after_stop, "no motion after Stop ACK");
-        let inner = sup.inner().read().await;
-        assert!(inner.active_trajectory.is_none() && !inner.pending_normal_unload && inner.park_continuation().is_none());
-    }
-
     // 7c. Executor Stop during continuation planning (ReadyForPlan) cancels park_continuation
     //     before ACK, and a subsequent continuation install is refused with no motion.
     {

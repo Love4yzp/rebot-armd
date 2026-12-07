@@ -129,6 +129,8 @@ async fn m2_raw_broker_rejects_unregistered_client_ids_and_binds_client_to_lease
             gripper_calib_revision: None,
             power_budget_revision: None,
             macro_deadline: None,
+            measurement_ref_expires_at: None,
+            measurement_ref_return_joints: None,
             timeout_code: armd::safety::BoundedText::new("MACRO_TIMEOUT"),
             orientation_levelled: false,
             j7_intent_only: false,

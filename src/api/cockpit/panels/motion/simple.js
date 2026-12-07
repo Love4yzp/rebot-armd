@@ -166,7 +166,7 @@ function renderPoseUi() {
   $('pad-sxy').setAttribute('aria-label', S.poseMode ? t('pad.pose') : t('pad.move'));
 }
 function syncPoseMode() {
-  const next = !viewActive() && (S.poseLocked || S.shiftHeld); // view frame: rotation has its own stick
+  const next = !wristStickOn() && (S.poseLocked || S.shiftHeld); // the wrist stick carries rotation (Simple, every Cartesian family)
   if (next === S.poseMode) return;
   S.poseMode = next;
   C.axes.sxy = [0, 0]; C.axes.sp = 0; C.axes.sr = 0;
@@ -305,6 +305,7 @@ function setUi(ui) {
   const wasView = viewActive();
   S.ui = ui;
   if (viewActive() !== wasView) onFrameChange();
+  else applyFrame(); // the wrist stick follows the UI mode on every family
   document.body.classList.toggle('ui-simple', ui === 'simple');
   document.body.classList.toggle('ui-expert', ui === 'expert');
   for (const b of $('ui-seg').children) {

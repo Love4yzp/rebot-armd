@@ -332,6 +332,10 @@ pub enum ActionDiagKind {
     WorkspaceViolation {
         blob: u32,
     },
+    MultiviewEvidence {
+        evidence_from: ShortLabel<16>,
+        fallback_reason: Option<DiagStr>,
+    },
 }
 
 // Keep stream slots compact so a 512-slot ring fits well under 64 KiB.
@@ -451,6 +455,8 @@ pub(crate) struct ActionDiagEntry {
     geometry_id: Option<String>,
     violation_phase: Option<String>,
     reason: Option<String>,
+    evidence_from: Option<String>,
+    multiview_fallback_reason: Option<String>,
     blobs: Vec<DiagBlob>,
 }
 
@@ -515,6 +521,8 @@ impl ActionDiagEntry {
             geometry_id: None,
             violation_phase: None,
             reason: None,
+            evidence_from: None,
+            multiview_fallback_reason: None,
             blobs: Vec::new(),
         }
     }
@@ -817,6 +825,13 @@ impl ActionDiagEntry {
                     self.reason = detail.reason.clone();
                 }
             }
+            ActionDiagKind::MultiviewEvidence {
+                evidence_from,
+                fallback_reason,
+            } => {
+                self.evidence_from = Some(evidence_from.as_str().to_owned());
+                self.multiview_fallback_reason = fallback_reason.map(|r| self.resolve_str(r));
+            }
         }
     }
 
@@ -826,8 +841,13 @@ impl ActionDiagEntry {
     /// preserved just as on Legacy.
     pub(crate) fn apply_to_action(&self, a: &mut ActionStatus) {
         if a.state.as_str() != "done" {
-            if let Some(p) = self.phase {
-                a.phase = Some(p);
+            // Preserve the RT-owned `final_approach` phase emitted when a macro child
+            // enters its backlash approach segment; `apply_action_step` clears it when
+            // that child completes so subsequent off-RT macro phases apply normally.
+            if a.phase.as_deref() != Some("final_approach") {
+                if let Some(p) = self.phase {
+                    a.phase = Some(p);
+                }
             }
             if let Some(prog) = self.progress {
                 a.progress = prog;
@@ -850,6 +870,12 @@ impl ActionDiagEntry {
         }
         if self.width_source.is_some() {
             a.width_source.clone_from(&self.width_source);
+        }
+        if a.evidence_from.is_none() {
+            a.evidence_from = self.evidence_from.clone();
+        }
+        if a.multiview_fallback_reason.is_none() {
+            a.multiview_fallback_reason = self.multiview_fallback_reason.clone();
         }
         if a.align.is_none() {
             a.align = self.align.clone();

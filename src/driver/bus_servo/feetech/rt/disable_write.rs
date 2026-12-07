@@ -102,9 +102,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         &mut self,
         ctx: RequestedDisableContext,
         at: Instant,
+        tx: Tx,
     ) {
         if let Some(job) = self.rt_scheduled_disable_job(ctx) {
-            self.rt_record_disable_dispatch(job, job.mask, at);
+            self.rt_record_disable_dispatch(job, job.mask, at, tx);
         }
     }
 
@@ -216,14 +217,22 @@ impl<T: Transport> FeetechArmDriver<T> {
         };
         match tx {
             Tx::Proven { at } | Tx::Unproven { at } => {
-                self.rt_record_disable_dispatch(job, mask, at);
+                self.rt_record_disable_dispatch(job, mask, at, tx);
                 Ok(())
             }
             Tx::NotSent(reason) => ignore_deferral(reason),
         }
     }
 
-    pub(super) fn rt_record_disable_dispatch(&mut self, job: Transition, mask: u64, at: Instant) {
+    pub(super) fn rt_record_disable_dispatch(
+        &mut self,
+        job: Transition,
+        mask: u64,
+        at: Instant,
+        tx: Tx,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = tx;
         // Repeated protective writes keep the first Off read while the second is awaited.
         let kept = if job.protective() { self.disable_dispatched_mask & mask } else { 0 };
         self.rt.sequence.invalidate(mask & !kept);
@@ -235,6 +244,25 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
         }
         self.disable_dispatched_mask |= mask;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.shadow_staging.is_enabled() {
+            #[cfg(any(test, feature = "testing"))]
+            crate::torque::shadow_tap::shadow_work_counters::inc_history_write();
+            let seq = self.rt.disable_dispatch_seq.wrapping_add(1).max(1);
+            self.rt.disable_dispatch_seq = seq;
+            let slot = (seq.wrapping_sub(1) as usize) & 7;
+            self.rt.disable_dispatch_history[slot] = Some(crate::driver::ShadowDisableDispatch {
+                kind: if job.protective() {
+                    crate::torque::WriteKind::DisableProtective
+                } else {
+                    crate::torque::WriteKind::DisableRequested
+                },
+                mask,
+                at,
+                seq,
+                proven: matches!(tx, Tx::Proven { .. }),
+            });
+        }
         self.rt.transition = Some(Transition {
             phase: if job.shutdown_rest() { Phase::ShutdownVerify } else { Phase::Verify },
             retry_after: (!job.shutdown_rest()).then_some(at + FIRST_PROOF_WINDOW),

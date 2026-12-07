@@ -261,9 +261,11 @@ impl ArmSupervisor {
                     match rx.recv_timeout(wait) {
                         Ok((step, completed_at)) if completed_at < hard_deadline => step,
                         Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            self.torque_shadow.record_contended_staging_loss(1);
                             LegacyPanicDisableStep::Outcome(PanicDisableOutcome::TimedOut)
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            self.torque_shadow.record_contended_staging_loss(1);
                             LegacyPanicDisableStep::Outcome(PanicDisableOutcome::Failed(
                                 "panic-disable helper thread disconnected".into(),
                             ))
@@ -286,6 +288,7 @@ impl ArmSupervisor {
                             return LegacyPanicDisableStep::Outcome(PanicDisableOutcome::NoDriver);
                         }
                     }
+                    self.torque_shadow.record_contended_staging_loss(1);
                     LegacyPanicDisableStep::Outcome(PanicDisableOutcome::Failed(format!(
                         "failed to spawn bounded panic-disable helper thread: {e}"
                     )))

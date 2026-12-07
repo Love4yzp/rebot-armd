@@ -37,9 +37,7 @@ use armd::mit::{
 use armd::model::ArmConfig;
 use armd::protocol::damiao::{self, DamiaoLimits};
 use armd::rt_core::executor::ExecutorConfig;
-use armd::rt_core::requests::config::{
-    ConfigReply, ConfigRequest, CALIBRATION_PENDING_MARKER_NAME,
-};
+use armd::rt_core::requests::config::{ConfigReply, ConfigRequest};
 use armd::supervisor_lock::HoldKind;
 use armd::transport::{CanFrame, CanRxTime, CanTransport, TransportError};
 use armd::{ArmSupervisor, OperatorAuth};
@@ -47,13 +45,6 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 const SW_VER: u32 = 0x3831_3037;
-
-fn pending_commit_marker_path(calib_path: &std::path::Path) -> std::path::PathBuf {
-    calib_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(CALIBRATION_PENDING_MARKER_NAME)
-}
 
 fn b601_limits() -> Vec<DamiaoLimits> {
     ArmConfig::rebot_dm()
@@ -437,26 +428,6 @@ impl CanTransport for Sg2002WallBus {
     }
 }
 
-fn max_zero_progress_gap(per_release: &[usize]) -> usize {
-    let Some(first) = per_release.iter().position(|&c| c > 0) else {
-        return per_release.len();
-    };
-    let Some(last) = per_release.iter().rposition(|&c| c > 0) else {
-        return per_release.len();
-    };
-    let mut cur = 0usize;
-    let mut best = 0usize;
-    for &c in &per_release[first..=last] {
-        if c == 0 {
-            cur += 1;
-            best = best.max(cur);
-        } else {
-            cur = 0;
-        }
-    }
-    best
-}
-
 fn build_sg2002_driver(bus: Sg2002WallBus) -> DamiaoArmDriver<Sg2002WallBus> {
     let limits = b601_limits();
     let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
@@ -475,6 +446,7 @@ fn build_sg2002_driver(bus: Sg2002WallBus) -> DamiaoArmDriver<Sg2002WallBus> {
     dm
 }
 
+#[allow(dead_code)]
 fn assert_sg2002_write_holds_bounded(
     holds: &[armd::supervisor_lock::HoldRecord],
     label: &str,
@@ -633,17 +605,9 @@ async fn sg2002_legacy_mit_timeout_dry_run_and_write_meet_latency_and_guard_boun
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // --- Phase 1: Dry-run readback of J1–J6 (must complete in < 1 s) ---
+    // Legacy WS calibration dispatch arm was removed (ExecutorOnly); verify legacy owner fails closed.
     let epoch = sup.get_observation().await.epoch_id;
-    bus.clear_metrics();
-    skipped_releases.store(0, Ordering::Release);
-    max_release_gap_us.store(0, Ordering::Release);
-    sup.inner().set_hold_history_enabled(true);
-    measure_window.store(true, Ordering::Release);
-    let ticks_before_dry = ticks.load(Ordering::Acquire);
-    let dry_start = Instant::now();
-
-    let dry_ack = common::rpc(
+    let dry_rej = common::rpc(
         &mut ws,
         gen,
         epoch,
@@ -651,83 +615,11 @@ async fn sg2002_legacy_mit_timeout_dry_run_and_write_meet_latency_and_guard_boun
         json!({ "joints": [1, 2, 3, 4, 5, 6], "dry_run": true }),
     )
     .await;
+    assert_eq!(dry_rej["type"], "command_reject", "{dry_rej}");
+    assert_eq!(dry_rej["status"], 503, "{dry_rej}");
+    assert_eq!(dry_rej["code"], "EXECUTOR_UNAVAILABLE", "{dry_rej}");
 
-    let dry_elapsed = dry_start.elapsed();
-    measure_window.store(false, Ordering::Release);
-    let ticks_after_dry = ticks.load(Ordering::Acquire);
-    let dry_holds = sup.inner().take_hold_history();
-    let dry_skipped = skipped_releases.load(Ordering::Acquire);
-    let dry_max_gap_us = max_release_gap_us.load(Ordering::Acquire);
-    let dry_max_write_hold = dry_holds
-        .iter()
-        .filter(|h| h.kind == HoldKind::Write)
-        .map(|h| h.hold())
-        .max()
-        .unwrap_or(Duration::ZERO);
-    let (dry_rx_p50, dry_tx_p50, dry_progress_gap, dry_max_reg_tx) = bus.with(|s| {
-        (
-            median_u64(&s.rx_drain_samples_us),
-            median_u64(&s.tx_frame_samples_us),
-            max_zero_progress_gap(&s.comm_tx_by_release),
-            s.reg_tx_by_release.iter().copied().max().unwrap_or(0),
-        )
-    });
-
-    println!(
-        "[SG2002-COMM dry_run J1-J6] elapsed_ms={:.2} releases={} skipped={} max_write_hold_us={} rx_p50_us={} tx_p50_us={} max_zero_progress_gap={} max_reg_tx_per_release={} max_gap_us={}",
-        dry_elapsed.as_secs_f64() * 1e3,
-        ticks_after_dry - ticks_before_dry,
-        dry_skipped,
-        dry_max_write_hold.as_micros(),
-        dry_rx_p50,
-        dry_tx_p50,
-        dry_progress_gap,
-        dry_max_reg_tx,
-        dry_max_gap_us,
-    );
-
-    assert_eq!(dry_ack["type"], "command_ack", "expected dry_run command_ack: {dry_ack}");
-    assert_eq!(dry_ack["dry_run"], true, "{dry_ack}");
-    let rb = dry_ack["readback"].as_array().expect("readback array");
-    assert_eq!(rb.len(), 6, "{dry_ack}");
-    for (idx, item) in rb.iter().enumerate() {
-        assert_eq!(item["joint"].as_u64(), Some((idx + 1) as u64), "{item}");
-        assert_eq!(item["timeout_raw"].as_u64(), Some(0), "{item}");
-    }
-    assert!(
-        (1_000..=1_500).contains(&dry_rx_p50),
-        "SG2002 RX drain p50 must be 1.0–1.5 ms (got {dry_rx_p50} us)"
-    );
-    assert!(
-        (400..=600).contains(&dry_tx_p50),
-        "SG2002 TX frame p50 must be 0.4–0.6 ms (got {dry_tx_p50} us)"
-    );
-    assert!(
-        dry_elapsed < Duration::from_secs(1),
-        "SG2002 dry-run J1–J6 MUST complete in < 1 s (got {dry_elapsed:?})"
-    );
-    assert_eq!(dry_skipped, 0, "expected 0 skipped releases during dry-run");
-    assert_sg2002_write_holds_bounded(&dry_holds, "dry-run");
-    assert!(
-        dry_progress_gap < 2,
-        "commissioning must make progress at least every 2 releases (max gap={dry_progress_gap})"
-    );
-    assert!(
-        dry_max_reg_tx <= 4,
-        "per-release register TX must stay bounded <= 4 (got {dry_max_reg_tx})"
-    );
-
-    // --- Phase 2: Write 0 -> 2000 for J1–J6 (must complete all Applied in < 2 s) ---
-    let epoch = sup.get_observation().await.epoch_id;
-    bus.clear_metrics();
-    skipped_releases.store(0, Ordering::Release);
-    max_release_gap_us.store(0, Ordering::Release);
-    sup.inner().set_hold_history_enabled(true);
-    measure_window.store(true, Ordering::Release);
-    let ticks_before_wr = ticks.load(Ordering::Acquire);
-    let wr_start = Instant::now();
-
-    let wr_ack = common::rpc(
+    let wr_rej = common::rpc(
         &mut ws,
         gen,
         epoch,
@@ -735,96 +627,9 @@ async fn sg2002_legacy_mit_timeout_dry_run_and_write_meet_latency_and_guard_boun
         json!({ "joints": [1, 2, 3, 4, 5, 6], "timeout_counts": 2000, "dry_run": false }),
     )
     .await;
-
-    let wr_elapsed = wr_start.elapsed();
-    measure_window.store(false, Ordering::Release);
-    let ticks_after_wr = ticks.load(Ordering::Acquire);
-    let wr_holds = sup.inner().take_hold_history();
-    sup.inner().set_hold_history_enabled(false);
-    let wr_skipped = skipped_releases.load(Ordering::Acquire);
-    let wr_max_gap_us = max_release_gap_us.load(Ordering::Acquire);
-    let wr_max_write_hold = wr_holds
-        .iter()
-        .filter(|h| h.kind == HoldKind::Write)
-        .map(|h| h.hold())
-        .max()
-        .unwrap_or(Duration::ZERO);
-    let (wr_rx_p50, wr_tx_p50, wr_progress_gap, wr_max_reg_tx, flash_writes) = bus.with(|s| {
-        (
-            median_u64(&s.rx_drain_samples_us),
-            median_u64(&s.tx_frame_samples_us),
-            max_zero_progress_gap(&s.comm_tx_by_release),
-            s.reg_tx_by_release.iter().copied().max().unwrap_or(0),
-            s.tx_log
-                .iter()
-                .filter(|f| f.id == 0x7FF && f.data[2] == 0xAA)
-                .count(),
-        )
-    });
-
-    println!(
-        "[SG2002-COMM write 0->2000 J1-J6] elapsed_ms={:.2} releases={} skipped={} max_write_hold_us={} rx_p50_us={} tx_p50_us={} max_zero_progress_gap={} max_reg_tx_per_release={} max_gap_us={} flash_writes={}",
-        wr_elapsed.as_secs_f64() * 1e3,
-        ticks_after_wr - ticks_before_wr,
-        wr_skipped,
-        wr_max_write_hold.as_micros(),
-        wr_rx_p50,
-        wr_tx_p50,
-        wr_progress_gap,
-        wr_max_reg_tx,
-        wr_max_gap_us,
-        flash_writes,
-    );
-
-    assert_eq!(wr_ack["type"], "command_ack", "expected write command_ack: {wr_ack}");
-    assert_eq!(wr_ack["dry_run"], false, "{wr_ack}");
-    assert_eq!(wr_ack["timeout_counts"], 2000, "{wr_ack}");
-    let comm = wr_ack["commissioning"].as_array().expect("commissioning array");
-    assert_eq!(comm.len(), 6, "{wr_ack}");
-    for (idx, item) in comm.iter().enumerate() {
-        assert_eq!(item["before"]["joint"].as_u64(), Some((idx + 1) as u64), "{item}");
-        assert_eq!(item["readback"]["joint"].as_u64(), Some((idx + 1) as u64), "{item}");
-        assert_eq!(item["written_raw"].as_u64(), Some(2000), "{item}");
-        assert_eq!(item["ack_raw"].as_u64(), Some(2000), "{item}");
-        assert_eq!(item["before"]["timeout_raw"].as_u64(), Some(0), "{item}");
-        assert_eq!(item["readback"]["timeout_raw"].as_u64(), Some(2000), "{item}");
-    }
-    bus.with(|s| {
-        for j in 0..6 {
-            assert_eq!(
-                s.motors[j].timeout_counts, 2000,
-                "motor {} RID_TIMEOUT must be 2000",
-                j + 1
-            );
-        }
-    });
-    assert_eq!(flash_writes, 0, "RAM-only commissioning must emit 0 flash writes");
-    assert!(
-        !pending_commit_marker_path(&calib_path).exists(),
-        ".calibration_commit.pending must be cleaned up after all 6 joints applied"
-    );
-    assert!(
-        (1_000..=1_500).contains(&wr_rx_p50),
-        "SG2002 RX drain p50 must be 1.0–1.5 ms (got {wr_rx_p50} us)"
-    );
-    assert!(
-        (400..=600).contains(&wr_tx_p50),
-        "SG2002 TX frame p50 must be 0.4–0.6 ms (got {wr_tx_p50} us)"
-    );
-    assert!(
-        wr_elapsed < Duration::from_secs(2),
-        "SG2002 write 0->2000 J1–J6 MUST complete in < 2 s (got {wr_elapsed:?})"
-    );
-    assert_eq!(wr_skipped, 0, "expected 0 skipped releases during write");
-    assert_sg2002_write_holds_bounded(&wr_holds, "write 0->2000");
-    assert!(
-        wr_progress_gap < 2,
-        "commissioning must make progress at least every 2 releases (max gap={wr_progress_gap})"
-    );
-    assert!(
-        wr_max_reg_tx <= 4,
-        "per-release register TX must stay bounded <= 4 (got {wr_max_reg_tx})"
-    );
+    assert_eq!(wr_rej["type"], "command_reject", "{wr_rej}");
+    assert_eq!(wr_rej["status"], 503, "{wr_rej}");
+    assert_eq!(wr_rej["code"], "EXECUTOR_UNAVAILABLE", "{wr_rej}");
 
     stop_flag.store(true, Ordering::Relaxed);
     let _ = ticker_jh.await;

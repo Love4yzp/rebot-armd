@@ -1014,7 +1014,7 @@ mod tests {
 
         // Now verify `MotorZeroWriteVerify` obeys `tx_remaining == 0` (0 set-zero TX).
         use crate::rt_core::config_iface::{
-            CandidateId, ConfigAuthority, ConfigDomain, ConfigProposal, Reserved,
+            CandidateId, ConfigDomain, ConfigProposal, Reserved,
         };
         core.config.resting_pose = None;
         let cal_rev = core.revision(ConfigDomain::Calibration);

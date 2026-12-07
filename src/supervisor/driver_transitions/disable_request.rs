@@ -765,6 +765,7 @@ impl SupervisorInner {
         self.mit_torque_off_inner(emit_mit_shadow);
         self.torque_intent = TorqueIntent::Off;
         self.is_torqued = false;
+        self.clear_jog_echo_rt();
         self.pending_rearm = false;
         self.disable_pending = false;
         self.active_disable_kind = None;

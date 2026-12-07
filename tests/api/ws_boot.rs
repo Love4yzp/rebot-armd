@@ -59,7 +59,8 @@ async fn open(addr: std::net::SocketAddr) -> TestSocket {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boot_id_on_observations_and_lease_replies_stable_across_reconnects() {
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
-    let (mut ctl, generation, epoch, _sup, addr) = common::torqued_rig(sup, &INSPECT).await;
+    let (mut ctl, generation, epoch, _sup, addr, _exec) =
+        common::executor_torqued_rig(sup, &INSPECT).await;
 
     // Read-only viewer: its first observation already carries the id.
     let mut viewer = open(addr).await;

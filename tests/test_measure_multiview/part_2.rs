@@ -69,8 +69,19 @@ impl ArmDriver for QueuedFeedbackArm {
         }
         Ok(s)
     }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        self.inner.read_cached_joint_states_into(out)?;
+        let step = self.ctrl.lock().unwrap().applied_step;
+        for (i, js) in out.iter_mut().enumerate().take(7) {
+            js.position += step[i];
+        }
+        Some(())
+    }
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> { self.inner.write_joint_targets(targets) }
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> { self.inner.set_torque(enabled) }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext() }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext_mut() }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for QueuedFeedbackArm {
@@ -79,9 +90,16 @@ impl armd::driver::JointModeExt for QueuedFeedbackArm {
 }
 
 async fn rig_with_driver(config: ArmConfig, driver: Box<dyn ArmDriver>) -> Rig {
+    let mut config = config;
+    config.lease_timeout_ms = config.lease_timeout_ms.max(120_000);
     let (cam, _, look) = geometry(&config);
-    let sup = Arc::new(ArmSupervisor::new(config));
-    sup.inner().write().await.driver = Some(armd::supervisor_lock::DriverSlot::legacy(driver));
+    let sup = Arc::new(ArmSupervisor::new(config).with_driver(driver));
+    {
+        let mut inner = sup.inner().write().await;
+        inner.commanded_positions = START.to_vec();
+        inner.measured_positions = START.to_vec();
+        inner.target_positions = START.to_vec();
+    }
     let scene = Scene::new(0.0, vec![BoxObj { xy: [look[0], look[1]], yaw: 0.3, size: [0.05, 0.03, HEIGHT] }]);
     let vision = Arc::new(FakeVision { sup: sup.clone(), cam, scene: Arc::new(scene), hide_after_start: AtomicBool::new(false), frame: AtomicU64::new(0),
         snapshots: AtomicU64::new(0), snapshot_delay_ms: AtomicU64::new(0), trigger_delay_ms: AtomicU64::new(0), freeze_snapshot: AtomicBool::new(false),
@@ -93,22 +111,21 @@ async fn rig_with_driver(config: ArmConfig, driver: Box<dyn ArmDriver>) -> Rig {
         gray_trigger_timeouts: AtomicU64::new(0), on_gray_trigger_timeout: Mutex::new(None),
         hold_supported: AtomicBool::new(true), holds: AtomicU64::new(0), releases: Mutex::new(Vec::new()), held: AtomicBool::new(false),
         hold_restart_after: AtomicU64::new(0), release_args: Mutex::new(Vec::new()), hold_clients: Mutex::new(Vec::new()), on_trigger: Mutex::new(None), contours: AtomicBool::new(false) });
+    let exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start RT executor");
     let deps = GraspDeps { source: vision.clone(), setup_path: None };
     let router = armd::api::create_router_with(sup.clone(), armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), deps, armd::OperatorAuth::disabled());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop { interval.tick().await; ticker.tick(0.02).await; }
-    });
+    let server = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
     let (mut ws, generation) = common::controller(addr).await;
-    let epoch = sup.get_observation().await.epoch_id;
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    let epoch = sup.get_observation().await.epoch_id;
-    Rig { sup, vision, ws, generation, epoch }
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    Rig { sup, vision, ws, generation, epoch, _exec: Some(exec), server }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -319,12 +336,18 @@ impl ArmDriver for FrozenFeedbackArm {
     fn is_enabled(&self) -> bool { self.inner.is_enabled() }
     fn feedback_ages(&self) -> Vec<Option<Duration>> { self.inner.feedback_ages() }
     fn feedback_seqs(&self) -> Vec<u64> { vec![self.seq; 7] }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        self.inner.read_cached_joint_states_into(out)
+    }
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
         if !self.frozen.load(Ordering::SeqCst) { self.seq += 1; }
         self.inner.read_joint_states()
     }
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> { self.inner.write_joint_targets(targets) }
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> { self.inner.set_torque(enabled) }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext() }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext_mut() }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for FrozenFeedbackArm {
@@ -387,7 +410,7 @@ async fn r2_m6_executor_and_legacy_multiview_publish_measurement_before_terminal
     // `action.measurement` (height_m within 3 mm of HEIGHT, method == "motion_stereo")
     // BEFORE the terminal is delivered!
 
-    // 1) Legacy owner
+    // 1) WS /api/v1/action/measure_multiview on Executor owner
     {
         let mut r = rig(ArmConfig::rebot_dm()).await;
         r.sup.start_dispatcher().unwrap();
@@ -530,4 +553,64 @@ async fn r2_m6_executor_and_legacy_multiview_publish_measurement_before_terminal
 
         handle.stop_and_join();
     }
+}
+
+#[test]
+fn object_result_prefers_top_band_for_tall_objects_and_falls_back_to_mid_height() {
+    use armd::mview_stereo::footprint::{Footprint, Grade};
+    use armd::mview_stereo::ObjectMeasure;
+
+    let make_fp = || Footprint {
+        length_m: 0.095,
+        width_m: 0.065,
+        centroid_m: [0.30, 0.0, 0.06],
+        top_z_m: 0.12,
+        yaw_deg: 25.0,
+        yaw_determinate: true,
+        views: vec![0, 1, 2],
+        source: "seg_mask",
+        length_confidence: Grade::Low,
+        width_confidence: Grade::Low,
+        view_spans_m: vec![[0.095, 0.065]; 3],
+        height_sensitivity_m: [0.06, 0.02],
+        max_ray_angle_deg: 35.0,
+        rejected: Vec::new(),
+        view_shifts_m: vec![[0.0, 0.0]; 3],
+        chord_length_m: 0.095,
+        chord_width_m: 0.065,
+    };
+    let make_m = |height_m: f64, footprint_method: &'static str, n_top_band_points: usize| ObjectMeasure {
+        centroid_m: [0.30, 0.0, 0.5 * height_m],
+        top_z_m: height_m,
+        height_m,
+        width_m: 0.050,
+        length_m: 0.051,
+        yaw_deg: 0.0,
+        n_points: 40,
+        n_edge_points: 20,
+        n_top_points: 30,
+        reproj_rms_px: 0.2,
+        points: Vec::new(),
+        top_method: "cluster",
+        footprint_method,
+        n_top_band_points,
+    };
+
+    let fp = Ok(make_fp());
+    // Tall object (120 mm) with valid top-band outline -> uses top_band, ignoring smeared mid-height seg_mask.
+    let tall_ok = mm::object_result(&make_m(0.12, "top_band", 20), &fp);
+    assert_eq!(tall_ok.footprint_source, "top_band");
+    assert_eq!(tall_ok.footprint_method, "top_band");
+    assert!((tall_ok.m.width_m - 0.050).abs() < 1e-9 && (tall_ok.m.length_m - 0.051).abs() < 1e-9);
+
+    // Tall object (120 mm) with too few top-band points -> falls back to mid-height seg_mask.
+    let tall_sparse = mm::object_result(&make_m(0.12, "all_points", 0), &fp);
+    assert_eq!(tall_sparse.footprint_source, "seg_mask");
+    assert_eq!(tall_sparse.footprint_method, "mid_height");
+    assert!((tall_sparse.m.length_m - 0.095).abs() < 1e-9);
+
+    // Low object (34 mm banana) -> keeps mid-height seg_mask.
+    let low = mm::object_result(&make_m(0.034, "top_band", 20), &fp);
+    assert_eq!(low.footprint_source, "seg_mask");
+    assert_eq!(low.footprint_method, "mid_height");
 }

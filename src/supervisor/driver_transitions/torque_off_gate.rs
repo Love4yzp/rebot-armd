@@ -287,6 +287,7 @@ impl SupervisorInner {
             let _ = self.safety.set_torque(false)?;
         }
         self.reset_gripper_stall();
+        self.clear_jog_echo_rt();
         self.gripper_hold_vel_ceiling = None;
         if self.driver.is_none() { self.measured_velocities.fill(0.0); }
         Ok(())
@@ -298,6 +299,7 @@ impl SupervisorInner {
             self.safety.set_torque_rt(false)?;
         }
         self.reset_gripper_stall();
+        self.clear_jog_echo_rt();
         self.gripper_hold_vel_ceiling = None;
         if self.driver.is_none() {
             self.measured_velocities.fill(0.0);
@@ -472,17 +474,6 @@ impl SupervisorInner {
         })
     }
 
-    /// Starts a torque-enable transition without waiting for its confirmation (the RT's
-    /// `commit_transition`). Requires a valid [`AdmissionStamp`] checked first under the owner lock
-    /// and drives the single authoritative budgeted enable reducer (`Enable -> Validate -> Armed | FailedHold`)
-    /// carrying live [`EnableAuthority`] checks (lease generation, owner conn, epoch) into `FailedHold`.
-    pub(crate) fn begin_enable_torque_transition(
-        admitted: Admitted<'_>,
-    ) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
-        let req_id = admitted.stamp().request_id;
-        Self::begin_enable_torque_transition_with_seq(admitted, req_id)
-    }
-
     pub(crate) fn begin_enable_torque_transition_with_seq(
         admitted: Admitted<'_>,
         client_seq: u64,
@@ -526,8 +517,7 @@ impl SupervisorInner {
             stop_gen: s.stop_gen,
         };
         let (was_torqued, prev_gripper_cmd, mit_qualified) = this.enable_prepare_rt(Some(authority))?;
-        let _ = now;
-        match this.start_enable_reducer(
+        let res = match this.start_enable_reducer(
             EnableOrigin::BrokerTransition,
             was_torqued,
             prev_gripper_cmd,
@@ -538,7 +528,9 @@ impl SupervisorInner {
             EnableStepOutcome::Armed(_) => Ok(()),
             EnableStepOutcome::Failed { rt_code, .. } => Err(rt_code),
             EnableStepOutcome::Pending { .. } => Err("INTERNAL"),
-        }
+        };
+        let _ = this.jog_gen_now_at(now);
+        res
     }
 
     /// Driverless immediate torque-disable on RT (zero-alloc, exempt from `Admitted`).
@@ -564,7 +556,9 @@ impl SupervisorInner {
                 });
         }
         self.disable_accepted();
-        self.torque_off_finish_rt()
+        let res = self.torque_off_finish_rt();
+        let _ = self.jog_gen_now_at(now);
+        res
     }
 
     pub(in crate::supervisor) fn begin_enable_torque_transition_inner(
@@ -610,6 +604,7 @@ impl SupervisorInner {
                     self.torque_shadow
                         .enqueue(crate::torque::shadow::ShadowInputKind::EnableStart {
                             live_op_id,
+                            enable_deadline_at: None,
                             live_refusal: Some(live_refusal),
                             live_intent: self.shadow_live_intent(),
                             live_is_torqued: self.is_torqued,
@@ -854,6 +849,7 @@ impl SupervisorInner {
                     };
                     let ctx = mint_spec.mint_at(requested_at);
                     drv.tx_mut().set_disable_authority(None, active_lease_gen);
+                    let prev_dispatched_mask = drv.disable_dispatched_mask();
                     let res = with_requested_disable_context(drv, Some(ctx), |d| {
                         if broker_owned || rt_executor_owned || d.supports_rt_executor().is_ok() {
                             d.begin_disable_torque_budgeted(disable_kind, 0)
@@ -873,7 +869,14 @@ impl SupervisorInner {
                         &mut bounds_buf,
                     );
                     #[cfg(not(target_arch = "wasm32"))]
-                    shadow_rt.drain_from_driver(drv);
+                    shadow_rt.tap_driver_torque_progress_post_call(
+                        drv,
+                        crate::torque::WriteKind::DisableRequested,
+                        prev_dispatched_mask,
+                        &res,
+                        dof,
+                        post_now,
+                    );
                     (res, requested_at, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask, snap)
                 }) {
                     Ok(v) => Ok(v),

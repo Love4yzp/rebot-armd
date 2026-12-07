@@ -1,0 +1,237 @@
+{
+  "_note": "FashionStar / Star ARM102 (--follower fashionstar or --follower star-arm102), 6 arm joints. Status: doc_based_unqualified — NOT VERIFIED ON HARDWARE. Admitted on Linux for bench bring-up with doc_based_unqualified notice. All limits, signs, zeros, clearance, URDF geometry, and serial parameters below are placeholders that must be measured before motion.",
+  "_qualification_status": "doc_based_unqualified",
+  "_urdf_placeholder": "../kits/fashionstar/profile/star_arm102.placeholder.urdf",
+  "_measure_before_motion": {
+    "limits": "measure before motion — placeholder ±1.57 rad and 1.0 rad/s; measure mechanical travel, safe speed, and acceleration on hardware",
+    "signs": "measure before motion — joint rotation signs vs arm convention are unverified; verify J1..J6 physical direction on hardware",
+    "zeros": "measure before motion — driver defaults to 12-bit magnetic encoder center 2048 (0..4095) and home_positions [0..0]; measure mechanical zero pose per joint on hardware",
+    "clearance": "measure before motion — kinematics, gravity_model, and workspace are omitted (null) until physical link geometry, end-effector envelope, floor_z_m, and self-collision clearances are measured on hardware",
+    "urdf": "measure before motion — kits/fashionstar/profile/star_arm102.placeholder.urdf contains placeholder geometry and inertials only; replace with measured values and set urdf_sha256 before enabling Urdf kinematics/gravity",
+    "resting_pose": "measure before motion — omitted (null) so automatic torque release is forbidden until folded rest pose is measured on hardware",
+    "servo_ids": "measure on hardware — driver expects 6 unique servo IDs (default [1, 2, 3, 4, 5, 6]); verify programmed bus IDs with read-only Ping (0x01) before enabling",
+    "serial_port_and_baud": "measure on hardware — CLI default port is /dev/ttyUSB0 and documented default baud is 115200; verify physical port, baud rate, and half-duplex adapter timing on hardware",
+    "angle_command_params": "measure on hardware — CMD_SET_SERVO_ANGLE (0x08) defaults to interval_ms=20 and power_limit=1000; verify ACK semantics and power=0 vs nonzero power meaning on hardware",
+    "power_and_termination": "measure on hardware — verify servo supply voltage/current rating from labels, common ground, and RS485 termination or TTL half-duplex pull-up"
+  },
+  "profile_id": "star_arm102",
+  "profile_version": 1,
+  "dof": 6,
+  "joint_names": [
+    "joint_1",
+    "joint_2",
+    "joint_3",
+    "joint_4",
+    "joint_5",
+    "joint_6"
+  ],
+  "limits": [
+    {
+      "name": "joint_1",
+      "min_position": -1.57,
+      "max_position": 1.57,
+      "max_velocity": 1.0,
+      "max_acceleration": 2.0
+    },
+    {
+      "name": "joint_2",
+      "min_position": -1.57,
+      "max_position": 1.57,
+      "max_velocity": 1.0,
+      "max_acceleration": 2.0
+    },
+    {
+      "name": "joint_3",
+      "min_position": -1.57,
+      "max_position": 1.57,
+      "max_velocity": 1.0,
+      "max_acceleration": 2.0
+    },
+    {
+      "name": "joint_4",
+      "min_position": -1.57,
+      "max_position": 1.57,
+      "max_velocity": 1.0,
+      "max_acceleration": 2.0
+    },
+    {
+      "name": "joint_5",
+      "min_position": -1.57,
+      "max_position": 1.57,
+      "max_velocity": 1.0,
+      "max_acceleration": 2.0
+    },
+    {
+      "name": "joint_6",
+      "min_position": -1.57,
+      "max_position": 1.57,
+      "max_velocity": 1.0,
+      "max_acceleration": 2.0
+    }
+  ],
+  "home_positions": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "lease_timeout_ms": 2500,
+  "max_temperature": 70.0,
+  "control_frequency_hz": 50,
+  "planned_max_velocity": 0.3,
+  "control_mode": [
+    {
+      "mode": "position",
+      "vendor": "fashionstar",
+      "runtime_modes": [],
+      "limits": {
+        "interval_ms": 20,
+        "power_limit": 1000
+      }
+    },
+    {
+      "mode": "position",
+      "vendor": "fashionstar",
+      "runtime_modes": [],
+      "limits": {
+        "interval_ms": 20,
+        "power_limit": 1000
+      }
+    },
+    {
+      "mode": "position",
+      "vendor": "fashionstar",
+      "runtime_modes": [],
+      "limits": {
+        "interval_ms": 20,
+        "power_limit": 1000
+      }
+    },
+    {
+      "mode": "position",
+      "vendor": "fashionstar",
+      "runtime_modes": [],
+      "limits": {
+        "interval_ms": 20,
+        "power_limit": 1000
+      }
+    },
+    {
+      "mode": "position",
+      "vendor": "fashionstar",
+      "runtime_modes": [],
+      "limits": {
+        "interval_ms": 20,
+        "power_limit": 1000
+      }
+    },
+    {
+      "mode": "position",
+      "vendor": "fashionstar",
+      "runtime_modes": [],
+      "limits": {
+        "interval_ms": 20,
+        "power_limit": 1000
+      }
+    }
+  ],
+  "fashionstar": {
+    "port": "/dev/ttyUSB0",
+    "baud_rate": 115200,
+    "joints": [
+      {
+        "servo_id": 1,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 2,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 3,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 4,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 5,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      },
+      {
+        "servo_id": 6,
+        "interval_ms": 20,
+        "power_limit": 1000,
+        "zero_offset": 2048,
+        "measure_note": "measure on hardware — verify servo_id, zero_offset, interval_ms, and power_limit"
+      }
+    ],
+    "half_duplex": {
+      "tx_fifo_allowance": null,
+      "rx_fifo_drain_allowance": {
+        "secs": 0,
+        "nanos": 2000000
+      },
+      "reply_wire_window": {
+        "secs": 0,
+        "nanos": 5000000
+      },
+      "device_parser_reset_quiet": {
+        "secs": 0,
+        "nanos": 10000000
+      },
+      "rx_to_tx_turnaround": {
+        "secs": 0,
+        "nanos": 200000
+      },
+      "local_echo": false,
+      "expect_reply_on_set_commands": false
+    },
+    "status_poll": {
+      "poll_interval": null,
+      "telemetry_max_age": {
+        "secs": 1,
+        "nanos": 0
+      },
+      "status_bits": {
+        "fault_mask": 0,
+        "overvoltage_mask": 0,
+        "undervoltage_mask": 0,
+        "overtemp_mask": 0,
+        "overcurrent_mask": 0,
+        "stall_mask": 0,
+        "power_reset_mask": 0,
+        "brownout_voltage_v": null,
+        "measure_note": "measure on hardware — status bit masks stay 0 until verified on target servo firmware"
+      },
+      "measure_note": "measure on hardware — keep poll_interval null until bus budget is verified"
+    },
+    "model_check": null
+  },
+  "hardware": {
+    "physical_estop": false,
+    "notes": [
+      "doc_based_unqualified: FashionStar / Star ARM102 adapter was written from vendor protocol documentation and has not been qualified on hardware.",
+      "Measure before motion: placeholder limits, signs, zeros, URDF geometry, workspace clearance, resting pose, servo IDs, serial port/baud, and power/interval parameters must be measured on hardware before enabling assembled arm motion.",
+      "No physical E-stop declared; keep servo power cut within reach."
+    ]
+  }
+}

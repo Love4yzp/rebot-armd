@@ -397,11 +397,13 @@ fn dual_owner_static_overload_trip_alarm_independent_of_torque_limit_and_restric
                 commanded_positions: mid_q.to_vec(),
                 commanded_velocities: vec![0.0; 7],
                 measured_positions: mid_q.to_vec(),
+                measured_velocities: vec![0.0; 7],
                 torque_hold: None,
                 power_hold: None,
                 static_restricted: false,
                 holding_after_clear: false,
                 mit_active: false,
+                has_active_trajectory: false,
                 authority: PlanAuthority {
                     boot: BOOT,
                     epoch: ep,
@@ -448,7 +450,7 @@ fn dual_owner_static_overload_trip_alarm_independent_of_torque_limit_and_restric
                 deadline: now + Duration::from_secs(5),
                 dof: 7,
                 q,
-                replaceable: true,
+                replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0,
             }
         };
         st.lock().unwrap().rx_at = Some(Instant::now());

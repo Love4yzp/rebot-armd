@@ -6562,7 +6562,7 @@ mod chunking_tests {
             deadline: origin + Duration::from_millis(200),
             dof: state_dim as u8,
             q,
-            replaceable: false,
+            replaceable: false, kin_hash: 0, jog_armed: 0, jog_seq: 0,
         };
         let ta = TargetAuthority {
             stream: Some(StreamId(1)),
@@ -6724,7 +6724,7 @@ mod chunking_tests {
             deadline: origin + Duration::from_millis(200),
             dof: state_dim as u8,
             q,
-            replaceable: false,
+            replaceable: false, kin_hash: 0, jog_armed: 0, jog_seq: 0,
         };
         let ta = TargetAuthority {
             stream: Some(StreamId(1)),

@@ -754,8 +754,16 @@ impl Orchestrator {
                     s.approach_speed_mps,
                 )
                 .await?;
-            self.recheck(&planned.request.label, &last, &t, grip_px, done.at, &mut after)
-                .await?;
+            self.recheck(
+                &planned.request.label,
+                &last,
+                &t,
+                grip_px,
+                done.at,
+                &mut after,
+                planned.multiview.as_ref(),
+            )
+            .await?;
             [t[0], t[1], s.table_z_m]
         } else {
             let p_tcp = self.tcp_pose().await.p;

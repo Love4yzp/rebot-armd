@@ -58,11 +58,11 @@ impl<T: Transport> FeetechArmDriver<T> {
                         } else {
                             None
                         };
-                        let pkt_rx_at = drv
+                        let real_rx_at = drv
                             .rx_timestamps
                             .get(consumed.saturating_sub(1))
-                            .copied()
-                            .unwrap_or(window_start);
+                            .copied();
+                        let pkt_rx_at = real_rx_at.unwrap_or(window_start);
                         drv.drain_rx_prefix(consumed);
                         if pkt_id == feetech::BROADCAST_ID {
                             continue;
@@ -76,11 +76,12 @@ impl<T: Transport> FeetechArmDriver<T> {
                         }
                         if let Some(pos_in_chunk) = chunk.iter().position(|&id| id == pkt_id) {
                             if let Some(p8) = params8 {
-                                if drv.apply_decoded_position_reply(
+                                if drv.apply_decoded_position_reply_with_rx(
                                     pkt_id,
                                     pkt_error,
                                     &p8,
                                     pkt_rx_at,
+                                    real_rx_at,
                                     Some(window_start),
                                 ) {
                                     *replied_mask |= 1u8 << pos_in_chunk;
@@ -413,7 +414,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                         let tail_ts = if self.partial_pos_rx_timestamps.len() == self.partial_pos_rx.len() {
                             self.partial_pos_rx_timestamps[tail_offset..].to_vec()
                         } else {
-                            vec![inc_ts; tail_bytes.len()]
+                            Vec::new()
                         };
                         self.partial_pos_rx = tail_bytes;
                         self.partial_pos_rx_timestamps = tail_ts;
@@ -628,7 +629,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                         let tail_ts = if self.rx_timestamps.len() == self.rx_buffer.len() {
                             self.rx_timestamps[tail_offset..].to_vec()
                         } else {
-                            vec![tail_started_at; tail_bytes.len()]
+                            Vec::new()
                         };
                         self.partial_pos_rx = tail_bytes;
                         self.partial_pos_rx_timestamps = tail_ts;

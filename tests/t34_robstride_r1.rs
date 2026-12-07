@@ -504,3 +504,112 @@ fn robstride_excluded_axis_report_uses_freshness_unless_already_disabled() {
     assert_eq!(report.joint_status[..2], [JointHoldStatus::SkippedOff; 2]);
     assert_eq!(drv.end_release().tx, 2);
 }
+
+#[test]
+fn robstride_configured_host_id_and_non_sequential_motor_ids_in_rt_probe_and_stop() {
+    let clock = MockClock::new();
+    let bus = Bus {
+        inner: MockCanTransport::new().with_clock(clock.clone()),
+        attempts: Vec::new(),
+        rejected_axis: None,
+        error_frame_next: false,
+        advance_on_receive: None,
+        scheduled_feedback: None,
+        delay_after_empty: None,
+    };
+    let cfg = robstride::RobStrideDriverConfig {
+        host_id: 0xAA,
+        default_kp: 40.0,
+        default_kd: 1.0,
+        joints: vec![
+            robstride::RobStrideJointConfig {
+                motor_id: 11,
+                model: robstride::RobStrideModel::Rs03,
+                control_mode: armd::motor_mode::ControlMode::Impedance,
+                limits: None,
+                supports_voltage: None,
+                voltage_param_index: None,
+                measure_note: None,
+            },
+            robstride::RobStrideJointConfig {
+                motor_id: 22,
+                model: robstride::RobStrideModel::Rs00,
+                control_mode: armd::motor_mode::ControlMode::Impedance,
+                limits: None,
+                supports_voltage: None,
+                voltage_param_index: None,
+                measure_note: None,
+            },
+        ],
+        watchdog: None,
+    };
+    let mut drv = RobStrideArmDriver::from_config(bus, cfg).unwrap();
+    assert!(drv.doc_based_unqualified());
+
+    let now = clock.now();
+    // Feedback addressed to legacy 0xFD is ignored; feedback addressed to configured 0xAA with
+    // mode_status = Motor (0b10 -> bits 23..22) is accepted with fault = None.
+    drv.can_mut().inner.provide_rx_frames(&[
+        CanFrame::new_extended(
+            robstride::build_feedback_extended_id_with_mode(
+                robstride::RobStrideModeStatus::Motor,
+                0x04,
+                11,
+                0xFD,
+            ),
+            &[0x80, 0, 0x80, 0, 0x80, 0, 0, 250],
+        )
+        .unwrap(),
+        CanFrame::new_extended(
+            robstride::build_feedback_extended_id_with_mode(
+                robstride::RobStrideModeStatus::Motor,
+                0x00,
+                11,
+                0xAA,
+            ),
+            &[0x80, 0, 0x80, 0, 0x80, 0, 0, 250],
+        )
+        .unwrap(),
+        robstride::build_fault_feedback_frame(22, 0xAA, 1u32 << 3, 0),
+    ]);
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = drv.startup_probe(now + PERIOD, &mut axes);
+    assert_eq!((report.queried, report.complete, report.tx, report.rx), (false, true, 0, 3));
+    assert_eq!(
+        axes,
+        [
+            AxisProbe::Answered {
+                torque: TorqueReg::Unknown,
+                fault: None,
+                mode: None,
+                position_fresh: true,
+                at: now,
+            },
+            AxisProbe::Answered {
+                torque: TorqueReg::Unknown,
+                fault: Some(1 << 3),
+                mode: None,
+                position_fresh: false,
+                at: now,
+            },
+        ]
+    );
+    assert!(drv.has_hardware_fault());
+
+    begin(&mut drv, &clock, 1, 0, 0);
+    assert_eq!(
+        drv.begin_disable_torque_budgeted(
+            DisableKind::DisableProtective {
+                reason: DisableProtectiveReason::Thermal,
+            },
+            0,
+        )
+        .unwrap(),
+        TorqueProgress::Done(TorqueOutcome::Unconfirmed)
+    );
+    assert_eq!(drv.end_release().tx, 2);
+    assert_eq!(
+        drv.can_mut().attempts,
+        [11, 22].map(|id| robstride::build_stop_frame(id, 0xAA))
+    );
+}

@@ -13,6 +13,7 @@ struct CoalescedStopWaiter {
     parsed_request_id: Option<u64>,
     request_id_valid: bool,
     body_error: Option<&'static str>,
+    jog_reply_tag: Option<servo::JogReplyTag>,
     permit: Option<mpsc::OwnedPermit<Value>>,
 }
 
@@ -125,18 +126,17 @@ async fn deliver_urgent_stop_batch(
             Ok(other) => Ok(other),
             Err(api) => Err(api),
         };
-        let reply = format_urgent_stop_outcome(
+        let mut reply = format_urgent_stop_outcome(
             &waiter.raw_request_id,
             waiter.parsed_request_id,
             last_request,
             per_waiter,
         );
+        servo::tag_ws_reject_if_needed(waiter.jog_reply_tag, &mut reply);
         match waiter.permit {
             Some(permit) => { permit.send(reply); }
             None => {
-                if !writer.try_send_stop_best_effort(reply) {
-                    writer.trigger_fatal(FatalClose::urgent_queue_full());
-                }
+                writer.try_send_stop_or_fatal(reply);
             }
         }
     }
@@ -153,7 +153,11 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
         Ok(p) => Some(p),
         Err(mpsc::error::TrySendError::Full(())) => {
             ctx.reader_writer
-                .trigger_fatal(FatalClose::urgent_queue_full());
+                .trigger_fatal(FatalClose::urgent_queue_full_raw(
+                    ctx.reader_writer.stop_queue_depth(),
+                    "urgent_stop",
+                    None,
+                ));
             None
         }
         Err(mpsc::error::TrySendError::Closed(())) => return true,
@@ -215,6 +219,7 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
             parsed_request_id,
             request_id_valid,
             body_error,
+            jog_reply_tag: ctx.jog_reply_tag,
             permit,
         };
         if let Some(active) = st.active.as_mut() {
@@ -369,20 +374,19 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
                 let api = ApiError::from(err);
                 let waiters = take_waiters(ctx.reader_in_flight_stop, leader_id, single_waiter);
                 for w in waiters {
-                    let reply = format_urgent_stop_outcome(
+                    let mut reply = format_urgent_stop_outcome(
                         &w.raw_request_id,
                         w.parsed_request_id,
                         ctx.reader_last_request,
                         Err(&api),
                     );
+                    servo::tag_ws_reject_if_needed(w.jog_reply_tag, &mut reply);
                     match w.permit {
                         Some(permit) => {
                             permit.send(reply);
                         }
                         None => {
-                            if !ctx.reader_writer.try_send_stop_best_effort(reply) {
-                                ctx.reader_writer.trigger_fatal(FatalClose::urgent_queue_full());
-                            }
+                            ctx.reader_writer.try_send_stop_or_fatal(reply);
                         }
                     }
                 }

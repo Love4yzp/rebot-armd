@@ -415,9 +415,9 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
         TrackingStrategy,
     };
 
-    // Part A: Full workspace (16 configured checkpoints + origin = 17 points = 119 slots < 256,
-    // exercising inline `end_locals` capacity > 16) where braking steps stay valid while passing
-    // within ~0.8 mm of the floor boundary, forcing adaptive subdivision in the RT fallback sweep.
+    // Part A: Full workspace (17 points × 8 constraints, exercising inline `end_locals`
+    // capacity > 16). Braking stays ~0.8 mm below a keep-out box, forcing adaptive
+    // subdivision in the RT fallback sweep.
     {
         let clock = ScriptedClock::new();
         let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
@@ -428,22 +428,28 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
 
         let mut cfg = ArmConfig::rebot_dm();
         cfg.camera_mount.offset_m = None;
-        let p_start = cfg.arm_model.frames_f32(&q_start).unwrap().end.p;
-        let p_hold = cfg.arm_model.frames_f32(&q_hold).unwrap().end.p;
-        let min_z = p_start[2].min(p_hold[2]) as f32;
-        // 16 configured check points + end_origin = 17 points (17 * 7 = 119 slots < 256).
+        let pose_start = cfg.arm_model.frames_f32(&q_start).unwrap().end;
+        let pose_hold = cfg.arm_model.frames_f32(&q_hold).unwrap().end;
+        let min_z = pose_start.p[2].min(pose_hold.p[2]) as f32;
+        // 16 configured check points + end_origin = 17 points.
         let check_points: Vec<[f32; 3]> = (0..16)
             .map(|i| [0.001 * i as f32, 0.0, 0.0])
             .collect();
+        let max_z = check_points
+            .iter()
+            .flat_map(|p| [&pose_start, &pose_hold].map(|pose| pose.transform_point(&p.map(f64::from))[2]))
+            .fold(pose_start.p[2].max(pose_hold.p[2]), f64::max);
         cfg.workspace = Some(WorkspacePolicy {
-            // 0.8 mm below the arm's end-effector Z so endpoints are valid while travel bound
-            // exceeds endpoint clearances and forces adaptive subdivision within the 64-eval budget.
-            floor_z_m: min_z - 0.0008,
+            floor_z_m: min_z - 0.10,
             box_min_m: [-1.5, -1.5, min_z - 0.5],
             box_max_m: [1.5, 1.5, 1.5],
             max_reach_m: None,
             check_points_end_m: check_points,
-            keepout_boxes: vec![],
+            keepout_boxes: vec![armd::model::KeepoutBox {
+                name: "braking_ceiling".into(),
+                min_m: [-1.0, -1.0, (max_z + 0.0008) as f32],
+                max_m: [1.0, 1.0, (max_z + 0.10) as f32],
+            }],
             link_capsules: vec![],
             self_collision_enabled: false,
             self_collision_min_clearance_m: 0.0,
@@ -527,7 +533,7 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
         );
         assert!(
             delta.is_clean(),
-            "full-workspace 119-slot tracking fallback subdivision must be zero-alloc/zero-lock: {delta:?}"
+            "full-workspace 136-slot tracking fallback subdivision must be zero-alloc/zero-lock: {delta:?}"
         );
         // Independently verify on the exact captured first RT step that adaptive subdivision
         // consumed sweep budget (proving the subdivision loop executed during the gated phase).
@@ -537,7 +543,7 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
             cfg.workspace.as_ref().unwrap(),
             &cfg.camera_mount,
         );
-        assert_eq!(eval.total_slots, 119);
+        assert_eq!(eval.total_slots, 136);
         let mut c0 = eval.alloc_buf();
         eval.eval_into_slotbuf_rt(&q_start, &mut c0, "verify").unwrap();
         let mut min_d = eval.init_min_depths(&c0);

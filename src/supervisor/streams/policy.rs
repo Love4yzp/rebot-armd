@@ -197,6 +197,9 @@ impl SupervisorInner {
     ) -> Result<(), ArmError> {
         use crate::policy_runtime::PolicyMode;
 
+        if self.is_doc_based_unqualified() {
+            return Err(crate::supervisor::bench_gate::adapter_unqualified_arm_error("policy/start"));
+        }
         self.check_commissioning_for_ordinary_motion("policy/start")?;
         if self.estop_pending() {
             return Err(SafetyError::EStopActive.into());
@@ -741,7 +744,7 @@ impl SupervisorInner {
         let _ = self.safety.mark_motion_started();
 
         copy_into(&mut self.target_positions, targets);
-        self.set_servo_target(targets);
+        self.set_servo_target(targets, 0);
         self.servo_stream_active = true;
         self.servo_settled_ticks.fill(0);
 
@@ -1047,7 +1050,7 @@ impl SupervisorInner {
         let _ = self.safety.mark_motion_started();
 
         copy_into(&mut self.target_positions, targets);
-        self.set_servo_target(targets);
+        self.set_servo_target(targets, 0);
         self.servo_stream_active = true;
         self.servo_settled_ticks.fill(0);
 
@@ -1134,7 +1137,7 @@ impl SupervisorInner {
         self.release_servo_target();
         self.servo_settled_ticks.fill(0);
         self.clear_servo_ws_min_depths_rt();
-        self.gripper_stream_target = None;
+        self.clear_gripper_stream_target();
         self.gripper_stream_contact = None;
         self.gripper_stream_contact_detector.reset();
         self.gripper_stream_lease = None;
@@ -1334,7 +1337,7 @@ impl SupervisorInner {
             self.release_servo_target();
             self.servo_settled_ticks.fill(0);
             self.clear_servo_ws_min_depths_rt();
-            self.gripper_stream_target = None;
+            self.clear_gripper_stream_target();
             self.gripper_stream_contact = None;
             self.gripper_stream_contact_detector.reset();
             self.gripper_stream_lease = None;

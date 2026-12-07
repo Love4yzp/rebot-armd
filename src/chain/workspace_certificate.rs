@@ -346,100 +346,7 @@ impl RtCertBudget {
     }
 }
 
-/// Per-revision RT workspace caps derived from `(total_slots, arm_dof)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RtWorkspaceCaps {
-    pub total_slots: usize,
-    pub arm_dof: usize,
-    /// One live-bridge certificate cell at install, regardless of workspace size.
-    pub bridge_cells: usize,
-    /// Zero certificate cells for lead and servo, which use the legacy sweep.
-    pub lead_cert_cells: usize,
-    /// Zero certificate cells for braking fallback, which uses the legacy sweep.
-    pub fallback_cert_cells: usize,
-    /// Bisection FK cap: 64 at every workspace size, preserving 1.6.1 admission.
-    pub parity_sweep_fks: usize,
-    /// The full parity budget available to servo or lead before braking.
-    pub lead_sweep_fks: usize,
-    /// Additional bisections reserved for braking when lead uses the shared pool.
-    pub fallback_sweep_fks: usize,
-}
-
-impl Default for RtWorkspaceCaps {
-    fn default() -> Self {
-        Self::derive(135, 6)
-    }
-}
-
-impl RtWorkspaceCaps {
-    #[inline]
-    pub const fn bridge_cells_for_slots(_total_slots: usize) -> usize {
-        1
-    }
-
-    /// Derives all per-release RT workspace caps deterministically from `(total_slots, arm_dof)`.
-    pub const fn derive(total_slots: usize, arm_dof: usize) -> Self {
-        let dof = if arm_dof == 0 { 1 } else { arm_dof };
-        let parity_sweep_fks = 64;
-        let fallback_sweep_fks = if total_slots <= 119 { 7 } else { 6 };
-        Self {
-            total_slots,
-            arm_dof: dof,
-            bridge_cells: Self::bridge_cells_for_slots(total_slots),
-            lead_cert_cells: 0,
-            fallback_cert_cells: 0,
-            parity_sweep_fks,
-            lead_sweep_fks: parity_sweep_fks,
-            fallback_sweep_fks,
-        }
-    }
-}
-
-/// Per-release RT workspace budget derived from [`RtWorkspaceCaps`], with a separate
-/// install certificate allowance, a shared sweep pool and a braking-only sweep reserve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RtReleaseWsBudget {
-    pub install: RtCertBudget,
-    pub lead: RtCertBudget,
-    pub fallback: RtCertBudget,
-    pub parity_sweep_fks: u16,
-    pub shared_sweep_rem: u16,
-    pub fallback_reserve_rem: u16,
-    pub sweep_used: u16,
-}
-
-impl Default for RtReleaseWsBudget {
-    fn default() -> Self {
-        Self::for_caps(RtWorkspaceCaps::default())
-    }
-}
-
-impl RtReleaseWsBudget {
-    pub const fn for_caps(caps: RtWorkspaceCaps) -> Self {
-        const fn cap_u16(v: usize) -> u16 {
-            if v > u16::MAX as usize { u16::MAX } else { v as u16 }
-        }
-        Self {
-            install: RtCertBudget::for_cells(caps.bridge_cells, caps.total_slots, caps.arm_dof),
-            lead: RtCertBudget::for_cells(caps.lead_cert_cells, caps.total_slots, caps.arm_dof),
-            fallback: RtCertBudget::for_cells(caps.fallback_cert_cells, caps.total_slots, caps.arm_dof),
-            parity_sweep_fks: cap_u16(caps.parity_sweep_fks),
-            shared_sweep_rem: cap_u16(caps.parity_sweep_fks),
-            fallback_reserve_rem: cap_u16(caps.fallback_sweep_fks),
-            sweep_used: 0,
-        }
-    }
-
-    #[inline]
-    pub const fn total_cells_used(&self) -> usize {
-        self.install.cells_used + self.lead.cells_used + self.fallback.cells_used
-    }
-
-    #[inline]
-    pub const fn total_sweep_used(&self) -> usize {
-        self.sweep_used as usize
-    }
-}
+pub use super::sweep_budget::{RELEASE_SWEEP_FK_CAP, RtReleaseWsBudget, RtWorkspaceCaps};
 
 /// Outward-rounded upper bound on `0.5 * ulp_f32(q)` for any `|q| <= abs_q`.
 #[inline]
@@ -464,7 +371,7 @@ fn half_ulp_f32(abs_q: f64) -> f64 {
 /// subsequent `f32` multiplication rounding `e_mul = 0.5*ulp_f32(|b - a| + e_sub)`, plus
 /// the `u` cast (`0.5*ulp_f32(1) * (|b - a| + e_sub)`) and final addition (`0.5*ulp_f32(qmax)`).
 #[inline]
-fn linear_exec_err_f32(dq_abs: f64, qmax: f64) -> f64 {
+pub(super) fn linear_exec_err_f32(dq_abs: f64, qmax: f64) -> f64 {
     let e_sub = half_ulp_f32(dq_abs);
     let dq_hi = (dq_abs + e_sub).next_up();
     let e_u = (half_ulp_f32(1.0) * dq_hi).next_up();

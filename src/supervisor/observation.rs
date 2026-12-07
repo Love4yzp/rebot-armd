@@ -2,10 +2,17 @@
 
 #[allow(unused_imports)]
 use super::*;
-use crate::rt_core::writer_monitor::{Phase, WriterProgress};
 
 #[path = "driver_mount.rs"]
 mod driver_mount;
+mod startup_restore;
+
+#[derive(Default)]
+pub(crate) struct PublishTestHooks {
+    pub(crate) before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) after_obs_fill: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 pub(super) const OBSERVATION_FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
 
@@ -43,258 +50,7 @@ enum Fresh<'a> {
     Locked(crate::supervisor_lock::SupReadGuard<'a, SupervisorInner>),
 }
 
-
-/// Re-verifies at the end of startup TIMEOUT restore that every axis still answers a fresh
-/// post-restore read-only `0xCC` status poll with `state == 0` and causal disarm proof (`M1`).
-fn reverify_startup_disarm_proof(drv: &mut dyn ArmDriver, deadline: Option<Instant>) -> bool {
-    let proof_window = Instant::now() + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW;
-    let dl = deadline.map_or(proof_window, |deadline| deadline.min(proof_window));
-    drv.probe_hardware_disarmed_until(dl)
-        && drv.is_hardware_disarmed_confirmed()
-        && drv.enable_state() == EnableState::Disabled
-}
-
-fn restore_startup_timeout_joints(
-    config: &ArmConfig,
-    drv: &mut dyn ArmDriver,
-    targets: &[(usize, u32)],
-    check: &dyn Fn() -> Result<(), crate::driver::ArmDriverError>,
-    report: &mut crate::driver::StartupTimeoutRestoreReport,
-    progress: Option<&WriterProgress>,
-) {
-    for &(j, counts) in targets {
-        if let Some(progress) = progress {
-            progress.enter(Phase::Restore);
-        }
-        let jname = config.joint_names.get(j).cloned().unwrap_or_else(|| format!("J{}", j + 1));
-        let result = check().and_then(|()| drv.reconcile_startup_timeout(j, counts, &mut || check()));
-        let write = match result {
-            Ok(crate::driver::StartupTimeoutOutcome::Written(write)) => write,
-            Ok(crate::driver::StartupTimeoutOutcome::AlreadyMatches) => continue,
-            Ok(crate::driver::StartupTimeoutOutcome::DeliveryUncertain { motor_id, error }) => {
-                tracing::warn!(
-                    "Startup TIMEOUT restore stopped at {jname} (J{}, CAN ID 0x{motor_id:X}): RAM write delivery uncertain: {error}",
-                    j + 1
-                );
-                report.uncertain.push((j, error.to_string()));
-                report.interrupted = true;
-                break;
-            }
-            Err(error) => {
-                let msg = error.to_string();
-                tracing::warn!(
-                    "Startup TIMEOUT restore stopped before {jname} (J{}): {msg}. Enable re-verifies TIMEOUT",
-                    j + 1
-                );
-                if report.written.is_empty() {
-                    report.skipped_reason = Some(msg.clone());
-                }
-                report.failed.push((j, msg));
-                report.interrupted = true;
-                break;
-            }
-        };
-        let crate::driver::StartupTimeoutSubmission {
-            motor_id, before, ack, readback, interrupted,
-        } = write;
-        if let Some(old) = before.filter(|&old| old != 0) {
-            tracing::warn!(
-                "Startup TIMEOUT restore: {jname} (J{}, CAN ID 0x{motor_id:X}) reported {old}. Submitted RAM overwrite to {counts}",
-                j + 1
-            );
-            report.overwritten.push((j, counts, old));
-        }
-        if ack != Some(counts) || readback != Some(counts) {
-            tracing::warn!(
-                ?ack, ?readback,
-                "Startup TIMEOUT restore: {jname} (J{}, CAN ID 0x{motor_id:X}) advisory ACK/readback; enable re-verifies TIMEOUT",
-                j + 1
-            );
-        }
-        let old = before.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
-        tracing::info!(
-            ?ack, ?readback,
-            "Startup TIMEOUT restore: {jname} (J{}, CAN ID 0x{motor_id:X}): TIMEOUT {old} -> {counts} counts (RAM write submitted)",
-            j + 1
-        );
-        report.written.push(crate::driver::StartupTimeoutJointWrite {
-            joint: j,
-            joint_name: jname,
-            motor_id,
-            counts,
-            before,
-            ack,
-            readback,
-        });
-        if let Some(error) = interrupted {
-            tracing::warn!("Startup TIMEOUT restore stopped after submitting write to J{}: {error}", j + 1);
-            report.failed.push((j, error.to_string()));
-            report.interrupted = true;
-            break;
-        }
-    }
-}
-
 impl SupervisorInner {
-    /// Reconcile Damiao RAM TIMEOUT with the profile before starting the control owner.
-    /// Each write requires fresh whole-arm rest and disarm evidence. Startup ACK and readback
-    /// are advisory. The enable handshake verifies TIMEOUT before energizing the arm.
-    pub fn startup_restore_motor_timeout(&mut self) -> crate::driver::StartupTimeoutRestoreReport {
-        self.startup_restore_motor_timeout_until(None, &|| false, None)
-    }
-
-    pub(crate) fn startup_restore_motor_timeout_until(
-        &mut self,
-        deadline: Option<Instant>,
-        cancelled: &dyn Fn() -> bool,
-        progress: Option<&WriterProgress>,
-    ) -> crate::driver::StartupTimeoutRestoreReport {
-        let mut report = crate::driver::StartupTimeoutRestoreReport::default();
-        let Some(expected_list) = self.config.expected_timeout_counts.as_ref() else {
-            return report;
-        };
-        let gripper_idx = self.config.gripper_index();
-        let targets: Vec<(usize, u32)> = expected_list
-            .iter()
-            .enumerate()
-            .filter_map(|(j, &opt)| {
-                let counts = opt?;
-                (Some(j) != gripper_idx
-                    && j < self.config.dof
-                    && (1..=crate::mit::MAX_TIMEOUT_COUNTS).contains(&counts))
-                .then_some((j, counts))
-            })
-            .collect();
-        if targets.is_empty() {
-            return report;
-        }
-        if self.is_torqued
-            || self.estop_pending()
-            || self.e_stop_latched.load(Ordering::SeqCst)
-            || self.safety.state().is_stopped()
-        {
-            let msg = "arm is torqued or in a stopped safety state at startup".to_string();
-            tracing::warn!("Startup TIMEOUT restore skipped: {msg}");
-            report.skipped_reason = Some(msg);
-            return report;
-        }
-        let Some(slot) = self.driver.as_mut() else {
-            return report;
-        };
-        let config = &self.config;
-        let estop_state = &self.estop_state;
-        let estop_latched = &self.e_stop_latched;
-        let applied = self.applied_estop_count;
-        let fault_lane = &self.internal_fault_lane;
-        let check = || {
-            let (requested, latched) = estop_state.snapshot();
-            if requested != applied || latched || estop_latched.load(Ordering::SeqCst)
-                || crate::rt_core::safe_hold::mutations_fenced(fault_lane)
-            {
-                return Err(crate::driver::ArmDriverError::EstopInhibited);
-            }
-            if cancelled() || deadline.is_some_and(|end| Instant::now() >= end) {
-                return Err(crate::driver::ArmDriverError::ProtocolStatic("startup TIMEOUT restore deadline expired"));
-            }
-            Ok(())
-        };
-        let mut disarmed_confirmed = false;
-        let mut feedback = None;
-        let run_res = slot.with_mut(|drv| {
-            if drv.commissioning_ext().is_none() {
-                return;
-            }
-            if let Some(end) = deadline {
-                // Install the cutoff at the TX chokepoint, including between Damiao's
-                // internal identity and TIMEOUT reads. Driver clocks can differ from wall time.
-                let (_, _, cutoff) = match translate_driver_cutoff_conservative(drv, end, &mut Instant::now) {
-                    Ok(clocks) => clocks,
-                    Err(_) => {
-                        report.skipped_reason = Some("startup TIMEOUT restore deadline expired".into());
-                        report.interrupted = true;
-                        return;
-                    }
-                };
-                drv.set_tx_release_deadline(Some(cutoff));
-            }
-            let restore = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                restore_startup_timeout_joints(config, drv, &targets, &check, &mut report, progress);
-            }));
-            if deadline.is_some() {
-                drv.set_tx_release_deadline(None);
-            }
-            if let Err(panic) = restore {
-                std::panic::resume_unwind(panic);
-            }
-            // Cold-boot proof requires a fresh all-axis read-only probe after commissioning.
-            if check().is_ok() {
-                if let Some(progress) = progress {
-                    progress.enter(Phase::DisarmProof);
-                }
-                disarmed_confirmed = reverify_startup_disarm_proof(drv, deadline);
-                if check().is_ok() {
-                    if let Some(progress) = progress {
-                        progress.enter(Phase::Probe);
-                    }
-                    if let Ok(states) = drv.read_joint_states() {
-                        let loads = drv.joint_loads_snapshot();
-                        if !states.is_empty()
-                            && drv.is_feedback_valid()
-                            && Self::states_valid(&states, drv.capabilities(), config.dof, loads.as_deref())
-                        {
-                            feedback = Some((states, loads));
-                        }
-                    }
-                }
-                disarmed_confirmed &= check().is_ok()
-                    && drv.is_hardware_disarmed_confirmed()
-                    && drv.enable_state() == EnableState::Disabled;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.torque_shadow.drain_from_driver(drv);
-                self.torque_shadow.flush_deferred_steps();
-            }
-        });
-        if let Some((states, loads)) = feedback {
-            self.sync_driver_feedback(&states, loads.as_deref());
-            for (i, state) in states.iter().enumerate().take(self.config.dof) {
-                if state.position.is_finite() {
-                    self.commanded_positions[i] = state.position;
-                    self.target_positions[i] = state.position;
-                }
-            }
-        }
-        if run_res.is_some() {
-            let mut ages = std::mem::take(&mut self.scratch.ages);
-            let mut bounds = std::mem::take(&mut self.scratch.fb.bounds);
-            if let Some(snapshot) = self.driver.as_ref().and_then(|slot| slot.with_ref(|drv| {
-                super::driver_transitions::OwnerDriverSnapshot::capture_from_driver(
-                    drv, self.config.dof, self.feedback_numeric_valid, &self.measured_positions,
-                    &mut ages, &mut bounds,
-                )
-            })) {
-                self.owner_driver_snapshot = snapshot;
-            }
-            self.scratch.ages = ages;
-            self.scratch.fb.bounds = bounds;
-        }
-        if run_res.is_none() {
-            let msg = "driver mutex poisoned during startup TIMEOUT restore".to_string();
-            tracing::warn!("Startup TIMEOUT restore skipped: {msg}");
-            report.skipped_reason = Some(msg);
-            return report;
-        }
-        report.disarmed_confirmed = disarmed_confirmed;
-        if report.interrupted {
-            self.record_startup_timeout_restore_interruption();
-        }
-        if disarmed_confirmed {
-            self.record_cold_boot_disarm_proof();
-        }
-        report
-    }
-
     pub(super) fn gravity_output_enabled(&self) -> bool {
         self.gravity_compensated
             && self.config.dynamics_qualified
@@ -363,17 +119,25 @@ impl SupervisorInner {
 
     /// Zero-allocation, lock-free `Copy` snapshot of owner authority, lease, torque, busy, and
     /// planning inputs published alongside every observation on `StateHub`.
+    #[allow(dead_code)]
     pub(crate) fn owner_state_snapshot(&self, now: Instant) -> crate::rt_core::publish::OwnerStateSnapshot {
-        let fenced_gen = self.effective_fenced_lease_generation();
-        let active_conn_closed = self.active_lease_conn_id != 0
-            && self.is_connection_closed(self.active_lease_conn_id);
-        let active = if active_conn_closed {
+        self.owner_state_snapshot_with_lease(now, self.sample_lease_at(now))
+    }
+
+    /// Zero-allocation, lock-free `Copy` snapshot using a single pre-sampled [`state_init::LeaseSample`]
+    /// so no second read of off-RT disconnect atomics occurs within one publish.
+    pub(crate) fn owner_state_snapshot_with_lease(
+        &self,
+        _now: Instant,
+        lease: state_init::LeaseSample,
+    ) -> crate::rt_core::publish::OwnerStateSnapshot {
+        let fenced_gen = lease.fenced_gen;
+        let active = if lease.active_conn_closed || lease.active_gen == 0 {
             None
         } else {
-            self.active_lease.as_ref().filter(|a| {
-                a.generation > fenced_gen
-                    && now.saturating_duration_since(a.acquired_at) < self.lease_timeout
-            })
+            self.active_lease
+                .as_ref()
+                .filter(|a| a.generation == lease.active_gen)
         };
         let (lease_generation, lease_owner, lease_owner_conn_id, lease_label, lease_expires_at) =
             match active {
@@ -441,13 +205,22 @@ impl SupervisorInner {
     /// Synthesizes a coherent [`Snapshot`](crate::rt_core::publish::Snapshot) under a legacy read
     /// guard when no control loop is ticking (never called in executor mode).
     pub(crate) fn synthesize_legacy_snapshot(&self, generation: u64) -> crate::rt_core::publish::Snapshot {
-        let obs = self.current_observation();
+        let sampled_now = Instant::now();
+        let lease_sample = self.sample_lease_at(sampled_now);
+        let mut obs = ArmObservation::blank();
+        let hardware_disarmed = self.fill_observation_with_spare(
+            self.start_time.elapsed().as_secs_f64(),
+            &mut obs,
+            None,
+            Some(lease_sample),
+        );
+        self.fill_motor_settings(&mut obs, hardware_disarmed);
         let control_hz = self.config.control_frequency_hz.max(1);
         let (sampled_at, valid_until) = self.observation_valid_until(
             &obs,
             Duration::from_secs_f64(2.0 / f64::from(control_hz)),
         );
-        let owner = self.owner_state_snapshot(sampled_at);
+        let owner = self.owner_state_snapshot_with_lease(sampled_at, lease_sample);
         let clock_now = self.last_clock_now.unwrap_or(sampled_at);
         let (wd_gen, wd_attempt) = match self.watchdog_park_pending {
             Some(p) if !p.waiting_mit_handback => (p.generation, p.attempt),
@@ -466,8 +239,8 @@ impl SupervisorInner {
             clock_now: Some(clock_now),
             workspace_revision: self.workspace_revision,
             motion_config_revision: self.motion_config_revision,
-            stop_generation: self.stop_requests.as_ref().map_or_else(|| self.current_stop_gen(), |s| s.applied()),
-            lease_generation: self.lease_valid_at(clock_now).map_or(0, |l| l.generation),
+            stop_generation: self.applied_stop_gen(),
+            lease_generation: lease_sample.active_gen,
             config_inhibited: self.core.motion_inhibited_by_config(),
             calibration_busy: self.calibration_busy,
             holding_after_clear: self.holding_after_clear(),
@@ -491,23 +264,42 @@ impl SupervisorInner {
         }
     }
 
+    /// Deterministic test seam invoked inside `publish_at` strictly after observation fill and
+    /// before `owner_state_snapshot_with_lease`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_after_obs_fill_hook(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.publish_hooks.after_obs_fill = hook;
+    }
+
     /// Publishes an observation filled in place at `timestamp` with lock/release generation
     /// `generation` without re-running `tick_control`.
     pub fn publish_at(&mut self, timestamp: f64, generation: u64, keep: bool) -> TickPublished {
         self.refresh_gravity_comp_workspace_rt();
+        let pub_now = Instant::now();
+        let lease_sample = self.sample_lease_at(pub_now);
+        let _ = self.jog_gen_now_with_lease(lease_sample.active_gen);
         let mut obs = self.core.take_observation_buffer();
         {
             let (obs_ref, spares, axis_spares) = obs.split_for_owner();
-            let hardware_disarmed = self.fill_observation_with_spare(timestamp, obs_ref, Some((spares, axis_spares)));
+            let hardware_disarmed = self.fill_observation_with_spare(
+                timestamp,
+                obs_ref,
+                Some((spares, axis_spares)),
+                Some(lease_sample),
+            );
             self.fill_published_motor_settings(obs_ref, hardware_disarmed);
+        }
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(ref hook) = self.publish_hooks.after_obs_fill {
+            hook();
         }
         self.tick_phase(4);
         let body_end = self.tick_phase_mark.take();
         let control_hz = self.config.control_frequency_hz;
         let (sampled_at, valid_until) = self.observation_valid_until(&obs, Duration::from_secs_f64(2.0 / f64::from(control_hz.max(1))));
-        let owner_state = self.owner_state_snapshot(sampled_at);
+        let owner_state = self.owner_state_snapshot_with_lease(pub_now, lease_sample);
         let kept = keep.then(|| (*obs).clone());
-        if let Some(ref hook) = self.before_publish_hook {
+        if let Some(ref hook) = self.publish_hooks.before_publish {
             hook();
         }
         let clock_now = self.last_clock_now.unwrap_or(sampled_at);
@@ -520,8 +312,8 @@ impl SupervisorInner {
             clock_now: Some(clock_now),
             workspace_revision: self.workspace_revision,
             motion_config_revision: self.motion_config_revision,
-            stop_generation: self.stop_requests.as_ref().map_or_else(|| self.current_stop_gen(), |s| s.applied()),
-            lease_generation: self.lease_valid_at(clock_now).map_or(0, |l| l.generation),
+            stop_generation: self.applied_stop_gen(),
+            lease_generation: lease_sample.active_gen,
             config_inhibited: self.core.motion_inhibited_by_config(),
             calibration_busy: self.calibration_busy,
             holding_after_clear: self.holding_after_clear(),
@@ -572,6 +364,8 @@ impl SupervisorInner {
         let _ = self.flush_published_session_terminals();
         let publish_only_us = crate::diagnostics::tick::us(publish_start.elapsed());
         self.last_publish_only_us = publish_only_us;
+        #[cfg(any(test, feature = "testing"))]
+        self.assert_jog_key_synced_with_lease(lease_sample.active_gen);
         TickPublished {
             kept,
             body_end,
@@ -599,7 +393,7 @@ impl SupervisorInner {
         release_deadline: Option<Instant>,
     ) -> TickPublished {
         let mut sys_now = Instant::now;
-        let timestamp = self.tick_control_inner(dt, release_deadline, &mut sys_now);
+        let timestamp = self.tick_control_inner(dt, release_deadline, &mut sys_now, false);
         // Keep `nonblocking_driver_release` active through `publish_at` whenever a legacy torque
         // transition ran or remains pending so observation filling never blocks on a contended
         // driver mutex (R4 Major 3).
@@ -728,7 +522,7 @@ impl SupervisorInner {
     /// control tick fills its published sample this way, without allocating while no value
     /// changes its shape (armd 1.6 RT core). Every field is overwritten.
     pub fn fill_observation(&self, timestamp: f64, out: &mut ArmObservation) {
-        let hardware_disarmed = self.fill_observation_with_spare(timestamp, out, None);
+        let hardware_disarmed = self.fill_observation_with_spare(timestamp, out, None, None);
         self.fill_motor_settings(out, hardware_disarmed);
     }
 
@@ -737,6 +531,7 @@ impl SupervisorInner {
         timestamp: f64,
         out: &mut ArmObservation,
         spares: Option<(&mut crate::rt_core::publish::ObservationSpares, &mut crate::rt_core::publish::AxisObservationSpares)>,
+        lease_sample: Option<state_init::LeaseSample>,
     ) -> bool {
         use crate::rt_core::scratch::{fill_n, set_opt, set_opt_eq};
         let (mut spares, axis_spares) = spares.map_or((None, None), |(spares, axes)| (Some(spares), Some(axes)));
@@ -775,6 +570,12 @@ impl SupervisorInner {
             None
         };
         out.feetech_qualification = self.core.hub().feetech_qualification();
+        // the token of the owner's model generation, sampled with the positions below; only
+        out.model_rev = if self.rt_executor_owned {
+            self.core.hub().kin_model().rev_for(self.active_kin_hash)
+        } else {
+            None
+        };
         if !out.feetech_qualification || self.driver.is_none() {
             out.set_feetech_servo_limits(&[None; crate::rt_core::mailbox::MAX_DOF]);
         }
@@ -827,6 +628,21 @@ impl SupervisorInner {
         out.disable_pending = self.disable_pending;
         out.feedback_valid = self.hardware_feedback_fresh(OBSERVATION_FEEDBACK_MAX_AGE);
         out.commanded_positions.clone_from(&self.commanded_positions);
+        out.stop_generation = self.applied_stop_gen();
+        out.jog_gen = self.jog_rt.gen;
+        out.jog_cause = crate::model::JogCause {
+            gen: self.jog_rt.gen,
+            code: crate::model::HolderLabel::new(self.jog_rt.cause),
+        };
+        out.jog_echo = if self.is_torqued
+            && self.rt_executor_owned
+            && !self.jog_rt.exhausted
+            && self.jog_rt.echo.is_some_and(|e| e.armed == self.jog_rt.gen)
+        {
+            self.jog_rt.echo
+        } else {
+            None
+        };
         let (action_spare, prev_action_spare) = match spares.as_mut() {
             Some(s) => (
                 Some((&mut s.action_msg, &mut s.action_durability_warning)),
@@ -847,7 +663,14 @@ impl SupervisorInner {
             Some(drv) => drv.joint_mode().with_range_check(&mut |rc| set_opt_eq(&mut out.driver_range_check, rc)),
             None => out.driver_range_check = None,
         }
-        let holder = self.lease_holder_str();
+        let holder = match lease_sample {
+            Some(s) => self
+                .active_lease
+                .as_ref()
+                .filter(|a| s.active_gen != 0 && a.generation == s.active_gen)
+                .map(|a| a.label.as_str()),
+            None => self.lease_holder_str(),
+        };
         if out.lease_holder.as_deref() != holder { out.lease_holder = holder.map(crate::model::HolderLabel::new); }
         out.motion_limit.clone_from(&self.motion_limit);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1271,6 +1094,12 @@ impl ArmSupervisor {
     /// executor mode when no fresh snapshot or matching cached schema is available, and overlays
     /// live `zero_convention` from `OwnerStateSnapshot` without RT allocations).
     pub async fn schema(&self) -> Result<ObservationSchema, ArmError> {
+        let mut schema = self.owner_schema().await?;
+        schema.ui.wasm_jog = Some(self.wasm_jog_capability());
+        Ok(schema)
+    }
+
+    async fn owner_schema(&self) -> Result<ObservationSchema, ArmError> {
         #[cfg(not(target_arch = "wasm32"))]
         let has_tool_io = self.tool_io().is_some();
         #[cfg(target_arch = "wasm32")]
@@ -1316,6 +1145,12 @@ impl ArmSupervisor {
                     } else {
                         None
                     };
+                    if let Some((pub_cfg, _)) = self.published_config.latest_with_gen_if_available() {
+                        schema.kinematics_correction = pub_cfg.config.arm_model.correction().copied();
+                        schema.camera_mount = pub_cfg.config.camera_mount.clone();
+                        schema.workspace = pub_cfg.config.workspace.clone();
+                        schema.gripper_policy = pub_cfg.config.gripper_policy.clone();
+                    }
                     return Ok(schema);
                 }
                 Err(observation_unavailable())
@@ -1439,24 +1274,6 @@ impl ArmSupervisor {
         inner.config.clone()
     }
 
-    /// Startup-only reconciliation of the Damiao RAM `RID_TIMEOUT` register.
-    /// Must run after bus mount and BEFORE starting the legacy or RT executor control owner.
-    pub async fn startup_restore_motor_timeout(&self) -> crate::driver::StartupTimeoutRestoreReport {
-        let mut inner = self.inner.clone().write_owned().await;
-        if self.check_legacy_under_guard(&inner).is_err() {
-            return crate::driver::StartupTimeoutRestoreReport {
-                skipped_reason: Some("control owner already started".into()),
-                ..Default::default()
-            };
-        }
-        tokio::task::spawn_blocking(move || inner.startup_restore_motor_timeout())
-            .await
-            .unwrap_or_else(|e| crate::driver::StartupTimeoutRestoreReport {
-                skipped_reason: Some(format!("startup restore task panicked: {e}")),
-                ..Default::default()
-            })
-    }
-
     pub fn with_driver(self, mut driver: Box<dyn ArmDriver>) -> Self {
         let mut motion_cfg = None;
         if let Ok(mut inner) = self.inner.try_write() {
@@ -1557,5 +1374,62 @@ impl ArmSupervisor {
             return false;
         }
         inner.release_lease(client_id, generation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_at_after_obs_fill_disconnect_stays_coherent_then_advances_together() {
+        let mut inner = SupervisorInner::new(ArmConfig {
+            lease_timeout_ms: 600_000,
+            ..ArmConfig::rebot_dm()
+        });
+        inner.rt_executor_owned = true;
+        inner.register_live_connection(1).unwrap();
+        let gen = inner.acquire_lease("connection:1").unwrap();
+        inner.set_lease_label("connection:1", gen, "holder-a");
+        assert_eq!(gen, 1);
+        assert_eq!(inner.owner_state_snapshot(Instant::now()).lease_generation, gen);
+        inner.prewarm_observation_slots();
+
+        // Baseline publish establishes active lease gen 1 and initial jog_gen.
+        let _ = inner.publish_at(0.02, 1, false);
+        let s0 = inner.core.hub().latest().unwrap();
+        assert_eq!(s0.owner.lease_generation, gen);
+        assert_eq!(s0.rt.lease_generation, gen);
+        assert_eq!(s0.obs.lease_holder.as_deref(), Some("holder-a"));
+        let jg0 = s0.obs.jog_gen;
+
+        // Inject off-RT disconnect strictly between obs fill and owner_state_snapshot.
+        let atomic_fenced = Arc::clone(&inner.atomic_fenced_lease_gen);
+        let closed_bits = Arc::clone(&inner.shared_closed_bitset);
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        inner.set_after_obs_fill_hook(Some(Arc::new(move || {
+            if !fired_hook.swap(true, Ordering::AcqRel) {
+                atomic_fenced.fetch_max(gen, Ordering::SeqCst);
+                closed_bits.mark_closed(1);
+            }
+        })));
+
+        let _ = inner.publish_at(0.04, 2, false);
+        assert!(fired.load(Ordering::Acquire));
+        let s1 = inner.core.hub().latest().unwrap();
+        assert_eq!(s1.owner.lease_generation, gen);
+        assert_eq!(s1.rt.lease_generation, gen);
+        assert_eq!(s1.obs.lease_holder.as_deref(), Some("holder-a"));
+        assert_eq!(s1.obs.jog_gen, jg0);
+
+        // Next publish observes the disconnect once and advances obs, owner, and rt together.
+        let _ = inner.publish_at(0.06, 3, false);
+        let s2 = inner.core.hub().latest().unwrap();
+        assert_eq!(s2.owner.lease_generation, 0);
+        assert_eq!(s2.rt.lease_generation, 0);
+        assert_eq!(s2.obs.lease_holder, None);
+        assert_eq!(s2.obs.jog_gen, jg0 + 1);
+        assert_eq!(s2.obs.jog_cause.code.as_str(), "LEASE_CHANGE");
     }
 }

@@ -307,7 +307,12 @@ async fn live_plan_and_dry_run_report_the_same_refusal() {
         let d = dry(&sc, &b).await;
         b.as_object_mut().unwrap().remove("dry_run");
         let inner = sc.sup.inner().read().await;
-        let pending = grasp::prepare(&inner, &b, inner.safety.epoch_id()).expect("prepared");
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+            &inner,
+            inner.current_admission_stamp(),
+            std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+        );
+        let pending = grasp::prepare_from_snapshot(&snap, &b, snap.owner.authority.epoch).expect("prepared");
         drop(inner);
         match grasp::plan(pending).err().expect("live plan refuses") {
             armd::supervisor::ArmError::Detailed { code, details, .. } => {
@@ -328,7 +333,7 @@ async fn best_refusal_and_margin_reach_http_and_ws_replies() {
     let body = request(&sc, &bar([0.30, 0.0], 0.08, open - 2.0 * he, 0.0), 0.035);
     let q: Vec<f32> = sc.sup.inner().read().await.commanded_positions.clone();
     let expected = dry(&sc, &body).await;
-    let (mut ws, generation, epoch, _sup, addr) = common::torqued_rig(sc.sup.clone(), &q).await;
+    let (mut ws, generation, epoch, _sup, addr, _guard) = common::executor_torqued_rig(sc.sup.clone(), &q).await;
     let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/action/grasp", body.clone()).await;
     assert_eq!(ack["reachable"], false, "{ack}");
     for k in ["phase", "code", "bound"] { assert_eq!(ack["best_refusal"][k], expected["best_refusal"][k], "{k}: {ack}"); }
@@ -378,9 +383,14 @@ async fn nonzero_tcp_offset_envelope_points_stay_in_end_link_frame() {
     let poly = bar([0.30, 0.0], 0.08, 0.030, 0.0);
     let body = exact(request(&sc, &poly, 0.040), 0.040);
     let inner = sc.sup.inner().read().await;
-    let pending = grasp::prepare(&inner, &legacy_of(&body), inner.safety.epoch_id()).unwrap();
-    let mut snap = armd::grasp_select::capture(&inner, &pending, &body).unwrap();
+    let action_snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        &inner,
+        inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    );
     drop(inner);
+    let pending = grasp::prepare_from_snapshot(&action_snap, &legacy_of(&body), action_snap.owner.authority.epoch).unwrap();
+    let mut snap = armd::grasp_select::snapshot::capture_from_env(&action_snap.env, &pending, &body).unwrap();
     snap.input.tcp_offset = [0.030, 0.0, 0.0];
     snap.envelope = vec![[0.0, 0.0, 0.0], [0.025, 0.0, 0.0]];
     let t = armd::grasp_select::snapshot::target(&snap).unwrap();
@@ -571,7 +581,12 @@ async fn cancellation_aborts_adaptive_selection_and_elapsed_reports_total_time()
     let sc = mounted_scene(0.30, 0.0, 0.26).await;
     let body = request(&sc, &bar([0.30, 0.0], 0.08, 0.03, 0.0), 0.035);
     let inner = sc.sup.inner().read().await;
-    let pending = grasp::prepare(&inner, &body, inner.safety.epoch_id()).unwrap();
+    let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        &inner,
+        inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    );
+    let pending = grasp::prepare_from_snapshot(&snap, &body, snap.owner.authority.epoch).unwrap();
     let mut pa = pending.adaptive.unwrap();
     drop(inner);
     pa.snapshot.budget.cancel = Some(Arc::new(AtomicBool::new(true)));
@@ -679,7 +694,7 @@ async fn live_ws_refusal_carries_best_refusal_and_error_margin_both_strategies()
     let (open, _, he) = jaw_numbers(&sc).await;
     let body = request(&sc, &bar([0.30, 0.0], 0.08, open - 2.0 * he + 0.002, 0.0), 0.035);
     let q: Vec<f32> = sc.sup.inner().read().await.commanded_positions.clone();
-    let (mut ws, generation, epoch, _sup, _addr) = common::torqued_rig(sc.sup.clone(), &q).await;
+    let (mut ws, generation, epoch, _sup, _addr, _guard) = common::executor_torqued_rig(sc.sup.clone(), &q).await;
     for strategy in ["adaptive", "legacy"] {
         let mut live = body.clone();
         live["strategy"] = json!(strategy);
@@ -755,7 +770,7 @@ impl DetectionSource for LiveMockSource {
                     depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None,
                 }],
                 depth: None,
-                model_generation: None,
+                model_generation: None, instance_id: None
             }))
         })
     }

@@ -1,3 +1,10 @@
+pub mod half_duplex;
+
+pub use half_duplex::{
+    HalfDuplexDiagnostics, HalfDuplexOps, HalfDuplexProfile, HalfDuplexRecoveryState,
+    HalfDuplexState, HALF_DUPLEX_QUALIFICATION,
+};
+
 use std::io::{Read, Write};
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -113,6 +120,10 @@ pub struct SerialTransport {
     raw_fd: std::os::unix::io::RawFd,
     #[cfg(target_os = "linux")]
     nonblocking_active: bool,
+    #[cfg(target_os = "linux")]
+    half_duplex: HalfDuplexState,
+    // Dropped after `port` so the serial descriptor closes before releasing the startup device lock.
+    _device_lock: Option<std::fs::File>,
 }
 
 impl SerialTransport {
@@ -202,7 +213,24 @@ impl SerialTransport {
             raw_fd: fd,
             #[cfg(target_os = "linux")]
             nonblocking_active: false,
+            #[cfg(target_os = "linux")]
+            half_duplex: HalfDuplexState::new(HalfDuplexProfile::fashionstar_unqualified()),
+            _device_lock: None,
         })
+    }
+
+    /// Open a serial port while retaining an exclusive startup device lock file until drop.
+    pub fn open_locked(
+        config: SerialTransportConfig,
+        lock: std::fs::File,
+    ) -> Result<Self, TransportError> {
+        Ok(Self::open(config)?.with_device_lock(lock))
+    }
+
+    /// Attach an exclusive startup device lock file to be released after the serial port closes.
+    pub fn with_device_lock(mut self, lock: std::fs::File) -> Self {
+        self._device_lock = Some(lock);
+        self
     }
 
     /// Open a serial port with default 1ms timeout and low-latency enabled
@@ -298,41 +326,282 @@ impl SerialTransport {
         self
     }
 
+    /// Configure the half-duplex timing profile (`doc_based_unqualified`) used by
+    /// [`Self::half_duplex_read`], [`Self::half_duplex_write`], and [`Self::half_duplex_recover`].
+    #[cfg(target_os = "linux")]
+    pub fn with_half_duplex_profile(mut self, profile: HalfDuplexProfile) -> Self {
+        if let Some(tx_fifo) = profile.tx_fifo_allowance {
+            self.tx_fifo_allowance = tx_fifo;
+        }
+        self.half_duplex.set_profile(profile);
+        self
+    }
+
+    /// Active half-duplex timing profile (`doc_based_unqualified`).
+    #[cfg(target_os = "linux")]
+    pub fn half_duplex_profile(&self) -> &HalfDuplexProfile {
+        self.half_duplex.profile()
+    }
+
+    /// Current half-duplex recovery state (idle, dirty partial TX, or recovery in progress).
+    #[cfg(target_os = "linux")]
+    pub fn half_duplex_recovery_state(&self) -> HalfDuplexRecoveryState {
+        self.half_duplex.recovery_state()
+    }
+
+    /// Zero-allocation counters for half-duplex serial I/O and recovery.
+    #[cfg(target_os = "linux")]
+    pub fn half_duplex_diagnostics(&self) -> HalfDuplexDiagnostics {
+        self.half_duplex.diagnostics()
+    }
+
+    /// Instantaneous kernel RX input queue occupancy in bytes (`FIONREAD`), if available.
+    #[cfg(target_os = "linux")]
+    pub fn rx_inq_bytes(&self) -> Option<usize> {
+        raw_inq_bytes_fd(self.raw_fd).ok()
+    }
+
+    /// Single-attempt nonblocking RX primitive for `FashionStarArmDriver::with_bounded_serial_io`.
+    ///
+    /// Returns `Ok(0)` when the kernel RX queue is empty (`EAGAIN`). EOF/hangup and OS errors
+    /// return `Err` and are never disguised as an empty queue.
+    #[cfg(target_os = "linux")]
+    pub fn half_duplex_read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        let mut ops = LinuxHalfDuplexOps {
+            raw_fd: self.raw_fd,
+            nonblocking_active: &mut self.nonblocking_active,
+            baud_rate: self.config.baud_rate,
+            tx_fifo_allowance: self.tx_fifo_allowance,
+        };
+        self.half_duplex.read(&mut ops, buf)
+    }
+
+    /// Single-attempt nonblocking half-duplex TX primitive for
+    /// `FashionStarArmDriver::with_bounded_serial_io`.
+    ///
+    /// Enforces clean TX state, empty kernel TX queue (`TIOCOUTQ == 0`), wire + adapter FIFO
+    /// pacing, and previous reply completion/window before submitting. Fails closed on partial I/O
+    /// by latching destructive recovery.
+    #[cfg(target_os = "linux")]
+    pub fn half_duplex_write(&mut self, packet: &[u8]) -> Result<usize, TransportError> {
+        let mut ops = LinuxHalfDuplexOps {
+            raw_fd: self.raw_fd,
+            nonblocking_active: &mut self.nonblocking_active,
+            baud_rate: self.config.baud_rate,
+            tx_fifo_allowance: self.tx_fifo_allowance,
+        };
+        self.half_duplex.write(&mut ops, packet)
+    }
+
+    /// Nonblocking half-duplex recovery primitive (adapter FIFO + device parser) for
+    /// `FashionStarArmDriver::with_bounded_serial_io`.
+    ///
+    /// Performs destructive `TCIOFLUSH` + quiet-window recovery after partial TX / TX errors, and
+    /// non-destructive RX/wire fencing (preserving valid TX framing and torque state) on clean
+    /// lines.
+    #[cfg(target_os = "linux")]
+    pub fn half_duplex_recover(&mut self) -> Result<bool, TransportError> {
+        let mut ops = LinuxHalfDuplexOps {
+            raw_fd: self.raw_fd,
+            nonblocking_active: &mut self.nonblocking_active,
+            baud_rate: self.config.baud_rate,
+            tx_fifo_allowance: self.tx_fifo_allowance,
+        };
+        self.half_duplex.recover(&mut ops)
+    }
+
     #[cfg(target_os = "linux")]
     fn ensure_nonblocking(&mut self, enable: bool) -> Result<(), BoundedIoError> {
-        if self.nonblocking_active == enable {
-            return Ok(());
-        }
-        // SAFETY: `self.raw_fd` is owned by `self.port` for the lifetime of `self`.
-        let flags = unsafe { libc::fcntl(self.raw_fd, libc::F_GETFL) };
-        if flags < 0 {
-            return Err(BoundedIoError::OsError(raw_last_errno()));
-        }
-        let desired = if enable {
-            flags | libc::O_NONBLOCK
-        } else {
-            flags & !libc::O_NONBLOCK
-        };
-        if desired != flags {
-            // SAFETY: valid open fd and `F_SETFL` integer flags.
-            let rc = unsafe { libc::fcntl(self.raw_fd, libc::F_SETFL, desired) };
-            if rc < 0 {
-                return Err(BoundedIoError::OsError(raw_last_errno()));
-            }
-        }
-        self.nonblocking_active = enable;
-        Ok(())
+        ensure_nonblocking_fd(self.raw_fd, &mut self.nonblocking_active, enable)
     }
 
     #[cfg(target_os = "linux")]
     fn raw_outq_bytes(&self) -> Result<usize, BoundedIoError> {
-        let mut outq: libc::c_int = 0;
-        // SAFETY: valid open TTY/PTY fd; `TIOCOUTQ` writes one `c_int`.
-        let rc = unsafe { libc::ioctl(self.raw_fd, libc::TIOCOUTQ as _, &mut outq) };
+        raw_outq_bytes_fd(self.raw_fd)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_nonblocking_fd(
+    raw_fd: std::os::unix::io::RawFd,
+    nonblocking_active: &mut bool,
+    enable: bool,
+) -> Result<(), BoundedIoError> {
+    if *nonblocking_active == enable {
+        return Ok(());
+    }
+    // SAFETY: `raw_fd` is owned by the live `SerialTransport` for the duration of the call.
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(BoundedIoError::OsError(raw_last_errno()));
+    }
+    let desired = if enable {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    if desired != flags {
+        // SAFETY: valid open fd and `F_SETFL` integer flags.
+        let rc = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, desired) };
         if rc < 0 {
             return Err(BoundedIoError::OsError(raw_last_errno()));
         }
-        Ok(outq.max(0) as usize)
+    }
+    *nonblocking_active = enable;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn raw_outq_bytes_fd(raw_fd: std::os::unix::io::RawFd) -> Result<usize, BoundedIoError> {
+    let mut outq: libc::c_int = 0;
+    // SAFETY: valid open TTY/PTY fd; `TIOCOUTQ` writes one `c_int`.
+    let rc = unsafe { libc::ioctl(raw_fd, libc::TIOCOUTQ as _, &mut outq) };
+    if rc < 0 {
+        return Err(BoundedIoError::OsError(raw_last_errno()));
+    }
+    Ok(outq.max(0) as usize)
+}
+
+#[cfg(target_os = "linux")]
+fn raw_inq_bytes_fd(raw_fd: std::os::unix::io::RawFd) -> Result<usize, BoundedIoError> {
+    let mut inq: libc::c_int = 0;
+    // SAFETY: valid open TTY/PTY fd; `FIONREAD` writes one `c_int`.
+    let rc = unsafe { libc::ioctl(raw_fd, libc::FIONREAD as _, &mut inq) };
+    if rc < 0 {
+        return Err(BoundedIoError::OsError(raw_last_errno()));
+    }
+    Ok(inq.max(0) as usize)
+}
+
+#[cfg(target_os = "linux")]
+fn raw_tcflush_fd(
+    raw_fd: std::os::unix::io::RawFd,
+    queue_selector: libc::c_int,
+) -> Result<(), BoundedIoError> {
+    const MAX_EINTR_RETRIES: u8 = 4;
+    for _ in 0..MAX_EINTR_RETRIES {
+        // SAFETY: `raw_fd` is owned by the live `SerialTransport`.
+        if unsafe { libc::tcflush(raw_fd, queue_selector) } == 0 {
+            return Ok(());
+        }
+        let err = raw_last_errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        return Err(BoundedIoError::OsError(err));
+    }
+    Err(BoundedIoError::OsError(libc::EINTR))
+}
+
+#[cfg(target_os = "linux")]
+fn raw_read_nonblocking_fd(
+    raw_fd: std::os::unix::io::RawFd,
+    nonblocking_active: &mut bool,
+    buf: &mut [u8],
+) -> Result<usize, BoundedIoError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    ensure_nonblocking_fd(raw_fd, nonblocking_active, true)?;
+    const MAX_EINTR_RETRIES: u8 = 4;
+    for _ in 0..MAX_EINTR_RETRIES {
+        // SAFETY: `raw_fd` is valid, `O_NONBLOCK` is set, and `buf` is writable.
+        let rc = unsafe { libc::read(raw_fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if rc > 0 {
+            return Ok(rc as usize);
+        }
+        if rc == 0 {
+            return Err(BoundedIoError::OsError(libc::EIO));
+        }
+        let err = raw_last_errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+            return Ok(0);
+        }
+        return Err(BoundedIoError::OsError(err));
+    }
+    Err(BoundedIoError::OsError(libc::EINTR))
+}
+
+#[cfg(target_os = "linux")]
+fn raw_write_nonblocking_fd(
+    raw_fd: std::os::unix::io::RawFd,
+    nonblocking_active: &mut bool,
+    buf: &[u8],
+) -> Result<usize, TransportError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    ensure_nonblocking_fd(raw_fd, nonblocking_active, true)?;
+    const MAX_EINTR_RETRIES: u8 = 4;
+    for _ in 0..MAX_EINTR_RETRIES {
+        // SAFETY: `raw_fd` is valid, `O_NONBLOCK` is set, and `buf` is readable for `buf.len()`.
+        let rc = unsafe { libc::write(raw_fd, buf.as_ptr().cast(), buf.len()) };
+        if rc >= 0 {
+            return Ok(rc as usize);
+        }
+        let err = raw_last_errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+            return Err(TransportError::WouldBlock);
+        }
+        if err == libc::ENOBUFS {
+            return Err(TransportError::NoBufferSpace);
+        }
+        return Err(TransportError::Io(std::io::Error::from_raw_os_error(err)));
+    }
+    Err(TransportError::WouldBlock)
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxHalfDuplexOps<'a> {
+    raw_fd: std::os::unix::io::RawFd,
+    nonblocking_active: &'a mut bool,
+    baud_rate: u32,
+    tx_fifo_allowance: Duration,
+}
+
+#[cfg(target_os = "linux")]
+impl HalfDuplexOps for LinuxHalfDuplexOps<'_> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn baud_rate(&self) -> u32 {
+        self.baud_rate
+    }
+
+    fn base_tx_fifo_allowance(&self) -> Duration {
+        self.tx_fifo_allowance
+    }
+
+    fn tx_outq_bytes(&self) -> Result<usize, TransportError> {
+        raw_outq_bytes_fd(self.raw_fd).map_err(TransportError::from)
+    }
+
+    fn rx_inq_bytes(&self) -> Result<usize, TransportError> {
+        raw_inq_bytes_fd(self.raw_fd).map_err(TransportError::from)
+    }
+
+    fn read_nonblocking(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        raw_read_nonblocking_fd(self.raw_fd, self.nonblocking_active, buf)
+            .map_err(TransportError::from)
+    }
+
+    fn write_nonblocking(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
+        raw_write_nonblocking_fd(self.raw_fd, self.nonblocking_active, buf)
+    }
+
+    fn flush_input(&mut self) -> Result<(), TransportError> {
+        raw_tcflush_fd(self.raw_fd, libc::TCIFLUSH).map_err(TransportError::from)
+    }
+
+    fn flush_both(&mut self) -> Result<(), TransportError> {
+        raw_tcflush_fd(self.raw_fd, libc::TCIOFLUSH).map_err(TransportError::from)
     }
 }
 
@@ -488,39 +757,12 @@ impl Transport for SerialTransport {
 
     #[cfg(target_os = "linux")]
     fn try_read_nonblocking(&mut self, buf: &mut [u8]) -> Result<usize, BoundedIoError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        self.ensure_nonblocking(true)?;
-        const MAX_EINTR_RETRIES: u8 = 4;
-        for _ in 0..MAX_EINTR_RETRIES {
-            // SAFETY: `self.raw_fd` is valid, `O_NONBLOCK` is set, and `buf` is writable.
-            let rc = unsafe { libc::read(self.raw_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if rc > 0 {
-                return Ok(rc as usize);
-            }
-            if rc == 0 {
-                return Err(BoundedIoError::OsError(libc::EIO));
-            }
-            let err = raw_last_errno();
-            if err == libc::EINTR {
-                continue;
-            }
-            if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
-                return Ok(0);
-            }
-            return Err(BoundedIoError::OsError(err));
-        }
-        Err(BoundedIoError::OsError(libc::EINTR))
+        raw_read_nonblocking_fd(self.raw_fd, &mut self.nonblocking_active, buf)
     }
 
     #[cfg(target_os = "linux")]
     fn clear_input_nonblocking(&mut self) -> Result<(), BoundedIoError> {
-        // SAFETY: `self.raw_fd` is owned by `self.port`.
-        if unsafe { libc::tcflush(self.raw_fd, libc::TCIFLUSH) } < 0 {
-            return Err(BoundedIoError::OsError(raw_last_errno()));
-        }
-        Ok(())
+        raw_tcflush_fd(self.raw_fd, libc::TCIFLUSH)
     }
 
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {

@@ -19,7 +19,6 @@
 //! a stub or test double ([`StubCore`]) can refuse but never acknowledge success, and has no
 //! way to move hardware.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::broker::{
@@ -27,16 +26,20 @@ use super::broker::{
     CommandRefusalDetail, TransitionOp,
 };
 use super::budget::{ReleaseBudget, DEFAULT_TX_ATTEMPT_BUDGET};
-use super::config_iface::{Activated, ConfigAuthority, ConfigDomain, ConfigProposal, Durability, Released, Reservation, Reserved};
+use super::config_iface::{Activated, ConfigDomain, ConfigProposal, Durability, Released, Reservation, Reserved};
 use super::ids::ArmId;
 use super::mailbox::{target_mailbox, Refusal, TargetFrame, TargetOutcome, TargetReader, TargetWriter, MAX_DOF};
 use super::urgent::{StopRequests, UrgentStop, UrgentStopIntake, UrgentStopOutcome};
 use crate::driver::EnableState;
 use crate::supervisor::{ArmError, SupervisorInner};
 
+mod diagnostics;
+mod engine_init;
 mod release_accounting;
 mod outcome;
 mod planning_snapshot;
+pub(crate) use diagnostics::gripper_force_diag;
+pub use diagnostics::{stop_diag, GripperForceDiagSlot, StopDiagRecord, StopDiagSlot};
 pub use outcome::{outcome_of, TERMINAL_CODES};
 
 /// Proof that an authorized core operation committed the command of one request; required
@@ -828,7 +831,7 @@ pub trait CoreOps {
     /// An authorized stop was requested: stop active motion.
     fn apply_stop(&mut self);
     /// Applies an authorized stop at `generation` and synchronizes the owner's stop counter.
-    fn apply_stop_at(&mut self, _generation: u64) {
+    fn apply_stop_at(&mut self, _generation: u64, _now: Instant) {
         self.apply_stop();
     }
     /// Consumes a failed/aborted transition outcome recorded after Step 2 (e.g. an in-flight enable
@@ -938,6 +941,9 @@ pub trait CoreOps {
         poll.budget_exhausted |= budget.rx_exhausted();
         poll
     }
+    /// Release stale retained jog intent before target intake reads the previous command.
+    fn fence_stale_model_target(&mut self) {}
+
     /// One release of the control tick (`generation`: the publication's lock generation).
     fn advance(&mut self, dt: f64, generation: u64);
     /// Advances control output for `dt` seconds and returns the observation timestamp for
@@ -1053,241 +1059,9 @@ pub trait CoreOps {
         _release_budget: &mut ReleaseBudget,
         _now_fn: &mut dyn FnMut() -> Instant,
     ) {}
+    #[cfg(any(test, feature = "testing"))]
+    fn assert_jog_key_synced_rt(&self) {}
 }
-
-/// Diagnostic fields recorded on the RT thread when an authorized stop arrives during a
-/// watchdog park; formatted and logged off-thread via [`StopDiagSlot::drain_and_log`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StopDiagRecord {
-    pub count: u64,
-    pub arm: ArmId,
-    pub park_elapsed_us: u64,
-    pub park_budget_us: u64,
-}
-
-/// Preallocated, lock-free diagnostic slot for `authorized_stop` on the RT thread.
-///
-/// The RT path only performs plain atomic stores (zero allocations, zero formatting, zero
-/// tracing); normal-priority periodic paths ([`super::publish::StateHub::latest`], driven by
-/// the dispatcher loop) drain and format via [`Self::drain_and_log_once`].
-#[derive(Debug)]
-pub struct StopDiagSlot {
-    count: AtomicU64,
-    drained: AtomicU64,
-    arm: AtomicU32,
-    park_elapsed_us: AtomicU64,
-    park_budget_us: AtomicU64,
-}
-
-impl StopDiagSlot {
-    pub const fn new() -> Self {
-        Self {
-            count: AtomicU64::new(0),
-            drained: AtomicU64::new(0),
-            arm: AtomicU32::new(0),
-            park_elapsed_us: AtomicU64::new(0),
-            park_budget_us: AtomicU64::new(0),
-        }
-    }
-
-    /// Records an authorized stop ignored because a watchdog park is running (RT thread:
-    /// atomic stores only).
-    pub fn record_park_ignored(&self, arm: ArmId, elapsed_s: f64, budget_s: f64) {
-        let to_us = |s: f64| if s.is_finite() && s >= 0.0 { (s * 1_000_000.0).min(u64::MAX as f64) as u64 } else { 0 };
-        self.arm.store(u32::from(arm.0), Ordering::Relaxed);
-        self.park_elapsed_us.store(to_us(elapsed_s), Ordering::Relaxed);
-        self.park_budget_us.store(to_us(budget_s), Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Release);
-    }
-
-    /// Total park-ignored stop events recorded so far.
-    pub fn count(&self) -> u64 { self.count.load(Ordering::Acquire) }
-
-    /// Returns newly recorded events since `*seen` and advances `*seen` (off-thread).
-    pub fn poll(&self, seen: &mut u64) -> Option<StopDiagRecord> {
-        let now = self.count.load(Ordering::Acquire);
-        if now == *seen { return None; }
-        let delta = now.wrapping_sub(*seen);
-        *seen = now;
-        Some(StopDiagRecord {
-            count: delta,
-            arm: ArmId(self.arm.load(Ordering::Relaxed) as u16),
-            park_elapsed_us: self.park_elapsed_us.load(Ordering::Relaxed),
-            park_budget_us: self.park_budget_us.load(Ordering::Relaxed),
-        })
-    }
-
-    fn emit_log(rec: &StopDiagRecord) {
-        tracing::info!(
-            "Stop during a watchdog park (arm {}, elapsed {:.2} s / budget {:.2} s, {} event(s)): the park continues (only a new lease takes it over)",
-            rec.arm.0,
-            rec.park_elapsed_us as f64 / 1_000_000.0,
-            rec.park_budget_us as f64 / 1_000_000.0,
-            rec.count,
-        );
-    }
-
-    /// Off-thread drain with caller-managed cursor: formats and emits `tracing::info!` for
-    /// newly recorded events since `*seen`.
-    pub fn drain_and_log(&self, seen: &mut u64) -> Option<StopDiagRecord> {
-        let rec = self.poll(seen)?;
-        Self::emit_log(&rec);
-        Some(rec)
-    }
-
-    /// Off-thread shared drain called by normal-priority periodic paths (e.g.
-    /// `StateHub::refresh` driven by the supervisor dispatcher loop): claims unlogged events
-    /// via CAS on `self.drained` so each recorded stop event is emitted once.
-    pub fn drain_and_log_once(&self) -> Option<StopDiagRecord> {
-        loop {
-            let prev = self.drained.load(Ordering::Acquire);
-            let now = self.count.load(Ordering::Acquire);
-            if now == prev { return None; }
-            if self.drained.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                let rec = StopDiagRecord {
-                    count: now.wrapping_sub(prev),
-                    arm: ArmId(self.arm.load(Ordering::Relaxed) as u16),
-                    park_elapsed_us: self.park_elapsed_us.load(Ordering::Relaxed),
-                    park_budget_us: self.park_budget_us.load(Ordering::Relaxed),
-                };
-                Self::emit_log(&rec);
-                return Some(rec);
-            }
-        }
-    }
-}
-
-impl Default for StopDiagSlot {
-    fn default() -> Self { Self::new() }
-}
-
-static STOP_DIAG: StopDiagSlot = StopDiagSlot::new();
-
-/// Preallocated diagnostic slot written by [`SupervisorInner::authorized_stop`] until step 1
-/// moves it onto `ArmCore` / `ExecutorStats`.
-pub fn stop_diag() -> &'static StopDiagSlot { &STOP_DIAG }
-
-/// Lock-free fixed-size diagnostic slot for RT gripper force-cap warnings (0 allocs, 0 tracing
-/// calls on `armd-control`; drained and emitted off-thread in `StateHub::refresh`).
-pub struct GripperForceDiagSlot {
-    unavail_count: AtomicU64,
-    unavail_drained: AtomicU64,
-    unavail_bus_fresh: std::sync::atomic::AtomicBool,
-    unavail_has_torque: std::sync::atomic::AtomicBool,
-    cap_trip_count: AtomicU64,
-    cap_trip_drained: AtomicU64,
-    cap_tau_milli_nm: AtomicU32,
-    cap_limit_milli_nm: AtomicU32,
-    cap_pos_milli_rad: std::sync::atomic::AtomicI32,
-    cap_trips: AtomicU32,
-    stream_stop_count: AtomicU64,
-    stream_stop_drained: AtomicU64,
-    stream_stop_max_trips: AtomicU32,
-}
-
-impl GripperForceDiagSlot {
-    pub const fn new() -> Self {
-        Self {
-            unavail_count: AtomicU64::new(0),
-            unavail_drained: AtomicU64::new(0),
-            unavail_bus_fresh: std::sync::atomic::AtomicBool::new(false),
-            unavail_has_torque: std::sync::atomic::AtomicBool::new(false),
-            cap_trip_count: AtomicU64::new(0),
-            cap_trip_drained: AtomicU64::new(0),
-            cap_tau_milli_nm: AtomicU32::new(0),
-            cap_limit_milli_nm: AtomicU32::new(0),
-            cap_pos_milli_rad: std::sync::atomic::AtomicI32::new(0),
-            cap_trips: AtomicU32::new(0),
-            stream_stop_count: AtomicU64::new(0),
-            stream_stop_drained: AtomicU64::new(0),
-            stream_stop_max_trips: AtomicU32::new(0),
-        }
-    }
-
-    pub fn record_feedback_unavailable(&self, bus_fresh: bool, has_torque: bool) {
-        self.unavail_bus_fresh.store(bus_fresh, Ordering::Relaxed);
-        self.unavail_has_torque.store(has_torque, Ordering::Relaxed);
-        self.unavail_count.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn record_cap_trip(&self, tau_abs: f32, limit_nm: f32, pos_rad: f32, trips: u32) {
-        let to_u32 = |v: f32| if v.is_finite() && v >= 0.0 { (v * 1000.0).min(u32::MAX as f32) as u32 } else { 0 };
-        let to_i32 = |v: f32| if v.is_finite() { (v * 1000.0).clamp(i32::MIN as f32, i32::MAX as f32) as i32 } else { 0 };
-        self.cap_tau_milli_nm.store(to_u32(tau_abs), Ordering::Relaxed);
-        self.cap_limit_milli_nm.store(to_u32(limit_nm), Ordering::Relaxed);
-        self.cap_pos_milli_rad.store(to_i32(pos_rad), Ordering::Relaxed);
-        self.cap_trips.store(trips, Ordering::Relaxed);
-        self.cap_trip_count.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn record_stream_stopped(&self, max_trips: u32) {
-        self.stream_stop_max_trips.store(max_trips, Ordering::Relaxed);
-        self.stream_stop_count.fetch_add(1, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub fn counts(&self) -> (u64, u64, u64) {
-        (
-            self.unavail_count.load(Ordering::Acquire),
-            self.cap_trip_count.load(Ordering::Acquire),
-            self.stream_stop_count.load(Ordering::Acquire),
-        )
-    }
-
-    pub fn drain_and_log_once(&self) {
-        loop {
-            let prev = self.unavail_drained.load(Ordering::Acquire);
-            let now = self.unavail_count.load(Ordering::Acquire);
-            if now == prev { break; }
-            if self.unavail_drained.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                tracing::warn!(
-                    "Gripper close stopped ({} event(s)): feedback_fresh={} torque_feedback={} while max_close_torque_nm is active; holding",
-                    now.wrapping_sub(prev),
-                    self.unavail_bus_fresh.load(Ordering::Relaxed),
-                    self.unavail_has_torque.load(Ordering::Relaxed),
-                );
-                break;
-            }
-        }
-        loop {
-            let prev = self.cap_trip_drained.load(Ordering::Acquire);
-            let now = self.cap_trip_count.load(Ordering::Acquire);
-            if now == prev { break; }
-            if self.cap_trip_drained.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                tracing::warn!(
-                    "Gripper torque cap ({} event(s)): |tau| {:.2} N·m above {:.2} N·m at {:.3} rad (trip {} on this contact); holding",
-                    now.wrapping_sub(prev),
-                    self.cap_tau_milli_nm.load(Ordering::Relaxed) as f32 / 1000.0,
-                    self.cap_limit_milli_nm.load(Ordering::Relaxed) as f32 / 1000.0,
-                    self.cap_pos_milli_rad.load(Ordering::Relaxed) as f32 / 1000.0,
-                    self.cap_trips.load(Ordering::Relaxed),
-                );
-                break;
-            }
-        }
-        loop {
-            let prev = self.stream_stop_drained.load(Ordering::Acquire);
-            let now = self.stream_stop_count.load(Ordering::Acquire);
-            if now == prev { break; }
-            if self.stream_stop_drained.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                tracing::warn!(
-                    "Gripper torque cap tripped {} times on one contact under a stream ({} event(s)); stopping the stream",
-                    self.stream_stop_max_trips.load(Ordering::Relaxed),
-                    now.wrapping_sub(prev),
-                );
-                break;
-            }
-        }
-    }
-}
-
-impl Default for GripperForceDiagSlot {
-    fn default() -> Self { Self::new() }
-}
-
-static GRIPPER_FORCE_DIAG: GripperForceDiagSlot = GripperForceDiagSlot::new();
-
-pub(crate) fn gripper_force_diag() -> &'static GripperForceDiagSlot { &GRIPPER_FORCE_DIAG }
 
 /// The protocol code of a delegated error, as a static string without allocating
 /// (unknown codes: `REJECTED`).
@@ -1696,7 +1470,9 @@ impl CoreOps for SupervisorInner {
         req: super::requests::lease::LeaseRequest,
         ctx: &CommitCtx,
     ) -> Result<super::requests::lease::LeaseOutcome, &'static str> {
-        super::requests::lease::commit_lease_descriptor(self, d, req, ctx)
+        let r = super::requests::lease::commit_lease_descriptor(self, d, req, ctx);
+        let _ = self.jog_gen_now_at(ctx.now);
+        r
     }
 
     fn handle_conn_lifecycle(
@@ -1704,7 +1480,9 @@ impl CoreOps for SupervisorInner {
         cmd: super::requests::lease::LifecycleCmd,
         now: Instant,
     ) -> super::requests::lease::LifecycleReply {
-        super::requests::lease::apply_conn_lifecycle(self, cmd, now)
+        let r = super::requests::lease::apply_conn_lifecycle(self, cmd, now);
+        let _ = self.jog_gen_now_at(now);
+        r
     }
 
     fn commit_transition(&mut self, d: &Descriptor, op: TransitionOp, ctx: &CommitCtx) -> Result<Committed, &'static str> {
@@ -1768,6 +1546,7 @@ impl CoreOps for SupervisorInner {
         let before = self.sync_driver_budget_before(budget);
         let res = self.commit_transition_for_release_with_clock(d, op, ctx, budget.deadline(), now_fn);
         self.charge_driver_budget_after(budget, before, 0, false, 0);
+        let _ = self.jog_gen_now_at(ctx.now);
         res
     }
 
@@ -1859,9 +1638,12 @@ impl CoreOps for SupervisorInner {
     // ends client motion; a running watchdog park belongs to the lease watchdog and continues
     fn apply_stop(&mut self) { self.authorized_stop(); }
 
-    fn apply_stop_at(&mut self, generation: u64) {
+    fn apply_stop_at(&mut self, generation: u64, now: Instant) {
         self.authorized_stop();
         self.sync_stop_generation(generation);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = &self.stop_requests { s.mark_applied(generation); }
+        let _ = self.jog_gen_now_at(now);
     }
 
     fn take_aborted_transition(&mut self) -> Option<&'static str> {
@@ -1897,6 +1679,7 @@ impl CoreOps for SupervisorInner {
         let applied_to_motion = self.authorized_stop();
         self.sync_stop_generation(stop_generation);
         stops.mark_applied(stop_generation);
+        let _ = self.jog_gen_now_at(now);
         UrgentStopOutcome::Applied {
             stop_generation,
             applied_to_motion,
@@ -2126,6 +1909,10 @@ impl CoreOps for SupervisorInner {
         }
     }
 
+    fn fence_stale_model_target(&mut self) {
+        SupervisorInner::fence_stale_model_target(self);
+    }
+
     fn advance(&mut self, dt: f64, generation: u64) {
         drop(self.tick_publish(dt, generation, false));
     }
@@ -2162,7 +1949,7 @@ impl CoreOps for SupervisorInner {
         now_fn: &mut dyn FnMut() -> Instant,
     ) -> f64 {
         let before = self.sync_driver_budget_before(budget);
-        let ts = self.tick_control_with_clock(dt, now_fn, budget.deadline());
+        let ts = self.tick_control_after_target_intake(dt, now_fn, budget.deadline());
         self.charge_driver_budget_after(budget, before, 0, false, 0);
         ts
     }
@@ -2197,7 +1984,9 @@ impl CoreOps for SupervisorInner {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn commit_action(&mut self, d: &Descriptor, cmd: super::requests::actions::ActionCommand, slot: Option<PlanSlotRef<PlanSlot>>, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
-        super::requests::actions::commit_action(self, d, cmd, slot, ctx)
+        let r = super::requests::actions::commit_action(self, d, cmd, slot, ctx);
+        let _ = self.jog_gen_now_at(ctx.now);
+        r
     }
     fn prepare_workspace_witness_capture(&mut self) -> Option<super::broker::WorkspaceViolationRtWitness> {
         let prev = self.workspace_violation.as_ref().and_then(super::broker::WorkspaceViolationRtWitness::from_detail);
@@ -2229,7 +2018,9 @@ impl CoreOps for SupervisorInner {
         cmd: super::requests::policy::PolicyCommand,
         ctx: &CommitCtx,
     ) -> Result<Committed, &'static str> {
-        super::requests::policy::commit_policy(self, d, cmd, ctx)
+        let r = super::requests::policy::commit_policy(self, d, cmd, ctx);
+        let _ = self.jog_gen_now_at(ctx.now);
+        r
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
@@ -2259,6 +2050,10 @@ impl CoreOps for SupervisorInner {
             self.service_mode_switch_release_with_budget(ctx, release_budget, now_fn);
         }
     }
+    #[cfg(any(test, feature = "testing"))]
+    fn assert_jog_key_synced_rt(&self) {
+        SupervisorInner::assert_jog_key_synced_rt(self);
+    }
 }
 
 /// The supervisor's configuration revisions; holds live in the core.
@@ -2272,8 +2067,8 @@ impl CoreOps for SupervisorInner {
 /// `from + 1`) and [`ConfigAuthority::activate`]s the reservation, which confirms the new
 /// revision and ends the hold. A failure before the rename releases the reservation; a
 /// failure after it leaves the hold `Reconciling`.
-impl ConfigAuthority for SupervisorInner {
-    fn revision(&self, domain: ConfigDomain) -> u64 {
+impl SupervisorInner {
+    pub fn revision(&self, domain: ConfigDomain) -> u64 {
         match domain {
             ConfigDomain::Workspace => self.workspace_revision,
             ConfigDomain::Keepout => self.keepout.revision,
@@ -2287,7 +2082,7 @@ impl ConfigAuthority for SupervisorInner {
         }
     }
 
-    fn reserve(&mut self, p: &ConfigProposal, ctx: &CommitCtx) -> Reserved {
+    pub fn reserve(&mut self, p: &ConfigProposal, ctx: &CommitCtx) -> Reserved {
         let current = self.revision(p.domain);
         if p.stamp.boot.is_zero() || ctx.boot.is_zero() {
             return Reserved::Refused { code: "WRONG_TARGET", current };
@@ -2300,14 +2095,14 @@ impl ConfigAuthority for SupervisorInner {
         }
     }
 
-    fn persisted(&mut self, r: &Reservation, durability: Durability) -> Result<(), &'static str> { self.core.config_mut().persisted(r, durability) }
+    pub fn persisted(&mut self, r: &Reservation, durability: Durability) -> Result<(), &'static str> { self.core.config_mut().persisted(r, durability) }
 
     /// Confirms a reservation whose candidate was applied: the domain must be at `from + 1`.
-    /// The durability is the one reported by [`ConfigAuthority::persisted`] (`Volatile`
+    /// The durability is the one reported by [`Self::persisted`] (`Volatile`
     /// without it). Refusals: `NOT_HELD` (another grant or none), `RECONCILING`,
     /// `NOT_APPLIED` (still at `from`), `REVISION_MISMATCH` (moved elsewhere); before
     /// persistence the reservation comes back, after it the hold is `Reconciling`.
-    fn activate(&mut self, r: Reservation) -> Activated {
+    pub fn activate(&mut self, r: Reservation) -> Activated {
         let Some(held) = self.core.config_held(r.domain()).filter(|h| h.grant == Some(r.grant())) else {
             return Activated::Refused { code: "NOT_HELD", reservation: r };
         };
@@ -2325,14 +2120,14 @@ impl ConfigAuthority for SupervisorInner {
         Activated::Active { revision, durability }
     }
 
-    fn release(&mut self, r: Reservation) -> Released { self.core.config_mut().release(r) }
+    pub fn release(&mut self, r: Reservation) -> Released { self.core.config_mut().release(r) }
 
-    fn begin_reconcile(&mut self, domain: ConfigDomain) -> bool {
+    pub fn begin_reconcile(&mut self, domain: ConfigDomain) -> bool {
         let active = self.revision(domain);
         self.core.config_mut().begin_reconcile(domain, active)
     }
 
-    fn finish_reconcile(&mut self, domain: ConfigDomain) -> bool { self.core.config_mut().finish_reconcile(domain) }
+    pub fn finish_reconcile(&mut self, domain: ConfigDomain) -> bool { self.core.config_mut().finish_reconcile(domain) }
 }
 
 /// A core double for contract tests: refuses every commit and target (`NOT_WIRED`), moves
@@ -2487,38 +2282,6 @@ pub struct ReleaseEngine {
 }
 
 impl ReleaseEngine {
-    /// Creates an engine with its broker, target writer, and authorized-stop handle.
-    pub fn new(boot: BootId, caps: Capacities) -> (Self, Broker<PlanSlot>, TargetWriter, StopRequests) {
-        let (broker, intake) = super::broker::channel(ArmId::LOCAL, boot, caps, PlanSlot::default);
-        let (tw, tr) = target_mailbox();
-        let stop = StopRequests::new();
-        (
-            Self {
-                intake,
-                targets: tr,
-                stop: stop.clone(),
-                urgent_stops: None,
-                urgent_replies_flushed: false,
-                conn_lifecycle: None,
-                lifecycle_replies_flushed: false,
-                eviction_tx: None,
-                servo_close_tx: None,
-                servo_closes_flushed: false,
-                active: None,
-                transition: None,
-                releases: 0,
-                release_budget: None,
-                next_release_schedule: None,
-                rx_budget_limit: RX_FRAME_BUDGET,
-                tx_budget_limit: None,
-                hook: None,
-            },
-            broker,
-            tw,
-            stop,
-        )
-    }
-
     /// Configures per-release RX frame and optional TX attempt ledger caps.
     pub fn set_release_budget_limits(&mut self, rx_limit: u16, tx_limit: Option<u16>) {
         self.rx_budget_limit = rx_limit;
@@ -2646,19 +2409,28 @@ impl ReleaseEngine {
     pub fn reply_overflow(&self) -> u64 { self.intake.reply_overflow() }
     pub fn stop_requests(&self) -> &StopRequests { &self.stop }
 
+    fn ctx_at(&self, now: Instant, stop_generation: u64) -> CommitCtx {
+        CommitCtx { arm: self.intake.arm(), boot: self.intake.boot(), now, stop_generation }
+    }
+
     pub fn ctx(&self, now: Instant) -> CommitCtx {
-        CommitCtx { arm: self.intake.arm(), boot: self.intake.boot(), now, stop_generation: self.stop.current() }
+        self.ctx_at(now, self.stop.applied())
     }
 
     pub fn on_checkpoint(&mut self, hook: impl FnMut(Checkpoint) + Send + 'static) { self.hook = Some(Box::new(hook)); }
 
+    /// Loads `stop.current()` once, applies it if ahead of `applied()`, and returns `(applied, generation)`.
+    fn apply_pending_stop_gen<O: CoreOps>(&mut self, core: &mut O, now: Instant) -> (bool, u64) {
+        let generation = self.stop.current();
+        if generation == self.stop.applied() { return (false, generation); }
+        core.apply_stop_at(generation, now);
+        self.stop.mark_applied(generation);
+        (true, generation)
+    }
+
     /// Applies an authorized stop requested since the last one applied; true when it did.
     pub fn apply_pending_stop<O: CoreOps>(&mut self, core: &mut O) -> bool {
-        let generation = self.stop.current();
-        if generation == self.stop.applied() { return false; }
-        core.apply_stop_at(generation);
-        self.stop.mark_applied(generation);
-        true
+        self.apply_pending_stop_gen(core, Instant::now()).0
     }
 
     /// Applies any pending urgent E-stop, priority connection lifecycle (`Open`/`Disconnect`),
@@ -2668,38 +2440,33 @@ impl ReleaseEngine {
         self.apply_pending_urgent_detailed(core, now).0
     }
 
-    /// Like [`Self::apply_pending_urgent_at`], returning `(stop_applied, any_urgent_consumed)` where
-    /// `any_urgent_consumed` also covers connection lifecycle (`Open`/`Disconnect`) and disconnect-fence
-    /// transitions so Window-2 wakes suppress CAN polling whenever any urgent intake was consumed.
-    fn apply_pending_urgent_detailed<O: CoreOps>(&mut self, core: &mut O, now: Instant) -> (bool, bool) {
+    /// Like [`Self::apply_pending_urgent_at`], returning `(stop_applied, any_urgent_consumed, stop_generation)`.
+    fn apply_pending_urgent_detailed<O: CoreOps>(&mut self, core: &mut O, now: Instant) -> (bool, bool, u64) {
         let estop = core.apply_estop();
         let lifecycle = self.drain_conn_lifecycle_at(core, now);
         let fence = core.sync_disconnect_fence(now);
-        let urgent_handoff = if let Some(intake) = self.urgent_stops.as_mut() {
-            let stops = &self.stop;
-            intake.drain_requests(|req| core.handle_urgent_stop(req, stops, now))
-        } else {
-            false
-        };
-        let stop = self.apply_pending_stop(core);
+        let stops = &self.stop;
+        let urgent_handoff = self
+            .urgent_stops
+            .as_mut()
+            .is_some_and(|intake| intake.drain_requests(|req| core.handle_urgent_stop(req, stops, now)));
+        let (stop, stop_generation) = self.apply_pending_stop_gen(core, now);
         let stopped = estop || urgent_handoff || stop;
         let consumed_any = stopped || lifecycle || fence;
-        (stopped, consumed_any)
+        #[cfg(any(test, feature = "testing"))]
+        core.assert_jog_key_synced_rt();
+        (stopped, consumed_any, stop_generation)
     }
 
     /// Drains pending priority connection lifecycle commands (`Open` / `Disconnect`) at `now`.
     fn drain_conn_lifecycle_at<O: CoreOps>(&mut self, core: &mut O, now: Instant) -> bool {
-        if let Some(intake) = self.conn_lifecycle.as_mut() {
-            intake.drain_requests(|cmd| core.handle_conn_lifecycle(cmd, now))
-        } else {
-            false
-        }
+        self.conn_lifecycle
+            .as_mut()
+            .is_some_and(|intake| intake.drain_requests(|cmd| core.handle_conn_lifecycle(cmd, now)))
     }
 
     /// Applies any pending urgent E-stop and/or authorized-stop requests at `Instant::now()`.
-    pub fn apply_pending_urgent<O: CoreOps>(&mut self, core: &mut O) -> bool {
-        self.apply_pending_urgent_at(core, Instant::now())
-    }
+    pub fn apply_pending_urgent<O: CoreOps>(&mut self, core: &mut O) -> bool { self.apply_pending_urgent_at(core, Instant::now()) }
 
     fn checkpoint<O: CoreOps>(
         &mut self,
@@ -2710,8 +2477,9 @@ impl ReleaseEngine {
     ) -> CommitCtx {
         if let Some(hook) = self.hook.as_mut() { hook(at); }
         let now = now_fn();
-        if self.apply_pending_urgent_at(core, now) { report.stopped = true; }
-        self.ctx(now)
+        let (stopped, _, stop_generation) = self.apply_pending_urgent_detailed(core, now);
+        if stopped { report.stopped = true; }
+        self.ctx_at(now, stop_generation)
     }
 
     fn take_finished_transition(&mut self, report: &mut ReleaseReport) -> Option<(Installed, Outcome)> {
@@ -2834,15 +2602,16 @@ impl ReleaseEngine {
         );
         ledger.schedule = self.next_release_schedule.take();
         self.release_budget = Some(ledger); // Available to writer cleanup after unwind.
-        if self.apply_pending_urgent_at(core, now_fn()) { report.stopped = true; }
-        core.expire_park_continuation(&self.ctx(now_fn()));
+        let (stopped, _, stop_generation) = self.apply_pending_urgent_detailed(core, now_fn());
+        if stopped { report.stopped = true; }
+        core.expire_park_continuation(&self.ctx_at(now_fn(), stop_generation));
         // 2. Single budgeted hardware poll drawing from `ledger` (frees `self.transition`, defers
         //    terminal delivery until after Step 6 publish).
         report.poll = core.poll_hardware_with_budget(&mut ledger, &mut now_fn);
         let finished_transition = self.take_finished_transition(&mut report);
         // 2b. Owner persistence and bounded maintenance/sessions run strictly after Step 2 feedback
         // intake and strictly before Step 3–6 commit, output, and publication, sharing `ledger`.
-        let pre_ctx = self.ctx(now_fn());
+        let pre_ctx = self.ctx_at(now_fn(), stop_generation);
         let stopping = pre_commit(core, &pre_ctx, &mut ledger, &mut now_fn);
         if stopping {
             self.release_budget = Some(ledger);
@@ -3065,10 +2834,13 @@ impl ReleaseEngine {
         if let Some(cp) = retire_after_take {
             self.intake.retire_plan(cp);
         }
+        #[cfg(any(test, feature = "testing"))]
+        core.assert_jog_key_synced_rt();
         // 4. Unconditional urgent recheck + consume at most one latest target
         //    Defer reporting `TargetOutcome` until Step 7 (strictly AFTER Step 6 `core.publish`)
         //    so off-thread command waiters always observe the post-motion published snapshot.
         let ctx = self.checkpoint(core, Checkpoint::BeforeTarget, &mut now_fn, &mut report);
+        core.fence_stale_model_target();
         let mut deferred_target_outcome: Option<TargetOutcome> = None;
         if let Some((f, validity)) = self.targets.take_with_validity() {
             let cur_refusal_gen = self.targets.policy_refusal_gen();
@@ -3114,6 +2886,8 @@ impl ReleaseEngine {
             && aborted_transition.is_none())
             || report.poll.park_wake.is_some();
         let post_out_now = now_fn();
+        #[cfg(any(test, feature = "testing"))]
+        core.assert_jog_key_synced_rt();
         report.poll.urgent_wake =
             core.post_output_urgent_wake(transition_active, post_out_now, report.poll.urgent_wake);
         // 6. Publish
@@ -3226,7 +3000,7 @@ impl ReleaseEngine {
         report: &mut ReleaseReport,
     ) -> bool {
         let now = now_fn();
-        let (urgent_stopped, urgent_consumed) = self.apply_pending_urgent_detailed(core, now);
+        let (urgent_stopped, urgent_consumed, _) = self.apply_pending_urgent_detailed(core, now);
         let lifecycle_pending = self.has_pending_lifecycle_replies();
         if urgent_stopped { report.stopped = true; }
         if allow_transition_poll && !urgent_consumed && !lifecycle_pending {
@@ -3483,12 +3257,13 @@ impl<O: CoreOps> ReleaseFixture<O> {
     }
 }
 
-impl<O: CoreOps + ConfigAuthority> ReleaseFixture<O> {
+impl ReleaseFixture<SupervisorInner> {
     /// Reserves a configuration proposal against the fixture's real boot identity, virtual
     /// clock, and live urgent-stop generation (applying any pending stop first).
     pub fn reserve_config(&mut self, proposal: &ConfigProposal) -> Reserved {
-        self.engine.apply_pending_stop(&mut self.core);
-        let ctx = self.ctx(self.clock.now());
+        let now = self.clock.now();
+        let (_, stop_generation) = self.engine.apply_pending_stop_gen(&mut self.core, now);
+        let ctx = self.engine.ctx_at(now, stop_generation);
         self.core.reserve(proposal, &ctx)
     }
 }

@@ -41,7 +41,9 @@ use super::mailbox::MAX_DOF;
 use super::triple::{triple_buffer, Consumer, Producer};
 
 mod spares;
+pub mod kin_model;
 pub(crate) use spares::AxisObservationSpares;
+pub use spares::ObservationSpares;
 
 /// Fixed-size, `Copy` owner state published alongside every observation on [`StateHub`].
 ///
@@ -933,35 +935,6 @@ fn copy_into<T: Copy>(dst: &mut Vec<T>, src: &[T]) {
     dst.extend_from_slice(src);
 }
 
-/// Preallocated per-slot spares reused across `None <-> Some(...)` action message and policy
-/// observation transitions so RT publication never allocates or drops heap storage.
-#[derive(Debug, Default)]
-pub struct ObservationSpares {
-    pub action_msg: String,
-    pub prev_action_msg: String,
-    pub action_durability_warning: String,
-    pub prev_action_durability_warning: String,
-    #[cfg(feature = "policy-runtime")]
-    pub policy_obs: Option<crate::model::PolicyObservation>,
-    #[cfg(feature = "policy-runtime")]
-    pub policy_shadow_vec: Vec<f32>,
-}
-
-impl ObservationSpares {
-    pub fn preallocated() -> Self {
-        Self {
-            action_msg: String::with_capacity(256),
-            prev_action_msg: String::with_capacity(256),
-            action_durability_warning: String::with_capacity(256),
-            prev_action_durability_warning: String::with_capacity(256),
-            #[cfg(feature = "policy-runtime")]
-            policy_obs: Some(crate::model::PolicyObservation::preallocated_rt()),
-            #[cfg(feature = "policy-runtime")]
-            policy_shadow_vec: Vec::with_capacity(super::mailbox::MAX_DOF),
-        }
-    }
-}
-
 /// One preallocated slot of the triple buffer.
 struct Slot {
     meta: Option<SampleMeta>,
@@ -1284,6 +1257,8 @@ pub struct StateHub {
     pub(crate) residual_peaks: crate::diagnostics::blackbox::ResidualPeaks,
     state: super::rt_gate::RtGuardedMutex<HubState>,
     feetech_qualification: OnceLock<bool>,
+    kin_model: Arc<kin_model::KinModelHub>,
+    jog_fence: super::jog_fence::JogFence,
     /// `seq` of the newest publication (0: none yet).
     published: AtomicU64,
     dispatcher: OnceLock<std::thread::Thread>,
@@ -1373,6 +1348,8 @@ pub fn state_channel(dof: usize) -> (StatePublisher, Arc<StateHub>) {
         }),
         published: AtomicU64::new(0),
         feetech_qualification: OnceLock::new(),
+        kin_model: Arc::default(),
+        jog_fence: super::jog_fence::JogFence::new(),
         dispatcher: OnceLock::new(),
         closed: AtomicBool::new(false),
         record: OnceLock::new(),
@@ -1537,6 +1514,12 @@ impl StateHub {
     pub(crate) fn set_feetech_qualification(&self, admitted: bool) {
         let _ = self.feetech_qualification.set(admitted);
     }
+
+    /// Published kinematic model of the WASM jog.
+    pub fn kin_model(&self) -> &Arc<kin_model::KinModelHub> { &self.kin_model }
+
+    /// Monotonic `jog_gen` gesture fence shared between the RT owner and WS/mailbox ingress.
+    pub fn jog_fence(&self) -> &super::jog_fence::JogFence { &self.jog_fence }
 
     pub(crate) fn feetech_qualification(&self) -> bool {
         self.feetech_qualification.get().copied().unwrap_or_default()

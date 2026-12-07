@@ -188,7 +188,7 @@ impl FakeVision {
         if !self.freeze_snapshot.load(Ordering::SeqCst) { *self.snapshot.lock().unwrap() = Some(shot); }
         ((DetectionFrame {
             frame_id, captured_at: Instant::now(), policy_captured_at: None,
-            image_size_px: self.cam.size, detections, depth: None, model_generation: None,
+            image_size_px: self.cam.size, detections, depth: None, model_generation: None, instance_id: None
         }, markers), ran_gray)
     }
 }
@@ -335,6 +335,17 @@ struct Rig {
     ws: common::TestSocket,
     generation: u64,
     epoch: u64,
+    _exec: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Some(h) = self._exec.take() {
+            h.stop_and_join();
+        }
+    }
 }
 
 /// Camera model, start pose and where the image centre meets the table.
@@ -355,11 +366,20 @@ async fn rig_driven(config: ArmConfig, plain: bool, driver: Option<CreepArm>) ->
 
 /// [`rig_driven`] with a uniform table when `plain_table`.
 async fn rig_scene(config: ArmConfig, plain: bool, plain_table: bool, driver: Option<CreepArm>) -> Rig {
+    let mut config = config;
+    config.lease_timeout_ms = config.lease_timeout_ms.max(120_000);
     let (cam, _, look) = geometry(&config);
-    let sup = Arc::new(ArmSupervisor::new(config));
-    if let Some(d) = driver {
+    let sup = if let Some(d) = driver {
         d.inner.0.lock().unwrap().q = START;
-        sup.inner().write().await.driver = Some(armd::supervisor_lock::DriverSlot::legacy(Box::new(d)));
+        Arc::new(ArmSupervisor::new(config).with_driver(Box::new(d)))
+    } else {
+        Arc::new(ArmSupervisor::new(config))
+    };
+    {
+        let mut inner = sup.inner().write().await;
+        inner.commanded_positions = START.to_vec();
+        inner.measured_positions = START.to_vec();
+        inner.target_positions = START.to_vec();
     }
     let mut scene = Scene::new(0.0, vec![BoxObj { xy: [look[0], look[1]], yaw: 0.3, size: [0.05, 0.03, HEIGHT] }]);
     scene.plain_boxes = plain;
@@ -375,28 +395,21 @@ async fn rig_scene(config: ArmConfig, plain: bool, plain_table: bool, driver: Op
         hold_supported: AtomicBool::new(true), holds: AtomicU64::new(0), releases: Mutex::new(Vec::new()), held: AtomicBool::new(false),
         hold_restart_after: AtomicU64::new(0), release_args: Mutex::new(Vec::new()), hold_clients: Mutex::new(Vec::new()), on_trigger: Mutex::new(None),
         contours: AtomicBool::new(false) });
+    let exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start RT executor");
     let deps = GraspDeps { source: vision.clone(), setup_path: None };
     let router = armd::api::create_router_with(sup.clone(), armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), deps, armd::OperatorAuth::disabled());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        loop { interval.tick().await; ticker.tick(0.02).await; }
-    });
+    let server = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
     let (mut ws, generation) = common::controller(addr).await;
-    let epoch = sup.get_observation().await.epoch_id;
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    {
-        let mut inner = sup.inner().write().await;
-        inner.commanded_positions = START.to_vec();
-        inner.measured_positions = START.to_vec();
-        inner.target_positions = START.to_vec();
-    }
-    let epoch = sup.get_observation().await.epoch_id;
-    Rig { sup, vision, ws, generation, epoch }
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    Rig { sup, vision, ws, generation, epoch, _exec: Some(exec), server }
 }
 
 impl Rig {
@@ -418,8 +431,8 @@ impl Rig {
     }
 
     async fn at_start(&self) -> bool {
-        let inner = self.sup.inner().read().await;
-        inner.commanded_positions.iter().zip(&START).take(6).all(|(a, b)| (a - b).abs() < 1e-3)
+        let q = self.sup.get_observation().await.commanded_positions;
+        q.iter().zip(&START).take(6).all(|(a, b)| (a - b).abs() < 1e-3)
     }
 }
 
@@ -563,8 +576,9 @@ async fn lease_loss_during_a_view_motion_ends_the_action() {
         common::send(&mut r.ws, json!({"type":"heartbeat", "generation": r.generation, "epoch_id": r.epoch})).await;
         common::drain(&mut r.ws, 5).await;
         let moving = {
-            let inner = r.sup.inner().read().await;
-            inner.last_action.as_ref().and_then(|a| a.phase).is_some_and(|p| p.starts_with("move:")) && inner.active_trajectory.is_some()
+            let obs = r.sup.get_observation().await;
+            obs.action.as_ref().and_then(|a| a.phase).is_some_and(|p| p.starts_with("move:"))
+                && obs.safety_state == armd::safety::SafetyState::Moving
         };
         if moving { break; }
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -582,10 +596,7 @@ async fn lease_loss_during_a_view_motion_ends_the_action() {
     assert!(a.measurement.is_none());
     tokio::time::sleep(Duration::from_millis(600)).await;
     let snaps = r.vision.snapshots.load(Ordering::SeqCst);
-    {
-        let inner = r.sup.inner().read().await;
-        assert!(inner.active_trajectory.is_none(), "the view motion stopped");
-    }
+    assert_ne!(r.sup.get_observation().await.safety_state, armd::safety::SafetyState::Moving, "the view motion stopped");
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(r.vision.snapshots.load(Ordering::SeqCst), snaps, "no capture after the end");
 }
@@ -694,6 +705,12 @@ impl ArmDriver for CreepArm {
     fn is_feedback_valid(&self) -> bool { true }
     fn is_enabled(&self) -> bool { self.inner.is_enabled() }
     fn feedback_ages(&self) -> Vec<Option<Duration>> { self.inner.feedback_ages() }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        let (p, v) = self.offsets();
+        self.inner.read_cached_joint_states_into(out)?;
+        for (i, js) in out.iter_mut().enumerate().take(7) { js.position += p[i]; js.velocity += v[i]; }
+        Some(())
+    }
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
         let (p, v) = self.offsets();
         let mut s = self.inner.read_joint_states()?;
@@ -702,6 +719,9 @@ impl ArmDriver for CreepArm {
     }
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> { self.inner.write_joint_targets(targets) }
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> { self.inner.set_torque(enabled) }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext() }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> { self.inner.rt_ext_mut() }
     armd::ext_accessors!(joint_mode);
 }
 impl armd::driver::JointModeExt for CreepArm {
@@ -1017,20 +1037,41 @@ fn off_uses_the_kinematic_cameras() {
 /// reconstruction with the return is within both, and the phases fit in the total.
 fn check_timing(m: &Value, trigger_min_ms: f64, fetch_min_ms: f64) {
     let t = &m["timing"];
+    let ts = &m["timings"];
     let f = |v: &Value, k: &str| v[k].as_f64().unwrap_or_else(|| panic!("{k} in {v}"));
     let views = m["views"].as_array().unwrap();
+    let ts_views = ts["views"].as_array().unwrap_or_else(|| panic!("timings.views missing in {ts}"));
+    assert_eq!(ts_views.len(), views.len(), "{ts}");
     for (k, v) in views.iter().enumerate() {
         let vt = &v["timing"];
+        assert_eq!(&ts_views[k], vt, "view {k}: timings.views mismatch");
         assert!(f(vt, "trigger_ms") >= trigger_min_ms && f(vt, "fetch_ms") >= fetch_min_ms, "view {k}: {vt}");
+        assert!((f(vt, "detection_ms") - f(vt, "trigger_ms")).abs() < 0.2, "view {k}: {vt}");
         assert!(f(vt, "capture_ms") + 0.2 >= f(vt, "trigger_ms") + f(vt, "fetch_ms"), "view {k}: {vt}");
         assert!(f(vt, "settle_ms") > 0.0, "view {k}: {vt}");
-        if k == 0 { assert_eq!(f(vt, "motion_ms"), 0.0, "{vt}"); } else { assert!(f(vt, "motion_ms") > 100.0, "view {k}: {vt}"); }
+        assert!(f(vt, "dwell_ms") >= 0.0 && f(vt, "stillness_gate_ms") > 0.0, "view {k}: {vt}");
+        assert!((f(vt, "dwell_ms") + f(vt, "stillness_gate_ms") - f(vt, "settle_ms")).abs() < 15.0, "view {k}: {vt}");
+        assert!(vt["feedback_cadence_hz"].as_f64().is_some_and(|x| x > 0.0), "view {k}: {vt}");
+        assert!(vt["feedback_sample_period_ms"].as_f64().is_some_and(|x| x > 0.0), "view {k}: {vt}");
+        assert!(vt["frame_exposure_age_ms"].as_f64().is_some_and(|x| x >= 0.0), "view {k}: {vt}");
+        assert_eq!(vt["retry_count"].as_u64(), Some(vt["retry_reasons"].as_array().unwrap().len() as u64), "view {k}: {vt}");
+        if k == 0 {
+            assert_eq!(f(vt, "motion_ms"), 0.0, "{vt}");
+            assert_eq!(f(vt, "ik_plan_ms"), 0.0, "{vt}");
+            assert_eq!(f(vt, "travel_ms"), 0.0, "{vt}");
+        } else {
+            assert!(f(vt, "motion_ms") > 100.0, "view {k}: {vt}");
+            assert!(f(vt, "ik_plan_ms") >= 0.0 && f(vt, "travel_ms") > 50.0, "view {k}: {vt}");
+            assert!(f(vt, "ik_plan_ms") + f(vt, "travel_ms") <= f(vt, "motion_ms") + 5.0, "view {k}: {vt}");
+        }
     }
-    for key in ["motion_ms", "settle_ms", "trigger_ms", "fetch_ms", "capture_ms"] {
+    for key in ["motion_ms", "ik_plan_ms", "travel_ms", "settle_ms", "dwell_ms", "stillness_gate_ms", "trigger_ms", "detection_ms", "fetch_ms", "capture_ms"] {
         let sum: f64 = views.iter().map(|v| f(&v["timing"], key)).sum();
         assert!((sum - f(t, key)).abs() < 0.5, "{key}: {sum} vs {t}");
+        assert!((sum - f(ts, key)).abs() < 0.5, "{key}: {sum} vs {ts}");
     }
     let (ret, comp, ov, total) = (f(t, "return_ms"), f(t, "compute_ms"), f(t, "compute_return_overlap_ms"), f(t, "total_ms"));
+    assert_eq!((f(ts, "return_ms"), f(ts, "compute_ms"), f(ts, "total_ms")), (ret, comp, total), "{ts}");
     assert!(ret > 100.0 && comp > 0.0 && ov >= 0.0 && ov <= ret.min(comp) + 0.2, "{t}");
     let first = &views[0]["timing"];
     assert!(f(t, "detect_ms") + 0.5 >= f(first, "settle_ms") + f(first, "capture_ms"), "{t}");
@@ -1110,7 +1151,7 @@ async fn the_camera_hold_is_released_on_failure_and_on_lease_loss() {
         assert!(Instant::now() < until, "no view motion");
         common::send(&mut r.ws, json!({"type":"heartbeat", "generation": r.generation, "epoch_id": r.epoch})).await;
         common::drain(&mut r.ws, 5).await;
-        let moving = r.sup.inner().read().await.last_action.as_ref().and_then(|a| a.phase).is_some_and(|p| p.starts_with("move:"));
+        let moving = r.sup.get_observation().await.action.as_ref().and_then(|a| a.phase).is_some_and(|p| p.starts_with("move:"));
         if moving { break; }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
@@ -1209,9 +1250,30 @@ async fn settle_min_s_sets_the_wait_at_the_view_poses() {
     assert!((m["objects"][0]["height_m"].as_f64().unwrap() - HEIGHT).abs() < 0.003, "{m}");
     let d = r.sup.inner().read().await.safety_describe();
     assert_eq!(d["limits"]["measure_multiview"]["settle_min_s"], json!([0.5, 3.0]));
+    assert_eq!(d["limits"]["measure_multiview"]["settle_dwell_s"], json!([0.0, 3.0]));
     // the longest settle deadline a request can get: settle_min_s 3 + the 2 s of still windows
     assert_eq!(d["limits"]["measure_multiview"]["max_settle_s"], json!(5.0));
-    assert_eq!((mm::max_settle_s(mm::MIN_SETTLE_S), mm::max_settle_s(0.5)), (mm::MAX_SETTLE_S, 2.5));
+    assert_eq!((mm::max_settle_s(mm::MIN_SETTLE_S), mm::max_settle_s(0.5), mm::max_settle_s(0.0)), (mm::MAX_SETTLE_S, 2.5, 2.0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settle_dwell_s_zero_uses_stillness_gate_only() {
+    let mut r = rig(ArmConfig::rebot_dm()).await;
+    r.vision.gray.store(true, Ordering::SeqCst);
+    let ack = r.start(json!({"label": "box", "speed_scale": 0.5, "settle_dwell_s": 0.0})).await;
+    let a = r.wait(ack["action_id"].as_u64().unwrap_or_else(|| panic!("{ack}")), 150.0).await;
+    assert_eq!(a["state"], "done", "{a}");
+    let m = &a["measurement"];
+    assert_eq!(m["settle_dwell_s"], 0.0);
+    assert_eq!(m["settle_min_s"], 0.0);
+    check_timing(m, 0.0, 0.0);
+    let views = m["views"].as_array().unwrap();
+    for (k, v) in views.iter().enumerate() {
+        let vt = &v["timing"];
+        assert!(vt["dwell_ms"].as_f64().unwrap() < 50.0, "view {k} dwell should be ~0: {vt}");
+        assert!(vt["stillness_gate_ms"].as_f64().unwrap() >= (mm::STILL_WINDOW as f64 - 1.0) * 18.0, "view {k}: {vt}");
+    }
+    assert!((m["objects"][0]["height_m"].as_f64().unwrap() - HEIGHT).abs() < 0.003, "{m}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1223,6 +1285,7 @@ async fn an_arm_moving_at_the_start_fails_not_settled_before_any_trigger() {
     let d = CreepArm { inner: common::TestArm::new(), creep: creep.clone() };
     let mut r = rig_driven(ArmConfig::rebot_dm(), false, Some(d)).await;
     r.vision.gray.store(true, Ordering::SeqCst);
+    let q0 = r.sup.get_observation().await.commanded_positions;
     let t0 = Instant::now();
     let ack = r.start(json!({"label": "box"})).await;
     let id = ack["action_id"].as_u64().unwrap_or_else(|| panic!("{ack}"));
@@ -1232,10 +1295,15 @@ async fn an_arm_moving_at_the_start_fails_not_settled_before_any_trigger() {
     let window = mm::MAX_SETTLE_S - mm::MIN_SETTLE_S;
     assert!(a["message"].as_str().unwrap().contains(&format!("within {window} s")), "{a}");
     // seen moving with fresh feedback: NOT_SETTLED, with the per-joint update counts
-    assert!(a["message"].as_str().unwrap().contains("feedback updates per joint") && a["measurement"]["settle"]["window_samples"] == 10, "{a}");
+    assert!(
+        a["message"].as_str().unwrap().contains("feedback updates")
+            && a["measurement"]["settle"]["window_samples"] == 10
+            && a["measurement"]["settle"]["joints"].as_array().is_some_and(|j| j.len() == 6),
+        "{a}"
+    );
     assert!(took >= window && took < window + 3.0, "{took}");
     assert_eq!(r.vision.frame.load(Ordering::SeqCst), 0, "no trigger before the arm is still");
-    assert!(r.at_start().await);
+    assert_eq!(r.sup.get_observation().await.commanded_positions, q0, "no motion commanded");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

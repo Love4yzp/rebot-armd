@@ -33,6 +33,9 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) cached_loads: Vec<f32>,
     pub motor_status: Vec<u8>,
     pub(super) last_feedback_instant: Vec<Option<Instant>>,
+    /// Actual host receive instant (`rx_at`) of each axis's latest reply frame (distinct from
+    /// `last_feedback_instant`, which may hold `req_started_at` for conservative freshness bounds).
+    pub(super) last_feedback_rx_instant: Vec<Option<Instant>>,
     pub(super) feedback_seq: Vec<u64>,
     /// Incremented whenever a joint's feedback continuity breaks (`> 100 ms` gap or non-finite).
     pub(super) feedback_continuity_epoch: Vec<u64>,
@@ -150,6 +153,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             cached_loads: vec![0.0; dof],
             motor_status: vec![0; dof],
             last_feedback_instant: vec![None; dof],
+            last_feedback_rx_instant: vec![None; dof],
             feedback_seq: vec![0; dof],
             feedback_continuity_epoch: vec![0; dof],
             reported_enable: vec![None; dof],
@@ -281,6 +285,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.cached_loads = vec![0.0; dof];
             self.motor_status = vec![0; dof];
             self.last_feedback_instant = vec![None; dof];
+            self.last_feedback_rx_instant = vec![None; dof];
             self.feedback_seq.resize(dof, 0);
             self.feedback_continuity_epoch.resize(dof, 0);
             self.cached_raw_steps = vec![0; dof];
@@ -541,8 +546,11 @@ impl<T: Transport> FeetechArmDriver<T> {
 }
 impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn motor_zero_support(&self) -> MotorZeroSupport {
-        MotorZeroSupport::unsupported("Feetech: the zero is the profile's feetech.joints calibration (zero_step, \
-            homing_offset_steps), written by the SO-ARM calibration, not a motor command in armd")
+        MotorZeroSupport::unsupported_with_code(
+            "HW_ZERO_PROFILE_CALIBRATED",
+            "Feetech: the zero is the profile's feetech.joints calibration (zero_step, \
+            homing_offset_steps), written by the SO-ARM calibration, not a motor command in armd",
+        )
     }
 
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
@@ -662,7 +670,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
 
     fn feedback_seqs(&self) -> Vec<u64> { self.feedback_seq.clone() }
 
-    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> { self.last_feedback_instant.clone() }
+    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
+        self.last_feedback_rx_instant.clone()
+    }
 
     fn fresh_joint_positions_into(
         &self,
@@ -708,7 +718,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         if self.last_feedback_instant.is_empty() {
             return false;
         }
-        const FRESHNESS_LIMIT: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as FRESHNESS_LIMIT;
         self.last_feedback_instant
             .iter()
             .all(|opt| opt.is_some_and(|instant| self.elapsed_since(instant) <= FRESHNESS_LIMIT))
@@ -867,13 +877,17 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         out.extend_from_slice(&self.feedback_seq);
     }
 
+    fn has_per_frame_feedback_seq(&self) -> bool {
+        true
+    }
+
     fn feedback_queue_bounds_into(&self, out: &mut Vec<Option<Instant>>) {
         out.clear();
     }
 
     fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) {
         out.clear();
-        out.extend_from_slice(&self.last_feedback_instant);
+        out.extend_from_slice(&self.last_feedback_rx_instant);
     }
 
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
@@ -1348,6 +1362,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
                 }
             });
         }
+        self.rt.target_sent = 0;
         self.assert_clock_matches_transport();
         if targets.len() != self.servo_ids.len() {
             return Err(ArmDriverError::JointCountMismatch {
@@ -1374,6 +1389,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         self.line.legacy_write_all(&sync_pkt)?;
         self.line.transport_mut().flush()?;
         self.drain_tx_echo(&sync_pkt)?;
+        self.rt.target_sent = self.axis_mask();
         let write_done = self.clock_now();
         self.last_motion_write_at.fill(Some(write_done));
         #[cfg(not(target_arch = "wasm32"))]
@@ -1437,6 +1453,8 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn feetech_servo_limits(&self) -> [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF] {
         self.feetech_limits
     }
+    fn commissioning_ext(&self) -> Option<&dyn CommissioningExt> { Some(self) }
+    fn commissioning_ext_mut(&mut self) -> Option<&mut dyn CommissioningExt> { Some(self) }
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
     fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.rt_available().then_some(self) }

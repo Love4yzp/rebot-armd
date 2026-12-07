@@ -94,11 +94,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if self.torque_hs.is_some() {
             return Err(ArmDriverError::ProtocolStatic("a torque transition is pending"));
         }
+        self.begin_shadow_enable_attempt();
         if let Err((max_frames, required)) = self.check_watchdog_tx_budget_for_enable_inner() {
-            return Err(ArmDriverError::WatchdogBudgetInsufficient {
-                max_frames,
-                required,
-            });
+            return Err(ArmDriverError::WatchdogBudgetInsufficient { max_frames, required });
         }
         self.discard_all_pending_tx();
         if max_rx_frames.is_none() {
@@ -1521,7 +1519,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     pub(in crate::driver::can_servo) fn enable_confirm_snapshot(&self, unsent_mask: u32) -> (u32, bool, Option<usize>) {
-        const FRESHNESS_LIMIT: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as FRESHNESS_LIMIT;
         let n = self.motor_ids.len().min(handshake::MAX_MASK_JOINTS);
         let mut confirmed_mask = 0u32;
         let mut all_post_fb = !self.motor_ids.is_empty() && !self.awaiting_rx_boundary && unsent_mask == 0;

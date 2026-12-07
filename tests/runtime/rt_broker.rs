@@ -214,7 +214,7 @@ fn targets_are_rechecked_at_consumption() {
         let mut arr = [0.0; MAX_DOF];
         arr[..q.len()].copy_from_slice(&q);
         arr[0] += dq;
-        TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream: StreamId(1), seq, authority, policy_generation: 0, input_at: now, vision_at: None, vision_frame_id: None, deadline: later(), dof: q.len() as u8, q: arr, replaceable: true }
+        TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream: StreamId(1), seq, authority, policy_generation: 0, input_at: now, vision_at: None, vision_frame_id: None, deadline: later(), dof: q.len() as u8, q: arr, replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0}
     };
     // no stream authorized yet: refused
     assert_eq!(tw.submit(frame(1, a, 0.001)), Submitted::Accepted);
@@ -249,7 +249,7 @@ fn a_stub_core_never_acknowledges_success() {
     let a = Authority::default();
     let r1 = b.submit(ClientId(1), 1, a, later(), Submit::Install(&|p: &mut PlanSlot| p.set(Primitive::joint_quintic(&[0.0; 7], &[0.1; 7], 1.0).unwrap()))).unwrap();
     let r2 = b.submit(ClientId(1), 2, a, later(), Submit::Immediate(ImmediateOp::TorqueOn)).unwrap();
-    tw.submit(TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream: StreamId(9), seq: 1, authority: a, policy_generation: 0, input_at: Instant::now(), vision_at: None, vision_frame_id: None, deadline: later(), dof: 1, q: [0.0; MAX_DOF], replaceable: true });
+    tw.submit(TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream: StreamId(9), seq: 1, authority: a, policy_generation: 0, input_at: Instant::now(), vision_at: None, vision_frame_id: None, deadline: later(), dof: 1, q: [0.0; MAX_DOF], replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0});
     for _ in 0..3 { fx.step(); }
     assert_eq!(replies(&mut b), vec![Reply::Refused { request: r1, code: "NOT_WIRED", detail: None }, Reply::Refused { request: r2, code: "NOT_WIRED", detail: None }]);
     assert_eq!((fx.core.commits_seen, fx.core.targets_seen, fx.core.releases), (2, 1, 3));
@@ -259,8 +259,15 @@ fn a_stub_core_never_acknowledges_success() {
 #[test]
 fn a_planning_snapshot_is_stamped_with_the_publication_and_authority() {
     let (mut fx, _b, _tw, stop) = fixture(Capacities::default());
+    fx.core.attach_stop_requests(stop.clone());
     fx.step();
     stop.request();
+    assert!(stop.pending());
+    assert!(fx.core.has_pending_urgent());
+    assert_eq!(fx.core.planning_snapshot(&fx.ctx(fx.now())).authority.stop_generation, 0);
+    fx.step();
+    assert!(!stop.pending());
+    assert!(!fx.core.has_pending_urgent());
     let snap = fx.core.planning_snapshot(&fx.ctx(fx.now()));
     assert_eq!(snap.published_seq, fx.core.core.published_seq());
     assert_eq!(snap.authority.stop_generation, 1);
@@ -467,7 +474,7 @@ fn a_stop_arriving_mid_release_precedes_the_commit_the_target_and_the_output() {
     let mut arr = [0.0; MAX_DOF];
     arr[..q.len()].copy_from_slice(&q);
     fx.core.core.authorize_stream(TargetAuthority { stream: Some(StreamId(1)), ..TargetAuthority::default() });
-    tw.submit(TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream: StreamId(1), seq: 1, authority: a, policy_generation: 0, input_at: fx.now(), vision_at: None, vision_frame_id: None, deadline: later(), dof: q.len() as u8, q: arr, replaceable: true });
+    tw.submit(TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream: StreamId(1), seq: 1, authority: a, policy_generation: 0, input_at: fx.now(), vision_at: None, vision_frame_id: None, deadline: later(), dof: q.len() as u8, q: arr, replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0});
     let s = stop.clone();
     fx.on_checkpoint(move |c| if c == Checkpoint::BeforeTarget { s.request(); });
     let rep = fx.step();
@@ -505,7 +512,7 @@ fn a_deadline_expiring_after_the_release_started_is_refused_at_the_commit() {
 #[test]
 fn a_config_reservation_needs_current_authority_and_inhibits_motion_until_it_ends() {
     use armd::rt_core::broker::{RequestId, Stamp};
-    use armd::rt_core::config_iface::{Activated, CandidateId, ConfigAuthority, ConfigDomain, ConfigProposal, Released, Reserved};
+    use armd::rt_core::config_iface::{Activated, CandidateId, ConfigDomain, ConfigProposal, Released, Reserved};
     let (mut fx, mut b, _tw, stop) = fixture(Capacities { commands: 4, plans: 2, replies: 16 });
     let a = auth(&fx);
     let revision = fx.core.revision(ConfigDomain::Keepout);
@@ -597,7 +604,7 @@ fn a_buffered_frame_is_refused_once_its_lease_was_released_and_the_stream_hears_
     let mut arr = [0.0; MAX_DOF];
     arr[..q.len()].copy_from_slice(&q);
     let frame = TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream: StreamId(1), seq: 1, authority: a, policy_generation: 0, input_at: fx.now(),
-        vision_at: None, vision_frame_id: Some(77), deadline: later(), dof: q.len() as u8, q: arr, replaceable: true };
+        vision_at: None, vision_frame_id: Some(77), deadline: later(), dof: q.len() as u8, q: arr, replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0};
     assert_eq!(tw.submit(frame), Submitted::Accepted);
     // the WS closes: its lease is released while the frame is buffered
     fx.core.release_lease("connection:1", generation);
@@ -803,7 +810,7 @@ fn invalid_feedback_refuses_the_commit_and_leaves_the_motion() {
 #[test]
 fn a_worker_refuses_a_joint_move_at_admission_while_a_config_hold_inhibits_motion() {
     use armd::rt_core::broker::{RequestId, Stamp};
-    use armd::rt_core::config_iface::{CandidateId, ConfigAuthority, ConfigDomain, ConfigProposal, Reserved};
+    use armd::rt_core::config_iface::{CandidateId, ConfigDomain, ConfigProposal, Reserved};
     let (mut fx, mut b, _tw, _stop) = fixture(Capacities { commands: 4, plans: 2, replies: 16 });
     let ctx = fx.ctx(fx.now());
     let snap = fx.core.planning_snapshot(&ctx);
@@ -923,7 +930,7 @@ fn default_eight_plan_slots_exhaust_and_recover_and_stale_boot_is_refused() {
             deadline: later(),
             dof: q.len() as u8,
             q: arr,
-            replaceable: true,
+            replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0,
         });
         assert_eq!(fx.step().target, Some((seq, Err("WRONG_TARGET"))));
     }

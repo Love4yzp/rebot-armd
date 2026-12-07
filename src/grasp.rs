@@ -28,8 +28,10 @@ use std::pin::Pin;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 mod admission;
+pub mod backend;
 mod depth;
 mod geometry;
+pub mod multiview;
 mod orchestrator;
 mod perception;
 mod planning;
@@ -37,9 +39,16 @@ mod setup;
 pub mod suction;
 mod tasks;
 
-pub use admission::{
-    begin, begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,
+pub use backend::{
+    backend_capabilities, check_availability, parse_explicit_strategy, Planner, PlannerSource,
+    ResolvedPlanner,
 };
+
+pub use admission::{
+    begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,
+};
+#[cfg(feature = "testing")]
+pub use admission::apply_measurement_ref_fence;
 pub(crate) use admission::begin_executor_ws;
 
 pub use depth::{
@@ -78,9 +87,10 @@ use perception::{f, median, refusal_message};
 
 pub(crate) use planning::tilted_pregrasp;
 pub use planning::{
-    check_suction_tool_io_ready, dry_run, dry_run_task, expected_duration,
-    legacy_expected_duration, parse_grasp, plan, planned_top_down, prepare,
-    prepare_from_snapshot, transition_estimate, top_down_pose, DryRun, GraspRequest,
+    check_suction_tool_io_ready, dry_run, dry_run_task, dry_run_task_with_context,
+    dry_run_task_with_request_id, expected_duration, legacy_expected_duration, parse_grasp, plan,
+    planned_top_down, prepare_from_snapshot, prepare_from_snapshot_with_evidence,
+    transition_estimate, top_down_pose, top_down_pose_at_target, DryRun, GraspRequest,
     PendingAdaptive, PendingGrasp, PlannedAdaptive, PlannedGrasp, TopDown,
 };
 use planning::{approach_pose, grasp_plane};
@@ -102,10 +112,9 @@ pub use suction::{
     SuctionVerifyOutcome, SuctionZonePlan, PIVOT_MIN_SINGULAR_VALUE, VERIFY_TILT_THRESHOLD_DEG,
     VERIFY_V5_LATERAL_SHIFT_M,
 };
-pub(crate) use setup::log_grasp_width_check;
 use setup::refuse_calibrated_request;
 
 pub use tasks::{
     preflight, DepthReq, GraspTask, ModelKind, TaskModels, TaskRequires, TASK_UNSUPPORTED,
 };
-use tasks::{task_verdict, valid_task_name};
+use tasks::{check_static_task_requirements, run_preflight, valid_task_name, PreflightMode, PreflightSpec};

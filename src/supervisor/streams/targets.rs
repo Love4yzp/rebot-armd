@@ -121,6 +121,21 @@ pub fn servo_outcome_reply(refusal: &Refusal, ctx: &ReplyCtx) -> Option<Value> {
             v["reason"] = json!("stopped");
             v
         }
+        "JOG_ENDED" => {
+            let mut v = servo_reject("JOG_ENDED", "Jog gesture has ended", ctx.epoch_id);
+            v["reason"] = json!("jog_ended");
+            v
+        }
+        "INVALID_JOG" => {
+            let mut v = servo_reject("INVALID_JOG", "Invalid jog frame", ctx.epoch_id);
+            v["reason"] = json!("invalid_jog");
+            v
+        }
+        "MODEL_STALE" => {
+            let mut v = servo_reject("MODEL_STALE", "Kinematic model revision is stale", ctx.epoch_id);
+            v["reason"] = json!("model_stale");
+            v
+        }
         "LEASE_LOST" | "NO_LEASE" | "STREAM_NOT_AUTHORIZED" => {
             let mut v = json!({"type":"lease_lost", "generation":ctx.lease_generation});
             if let (RefusalDetail::LeaseLoss { reason }, true) = (refusal.detail, ctx.lease_generation != 0) { v["reason"] = json!(reason); }
@@ -158,6 +173,12 @@ pub struct ServoMessage<'a> {
     pub received_at: Instant,
     /// A calibration apply / restore runs (the loop's snapshot; the RT checks again).
     pub calibration_busy: bool,
+    /// Kinematic content hash named by the frame's `model_rev` (0: none).
+    pub kin_hash: u64,
+    /// `jog_gen` armed by the client (`0`: not a jog frame).
+    pub jog_armed: u64,
+    /// Client-assigned per-gesture sequence number (`0`: not a jog frame).
+    pub jog_seq: u32,
 }
 
 /// One policy target, stamped when its inputs were sampled.
@@ -318,30 +339,36 @@ impl TargetPort {
         a[..q.len()].copy_from_slice(q);
         self.seq += 1;
         Some(TargetFrame { arm: self.arm, boot: self.boot, stream, seq: self.seq, authority, policy_generation, input_at, vision_at,
-            vision_frame_id, deadline, dof: q.len() as u8, q: a, replaceable })
+            vision_frame_id, deadline, dof: q.len() as u8, q: a, replaceable, kin_hash: 0, jog_armed: 0, jog_seq: 0 })
     }
 
     /// Submits one WS servo message; returns the WS reply (None: queued, no reply).
     /// Rejects late submissions from closed lease generations before touching sequence state.
-    /// Sequence rules as the legacy loop: a missing `sequence_id`, a repeat or a jump of
-    /// more than 1000 (wrapping) is refused; the sequence advances once it passes them.
+    /// For ordinary (non-jog) servo frames, enforces the legacy sequence rules (missing, repeat,
+    /// or >1000 wrapping jump is refused and advances `stream.last_sequence` once accepted).
+    /// Strict jog frames (`jog_armed != 0`) are isolated from the shared WS `sequence_id` watermark.
     pub fn submit_servo(&mut self, stream: &mut ServoStream, msg: &ServoMessage<'_>) -> Option<Value> {
         let lease_gen = msg.authority.lease_generation;
         if self.is_servo_closed(lease_gen) {
             return Some(json!({"type":"lease_lost", "generation": lease_gen}));
         }
-        if msg.calibration_busy { return Some(json!({"type":"servo_reject", "reason":"calibration_busy"})); }
-        let Some(sequence) = msg.sequence_id else { return Some(json!({"type":"servo_reject", "reason":"missing_sequence_id"})); };
-        if stream.last_sequence.is_some_and(|last| { let delta = sequence.wrapping_sub(last); delta == 0 || delta > 1000 }) {
-            return Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"}));
+        if msg.jog_armed == 0 {
+            if msg.calibration_busy { return Some(json!({"type":"servo_reject", "reason":"calibration_busy"})); }
+            let Some(sequence) = msg.sequence_id else { return Some(json!({"type":"servo_reject", "reason":"missing_sequence_id"})); };
+            if stream.last_sequence.is_some_and(|last| { let delta = sequence.wrapping_sub(last); delta == 0 || delta > 1000 }) {
+                return Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"}));
+            }
+            stream.last_sequence = Some(sequence);
         }
-        stream.last_sequence = Some(sequence);
         let epoch = msg.authority.epoch;
         let stream_id = servo_stream(lease_gen);
-        let Some(frame) = self.frame(stream_id, msg.authority, 0, msg.positions, msg.received_at, None, None,
+        let Some(mut frame) = self.frame(stream_id, msg.authority, 0, msg.positions, msg.received_at, None, None,
             msg.received_at + SERVO_TARGET_TTL, true) else {
             return Some(servo_reject("SAFETY_ERROR", "servo target is empty, has non-finite values or more joints than the arm", epoch));
         };
+        frame.kin_hash = msg.kin_hash;
+        frame.jog_armed = msg.jog_armed;
+        frame.jog_seq = msg.jog_seq;
         match self.writer.submit(frame) {
             Submitted::Accepted | Submitted::Coalesced { .. } => {
                 if lease_gen != 0 && !self.open_servo_gens.contains(&lease_gen) {
@@ -349,9 +376,25 @@ impl TargetPort {
                 }
                 None
             }
-            Submitted::Busy => Some(servo_reject("MOTION_BUSY", "a policy target is waiting to be applied", epoch)),
+            Submitted::Busy => {
+                let msg = if self.writer.last_busy_was_jog() {
+                    "a jog target is waiting to be applied"
+                } else {
+                    "a policy target is waiting to be applied"
+                };
+                Some(servo_reject("MOTION_BUSY", msg, epoch))
+            }
             Submitted::StreamsFull => Some(servo_reject("STREAMS_FULL", "too many open target streams", epoch)),
-            Submitted::OutOfOrder => Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"})),
+            Submitted::OutOfOrder => {
+                if msg.jog_armed != 0 {
+                    let mut v = servo_reject("INVALID_JOG", "Invalid jog frame", epoch);
+                    v["reason"] = json!("invalid_jog");
+                    v["jog"] = json!({"armed": msg.jog_armed, "seq": msg.jog_seq});
+                    Some(v)
+                } else {
+                    Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"}))
+                }
+            }
         }
     }
 
@@ -562,6 +605,19 @@ impl SupervisorInner {
         validity: crate::rt_core::mailbox::PolicyValidityBounds,
         ctx: &CommitCtx,
     ) -> Result<(), Refusal> {
+        let res = self.consume_target_frame_inner(frame, validity, ctx);
+        if let Err(ref refusal) = res {
+            self.jog_end_if(frame.jog_armed, frame.authority.lease_generation, refusal.code, ctx.now);
+        }
+        res
+    }
+
+    fn consume_target_frame_inner(
+        &mut self,
+        frame: &TargetFrame,
+        validity: crate::rt_core::mailbox::PolicyValidityBounds,
+        ctx: &CommitCtx,
+    ) -> Result<(), Refusal> {
         #[cfg(feature = "policy-runtime")]
         self.sync_policy_target_authority();
         // a target is checked against the active workspace when applied; it carries no plan revision
@@ -588,10 +644,17 @@ impl SupervisorInner {
             }
             return Err(self.target_refusal(code, frame));
         }
+        if self.is_doc_based_unqualified() {
+            return Err(Refusal::code(crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE));
+        }
         if self.lease_enabled && frame.authority.lease_generation == 0 { return Err(Refusal::code("NO_LEASE")); }
         if self.core.motion_inhibited_by_config() { return Err(Refusal::code("CONFIG_BUSY")); }
         #[cfg(not(target_arch = "wasm32"))]
         if self.sessions.blocks_ordinary_output(None) { return Err(Refusal::code("MOTION_BUSY")); }
+        if self.stale_jog_hash(frame.kin_hash, frame.jog_armed) {
+            return Err(Refusal::code("MODEL_STALE"));
+        }
+        self.jog_admit(frame, ctx)?;
         if policy { return self.consume_policy_target(frame, ctx.now); }
         if self.calibration_busy { return Err(Refusal::code("CALIBRATION_BUSY")); }
         self.sync_stop_generation(ctx.stop_generation);
@@ -600,8 +663,19 @@ impl SupervisorInner {
             frame.authority.epoch,
             frame.authority.lease_generation,
         );
-        let admitted = self.check_admission(stamp).map_err(|e| Refusal::code(safety_code(&e)))?;
-        Self::servo_slice_rt(admitted, frame.positions(), frame.authority.epoch)
+        let admitted = self
+            .check_admission_at_stop_gen(stamp, ctx.stop_generation)
+            .map_err(|e| Refusal::code(safety_code(&e)))?;
+        Self::servo_slice_rt(
+            admitted,
+            frame.positions(),
+            frame.authority.epoch,
+            frame.kin_hash,
+            frame.jog_armed,
+            frame.jog_seq,
+            frame.authority.lease_generation,
+            frame.deadline,
+        )
     }
 
     #[cfg(not(feature = "policy-runtime"))]

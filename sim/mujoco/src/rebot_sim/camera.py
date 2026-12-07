@@ -325,9 +325,9 @@ def mask_cross_section(
         return 0.0, 0.0, 0.0
 
     gx, gy = float(px.mean()), float(py.mean())
-    mask_pts = set(zip(np.round(xs).astype(int), np.round(ys).astype(int)))
     qx, qy = int(round(gx / scale_x)), int(round(gy / scale_y))
-    if (qx, qy) not in mask_pts:
+    in_mask = bool(np.any((np.round(xs).astype(int) == qx) & (np.round(ys).astype(int) == qy)))
+    if not in_mask:
         dists_sq = (px - gx) ** 2 + (py - gy) ** 2
         best_idx = int(np.argmin(dists_sq))
         gx, gy = float(px[best_idx]), float(py[best_idx])
@@ -402,13 +402,172 @@ def _mask_hull(xs: np.ndarray, ys: np.ndarray, w: int, h: int) -> list[list[floa
     return [[x / w, y / h] for x, y in hull]
 
 
+def _segments_intersect(a: tuple[float, float], b: tuple[float, float],
+                        c: tuple[float, float], d: tuple[float, float]) -> bool:
+    def orient(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    o1, o2 = orient(a, b, c), orient(a, b, d)
+    o3, o4 = orient(c, d, a), orient(c, d, b)
+    if (o1 > 0 and o2 < 0 or o1 < 0 and o2 > 0) and (o3 > 0 and o4 < 0 or o3 < 0 and o4 > 0):
+        return True
+    eps = 1e-12
+    def on_seg(p, q, r):
+        return (min(p[0], r[0]) - eps <= q[0] <= max(p[0], r[0]) + eps
+                and min(p[1], r[1]) - eps <= q[1] <= max(p[1], r[1]) + eps)
+    return ((abs(o1) <= eps and on_seg(a, c, b))
+            or (abs(o2) <= eps and on_seg(a, d, b))
+            or (abs(o3) <= eps and on_seg(c, a, d))
+            or (abs(o4) <= eps and on_seg(c, b, d)))
+
+
+def _is_simple_polygon(pts: list[tuple[float, float]]) -> bool:
+    n = len(pts)
+    if n < 3:
+        return False
+    area2 = sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+    if abs(area2) < 1e-6:
+        return False
+    for i in range(n):
+        a, b = pts[i], pts[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            if _segments_intersect(a, b, pts[j], pts[(j + 1) % n]):
+                return False
+    return True
+
+
+def _rdp_open(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    if len(pts) <= 2:
+        return pts
+    ax, ay = pts[0]
+    bx, by = pts[-1]
+    dx, dy = bx - ax, by - ay
+    denom = math.hypot(dx, dy)
+    best_d, best_i = -1.0, 0
+    for i in range(1, len(pts) - 1):
+        px, py = pts[i]
+        d = math.hypot(px - ax, py - ay) if denom < 1e-12 else abs(dy * px - dx * py + bx * ay - by * ax) / denom
+        if d > best_d:
+            best_d, best_i = d, i
+    if best_d > eps:
+        left = _rdp_open(pts[:best_i + 1], eps)
+        right = _rdp_open(pts[best_i:], eps)
+        return left[:-1] + right
+    return [pts[0], pts[-1]]
+
+
+def _rdp_closed(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    n = len(pts)
+    if n <= 3:
+        return pts
+    # Split at the farthest pair so the closed loop simplifies symmetrically without kinks.
+    far_i = max(range(1, n), key=lambda i: (pts[i][0] - pts[0][0]) ** 2 + (pts[i][1] - pts[0][1]) ** 2)
+    a = _rdp_open(pts[:far_i + 1], eps)
+    b = _rdp_open(pts[far_i:] + [pts[0]], eps)
+    out = a[:-1] + b[:-1]
+    # Remove consecutive duplicates
+    dedup = [p for i, p in enumerate(out) if p != out[i - 1]]
+    return dedup
+
+
+def _mask_contour(xs: np.ndarray, ys: np.ndarray, w: int, h: int, max_vertices: int = 64) -> list[list[float]]:
+    """Outer boundary polygon of a binary mask, preserving concavities (e.g. curved banana).
+    Falls back to `_mask_hull` if the traced boundary cannot be simplified cleanly."""
+    x0, x1 = int(xs.min()), int(xs.max())
+    y0, y1 = int(ys.min()), int(ys.max())
+    bw, bh = x1 - x0 + 3, y1 - y0 + 3
+    mask = np.zeros((bh, bw), dtype=bool)
+    mask[ys - y0 + 1, xs - x0 + 1] = True
+
+    # Build directed pixel-cell boundary edges (CW around foreground in y-down image coords).
+    out_edges: dict[tuple[int, int], list[tuple[int, int]]] = {}
+
+    def add_edge(u: tuple[int, int], v: tuple[int, int]) -> None:
+        out_edges.setdefault(u, []).append(v)
+
+    top = mask & ~np.roll(mask, 1, axis=0)
+    bot = mask & ~np.roll(mask, -1, axis=0)
+    lft = mask & ~np.roll(mask, 1, axis=1)
+    rgt = mask & ~np.roll(mask, -1, axis=1)
+
+    ty, tx = np.nonzero(top)
+    for x, y in zip(tx.tolist(), ty.tolist()):
+        add_edge((x, y), (x + 1, y))
+    ry, rx = np.nonzero(rgt)
+    for x, y in zip(rx.tolist(), ry.tolist()):
+        add_edge((x + 1, y), (x + 1, y + 1))
+    by, bx = np.nonzero(bot)
+    for x, y in zip(bx.tolist(), by.tolist()):
+        add_edge((x + 1, y + 1), (x, y + 1))
+    ly, lx = np.nonzero(lft)
+    for x, y in zip(lx.tolist(), ly.tolist()):
+        add_edge((x, y + 1), (x, y))
+
+    # Extract closed cycles; at 2-out saddle vertices take the right-most turn to keep simple loops.
+    used: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+    best_loop: list[tuple[int, int]] = []
+    best_area = 0.0
+    for start_u, nbrs in out_edges.items():
+        for first_v in nbrs:
+            if (start_u, first_v) in used:
+                continue
+            loop = [start_u]
+            prev, curr = start_u, first_v
+            used.add((prev, curr))
+            while curr != start_u:
+                loop.append(curr)
+                cands = [nxt for nxt in out_edges.get(curr, ()) if (curr, nxt) not in used]
+                if not cands:
+                    loop = []
+                    break
+                if len(cands) == 1:
+                    nxt = cands[0]
+                else:
+                    dx, dy = curr[0] - prev[0], curr[1] - prev[1]
+                    # Prefer right turn (-dy, dx), then straight (dx, dy), then left (dy, -dx)
+                    pref = {(-dy, dx): 0, (dx, dy): 1, (dy, -dx): 2}
+                    nxt = min(cands, key=lambda p: pref.get((p[0] - curr[0], p[1] - curr[1]), 3))
+                used.add((curr, nxt))
+                prev, curr = curr, nxt
+            if len(loop) >= 4:
+                area = abs(sum(
+                    loop[i][0] * loop[(i + 1) % len(loop)][1] - loop[(i + 1) % len(loop)][0] * loop[i][1]
+                    for i in range(len(loop))
+                )) * 0.5
+                if area > best_area:
+                    best_area = area
+                    best_loop = loop
+    if not best_loop:
+        return _mask_hull(xs, ys, w, h)
+
+    # Drop collinear vertices and shift back to image pixel coordinates.
+    pts_px: list[tuple[float, float]] = []
+    n = len(best_loop)
+    for i in range(n):
+        p0, p1, p2 = best_loop[i - 1], best_loop[i], best_loop[(i + 1) % n]
+        if (p1[0] - p0[0]) * (p2[1] - p1[1]) - (p1[1] - p0[1]) * (p2[0] - p1[0]) != 0:
+            pts_px.append((float(p1[0] + x0 - 1), float(p1[1] + y0 - 1)))
+
+    for eps in (1.5, 2.0, 3.0, 4.5, 6.0, 8.0):
+        simp = _rdp_closed(pts_px, eps)
+        if 3 <= len(simp) <= max_vertices and _is_simple_polygon(simp):
+            return [[round(x / w, 5), round(y / h, 5)] for x, y in simp]
+    return _mask_hull(xs, ys, w, h)
+
+
+CONTOUR_HULL_KINDS = frozenset({"block", "bottle", "upright_cup", "box"})
+CONTOUR_MASK_KINDS = frozenset({"banana"})
+
+
 def detections(geom_ids: np.ndarray, scene, min_pixels: int = 20) -> list[dict]:
     """Ground-truth boxes of the scene objects (rebot-vision format) from a segmentation
     render at DETECTION_SIZE: the bounds of each object's visible pixels, so occlusion (by the
     gripper or another object) and the image edge are accounted for. Objects with fewer than
     `min_pixels` visible pixels are not reported. `angle_deg` / `angle_conf` / `grasp_width_px`
     give the in-image orientation and grasp width of the object's mask (mask_cross_section).
-    Blocks also report a normalized mask hull so their rotated footprint survives projection."""
+    Blocks and realistic grasp-benchmark shapes also report a normalized mask contour."""
     h, w = geom_ids.shape
     out = []
     for i, (obj, gid) in enumerate(zip(scene.objects, scene.geom_ids)):
@@ -424,13 +583,18 @@ def detections(geom_ids: np.ndarray, scene, min_pixels: int = 20) -> list[dict]:
         n0, n1 = round(int(xs.min()) / w, 4), round((int(xs.max()) + 1) / w, 4)
         m0, m1 = round(int(ys.min()) / h, 4), round((int(ys.max()) + 1) / h, 4)
         angle, conf, grasp_width = mask_cross_section(xs.astype(np.float64), ys.astype(np.float64))
-        out.append({"class_id": i, "format": "xywh_center", "class_name": obj.kind, "name": obj.name,
+        label = getattr(obj, "label", obj.kind)
+        out.append({"class_id": i, "format": "xywh_center", "class_name": label, "name": obj.name,
                     "confidence": 0.99, "x": (n0 + n1) / 2, "y": (m0 + m1) / 2,
                     "w": round(n1 - n0, 4), "h": round(m1 - m0, 4), "pixels": int(len(xs)),
                     "angle_deg": angle, "angle_conf": conf, "grasp_width_px": round(grasp_width, 2)})
-        if obj.kind == "block":
+        if obj.kind in CONTOUR_MASK_KINDS:
+            contour = _mask_contour(xs, ys, w, h)
+            if 3 <= len(contour) <= 128:
+                out[-1]["contour"] = contour
+        elif obj.kind in CONTOUR_HULL_KINDS:
             contour = _mask_hull(xs, ys, w, h)
-            if len(contour) <= 128:  # armd detection contour vertex limit
+            if 3 <= len(contour) <= 128:  # armd detection contour vertex limit
                 out[-1]["contour"] = contour
     return out
 
@@ -558,8 +722,17 @@ def depth_result(geom_ids: np.ndarray, z: np.ndarray, scene, model: DepthModel, 
 
     boxes: dict[str, tuple[float, float, float, float]] = {}
     masks: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for obj, gid in zip(scene.objects, scene.geom_ids):
-        ys, xs = np.nonzero(geom_ids == gid)
+    body_ids = getattr(scene, "body_ids", None)
+    body_geom_ids = getattr(scene, "body_geom_ids", None)
+    obj_gids_map: dict[str, list[int]] = {}
+    for i, (obj, gid) in enumerate(zip(scene.objects, scene.geom_ids)):
+        if body_ids is not None and body_geom_ids is not None and i < len(body_ids):
+            gids = body_geom_ids.get(body_ids[i], [gid])
+            ys, xs = np.nonzero(np.isin(geom_ids, gids))
+        else:
+            gids = [gid]
+            ys, xs = np.nonzero(geom_ids == gid)
+        obj_gids_map[obj.name] = gids
         if len(xs) < min_pixels:
             continue
         boxes[obj.name] = (float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1))
@@ -570,7 +743,8 @@ def depth_result(geom_ids: np.ndarray, z: np.ndarray, scene, model: DepthModel, 
         if obj.name not in boxes:
             continue
         x0, y0, x1, y1 = boxes[obj.name]
-        fg = (ids_g == gid) & np.isfinite(disp)
+        gids = obj_gids_map[obj.name]
+        fg = (np.isin(ids_g, gids) if len(gids) > 1 else (ids_g == gids[0])) & np.isfinite(disp)
         if fg.sum() < 6:
             continue
         mx, my = max(0.25 * (x1 - x0), 4 * cw), max(0.25 * (y1 - y0), 4 * ch)

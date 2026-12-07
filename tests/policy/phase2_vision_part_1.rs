@@ -368,7 +368,7 @@
                         image_size_px: [640.0, 360.0],
                         detections: vec![make_detection("cube", 0.9, [0.2, 0.3, 0.6, 0.5])],
                         depth: None,
-                        model_generation: Some(1),
+                        model_generation: Some(1), instance_id: None
                     }))
                 })
             }
@@ -395,6 +395,12 @@
         );
         let sandbox = Arc::new(SandboxState::new(sandbox_dir.path().to_path_buf()));
         let sup_ws = Arc::new(ArmSupervisor::new(cfg.clone()));
+        let _exec_ws = sup_ws
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(10),
+            ))
+            .await
+            .unwrap();
         let upstream = DetectorUpstream::parse("http://127.0.0.1:1").unwrap();
         let deps = GraspDeps {
             source: Arc::new(TestDetSource),

@@ -455,7 +455,20 @@ impl SupervisorInner {
                 let pf_status = drv.pos_force_mut().take_last_pos_force_tx_status();
                 let has_pending_holds = drv.tx().pending_tx_len_total() > 0;
                 #[cfg(not(target_arch = "wasm32"))]
-                shadow_rt.drain_from_driver(drv);
+                {
+                    let unsent = match &r {
+                        Ok(_) => crate::torque::MotorWriteOutcome::Deferred,
+                        Err(e) => crate::torque::shadow_tap::map_driver_err_to_outcome(e),
+                    };
+                    shadow_rt.tap_driver_write_post_call(
+                        drv,
+                        crate::torque::WriteKind::Hold,
+                        effective_hold_mask,
+                        sent_mask,
+                        unsent,
+                        now,
+                    );
+                }
                 (
                     r,
                     now,

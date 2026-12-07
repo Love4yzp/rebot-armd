@@ -19,6 +19,8 @@ const REPLY_WINDOW: Duration = Duration::from_millis(30);
 const TX_WINDOW: Duration = Duration::from_millis(3);
 pub(super) const MAX_PACKET: usize = 64;
 pub(super) const RX_CAPACITY: usize = 256;
+pub(in crate::driver::bus_servo) const LINE_QUARANTINE_HISTORY_CAP: usize = 32;
+const _: () = assert!(LINE_QUARANTINE_HISTORY_CAP.is_power_of_two());
 
 pub struct Line<T: Transport> {
     pub(super) transport: T,
@@ -40,6 +42,8 @@ pub struct Line<T: Transport> {
     pub(super) quarantine_attempt_since: Option<Instant>,
     pub(super) quarantine_quiet_since: Option<Instant>,
     pub(super) quarantine_reason: Option<QuarantineReason>,
+    quarantine_history: [(Option<Instant>, u64); LINE_QUARANTINE_HISTORY_CAP],
+    quarantine_seq: u64,
     pub(super) last_tx_started_at: Option<Instant>,
     last_len_start: [Option<Instant>; 11],
     last_full_reply_start: [Option<Instant>; super::table::BROADCAST_ID as usize],
@@ -85,6 +89,8 @@ impl<T: Transport> Line<T> {
             quarantine_attempt_since: None,
             quarantine_quiet_since: None,
             quarantine_reason: None,
+            quarantine_history: [(None, 0); LINE_QUARANTINE_HISTORY_CAP],
+            quarantine_seq: 0,
             last_tx_started_at: None,
             last_len_start: [None; 11],
             last_full_reply_start: [None; super::table::BROADCAST_ID as usize],
@@ -109,6 +115,12 @@ impl<T: Transport> Line<T> {
     pub fn transport_mut(&mut self) -> &mut T {
         debug_assert!(self.release.is_none());
         &mut self.transport
+    }
+
+    /// True when an executor-managed release is currently active on this line.
+    #[inline]
+    pub fn is_in_release(&self) -> bool {
+        self.release.is_some()
     }
 
     /// Legacy sending is available outside executor-managed releases.
@@ -213,7 +225,7 @@ impl<T: Transport> Line<T> {
         self.quarantine_quiet_since = Some(now.max(self.wire_end_hi));
     }
 
-    pub(super) fn quarantine(&mut self, at: Instant, reason: QuarantineReason) {
+    pub(in crate::driver::bus_servo) fn quarantine(&mut self, at: Instant, reason: QuarantineReason) {
         let start = self.exchange.as_ref().map(|e| e.started_at).or(self.last_tx_started_at).unwrap_or(at);
         self.enter_quarantine(start, at, reason);
     }
@@ -232,6 +244,42 @@ impl<T: Transport> Line<T> {
         if self.quarantine_reason.is_none() || reason == QuarantineReason::Reopened {
             self.quarantine_reason = Some(reason);
         }
+        // O(1) fixed-slot circular ring write (power-of-two mask, zero shift/alloc).
+        self.quarantine_seq = self.quarantine_seq.saturating_add(1);
+        let slot = (self.quarantine_seq.wrapping_sub(1) as usize) & (LINE_QUARANTINE_HISTORY_CAP - 1);
+        self.quarantine_history[slot] = (Some(at), self.quarantine_seq);
+    }
+
+    /// Pure read-only getter returning `(copied, new_seen_seq, dropped)` for quarantine entries
+    /// with monotonic sequence `> seen_seq`, in ascending sequence order.
+    pub(in crate::driver::bus_servo) fn copy_quarantines_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        let latest = self.quarantine_seq;
+        if latest <= seen_seq {
+            return (0, seen_seq, 0);
+        }
+        let oldest_kept = latest.saturating_sub(LINE_QUARANTINE_HISTORY_CAP as u64);
+        let dropped = oldest_kept.saturating_sub(seen_seq);
+        let start_seq = seen_seq.max(oldest_kept).saturating_add(1);
+        let mut copied = 0usize;
+        let mut cur_seen = seen_seq.max(oldest_kept);
+        for seq in start_seq..=latest {
+            if copied >= out.len() {
+                break;
+            }
+            let slot = (seq.wrapping_sub(1) as usize) & (LINE_QUARANTINE_HISTORY_CAP - 1);
+            if let (Some(at), stored_seq) = self.quarantine_history[slot] {
+                if stored_seq == seq {
+                    out[copied] = (Some(at), seq);
+                    copied += 1;
+                    cur_seen = seq;
+                }
+            }
+        }
+        (copied, cur_seen, dropped)
     }
 
     pub(super) fn note_foreign_activity(&mut self, at: Instant) {
@@ -344,6 +392,7 @@ impl<T: Transport> Line<T> {
         };
         match self.transport.write_bounded_fenced(packet, deadline, &mut check_fence) {
             Ok(()) => {
+                crate::rt_core::probe::mark!(transport_tx_ok);
                 mark_started(self, validated.exchange.as_ref());
                 self.record_accepted(req, packet, wire_budget, started_at, deadline, total, validated.exchange, protective, explicit_close, strict_byte_gate)
             }
@@ -494,9 +543,11 @@ impl<T: Transport> Line<T> {
 impl<T: Transport> Line<T> {
     pub fn set_strict_byte_gate(&mut self, strict: bool) { self.strict_byte_gate = strict; }
     pub fn has_pending_echo(&self) -> bool { self.echo_len != 0 }
+    #[cfg(any(test, feature = "testing"))]
     pub fn pending_echo_remaining(&self) -> usize { self.echo_len.saturating_sub(self.echo_matched) }
     pub fn spacing_skips(&self) -> u64 { self.spacing_skips }
     pub fn quarantine_reason(&self) -> Option<QuarantineReason> { self.quarantine_reason }
+    #[cfg(any(test, feature = "testing"))]
     pub fn mark_reopened(&mut self) { let now = self.clock_now(); self.enter_quarantine(now, now, QuarantineReason::Reopened); }
 
     pub fn tx_exchange(&mut self, mut req: TxRequest, packet: &[u8], fence: &TxFence, sources: &FenceSources<'_>) -> LineTxOutcome {

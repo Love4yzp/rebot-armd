@@ -5,10 +5,11 @@
 # Usage: stage_model_assets.sh <repo root> <share dir>
 #
 # Copies into <share dir> (the package's /usr/share/rebot-teleop):
-#   profile/{rebot-b601dm,so_arm101,rebot_b601_rs}.json
-#   assets/reBot-DevArm_gripper.urdf + assets/meshes/          B601-DM
-#   assets/so101_new_calib.urdf      + assets/so101_meshes/    SO-ARM101
-#   assets/ReBot_Arm_RS.urdf         + assets/b601rs_meshes/   B601-RS
+#   profile/{rebot-b601dm,so_arm101,rebot_b601_rs,rebot_b601_rs_bench1,star_arm102,star_arm102_bench1}.json
+#   assets/reBot-DevArm_gripper.urdf   + assets/meshes/          B601-DM
+#   assets/so101_new_calib.urdf        + assets/so101_meshes/    SO-ARM101
+#   assets/ReBot_Arm_RS.urdf           + assets/b601rs_meshes/   B601-RS
+#   assets/star_arm102.placeholder.urdf                          Star ARM102 (placeholder)
 # and fails when a declared file is missing, a profile's "urdf" does not resolve inside <share dir>
 # or its "urdf_sha256" does not match, a profile's ui.model names an unstaged URDF or manifest, or a
 # manifest's "bytes" differs from its arm.bin. Profiles are parsed as JSON (python3).
@@ -30,6 +31,10 @@ mkdir -p "${SHARE}/profile" "${SHARE}/assets"
 copy "${REPO_ROOT}/kits/recamera-b601dm/profile/rebot-b601dm.json" "${SHARE}/profile/rebot-b601dm.json"
 copy "${REPO_ROOT}/profiles/so_arm101.json" "${SHARE}/profile/so_arm101.json"
 copy "${REPO_ROOT}/profiles/rebot_b601_rs.json" "${SHARE}/profile/rebot_b601_rs.json"
+copy "${REPO_ROOT}/profiles/rebot_b601_rs_bench1.json" "${SHARE}/profile/rebot_b601_rs_bench1.json"
+copy "${REPO_ROOT}/profiles/star_arm102.json" "${SHARE}/profile/star_arm102.json"
+copy "${REPO_ROOT}/profiles/star_arm102_bench1.json" "${SHARE}/profile/star_arm102_bench1.json"
+copy "${REPO_ROOT}/kits/fashionstar/profile/star_arm102.placeholder.urdf" "${SHARE}/assets/star_arm102.placeholder.urdf"
 
 # <urdf> <mesh folder> <source of the urdf> <source of the mesh folder> <files of the mesh folder>
 stage_model() {

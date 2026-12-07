@@ -1158,6 +1158,7 @@ fn review_b04_fashionstar_and_robstride_mid_batch_estop_aborts_with_zero_later_e
         };
         let drv = FashionStarArmDriver::new(serial, vec![1, 2, 3, 4, 5, 6]);
         inner = inner.with_driver(Box::new(drv));
+        inner.core.set_unqualified_scan_status(armd::driver::UnqualifiedScanStatus::Clean);
         enable_writes.lock().unwrap().clear();
 
         let err = enable_torque_admitted(&mut inner).unwrap_err();
@@ -1216,6 +1217,7 @@ fn review_b04_fashionstar_and_robstride_mid_batch_estop_aborts_with_zero_later_e
         };
         let drv = RobStrideArmDriver::new(can, vec![1, 2, 3, 4, 5, 6]);
         inner = inner.with_driver(Box::new(drv));
+        inner.core.set_unqualified_scan_status(armd::driver::UnqualifiedScanStatus::Clean);
         tx.lock().unwrap().clear();
 
         let err = enable_torque_admitted(&mut inner).unwrap_err();

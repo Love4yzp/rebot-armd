@@ -1,5 +1,8 @@
 pub mod assets;
+pub mod commissioning;
 pub mod diagnostics;
+#[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+pub mod rt_probe;
 pub mod proxy;
 pub mod rest;
 pub mod routes;
@@ -9,9 +12,9 @@ pub mod ws;
 use std::sync::Arc;
 use axum::{
     body::Body,
-    http::{Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
     middleware::{self, Next},
-    response::{Html, Response},
+    response::Response,
     Router,
 };
 use tower_http::trace::TraceLayer;
@@ -21,11 +24,22 @@ use crate::supervisor::ArmSupervisor;
 /// Largest `POST /api/v1/episodes/import` body (a 600 s episode at the control rate is a few MB).
 pub const IMPORT_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
-// The cockpit page assembled by build.rs from src/api/index.html and src/api/cockpit/ fragments.
-static INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/cockpit/index.html"));
+mod precompressed_etags {
+    include!(concat!(env!("OUT_DIR"), "/assets/etags.rs"));
+}
 
-pub(super) async fn serve_index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+// The cockpit page assembled and pre-gzipped by build.rs from src/api/index.html and src/api/cockpit/.
+static INDEX_ASSET: assets::PrecompressedAsset = assets::PrecompressedAsset {
+    content_type: "text/html; charset=utf-8",
+    cache_control: "no-cache",
+    plain: include_bytes!(concat!(env!("OUT_DIR"), "/cockpit/index.html")),
+    gzip: include_bytes!(concat!(env!("OUT_DIR"), "/cockpit/index.html.gz")),
+    etag_plain: precompressed_etags::INDEX_HTML_ETAG_PLAIN,
+    etag_gzip: precompressed_etags::INDEX_HTML_ETAG_GZIP,
+};
+
+pub(super) async fn serve_index(headers: HeaderMap) -> Response {
+    assets::serve_precompressed(&headers, &INDEX_ASSET)
 }
 
 pub(super) async fn serve_favicon() -> impl axum::response::IntoResponse {
@@ -35,17 +49,18 @@ pub(super) async fn serve_favicon() -> impl axum::response::IntoResponse {
     )
 }
 
-// JMuxer 2.1.0 (MIT), vendored; plays the camera's H.264-over-WebSocket stream.
-static JMUXER_JS: &str = include_str!("vendor/jmuxer.min.js");
+// JMuxer 2.1.0 (MIT), vendored and pre-gzipped by build.rs; plays the camera's H.264-over-WebSocket stream.
+static JMUXER_ASSET: assets::PrecompressedAsset = assets::PrecompressedAsset {
+    content_type: "application/javascript; charset=utf-8",
+    cache_control: "public, max-age=31536000, immutable",
+    plain: include_bytes!("vendor/jmuxer.min.js"),
+    gzip: include_bytes!(concat!(env!("OUT_DIR"), "/assets/jmuxer.min.js.gz")),
+    etag_plain: precompressed_etags::JMUXER_JS_ETAG_PLAIN,
+    etag_gzip: precompressed_etags::JMUXER_JS_ETAG_GZIP,
+};
 
-pub(super) async fn serve_jmuxer() -> impl axum::response::IntoResponse {
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        JMUXER_JS,
-    )
+pub(super) async fn serve_jmuxer(headers: HeaderMap) -> Response {
+    assets::serve_precompressed(&headers, &JMUXER_ASSET)
 }
 
 // Calibration wizard solvers (ES module, imported by index.html on demand; scripts/calib_wizard_selftest.mjs).
@@ -59,6 +74,21 @@ pub(super) async fn serve_calib_wizard() -> impl axum::response::IntoResponse {
         ],
         CALIB_WIZARD_JS,
     )
+}
+
+/// The jog WASM loader (`src/api/jog_wasm.js`, wasm-jog-spec 1.3), pre-gzipped by build.rs and
+/// loaded by the cockpit's opt-in `?cart=wasm` path (cockpit/panels/motion/wasm_jog.js).
+static JOG_WASM_JS_ASSET: assets::PrecompressedAsset = assets::PrecompressedAsset {
+    content_type: "application/javascript; charset=utf-8",
+    cache_control: "no-cache",
+    plain: include_bytes!("jog_wasm.js"),
+    gzip: include_bytes!(concat!(env!("OUT_DIR"), "/assets/jog_wasm.js.gz")),
+    etag_plain: precompressed_etags::JOG_WASM_JS_ETAG_PLAIN,
+    etag_gzip: precompressed_etags::JOG_WASM_JS_ETAG_GZIP,
+};
+
+pub(super) async fn serve_jog_wasm_js(headers: HeaderMap) -> Response {
+    assets::serve_precompressed(&headers, &JOG_WASM_JS_ASSET)
 }
 
 /// Build the Axum router for the arm daemon with explicit [`crate::auth::OperatorAuth`].
@@ -382,8 +412,15 @@ mod tests {
 
 #[cfg(test)]
 mod static_tests {
-    use super::{serve_favicon, serve_index};
-    use axum::{body::Body, http::{Request, StatusCode}, routing::get, Router};
+    use super::{serve_favicon, serve_index, serve_jmuxer, serve_jog_wasm_js};
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+        routing::get,
+        Router,
+    };
+    use flate2::read::GzDecoder;
+    use std::io::Read;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -407,5 +444,110 @@ mod static_tests {
             .await
             .unwrap();
         assert_eq!(fav.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn precompressed_routes_serve_plain_and_gzip_and_roundtrip() {
+        let app = Router::new()
+            .route("/", get(serve_index))
+            .route("/assets/jmuxer.min.js", get(serve_jmuxer))
+            .route("/assets/jog_wasm.js", get(serve_jog_wasm_js));
+
+        let cases = [
+            ("/", "text/html; charset=utf-8", "no-cache"),
+            ("/assets/jmuxer.min.js", "application/javascript; charset=utf-8", "public, max-age=31536000, immutable"),
+            ("/assets/jog_wasm.js", "application/javascript; charset=utf-8", "no-cache"),
+        ];
+
+        for (path, want_ct, want_cc) in cases {
+            // Plain (no Accept-Encoding)
+            let r_plain = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r_plain.status(), StatusCode::OK, "{path} plain");
+            assert_eq!(r_plain.headers()[header::CONTENT_TYPE], want_ct, "{path} plain ct");
+            assert!(r_plain.headers().get(header::CONTENT_ENCODING).is_none(), "{path} plain encoding");
+            assert_eq!(r_plain.headers()[header::VARY], "Accept-Encoding", "{path} plain vary");
+            assert_eq!(r_plain.headers()[header::CACHE_CONTROL], want_cc, "{path} plain cc");
+            let etag_plain = r_plain.headers()[header::ETAG].to_str().unwrap().to_string();
+            let plain_bytes = axum::body::to_bytes(r_plain.into_body(), usize::MAX).await.unwrap();
+            assert!(!plain_bytes.is_empty(), "{path} plain non-empty");
+
+            // Explicit gzip;q=0 -> plain
+            let r_q0 = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::ACCEPT_ENCODING, "br, gzip;q=0")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_q0.status(), StatusCode::OK, "{path} q=0");
+            assert!(r_q0.headers().get(header::CONTENT_ENCODING).is_none(), "{path} q=0 encoding");
+            assert_eq!(r_q0.headers()[header::ETAG], etag_plain.as_str(), "{path} q=0 etag");
+            assert_eq!(axum::body::to_bytes(r_q0.into_body(), usize::MAX).await.unwrap(), plain_bytes);
+
+            // Gzip
+            let r_gz = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_gz.status(), StatusCode::OK, "{path} gzip");
+            assert_eq!(r_gz.headers()[header::CONTENT_TYPE], want_ct, "{path} gzip ct");
+            assert_eq!(r_gz.headers()[header::CONTENT_ENCODING], "gzip", "{path} gzip encoding");
+            assert_eq!(r_gz.headers()[header::VARY], "Accept-Encoding", "{path} gzip vary");
+            assert_eq!(r_gz.headers()[header::CACHE_CONTROL], want_cc, "{path} gzip cc");
+            let etag_gz = r_gz.headers()[header::ETAG].to_str().unwrap().to_string();
+            assert_ne!(etag_plain, etag_gz, "{path} etags must differ per encoding");
+            let gz_bytes = axum::body::to_bytes(r_gz.into_body(), usize::MAX).await.unwrap();
+            assert!(gz_bytes.len() < plain_bytes.len(), "{path} gzip ({}) < plain ({})", gz_bytes.len(), plain_bytes.len());
+            // Deterministic RFC 1952 header: magic 1f 8b, method 08, flg 00 (no filename), mtime 0, os 255
+            assert_eq!(&gz_bytes[..8], &[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00], "{path} deterministic gzip header");
+            assert_eq!(gz_bytes[9], 0xff, "{path} deterministic gzip OS byte");
+
+            let mut decoded = Vec::with_capacity(plain_bytes.len());
+            GzDecoder::new(&gz_bytes[..]).read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded, plain_bytes.as_ref(), "{path} gzip round-trip mismatch");
+
+            // Conditional 304 for matching encoding ETag; 200 when ETag is from the other encoding
+            let r_304 = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .header(header::IF_NONE_MATCH, etag_gz.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED, "{path} 304 gzip");
+            assert_eq!(r_304.headers()[header::ETAG], etag_gz.as_str());
+            assert_eq!(r_304.headers()[header::VARY], "Accept-Encoding");
+
+            let r_cross = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .header(header::IF_NONE_MATCH, etag_plain.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_cross.status(), StatusCode::OK, "{path} cross-encoding etag must not 304");
+            assert_eq!(r_cross.headers()[header::CONTENT_ENCODING], "gzip");
+        }
     }
 }

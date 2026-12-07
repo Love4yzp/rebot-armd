@@ -24,6 +24,7 @@ impl SupervisorInner {
         driver_feedback_ok: bool,
         deferred_done: &mut Option<DeferredActionDone>,
     ) -> RefStep {
+        self.fence_jog_targets_rt();
 
         // 3. Step trajectory if active, or step servo target
         if self.active_trajectory.is_none() && !self.pending_normal_unload { self.gripper_motion_hold = None; }
@@ -353,8 +354,13 @@ impl SupervisorInner {
         #[cfg(feature = "policy-runtime")]
         self.recheck_live_policy_authorization_rt();
 
+        self.fence_jog_targets_rt();
+
         // 3.1 Servo streaming (park release / unload settle runs AFTER output acceptance below
         //     so park never advances or cuts torque on a deferred or rejected release).
+        if reference_stepped || self.pending_normal_unload || self.servo_target.is_none() {
+            self.jog_rt.working_tag = None;
+        }
         if !(self.pending_normal_unload && self.active_trajectory.is_none()) && self.servo_target.is_some() {
             if j7_pf_stale_before_step {
                 if let Some(g) = self.config.gripper_index() {
@@ -366,16 +372,19 @@ impl SupervisorInner {
                             self.target_positions[g] = fp;
                         }
                     }
-                    self.gripper_stream_target = None;
+                    self.clear_gripper_stream_target();
                 }
             }
             // the target, copied into the scratch (the stream may replace it meanwhile)
             let mut target_buf = std::mem::take(&mut self.scratch.servo_target);
             copy_into(&mut target_buf, self.servo_target.as_deref().unwrap_or(&[]));
             let target = &target_buf;
-            // Check continuous motion frame timeout:
-            // If > 200ms without a new pose frame, clear servo_target to begin controlled smooth deceleration
-            if self.last_motion_frame.elapsed() > self.motion_frame_timeout {
+            // Non-jog motion frame timeout (jog fence and gesture-level inactivity timeout
+            // are enforced by `fence_jog_targets_rt` above).
+            let timed_out = self.jog_rt.target_armed == 0
+                && self.last_motion_frame.elapsed() > self.motion_frame_timeout;
+            if timed_out {
+                self.jog_rt.pending_release_cause = Some("MOTION_TIMEOUT");
                 self.release_servo_target();
                 self.servo_settled_ticks.fill(0);
                 if self.rt_executor_owned {
@@ -410,6 +419,7 @@ impl SupervisorInner {
                             "Discarding dirty servo target frame: instantaneous jump exceeds 0.35 rad relative to commanded_positions"
                         );
                     }
+                    self.jog_rt.pending_release_cause = Some("DIRTY_JUMP");
                     self.release_servo_target();
                     self.servo_settled_ticks.fill(0);
                     if self.rt_executor_owned {
@@ -451,7 +461,8 @@ impl SupervisorInner {
                         }
                     }
                     let lead = self.config.servo_max_lead_rad;
-                    let lead_gate = self.driver.is_some() && self.is_torqued
+                    let lead_gate = (self.driver.is_some() || self.mock_servo.is_some())
+                        && self.is_torqued
                         && self.hardware_feedback_fresh(Duration::from_millis(100));
                     let mut lead_capped = std::mem::take(&mut self.scratch.lead_capped);
                     fill_n(&mut lead_capped, false, self.config.dof);
@@ -550,6 +561,16 @@ impl SupervisorInner {
                                     std::mem::swap(&mut self.commanded_positions, &mut next_positions);
                                     std::mem::swap(&mut self.commanded_velocities, &mut next_velocities);
                                     copy_into(&mut self.target_positions, &self.commanded_positions);
+
+                                    self.jog_rt.working_tag = if self.jog_rt.target_armed != 0 {
+                                        Some(crate::supervisor::streams::servo_target::JogStepTag {
+                                            lease_generation: self.jog_rt.target_lease_gen,
+                                            armed: self.jog_rt.target_armed,
+                                            seq: self.jog_rt.target_seq,
+                                        })
+                                    } else {
+                                        None
+                                    };
 
                                     // Update hysteresis counter for each axis: if reached, increment; if not reached, reset to 0
                                     for i in 0..self.config.dof {
@@ -667,7 +688,7 @@ impl SupervisorInner {
         }
     }
     fn finish_servo_reference(&mut self) {
-        self.release_servo_target();
+        self.release_servo_arm_target();
         self.safety.mark_motion_finished();
         if self.commanded_velocities.iter().all(|&v| v == 0.0) {
             self.clear_servo_ws_min_depths_rt();
@@ -682,4 +703,55 @@ impl SupervisorInner {
         }
     }
 
+}
+
+#[cfg(test)]
+mod jog_settled_gripper {
+    use super::*;
+
+    #[test]
+    fn settled_tagged_arm_keeps_gripper_regulation_until_model_change() {
+        let mut inner = SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+        inner.tick(0.02);
+        let stamp = inner.current_admission_stamp();
+        let admitted = inner.check_admission(stamp).unwrap();
+        SupervisorInner::enable_torque(admitted).unwrap();
+        inner.rt_executor_owned = true;
+        inner.bump_motion_config_revision();
+
+        let g = inner.config.gripper_index().unwrap();
+        let jaw = inner.commanded_positions[g];
+        let gp = inner.config.gripper_policy.as_mut().unwrap();
+        gp.max_close_torque_nm = Some(0.5);
+        let dir = (gp.closed_rad - gp.open_rad).signum();
+        let lease = inner.acquire_lease("jog-settle").unwrap();
+        inner.gripper_stream_lease = Some(lease);
+        inner.gripper_stream_target = Some(jaw + 0.2 * dir);
+        inner.gripper_stalled = true;
+        inner.gripper_force_capped = true;
+        inner.gripper_stall_sign = dir;
+        inner.gripper_cap_ramp = Some(crate::motion::CapRamp::from_trip(0.7, 0.1));
+        inner.last_motion_frame = Instant::now();
+        let positions = inner.commanded_positions.clone();
+        inner.set_servo_target(&positions, inner.active_kin_hash);
+
+        inner.finish_servo_reference();
+        assert!(inner.servo_target.is_none());
+        assert_eq!(inner.servo_target_kin_hash, 0);
+        assert_eq!(inner.gripper_stream_kin_hash, inner.active_kin_hash);
+        assert_eq!(inner.gripper_cap_ramp.unwrap().trips, 1);
+        inner.tick_gripper_stall(0.02);
+        let regulated = inner.commanded_positions[g];
+        assert!((regulated - jaw) * dir > 0.0, "force-cap ramp stopped on settle");
+
+        inner.config.servo_max_lead_rad += 0.015625;
+        inner.bump_motion_config_revision();
+        inner.fence_stale_model_target();
+        assert!(inner.gripper_stream_target.is_none());
+        assert_eq!(inner.gripper_cap_ramp.unwrap().trips, 1);
+        assert_eq!(inner.gripper_stream_kin_hash, 0);
+        assert_eq!(inner.target_positions[g], regulated);
+        inner.tick_gripper_stall(0.02);
+        assert_eq!(inner.commanded_positions[g], regulated);
+    }
 }

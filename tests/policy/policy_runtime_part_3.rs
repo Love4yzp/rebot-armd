@@ -600,6 +600,12 @@ mod device_qualification_tests {
         write_rmlp_pack(&pack, &["j1", "j2", "j3", "j4", "j5", "j6"], "rad", &layers, serde_json::json!({}));
         let sup = Arc::new(ArmSupervisor::new(make_6dof_config()).with_driver(Box::new(DummyRealDriver::new(6))));
         sup.set_follower("rebot-dm").await;
+        let _exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(20),
+            ))
+            .await
+            .unwrap();
         let auth = OperatorAuth::enforced("123456", 1800);
         let router = create_router_with_sandbox(sup.clone(), auth.clone(), sandbox.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -663,7 +669,7 @@ mod device_qualification_tests {
             }
         }).await.unwrap();
         assert_eq!((r["type"].as_str(), r["code"].as_str()), (Some("command_reject"), Some("OPERATOR_REQUIRED")), "{r}");
-        assert!(sup.inner().read().await.policy_run.is_none());
+        assert!(sup.get_observation().await.policy.as_ref().is_none_or(|p| !p.active));
     }
 }
 
@@ -982,22 +988,21 @@ mod speed_gate_tests {
         .unwrap()
     }
 
-    /// Server with a 50 Hz tick, one uploaded pack and a WS holding the lease with torque on.
-    pub(super) async fn rig(policy_id: &str) -> (Arc<ArmSupervisor>, Arc<SandboxState>, SocketAddr, Ws, u64, tempfile::TempDir) {
+    /// Server with RT executor, one uploaded pack and a WS holding the lease with torque on.
+    pub(super) async fn rig(policy_id: &str) -> (Arc<ArmSupervisor>, armd::rt_core::executor::RtExecutorHandle, Arc<SandboxState>, SocketAddr, Ws, u64, tempfile::TempDir) {
         let sandbox_dir = tempdir().unwrap();
         let sandbox = Arc::new(SandboxState::new(sandbox_dir.path().to_path_buf()));
         let sup = Arc::new(ArmSupervisor::new(make_6dof_config()));
+        let exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(20),
+            ))
+            .await
+            .unwrap();
         let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let tick_sup = sup.clone();
-        tokio::spawn(async move {
-            loop {
-                tick_sup.tick(0.02).await;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
         let client = reqwest::Client::new();
         upload_rmlp_pack(&client, addr, policy_id, vec![0.0; 6], serde_json::json!({})).await;
         let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
@@ -1012,7 +1017,7 @@ mod speed_gate_tests {
         };
         let ack = ws_cmd(&mut ws, 1, gen, "/api/v1/torque", serde_json::json!({"enable": true})).await;
         assert_eq!(ack["type"], "command_ack", "{ack}");
-        (sup, sandbox, addr, ws, gen, sandbox_dir)
+        (sup, exec, sandbox, addr, ws, gen, sandbox_dir)
     }
 
     #[test]
@@ -1062,7 +1067,7 @@ mod speed_gate_tests {
 
     #[tokio::test]
     async fn ws_live_start_refused_when_too_slow_and_shadow_starts_flagged() {
-        let (_sup, sandbox, _addr, mut ws, gen, _dir) = rig("slow_pol").await;
+        let (_sup, _exec, sandbox, _addr, mut ws, gen, _dir) = rig("slow_pol").await;
 
         // fast model: the ACK carries the warm-up and too_slow false
         let ack = ws_cmd(&mut ws, 2, gen, "/api/v1/action/policy/start", serde_json::json!({"policy_id": "slow_pol", "mode": "live", "fps": 25.0, "max_seconds": 5.0})).await;
@@ -1254,7 +1259,7 @@ mod policy_delete_tests {
 
     #[tokio::test]
     async fn delete_is_refused_while_a_run_uses_the_pack() {
-        let (_sup, sandbox, addr, mut ws, gen, _dir) = rig("busy_pol").await;
+        let (_sup, _exec, sandbox, addr, mut ws, gen, _dir) = rig("busy_pol").await;
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/api/v1/sandbox/policies/busy_pol");
         let ack = ws_cmd(&mut ws, 2, gen, "/api/v1/action/policy/start", serde_json::json!({"policy_id": "busy_pol", "mode": "shadow", "fps": 20.0, "max_seconds": 10.0})).await;
@@ -1268,8 +1273,17 @@ mod policy_delete_tests {
 
         let stop = ws_cmd(&mut ws, 3, gen, "/api/v1/action/policy/stop", serde_json::json!({})).await;
         assert_eq!(stop["stopped"], true, "{stop}");
-        let r = client.delete(&url).send().await.unwrap();
-        assert_eq!(r.status(), 200);
+        let mut deleted = false;
+        for _ in 0..40 {
+            let r = client.delete(&url).send().await.unwrap();
+            if r.status() == 200 {
+                deleted = true;
+                break;
+            }
+            assert_eq!(r.status(), 409);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(deleted, "pack delete did not succeed after policy/stop");
         assert!(sandbox.policy_dir("busy_pol").is_none());
 
         // a start on the deleted pack fails cleanly

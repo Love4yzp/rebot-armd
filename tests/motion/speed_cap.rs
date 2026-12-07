@@ -78,3 +78,23 @@ fn speed_cap_is_validated_and_published_in_the_schema() {
     parsed.validate().unwrap();
     assert_eq!(parsed.speed_cap, Some(cap));
 }
+
+#[test]
+fn jog_speed_scale_max_is_parsed_and_validated() {
+    assert_eq!(ArmConfig::rebot_dm().jog_speed_scale_max, None);
+    for bad in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut cfg = ArmConfig { jog_speed_scale_max: Some(bad), ..ArmConfig::rebot_dm() };
+        assert!(cfg.validate().is_err(), "jog_speed_scale_max={bad:?} must be rejected");
+    }
+    for ok in [0.3, 1.0] {
+        let mut json = serde_json::to_value(ArmConfig::rebot_dm()).unwrap();
+        json["jog_speed_scale_max"] = serde_json::json!(ok);
+        let mut parsed: ArmConfig = serde_json::from_value(json).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.jog_speed_scale_max, Some(ok));
+    }
+    let so = ArmConfig::from_profile_file(concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json")).unwrap();
+    assert_eq!(so.jog_speed_scale_max, Some(0.3));
+    let dm = ArmConfig::from_profile_file(concat!(env!("CARGO_MANIFEST_DIR"), "/kits/recamera-b601dm/profile/rebot-b601dm.json")).unwrap();
+    assert_eq!(dm.jog_speed_scale_max, None);
+}

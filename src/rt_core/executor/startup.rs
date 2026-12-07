@@ -94,7 +94,10 @@ pub(crate) fn transfer(
         follower: core.follower.clone(),
         path: core.gripper_baseline_path.clone(),
     };
-    let (mut engine, broker, target_writer, stop_requests) = ReleaseEngine::new(cfg.boot, cfg.capacities);
+    let initial_stop_gen = core.applied_stop_gen();
+    let (mut engine, broker, mut target_writer, stop_requests) =
+        ReleaseEngine::new_with_stop_gen(cfg.boot, cfg.capacities, initial_stop_gen);
+    target_writer.set_jog_gen(hub.jog_fence().gen_atomic());
     let closed_bitset = broker.closed_bitset();
     // Box `core` once off-control so energized SPSC handback performs zero heap allocations
     // on `armd-control`.

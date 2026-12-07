@@ -314,7 +314,7 @@ pub(crate) struct Link {
 }
 
 impl Link {
-    fn nominal(j: usize) -> Self {
+    const fn nominal(j: usize) -> Self {
         Self { p: TRANS[j + 1], r: ROT[j + 1], s: AXES[j + 1][2], gain: 1.0, offset: 0.0, moves_angle: false }
     }
 
@@ -334,7 +334,10 @@ impl Link {
     }
 }
 
-static NOMINAL_LINKS: LazyLock<[Link; 6]> = LazyLock::new(|| std::array::from_fn(Link::nominal));
+static NOMINAL_LINKS: [Link; 6] = [
+    Link::nominal(0), Link::nominal(1), Link::nominal(2),
+    Link::nominal(3), Link::nominal(4), Link::nominal(5),
+];
 
 /// A kinematic correction with the corrected joint origins precomputed. Built once when the
 /// correction is set ([`crate::chain::ArmModel::with_correction`]), so FK / IK with a
@@ -374,7 +377,10 @@ pub fn frames_corrected(q: &[f64; 6], corr: Option<&Correction>) -> Frames {
 
 /// [`frames_corrected`] with a precomputed correction (None = the URDF chain).
 pub fn frames_prepared(q: &[f64; 6], prep: Option<&PreparedCorrection>) -> Frames {
-    let links = links_of(prep);
+    frames_with_end_rot(q, links_of(prep), &END_ROT)
+}
+
+fn frames_with_end_rot(q: &[f64; 6], links: &[Link; 6], end_rot: &Mat3) -> Frames {
     let mut r = IDENTITY;
     let mut p = [0.0; 3];
     let mut axes = [[0.0; 3]; 6];
@@ -397,7 +403,7 @@ pub fn frames_prepared(q: &[f64; 6], prep: Option<&PreparedCorrection>) -> Frame
     }
     let d = mat3_vec3_mul(&r, &END_TRANS);
     p = add(&p, &d);
-    r = mat3_mul(&r, &END_ROT);
+    r = mat3_mul(&r, end_rot);
     Frames { end: Pose { r, p }, axes, origins, seg_r }
 }
 
@@ -552,7 +558,16 @@ pub fn solve_dls_prepared(goal: &Pose, q0: &[f64; 6], lo: &[f64; 6], hi: &[f64; 
 /// -end_link y (a camera above the jaws, image upright at rest). The reference is a model pose,
 /// so it does not depend on the joint -> model offsets.
 pub fn cam_mount(flip: bool, rot_deg: f64, tilt_deg: f64) -> Mat3 {
-    let f = frames(&[0.0; 6]);
+    // The native jog owner can resolve this mount on the RT thread. Read an
+    // initialized rotation or compute it locally without initializing the lazy.
+    let fallback;
+    let end_rot = if let Some(rotation) = LazyLock::get(&END_ROT) {
+        rotation
+    } else {
+        fallback = rpy_to_r(END_RPY[0], END_RPY[1], END_RPY[2]);
+        &fallback
+    };
+    let f = frames_with_end_rot(&[0.0; 6], &NOMINAL_LINKS, end_rot);
     cam_mount_from(&f.end.r, &f.axes[4], flip, rot_deg, tilt_deg)
 }
 

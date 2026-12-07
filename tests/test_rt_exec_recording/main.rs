@@ -581,12 +581,12 @@ async fn dual_owner_disk_guard_and_length_cap() {
 }
 
 // ============================================================================
-// 4. Dual-owner parity: run_sequence with record={...} (multi-repeat + STOP discard)
+// 4. Executor: run_sequence with record={...} (multi-repeat + STOP discard)
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_owner_run_sequence_with_record_repeats_and_stop_discard() {
-    for owner in Owner::BOTH {
+    for owner in [Owner::Executor] {
         let rig = DualRig::new(owner, Duration::from_millis(4), None).await;
         let (mut ws, gen) = common::controller(rig.addr).await;
         let ep = rig.sup.get_observation().await.epoch_id;

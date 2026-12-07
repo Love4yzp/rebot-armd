@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use armd::auth::OperatorAuth;
-use armd::calibration::{ApplyRequest, CalibrationDeps, CalibrationFile};
+use armd::calibration::CalibrationDeps;
 use armd::diagnostics::alloc::{AllocCounts, TimedAlloc};
 use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, JointTarget};
 use armd::grasp::GraspDeps;

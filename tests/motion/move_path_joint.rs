@@ -66,52 +66,55 @@ struct Rig {
     generation: u64,
     epoch: u64,
     sup: Arc<ArmSupervisor>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    handle: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        for t in self.tasks.drain(..) { t.abort(); }
+        self.server.abort();
+        if let Some(h) = self.handle.take() {
+            h.stop_and_join();
+        }
     }
 }
 
 impl Rig {
     async fn new(q: &[f32; 7], corrected: bool) -> Self {
+        Self::new_with_hooks(q, corrected, armd::rt_core::executor::PersistTestHooks::default()).await
+    }
+    async fn new_with_hooks(
+        q: &[f32; 7],
+        corrected: bool,
+        hooks: armd::rt_core::executor::PersistTestHooks,
+    ) -> Self {
         let sup = Arc::new(ArmSupervisor::new(profile()));
-        if corrected { sup.inner().write().await.set_kinematics_correction(Some(&device_correction())).unwrap(); }
-        let router = armd::create_router(sup.clone(), armd::OperatorAuth::disabled());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-        let ticker = sup.clone();
-        // Advance 50 Hz simulated trajectories at accelerated wall-clock rate while moving.
-        let tick_task = tokio::spawn(async move {
-            loop {
-                let moving = ticker.inner().read().await.active_trajectory.is_some();
-                if moving {
-                    for _ in 0..4 {
-                        ticker.tick(0.02).await;
-                        if ticker.inner().read().await.active_trajectory.is_none() { break; }
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                } else {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    ticker.tick(0.02).await;
-                }
-            }
-        });
-        let (mut ws, generation) = common::controller(addr).await;
-        let epoch = sup.get_observation().await.epoch_id;
-        let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
-        assert_eq!(ack["type"], "command_ack", "{ack}");
         {
             let mut inner = sup.inner().write().await;
+            if corrected {
+                inner.set_kinematics_correction(Some(&device_correction())).unwrap();
+            }
             inner.commanded_positions = q.to_vec();
             inner.measured_positions = q.to_vec();
             inner.target_positions = q.to_vec();
         }
-        let epoch = sup.get_observation().await.epoch_id;
-        Rig { ws, generation, epoch, sup, tasks: vec![srv, tick_task] }
+        let handle = sup
+            .start_executor_with_hooks(
+                armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)),
+                hooks,
+            )
+            .await
+            .expect("start RT executor");
+        let router = armd::create_router(sup.clone(), armd::OperatorAuth::disabled());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+        let (mut ws, generation) = common::controller(addr).await;
+        let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+        let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
+        assert_eq!(ack["type"], "command_ack", "{ack}");
+        let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+        Rig { ws, generation, epoch, sup, handle: Some(handle), server }
     }
     async fn rpc(&mut self, path: &str, body: Value) -> Value { common::rpc(&mut self.ws, self.generation, self.epoch, path, body).await }
     async fn wait(&mut self, id: u64) -> armd::motion::ActionStatus {
@@ -128,7 +131,7 @@ impl Rig {
             if let Some(a) = obs.action.into_iter().chain(obs.previous_action).find(|a| a.id == id) {
                 if !a.is_running() { return a; }
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     /// Ack (or rejection) and the finished action.
@@ -139,13 +142,17 @@ impl Rig {
         Ok((ack, a))
     }
     async fn move_to(&mut self, body: Value) -> Result<(Value, armd::motion::ActionStatus), Value> { self.run("/api/v1/action/move_to", body).await }
-    async fn q(&self) -> Vec<f32> { self.sup.inner().read().await.commanded_positions.clone() }
+    async fn q(&self) -> Vec<f32> { self.sup.get_observation().await.commanded_positions }
     /// TCP of the commanded joints with the supervisor's arm model (correction included).
     async fn tcp(&self) -> Pose {
-        let inner = self.sup.inner().read().await;
-        inner.config.arm_model.fk(&kinematics::q6(&inner.commanded_positions[..6]))
+        let obs = self.sup.get_observation().await;
+        let cfg = self.sup.published_config().await.unwrap();
+        cfg.config.arm_model.fk(&kinematics::q6(&obs.commanded_positions[..6]))
     }
-    async fn set_keepout(&self, boxes: Vec<KeepoutBox>) { self.sup.inner().write().await.set_keepout_boxes(boxes).unwrap(); }
+    async fn set_keepout(&mut self, boxes: Vec<KeepoutBox>) {
+        let ack = self.rpc("/api/v1/workspace/keepout", json!({"boxes": boxes})).await;
+        assert_eq!(ack["type"], "command_ack", "set_keepout: {ack}");
+    }
 }
 
 /// Position (m) and rotation (rad) error of `pose` from (x, y, z), rpy (0, pitch, atan2(y, x)).
@@ -318,7 +325,10 @@ async fn no_hint_when_the_joint_path_is_blocked_too() {
     let mut r = Rig::new(&q, true).await;
     r.move_to(body(before, json!({}))).await.unwrap();
     let mid = {
-        let inner = r.sup.inner().read().await;
+        let q_now = r.q().await;
+        let mut cfg = profile();
+        cfg.arm_model = r.sup.published_config().await.unwrap().config.arm_model.clone();
+        let inner = common::sim_at(cfg, &std::array::from_fn(|i| q_now[i]));
         let input = inner.plan_input().unwrap();
         let spec = GoalSpec::YawOutward(Box::new(GoalSpec::Absolute { p: [skipped[0], skipped[1], skipped[2]], r: Some(kinematics::rpy_to_r(0.0, skipped[3].to_radians(), 0.0)) }));
         let (pose, opts) = motion::resolve_goal_opts(&input, &spec);
@@ -342,57 +352,89 @@ async fn capability_is_advertised_with_cartesian() {
     assert_eq!(schema["capabilities"]["cartesian"], true);
 }
 
-/// Longest supervisor write hold by `ws/actions.rs` at `line` in the recorded ticks (µs).
-fn ws_hold_us(sup: &ArmSupervisor, line: u32) -> u32 {
-    sup.tick_samples().iter()
-        .flat_map(|s| [s.longest_hold, s.waited_for])
-        .flatten()
-        .filter(|h| h.location.file().ends_with("api/ws/actions.rs") && h.location.line() == line)
-        .map(|h| h.hold_us)
-        .max()
-        .unwrap_or(0)
-}
-
-/// The quintic of a `path: "joint"` move is planned and checked with the IK, without the
-/// supervisor lock: the install reuses it, and the control tick never waits for the sweep.
+/// The quintic of a `path: "joint"` move is planned and checked with the IK off-thread without
+/// taking `SupervisorLock`: the RT executor installs it with zero WS lock holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn joint_move_installs_the_quintic_planned_without_the_lock() {
     let home: [f32; 7] = std::array::from_fn(|i| profile().home_positions.get(i).copied().unwrap_or(0.0));
     let mut r = Rig::new(&home, true).await;
     // a keep-out box away from the path: the swept check evaluates it on every sample
     r.set_keepout(vec![KeepoutBox { name: "bin".into(), min_m: [0.30, -0.40, 0.0], max_m: [0.40, -0.30, 0.10] }]).await;
+    r.sup.inner().set_hold_history_enabled(true);
+    let _ = r.sup.inner().take_hold_history();
     let goals = [[0.12, 0.18, 0.30, 15.0], [0.20, -0.10, 0.30, 30.0], [0.22, 0.0, 0.25, 45.0]];
-    for (i, g) in goals.iter().enumerate() {
+    for g in &goals {
         let (_, a) = r.move_to(body(*g, json!({"path": "joint", "speed_scale": 0.5}))).await.unwrap_or_else(|e| panic!("{g:?}: {e}"));
         assert_eq!(a.state, "done", "{a:?}");
-        assert_eq!(r.sup.inner().read().await.prepared_quintics_used, i as u64 + 1);
+        let (ep, er) = goal_error(&r.tcp().await, *g);
+        assert!(ep < 1.5e-3 && er < 1e-2, "{g:?}: goal error {ep} m / {er} rad");
     }
-    println!("install hold max {} us", ws_hold_us(&r.sup, install_line()));
+    let ws_holds: Vec<_> = r.sup.inner().take_hold_history().into_iter()
+        .filter(|h| h.location.file().ends_with("api/ws/actions.rs"))
+        .collect();
+    assert!(ws_holds.is_empty(), "executor WS joint move must take 0 SupervisorLock holds: {ws_holds:?}");
+    assert!(r.sup.executor_handle().unwrap().stats().completed_releases.load(std::sync::atomic::Ordering::Acquire) > 0);
 }
 
-/// When the arm state the quintic was planned from changed, the install plans under the lock.
+/// When the arm state the quintic was planned from changes while planning, the executor
+/// rejects the stale plan and the WS handler replans off-thread from the updated start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn joint_move_replans_under_the_lock_when_the_start_changed() {
-    let home: [f32; 7] = std::array::from_fn(|i| profile().home_positions.get(i).copied().unwrap_or(0.0));
-    let mut r = Rig::new(&home, true).await;
-    r.sup.inner().write().await.before_install_hook = Some(Box::new(|inner: &mut armd::SupervisorInner| {
-        inner.commanded_velocities[0] = 1e-4;
-    }));
-    let (_, a) = r.move_to(body([0.12, 0.18, 0.30, 15.0], json!({"path": "joint", "speed_scale": 0.5}))).await.unwrap();
-    assert_eq!(a.state, "done", "{a:?}");
-    assert_eq!(r.sup.inner().read().await.prepared_quintics_used, 0);
-    println!("install hold (planned under the lock) {} us", ws_hold_us(&r.sup, install_line()));
-}
+    use armd::api::ws::{
+        set_test_ws_blocking_plan_paused, test_ws_blocking_plan_blocked_count,
+        test_ws_connection_id_for_supervisor,
+    };
+    use armd::driver::rt_contract::testing::PostReadySetup;
+    use armd::rt_core::executor::PersistTestHooks;
 
-/// Line of the `path: "joint"` install's write guard in src/api/ws/actions.rs.
-fn install_line() -> u32 {
-    let src = include_str!("../../src/api/ws/actions.rs");
-    let at = src
-        .find("req::install_move_joint(")
-        .or_else(|| src.find("SupervisorInner::install_joint_goal_prepared("))
-        .unwrap();
-    let before = &src[..at];
-    let guard = before.rfind("let mut inner = recv_supervisor.inner().write().await;").unwrap();
-    // the partial last line is the guard's line
-    before[..guard].lines().count() as u32
+    struct Unpause(String);
+    impl Drop for Unpause {
+        fn drop(&mut self) { set_test_ws_blocking_plan_paused(&self.0, false); }
+    }
+
+    let home: [f32; 7] = std::array::from_fn(|i| profile().home_positions.get(i).copied().unwrap_or(0.0));
+    let shifted_q0 = home[0] + 0.05;
+    let setup = PostReadySetup::new(move |inner, _| {
+        inner.commanded_positions[0] = shifted_q0;
+        inner.measured_positions[0] = shifted_q0;
+        inner.target_positions[0] = shifted_q0;
+    });
+    let mut r = Rig::new_with_hooks(
+        &home,
+        true,
+        PersistTestHooks {
+            after_release_fixture_setup: Some(setup.hook()),
+            ..Default::default()
+        },
+    ).await;
+    let conn_id = test_ws_connection_id_for_supervisor(&r.sup).unwrap();
+    let pause = Unpause(conn_id.clone());
+    set_test_ws_blocking_plan_paused(&conn_id, true);
+
+    let goal = [0.12, 0.18, 0.30, 15.0];
+    let req_id = 910_001u64;
+    common::send(&mut r.ws, json!({
+        "type": "command", "request_id": req_id, "generation": r.generation, "epoch_id": r.epoch,
+        "path": "/api/v1/action/move_to", "body": body(goal, json!({"path": "joint", "speed_scale": 0.5}))
+    })).await;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while test_ws_blocking_plan_blocked_count(&conn_id) != 1 {
+        assert!(Instant::now() < dl, "joint planner did not pause");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    setup.request();
+    while !setup.applied() || (r.q().await[0] - shifted_q0).abs() > 1e-4 {
+        assert!(Instant::now() < dl, "start shift was not published");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(pause);
+
+    let ack = common::next_of(&mut r.ws, &["command_ack", "command_reject"]).await;
+    assert_eq!(ack["request_id"], req_id);
+    assert_eq!(ack["type"], "command_ack", "stale joint plan must retry and install: {ack}");
+    let a = r.wait(ack["action_id"].as_u64().unwrap()).await;
+    assert_eq!(a.state, "done", "{a:?}");
+    let (ep, er) = goal_error(&r.tcp().await, goal);
+    assert!(ep < 1.5e-3 && er < 1e-2, "goal error {ep} m / {er} rad");
 }

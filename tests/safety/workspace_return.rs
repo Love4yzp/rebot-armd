@@ -199,7 +199,7 @@ async fn incident_outside_pose_terminal_rule_and_inward_move_both_owners() {
     let mut q_inward_j2 = far_pose;
     q_inward_j2[1] += 0.1;
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
         let assert_at_far_pose = |obs: &armd::model::ArmObservation, stage: &str| {
             assert!(
@@ -419,7 +419,7 @@ async fn keepout_around_current_pose_monotonic_exit_and_park_submm_deepening_ref
     let mut q_mono_exit = INSPECT;
     q_mono_exit[0] = -0.25;
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
         let (mut ws, gen, ep, sup, srv, tick, exec) =
             start_owner_rig(cfg.clone(), &q_arc_start, use_executor).await;
@@ -711,7 +711,7 @@ async fn outside_start_return_through_thin_keepout_box_between_knots_both_owners
     let mut cfg_with_box = cfg.clone();
     cfg_with_box.workspace.as_mut().unwrap().keepout_boxes.push(thin_box);
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
 
         // (a) With the thin keep-out box between knots: MUST refuse with named keep-out witness & unchanged targets.
@@ -931,7 +931,7 @@ async fn stream_no_ratcheting_across_frames_and_stationary_braking_allowed_both_
         max_x_at(&q_step2) - start_max_x
     );
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
         let (mut ws, gen, ep, sup, srv, tick, exec) =
             start_owner_rig(cfg.clone(), &q_start, use_executor).await;

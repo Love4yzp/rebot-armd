@@ -419,6 +419,43 @@ impl GraspSetup {
         Ok(out)
     }
 
+    /// Loaded tasks whose `models` statically contradict `requires` (for example from an older
+    /// persisted `grasp_setup.json`). Reported in `GET /api/v1/grasp/setup` and refused at use
+    /// with `TASK_UNSUPPORTED` without discarding the rest of the setup on load.
+    pub fn invalid_tasks(&self) -> std::collections::BTreeMap<String, String> {
+        self.tasks
+            .iter()
+            .filter_map(|(name, task)| {
+                task.validate_static_requirements(name)
+                    .err()
+                    .map(|why| (name.clone(), why))
+            })
+            .collect()
+    }
+
+    /// Like [`Self::patched`], enforcing static `models`/`requires` contradiction checks when
+    /// saving `tasks` (`422 TASK_UNSUPPORTED`), and mapping other validation errors to
+    /// `INVALID_COMMAND`.
+    pub fn patched_arm(&self, patch: &Value) -> Result<Self, ArmError> {
+        let Some(obj) = patch.as_object() else {
+            return Err(MotionError::InvalidCommand("grasp setup must be a JSON object".into()).into());
+        };
+        let out = self.apply_fields(obj).map_err(MotionError::InvalidCommand)?;
+        out.validate().map_err(MotionError::InvalidCommand)?;
+        if obj.contains_key("tasks") {
+            for (name, task) in &out.tasks {
+                if let Err(why) = task.validate_static_requirements(name) {
+                    return Err(ArmError::Rejected {
+                        status: 422,
+                        code: super::TASK_UNSUPPORTED.to_string(),
+                        message: why,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Request patch (`overrides` of one grasp) on a task-free setup: like [`Self::patched`],
     /// but `tasks` is rejected.
     pub fn patched_request(&self, patch: &Value) -> Result<Self, String> {
@@ -518,6 +555,9 @@ pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
     match &outcome {
         LoadOutcome::Loaded => {
             tracing::info!("Grasp setup loaded from {}", path.display());
+            for (name, why) in setup.invalid_tasks() {
+                tracing::warn!("Grasp task {name:?} has conflicting models/requires and will be refused at use: {why}");
+            }
             log_grasp_width_check(&inner, setup.max_grasp_width_m);
         }
         LoadOutcome::Missing => {
@@ -681,7 +721,7 @@ pub fn prepare_setup_update(
         refuse_calibrated_fields(&base, &patch, "")?;
     }
     let width_patched = patch.contains_key("max_grasp_width_m");
-    let setup = base.patched(&Value::Object(patch)).map_err(MotionError::InvalidCommand)?;
+    let setup = base.patched_arm(&Value::Object(patch))?;
     // a new max_grasp_width_m beyond the jaw curve is refused; other edits keep a stored width
     // (grasps are clamped to the curve), and without a curve the width stays unverified
     match inner.grasp_width_check(setup.max_grasp_width_m) {

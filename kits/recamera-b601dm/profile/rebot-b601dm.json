@@ -1,5 +1,6 @@
 {
   "profile_id": "rebot_b601dm",
+  "vendor": "damiao",
   "profile_version": 1,
   "dof": 7,
   "joint_names": [
@@ -126,6 +127,14 @@
     null
   ],
   "servo_max_lead_rad": 0.2,
+  "jog": {
+    "view": {
+      "wmax": 0.8
+    },
+    "cart": {
+      "wmax": 1.5
+    }
+  },
   "kinematics": "RebotDevArm",
   "workspace": {
     "floor_z_m": 0.0,
@@ -780,6 +789,11 @@
   "calibration_tool": {
     "tool_id": "b601dm_gripper",
     "edge_to_low_m": 0.0023
+  },
+  "servo_identification": {
+    "axes": [0, 1, 2, 3, 5],
+    "max_amplitude_rad": 0.02,
+    "max_speed_scale": 0.1
   },
   "ui": {
     "cartesian": "client_ik_b601",

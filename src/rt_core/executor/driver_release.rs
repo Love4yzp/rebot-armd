@@ -256,6 +256,7 @@ pub(crate) fn end_executor_release(
         let mut ctx_guard =
             crate::supervisor::RequestedDisableContextGuard::install(drv, req_disable_ctx);
         if scheduled_shutdown_pending {
+            crate::rt_core::probe::mark!(feetech_shutdown_proof);
             if !deferred_shutdown_can_read || !estop_latched || blocked || cutoff.is_none() {
                 release.post_output_pending = false;
                 return Ok(false);
@@ -321,11 +322,65 @@ pub(crate) fn end_executor_release(
     });
     let known = baseline.unwrap_or_default();
     engine.charge_adapter_release_usage((totals.0.max(known.0), totals.1.max(known.1)), tail);
+    #[cfg(not(target_arch = "wasm32"))]
+    let shadow_enabled = core.torque_shadow.is_enabled();
+    #[cfg(not(target_arch = "wasm32"))]
+    if clean
+        && (!stopped_this_release || shadow_enabled)
+        && !{
+            #[cfg(any(test, feature = "testing"))]
+            crate::torque::shadow_tap::shadow_work_counters::inc_release_end_atomic_load();
+            control_stop.load(Ordering::Acquire)
+        }
+        && shadow_enabled
+    {
+        let live_intent = match core.torque_intent {
+            crate::supervisor::TorqueIntent::On => crate::torque::TorqueIntent::On,
+            crate::supervisor::TorqueIntent::Off => crate::torque::TorqueIntent::Off,
+        };
+        let live_is_torqued = core.is_torqued;
+        let live_stopped = core.safety.state().is_stopped();
+        let dof = core.config.dof;
+        let scratch_states = &mut core.scratch.states;
+        core.torque_shadow.tap_driver_post_output_post_call(
+            drv,
+            scratch_states,
+            dof,
+            live_intent,
+            live_is_torqued,
+            live_stopped,
+        );
+    }
     before?;
     let hook_result = hook?;
     end?;
     after?;
     Ok(hook_result)
+}
+
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn testing_run_executor_release_end(
+    core: &mut SupervisorInner,
+    engine: &mut ReleaseEngine,
+    clean: bool,
+    stopped_this_release: bool,
+    control_stop: &AtomicBool,
+    now_fn: &mut dyn FnMut() -> Instant,
+) -> Result<bool, ArmDriverError> {
+    let now = now_fn();
+    let budget = ReleaseBudget::for_release(1, now, now + Duration::from_millis(20));
+    let _ = begin_step2_adapter_release(core, &budget, now_fn);
+    end_executor_release(
+        core,
+        engine,
+        clean,
+        stopped_this_release,
+        false,
+        control_stop,
+        now_fn,
+    )
+    .expect("no panic in testing_run_executor_release_end")
 }
 
 #[cfg(test)]

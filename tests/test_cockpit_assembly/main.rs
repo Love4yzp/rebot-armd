@@ -156,8 +156,10 @@ fn make_deb_fixture() -> DebFixture {
     std::fs::create_dir_all(repo.join("scripts")).unwrap();
     std::fs::copy(manifest.join("scripts/build_deb.sh"), repo.join("scripts/build_deb.sh")).unwrap();
     std::fs::copy(manifest.join("scripts/stage_model_assets.sh"), repo.join("scripts/stage_model_assets.sh")).unwrap();
+    // jog WASM build stub: writes the artifact build_deb.sh embeds (ARMD_JOG_WASM)
+    write_executable(&repo.join("scripts/build_jog_wasm.sh"), "#!/bin/sh\nmkdir -p \"$(dirname \"$1\")\" && printf '\\0asm' > \"$1\"\n");
     std::fs::create_dir_all(repo.join("profiles")).unwrap();
-    for p in ["profiles/so_arm101.json", "profiles/rebot_b601_rs.json", "assets/so101_new_calib.urdf", "assets/ReBot_Arm_RS.urdf"] {
+    for p in ["profiles/so_arm101.json", "profiles/rebot_b601_rs.json", "profiles/rebot_b601_rs_bench1.json", "profiles/star_arm102.json", "profiles/star_arm102_bench1.json", "assets/so101_new_calib.urdf", "assets/ReBot_Arm_RS.urdf", "kits/fashionstar/profile/star_arm102.placeholder.urdf"] {
         std::fs::create_dir_all(repo.join(p).parent().unwrap()).unwrap();
         std::fs::copy(manifest.join(p), repo.join(p)).unwrap();
     }
@@ -205,10 +207,12 @@ fn make_deb_fixture() -> DebFixture {
 }
 
 #[cfg(target_os = "linux")]
-fn run_build_deb(fx: &DebFixture, args: &[&str]) -> std::process::Output {
+fn run_build_deb(fx: &DebFixture, args: &[&str]) -> std::process::Output { run_build_deb_pinned(fx, args, true) }
+
+fn run_build_deb_pinned(fx: &DebFixture, args: &[&str], pinned: bool) -> std::process::Output {
     let orig_path = std::env::var("PATH").unwrap_or_default();
-    Command::new("bash")
-        .arg(fx.repo.join("scripts/build_deb.sh"))
+    let mut cmd = Command::new("bash");
+    cmd.arg(fx.repo.join("scripts/build_deb.sh"))
         .args(args)
         .env("PATH", format!("{}:{orig_path}", fx.fake_bin.display()))
         .env("CARGO_TARGET_DIR", &fx.conflicting_target)
@@ -216,8 +220,14 @@ fn run_build_deb(fx: &DebFixture, args: &[&str]) -> std::process::Output {
         .env("REBOT_SDK_DIR", &fx.sdk_dir)
         .env("REBOT_VISION_BIN", &fx.vision_bin)
         .env("REBOT_MODELS_DIR", &fx.models_dir)
-        .output()
-        .expect("run build_deb.sh")
+        .env_remove("ARMD_JOG_WASM");
+    if pinned {
+        // digest of the stub jog WASM build (scripts/build_jog_wasm.sh in the fixture)
+        cmd.env("ARMD_JOG_WASM_SHA256", "cd5d4935a48c0672cb06407bb443bc0087aff947c6b864bac886982c73b3027f");
+    } else {
+        cmd.env_remove("ARMD_JOG_WASM_SHA256");
+    }
+    cmd.output().expect("run build_deb.sh")
 }
 
 // Linux only: build_deb.sh uses GNU tar options (--sort=name).
@@ -235,6 +245,12 @@ fn build_deb_packages_armd_without_standalone_index_html() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("--target-dir"), "dry-run {args:?} missing --target-dir:\n{stdout}");
     }
+
+    // 1b. Without the jog WASM digest pin the build stops before compiling.
+    let unpinned = run_build_deb_pinned(&fx, &["--flavor", "lite", "0.0.1-test"], false);
+    assert!(!unpinned.status.success(), "build_deb.sh must refuse without ARMD_JOG_WASM_SHA256");
+    let err = String::from_utf8_lossy(&unpinned.stderr);
+    assert!(err.contains("ARMD_JOG_WASM_SHA256"), "unpinned build failed for another reason:\n{err}");
 
     // 2. Lite flavor from clean checkout without target/ and with conflicting CARGO_TARGET_DIR.
     let lite_out = run_build_deb(&fx, &["--flavor", "lite", "0.0.1-test"]);
@@ -282,11 +298,11 @@ fn build_deb_packages_armd_without_standalone_index_html() {
         assert!(text.contains("./usr/bin/armd"), "deb missing ./usr/bin/armd:\n{text}");
         assert!(text.contains("./usr/local/bin/armd -> /usr/bin/armd"), "deb missing symlink:\n{text}");
         assert!(!text.contains("index.html"), "deb must not ship standalone index.html:\n{text}");
-        for f in ["profile/rebot-b601dm.json", "profile/so_arm101.json", "profile/rebot_b601_rs.json",
+        for f in ["profile/rebot-b601dm.json", "profile/so_arm101.json", "profile/rebot_b601_rs.json", "profile/star_arm102.json",
             "assets/reBot-DevArm_gripper.urdf", "assets/meshes/manifest.json", "assets/meshes/arm.bin", "assets/meshes/NOTICE.md",
             "assets/so101_new_calib.urdf", "assets/so101_meshes/manifest.json", "assets/so101_meshes/arm.bin", "assets/so101_meshes/NOTICE.md",
             "assets/ReBot_Arm_RS.urdf", "assets/b601rs_meshes/manifest.json", "assets/b601rs_meshes/arm.bin", "assets/b601rs_meshes/NOTICE.md",
-            "assets/b601rs_meshes/LICENSE-CERN-OHL-W-2.0.txt"] {
+            "assets/b601rs_meshes/LICENSE-CERN-OHL-W-2.0.txt", "assets/star_arm102.placeholder.urdf"] {
             assert!(text.contains(&format!("./usr/share/rebot-teleop/{f}\n")), "deb missing {f}:\n{text}");
         }
         let unpacked = tempfile::tempdir().unwrap();

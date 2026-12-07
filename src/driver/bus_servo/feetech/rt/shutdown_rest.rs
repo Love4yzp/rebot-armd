@@ -258,8 +258,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                         Some(Tx::Unproven { .. }) => 3,
                         _ => 1,
                     });
-                    if let Some(Tx::Proven { at } | Tx::Unproven { at }) = written {
-                        self.rt_record_disable_dispatch(job, job.mask, at);
+                    if let Some(tx @ (Tx::Proven { at } | Tx::Unproven { at })) = written {
+                        self.rt_record_disable_dispatch(job, job.mask, at, tx);
                         return Ok(pending);
                     }
                 }

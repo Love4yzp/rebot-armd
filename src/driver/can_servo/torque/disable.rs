@@ -207,7 +207,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             self.defer_disable_shadow = false;
-                            if self.shadow_staging.is_enabled() && !deferred_refusal_mask.is_empty() {
+                            if !self.rt_no_sleep && self.shadow_staging.is_enabled() && !deferred_refusal_mask.is_empty() {
                                 let wk = match tx_kind {
                                     TxKind::DisableProtective { .. } => {
                                         crate::torque::WriteKind::DisableProtective
@@ -305,7 +305,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.defer_disable_shadow = false;
-            if self.shadow_staging.is_enabled() && !deferred_refusal_mask.is_empty() {
+            if !self.rt_no_sleep && self.shadow_staging.is_enabled() && !deferred_refusal_mask.is_empty() {
                 let wk = match tx_kind {
                     TxKind::DisableProtective { .. } => {
                         crate::torque::WriteKind::DisableProtective
@@ -971,7 +971,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.defer_disable_shadow = false;
-                if self.shadow_staging.is_enabled() && !deferred_refusal_mask.is_empty() {
+                if !self.rt_no_sleep && self.shadow_staging.is_enabled() && !deferred_refusal_mask.is_empty() {
                     let wk = match tx_kind {
                         TxKind::DisableProtective { .. } => {
                             crate::torque::WriteKind::DisableProtective
@@ -1216,7 +1216,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.defer_disable_shadow = false;
-            if self.shadow_staging.is_enabled() && !deferred_refusal_mask.is_empty() {
+            if !self.rt_no_sleep && self.shadow_staging.is_enabled() && !deferred_refusal_mask.is_empty() {
                 let wk = match tx_kind {
                     TxKind::DisableProtective { .. } => {
                         crate::torque::WriteKind::DisableProtective

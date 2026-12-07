@@ -101,6 +101,26 @@ impl ArmDriver for DummyRealDriver {
     fn is_feedback_valid(&self) -> bool {
         true
     }
+    fn has_driver_fresh_position_api(&self) -> bool {
+        true
+    }
+    fn fresh_joint_positions_into(&self, joints: &[usize], _max_age: Duration, out: &mut [f32]) -> bool {
+        for (dst, &j) in out.iter_mut().zip(joints) {
+            let Some(&p) = self.q.get(j) else { return false; };
+            *dst = p;
+        }
+        true
+    }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        out.clear();
+        out.extend(self.q.iter().map(|&p| JointState {
+            position: p,
+            velocity: 0.0,
+            torque: 0.0,
+            temperature: 30.0,
+        }));
+        Some(())
+    }
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
         vec![Some(Duration::ZERO); self.q.len()]
     }
@@ -125,6 +145,67 @@ impl ArmDriver for DummyRealDriver {
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> {
         self.torqued = enabled;
         Ok(())
+    }
+    fn supports_rt_executor(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> {
+        Some(self)
+    }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> {
+        Some(self)
+    }
+}
+
+impl armd::driver::rt_contract::RtDriverExt for DummyRealDriver {
+    fn startup_probe(
+        &mut self,
+        _deadline: Instant,
+        axes: &mut [armd::driver::rt_contract::AxisProbe],
+    ) -> armd::driver::rt_contract::ProbeReport {
+        use armd::driver::rt_contract::*;
+        axes.fill(AxisProbe::Answered {
+            torque: if self.torqued { TorqueReg::On } else { TorqueReg::Off },
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: Instant::now(),
+        });
+        ProbeReport::PASSIVE
+    }
+    fn rt_io_bounds(&self) -> armd::driver::rt_contract::RtIoBounds {
+        use armd::driver::rt_contract::*;
+        RtIoBounds {
+            unit: IoUnit::CanFrame,
+            max_tx_per_release: 16,
+            max_rx_per_release: 16,
+            worst_unit_time: Duration::from_micros(500),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(100),
+            evidence_reads_required: 1,
+            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+        }
+    }
+    fn begin_release(&mut self, _io: armd::driver::rt_contract::ReleaseIo) {}
+    fn end_release(&mut self) -> armd::driver::rt_contract::ReleaseIoUsed {
+        armd::driver::rt_contract::ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
+    }
+    fn torque_evidence_into(&self, out: &mut [armd::driver::rt_contract::TorqueEvidence]) -> usize {
+        use armd::driver::rt_contract::*;
+        let n = self.q.len().min(out.len());
+        let state = if self.torqued { TorqueReg::On } else { TorqueReg::Off };
+        out[..n].fill(TorqueEvidence {
+            state,
+            request_seq: 1,
+            last_torque_tx_seq: 1,
+            at: Some(Instant::now()),
+            reads: 1,
+        });
+        n
+    }
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<armd::driver::rt_contract::StopOutput, ArmDriverError> {
+        let mask = (1u64 << hold.len()) - 1;
+        Ok(armd::driver::rt_contract::StopOutput::Sent { mask })
     }
 }
 
@@ -779,26 +860,18 @@ async fn ws_policy_start_and_stop_end_to_end() {
     let sandbox_dir = tempdir().unwrap();
     let sandbox = Arc::new(SandboxState::new(sandbox_dir.path().to_path_buf()));
     let sup = Arc::new(ArmSupervisor::new(make_6dof_config()));
+    let _exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(20),
+        ))
+        .await
+        .unwrap();
     let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
-    });
-
-    // Background control tick at 50 Hz.
-    let tick_sup = sup.clone();
-    let tick_stop = Arc::new(Mutex::new(false));
-    let tick_stop_c = tick_stop.clone();
-    let tick_task = tokio::spawn(async move {
-        loop {
-            if *tick_stop_c.lock().unwrap() {
-                break;
-            }
-            tick_sup.tick(0.02).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
     });
 
     // Upload an RMLP policy pack over HTTP.
@@ -953,9 +1026,6 @@ async fn ws_policy_start_and_stop_end_to_end() {
     let p_after = obs_after.policy.unwrap();
     assert!(!p_after.active);
     assert_eq!(p_after.stop_reason.as_deref(), Some("STOPPED"));
-
-    *tick_stop.lock().unwrap() = true;
-    let _ = tick_task.await;
 }
 
 #[tokio::test]
@@ -1172,6 +1242,12 @@ async fn max_seconds_validation_and_deadline_reject_invalid_values_without_panic
     let sandbox_dir = tempdir().unwrap();
     let sandbox = Arc::new(SandboxState::new(sandbox_dir.path().to_path_buf()));
     let sup = Arc::new(ArmSupervisor::new(make_6dof_config()));
+    let _exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(20),
+        ))
+        .await
+        .unwrap();
     let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -1228,7 +1304,7 @@ async fn max_seconds_validation_and_deadline_reject_invalid_values_without_panic
         .unwrap();
         assert_eq!(reply["type"], "command_reject", "{reply}");
         assert_eq!(reply["code"], "INVALID_COMMAND", "{reply}");
-        assert!(sup.inner().read().await.policy_run.is_none());
+        assert!(sup.get_observation().await.policy.is_none());
     }
 }
 
@@ -1257,6 +1333,12 @@ async fn live_mode_rejects_low_fps_and_shadow_accepts_1hz() {
     let sandbox_dir = tempdir().unwrap();
     let sandbox = Arc::new(SandboxState::new(sandbox_dir.path().to_path_buf()));
     let sup = Arc::new(ArmSupervisor::new(make_6dof_config()));
+    let _exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(20),
+        ))
+        .await
+        .unwrap();
     let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -1324,13 +1406,13 @@ async fn live_mode_rejects_low_fps_and_shadow_accepts_1hz() {
     let r1 = send_ws_cmd(&mut ws, 2, gen, "/api/v1/action/policy/start", serde_json::json!({"policy_id": "p_fps_5", "mode": "live", "fps": 1.0})).await;
     assert_eq!(r1["type"], "command_reject", "{r1}");
     assert_eq!(r1["code"], "INVALID_COMMAND", "{r1}");
-    assert!(sup.inner().read().await.policy_run.is_none());
+    assert!(sup.get_observation().await.policy.is_none());
 
     // Live omitting fps while contract has fps = 5.0 -> rejected
     let r2 = send_ws_cmd(&mut ws, 3, gen, "/api/v1/action/policy/start", serde_json::json!({"policy_id": "p_fps_5", "mode": "live"})).await;
     assert_eq!(r2["type"], "command_reject", "{r2}");
     assert_eq!(r2["code"], "INVALID_COMMAND", "{r2}");
-    assert!(sup.inner().read().await.policy_run.is_none());
+    assert!(sup.get_observation().await.policy.is_none());
 
     // Shadow omitting fps while contract has fps = 5.0 -> accepted
     let r3 = send_ws_cmd(&mut ws, 4, gen, "/api/v1/action/policy/start", serde_json::json!({"policy_id": "p_fps_5", "mode": "shadow"})).await;

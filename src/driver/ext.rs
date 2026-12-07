@@ -388,8 +388,296 @@ pub trait ModeSwitchExt {
     }
 }
 
+/// Vendor family reported by a motor commissioning identity scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotorScanVendor {
+    RobStride,
+    FashionStar,
+    Damiao,
+    Feetech,
+    Mock,
+}
+
+impl MotorScanVendor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RobStride => "robstride",
+            Self::FashionStar => "fashionstar",
+            Self::Damiao => "damiao",
+            Self::Feetech => "feetech",
+            Self::Mock => "mock",
+        }
+    }
+}
+
+/// Wire protocol mechanism used to collect [`MotorScanSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotorScanKind {
+    RobStrideType0,
+    FashionStarPing,
+    DamiaoRegisters,
+    FeetechRegisters,
+    Mock,
+}
+
+impl MotorScanKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RobStrideType0 => "robstride_type0",
+            Self::FashionStarPing => "fashionstar_ping",
+            Self::DamiaoRegisters => "damiao_registers",
+            Self::FeetechRegisters => "feetech_registers",
+            Self::Mock => "mock",
+        }
+    }
+}
+
+/// Per-axis torque state derived strictly from hardware evidence during motor identity scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MotorScanTorqueState {
+    On,
+    Off,
+    #[default]
+    Unknown,
+}
+
+impl MotorScanTorqueState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Fixed-size, zero-allocation per-joint identity and telemetry slot.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MotorScanJointSlot {
+    pub motor_id: Option<u16>,
+    pub responded: bool,
+    pub torque_state: MotorScanTorqueState,
+    pub model_name: Option<&'static str>,
+    pub firmware_u32: Option<u32>,
+    pub firmware_ver: Option<(u8, u8)>,
+    pub mcu_uid: Option<[u8; 8]>,
+    pub position_rad: Option<f32>,
+    pub feedback_age_ms: Option<u64>,
+    pub temperature_c: Option<f32>,
+    pub voltage_v: Option<f32>,
+    pub error: Option<&'static str>,
+}
+
+impl MotorScanJointSlot {
+    pub const EMPTY: Self = Self {
+        motor_id: None,
+        responded: false,
+        torque_state: MotorScanTorqueState::Unknown,
+        model_name: None,
+        firmware_u32: None,
+        firmware_ver: None,
+        mcu_uid: None,
+        position_rad: None,
+        feedback_age_ms: None,
+        temperature_c: None,
+        voltage_v: None,
+        error: None,
+    };
+}
+
+/// Positive admission gate state for `doc_based_unqualified` adapters (RobStride, FashionStar).
+///
+/// Enable is permitted only when the most recent `motor_scan` was [`Self::Clean`] (every
+/// configured axis replied within its window, no RX error, no stale/duplicate reply, and model
+/// check passed if configured). Qualified adapters (Damiao, Feetech) do not use this gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnqualifiedScanStatus {
+    /// No `motor_scan` has run since startup or driver installation.
+    #[default]
+    NotScanned,
+    /// The most recent `motor_scan` was complete and clean.
+    Clean,
+    /// The most recent `motor_scan` aborted on a hard bus RX error.
+    RxError,
+    /// The most recent `motor_scan` aborted on a hard bus TX or flush error.
+    TxError,
+    /// The most recent `motor_scan` observed a stale, late, or duplicate/ambiguous reply.
+    StaleOrDuplicateReply,
+    /// The most recent `motor_scan` observed a model mismatch or invalid model-check config.
+    ModelMismatch,
+    /// The most recent `motor_scan` hit a deadline, TX/RX budget, or stop inhibition.
+    IncompleteBudget,
+    /// At least one configured axis did not reply or reported a per-axis error.
+    AxisSilentOrError,
+}
+
+impl UnqualifiedScanStatus {
+    /// Returns `true` iff the most recent scan was complete and clean.
+    #[inline]
+    pub const fn is_clean(self) -> bool {
+        matches!(self, Self::Clean)
+    }
+
+    /// Canonical refusal code naming why torque enable is blocked, or `None` when [`Self::Clean`].
+    #[inline]
+    pub const fn refusal_code(self) -> Option<&'static str> {
+        match self {
+            Self::Clean => None,
+            Self::NotScanned => Some("SCAN_REQUIRED"),
+            Self::RxError => Some("SCAN_RX_ERROR"),
+            Self::TxError => Some("SCAN_TX_ERROR"),
+            Self::StaleOrDuplicateReply => Some("SCAN_STALE_OR_DUPLICATE"),
+            Self::ModelMismatch => Some("SCAN_MODEL_MISMATCH"),
+            Self::IncompleteBudget => Some("SCAN_BUDGET_EXHAUSTED"),
+            Self::AxisSilentOrError => Some("SCAN_AXIS_NO_REPLY"),
+        }
+    }
+
+    /// Operator-facing English explanation for why enable is blocked.
+    #[inline]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Clean => "motor identity scan is complete and clean",
+            Self::NotScanned => "unqualified adapter requires a complete, clean motor_scan before enabling torque",
+            Self::RxError => "last motor_scan aborted on a hard bus RX error; resolve bus fault and run a clean motor_scan",
+            Self::TxError => "last motor_scan aborted on a hard bus TX/flush error; resolve bus fault and run a clean motor_scan",
+            Self::StaleOrDuplicateReply => "last motor_scan observed a stale, late, or duplicate reply; run a clean motor_scan before enabling torque",
+            Self::ModelMismatch => "last motor_scan failed model_check (mismatch or invalid config); verify hardware/config and run a clean motor_scan",
+            Self::IncompleteBudget => "last motor_scan did not finish within deadline/budget or was stop-inhibited; run a complete clean motor_scan",
+            Self::AxisSilentOrError => "last motor_scan had at least one silent or errored configured axis; verify all axes and run a clean motor_scan",
+        }
+    }
+
+    /// Matches a prefixed error message (e.g. `"SCAN_REQUIRED: ..."`) to its canonical static code.
+    #[inline]
+    pub fn match_refusal_prefix(msg: &str) -> Option<&'static str> {
+        const CODES: &[&str] = &[
+            "SCAN_REQUIRED",
+            "SCAN_RX_ERROR",
+            "SCAN_TX_ERROR",
+            "SCAN_STALE_OR_DUPLICATE",
+            "SCAN_MODEL_MISMATCH",
+            "SCAN_BUDGET_EXHAUSTED",
+            "SCAN_AXIS_NO_REPLY",
+        ];
+        CODES.iter().copied().find(|c| msg.starts_with(c))
+    }
+}
+
+/// Zero-allocation, stack-only vendor-neutral motor identity scan snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotorScanSnapshot {
+    pub vendor: MotorScanVendor,
+    pub scan_kind: MotorScanKind,
+    pub dof: usize,
+    pub read_only: bool,
+    pub daemon_torque_intent: bool,
+    pub doc_based_unqualified: bool,
+    pub model_check_required: bool,
+    pub watchdog_restore_supported: bool,
+    pub watchdog_restore_reason_code: Option<&'static str>,
+    pub watchdog_restore_reason: Option<&'static str>,
+    pub aborted_on_rx_error: bool,
+    pub aborted_on_tx_error: bool,
+    pub late_or_ambiguous_reply: bool,
+    pub motion_admission_blocked: bool,
+    pub admission_block_reason: Option<&'static str>,
+    pub joints: [MotorScanJointSlot; crate::rt_core::mailbox::MAX_DOF],
+}
+
+impl MotorScanSnapshot {
+    pub const fn new(
+        vendor: MotorScanVendor,
+        scan_kind: MotorScanKind,
+        dof: usize,
+        doc_based_unqualified: bool,
+        watchdog_restore_supported: bool,
+        watchdog_restore_reason_code: Option<&'static str>,
+        watchdog_restore_reason: Option<&'static str>,
+    ) -> Self {
+        Self {
+            vendor,
+            scan_kind,
+            dof,
+            read_only: true,
+            daemon_torque_intent: false,
+            doc_based_unqualified,
+            model_check_required: false,
+            watchdog_restore_supported,
+            watchdog_restore_reason_code,
+            watchdog_restore_reason,
+            aborted_on_rx_error: false,
+            aborted_on_tx_error: false,
+            late_or_ambiguous_reply: false,
+            motion_admission_blocked: false,
+            admission_block_reason: None,
+            joints: [MotorScanJointSlot::EMPTY; crate::rt_core::mailbox::MAX_DOF],
+        }
+    }
+
+    /// Evaluates whether this scan is COMPLETE and CLEAN for `doc_based_unqualified` enable
+    /// admission (0 alloc): every configured axis replied within its window, no RX error, no
+    /// stale/duplicate reply, and model check passed if configured.
+    pub fn unqualified_scan_status(&self) -> UnqualifiedScanStatus {
+        if self.aborted_on_tx_error {
+            return UnqualifiedScanStatus::TxError;
+        }
+        if self.aborted_on_rx_error {
+            return UnqualifiedScanStatus::RxError;
+        }
+        if self.late_or_ambiguous_reply {
+            return UnqualifiedScanStatus::StaleOrDuplicateReply;
+        }
+        if self.dof == 0 || self.dof > self.joints.len() {
+            return UnqualifiedScanStatus::AxisSilentOrError;
+        }
+        let joints = &self.joints[..self.dof];
+        if joints.iter().any(|j| {
+            matches!(j.error, Some("model_mismatch" | "invalid_model_check"))
+        }) {
+            return UnqualifiedScanStatus::ModelMismatch;
+        }
+        if joints.iter().any(|j| {
+            matches!(j.error, Some("ambiguous_reply" | "late_reply"))
+        }) {
+            return UnqualifiedScanStatus::StaleOrDuplicateReply;
+        }
+        if joints.iter().any(|j| matches!(j.error, Some("tx_error"))) {
+            return UnqualifiedScanStatus::TxError;
+        }
+        if joints.iter().any(|j| matches!(j.error, Some("transport_error"))) {
+            return UnqualifiedScanStatus::RxError;
+        }
+        if joints.iter().any(|j| {
+            matches!(
+                j.error,
+                Some(
+                    "deadline_exceeded"
+                        | "tx_budget_exhausted"
+                        | "rx_budget_exhausted"
+                        | "stop_inhibited"
+                )
+            )
+        }) {
+            return UnqualifiedScanStatus::IncompleteBudget;
+        }
+        if joints.iter().any(|j| !j.responded || j.error.is_some()) {
+            return UnqualifiedScanStatus::AxisSilentOrError;
+        }
+        if self.model_check_required && joints.iter().any(|j| j.model_name.is_none()) {
+            return UnqualifiedScanStatus::ModelMismatch;
+        }
+        UnqualifiedScanStatus::Clean
+    }
+}
+
 /// Motor commissioning: zero, identity, command timeout, register steps.
 pub trait CommissioningExt {
+    /// Bounded, read-only per-joint motor identity and cached telemetry scan (0 RT allocs).
+    /// Never enables torque or mutates motor settings.
+    fn scan_motor_identities(&mut self, _deadline: Instant) -> Result<MotorScanSnapshot, &'static str> {
+        Err("UNSUPPORTED")
+    }
     /// Make the current position of joint `joint` (0-based) its zero. Never moves the arm and
     /// never enables torque. Needs torque off; a driver with enable feedback also needs fresh
     /// feedback that confirms the joint disabled. Called from the motor zero command
@@ -800,6 +1088,49 @@ pub trait BusRecoveryExt {
     fn set_pending_rearm(&mut self, _pending: bool) {}
 }
 
+/// Per-axis pure read-only causal RX metadata exposed by drivers for post-call executor taps.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShadowAxisRxMeta {
+    pub poll_issued: Option<Instant>,
+    pub last_motion_write_at: Option<Instant>,
+    pub reported_enabled: Option<bool>,
+    pub live_post_settle: bool,
+}
+
+/// Pure read-only record of a wire disable dispatch completed by a driver (e.g. Feetech post-output).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowDisableDispatch {
+    pub kind: crate::torque::WriteKind,
+    pub mask: u64,
+    pub at: Instant,
+    pub seq: u64,
+    /// `true` for `Tx::Proven` (complete host transfer), `false` for `Tx::Unproven`
+    /// (partial transfer or closed-line write; maps to `MotorWriteOutcome::Ambiguous`).
+    pub proven: bool,
+}
+
+/// Kind of RX timestamp/clock rejection observed by a CAN/serial driver.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowRxRejectKind {
+    Missing,
+    Future,
+    Unmappable,
+    OffsetDrifted,
+}
+
+/// Pure read-only record of an RX sample rejected by a driver's clock/timestamp validation.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowRxReject {
+    pub axis: u8,
+    pub kind: ShadowRxRejectKind,
+    pub at: Instant,
+    pub seq: u64,
+}
+
 /// Shadow `TorqueController` observation staging.
 #[cfg(not(target_arch = "wasm32"))]
 pub trait ShadowExt {
@@ -811,6 +1142,14 @@ pub trait ShadowExt {
     /// Enable or disable inline fixed-capacity shadow observation staging inside the driver.
     fn set_shadow_enabled(&mut self, _enabled: bool) {}
 
+    /// Attach or detach the owning `ShadowOverflowAtomics` off-RT so retired driver staging
+    /// attributes exit loss to the exact owner hub (default no-op).
+    fn attach_shadow_overflow(
+        &mut self,
+        _overflow: Option<std::sync::Arc<crate::torque::shadow::ShadowOverflowAtomics>>,
+    ) {
+    }
+
     /// Drain staged shadow observations into `out` while the caller ALREADY holds the driver lock.
     /// Returns `(copied, dropped_count)` with zero heap allocations.
     fn drain_shadow_observations(
@@ -818,6 +1157,102 @@ pub trait ShadowExt {
         _out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
     ) -> (usize, u64) {
         (0, 0)
+    }
+
+    /// True when the driver does not stage RT shadow observations inline; the executor records
+    /// the driver's already-returned live outcomes and pure getters after each call returns.
+    fn uses_post_call_executor_tap(&self) -> bool {
+        false
+    }
+
+    /// True when the driver does not stage RT TX write observations inline; the executor records
+    /// write outcomes from the already-returned result and pure getters after the call returns.
+    fn uses_post_call_write_tap(&self) -> bool {
+        self.uses_post_call_executor_tap()
+    }
+
+    /// True when the driver stages its own `WriteResult` observations at send (e.g. `SimArmDriver`)
+    /// so post-call taps must not duplicate `Sent` records, while early pre-send errors before
+    /// staging still emit one refusal record.
+    fn stages_own_write_results(&self) -> bool {
+        false
+    }
+
+    /// Whether enable dispatch evidence is attributed per-axis or as an all-axis batch.
+    fn enable_dispatch_attribution(&self) -> crate::torque::shadow_dispatch::DispatchAttribution {
+        crate::torque::shadow_dispatch::DispatchAttribution::PerAxis
+    }
+
+    /// Pure read-only getter returning `(copied, new_seen_seq, dropped_before_window)` for serial
+    /// line quarantine / poison events recorded with monotonic sequence `> seen_seq`.
+    fn copy_line_quarantines_since(
+        &self,
+        seen_seq: u64,
+        _out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        (0, seen_seq, 0)
+    }
+
+    /// Pure read-only getter returning `(copied, new_seen_seq, dropped_before_window)` for
+    /// feedback samples rejected due to a missing RX timestamp (`(axis, decode_now, seq)`).
+    fn copy_missing_rx_stamps_since(
+        &self,
+        seen_seq: u64,
+        _out: &mut [(u8, Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        (0, seen_seq, 0)
+    }
+
+    /// Pure read-only per-axis causal RX metadata (`poll_issued`, `last_motion_write_at`,
+    /// `reported_enabled`, `live_post_settle`). Returns number of axes copied.
+    fn copy_axis_rx_meta(&self, _out: &mut [ShadowAxisRxMeta]) -> usize {
+        0
+    }
+
+    /// Pure read-only cursor getter for actual wire disable dispatches completed by the driver
+    /// (including post-output / scheduled-shutdown dispatches outside `begin`/`poll` return).
+    fn copy_disable_dispatches_since(
+        &self,
+        seen_seq: u64,
+        _out: &mut [Option<ShadowDisableDispatch>],
+    ) -> (usize, u64, u64) {
+        (0, seen_seq, 0)
+    }
+
+    /// Pure read-only cursor getter for RX clock/timestamp rejections (`Future`/`Unmappable`/
+    /// `OffsetDrifted`) recorded in RT mode without in-driver staging.
+    fn copy_rx_rejects_since(
+        &self,
+        seen_seq: u64,
+        _out: &mut [Option<ShadowRxReject>],
+    ) -> (usize, u64, u64) {
+        (0, seen_seq, 0)
+    }
+
+    /// Pure read-only monotonic attempt identifier stamped at the very start of each enable
+    /// attempt (before any early return or guard check) when the driver resets its per-attempt
+    /// enable masks. Returns `0` when no attempt has started or when the driver stages its own
+    /// write results (`stages_own_write_results() == true`).
+    fn enable_attempt_id(&self) -> u64 {
+        0
+    }
+
+    /// Pure read-only bitmask of axes for which an enable frame has been dispatched in the current
+    /// enable sequence (for per-axis enable progress attribution in post-call taps).
+    fn enable_dispatched_mask(&self) -> u64 {
+        0
+    }
+
+    /// Pure read-only bitmask of axes for which an enable write suffered an ambiguous/unproven
+    /// short write or hard transport error in the current enable sequence (`Ambiguous`, never `Sent`).
+    fn enable_unproven_mask(&self) -> u64 {
+        0
+    }
+
+    /// Copy-only read of the driver's stored absolute expiry for the currently active enable
+    /// transition (`None` when terminal or when the backend does not store a transition expiry).
+    fn active_enable_expires(&self) -> Option<Instant> {
+        None
     }
 }
 

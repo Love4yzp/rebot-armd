@@ -950,29 +950,49 @@ async fn m13_rt_executor_diagnostics_power_reads_live_state_hub() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let feeder = tokio::spawn({
-        let bus = bus.clone();
-        async move {
-            loop {
-                clock.advance(Duration::from_millis(10));
-                bus.push_all_fb();
-                tokio::time::sleep(Duration::from_millis(10)).await;
+    {
+        let arm = armd::driver::rt_contract::testing::arm_executor(&handle);
+        tokio::pin!(arm);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut arm => break,
+                () = tokio::time::sleep(Duration::from_millis(20)) => {
+                    clock.advance(Duration::from_millis(5));
+                    bus.push_all_fb();
+                }
             }
         }
-    });
-    armd::driver::rt_contract::testing::arm_executor(&handle).await;
+    }
     // Inject the J4 torque spike while the RT executor owns the armed driver.
     bus.with(|s| {
         s.motors[3].tau = -9.46;
     });
-    tokio::time::sleep(Duration::from_millis(350)).await;
 
-    let pwr: serde_json::Value = reqwest::get(format!("http://{addr}/api/v1/diagnostics/power"))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let client = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pwr = loop {
+        clock.advance(Duration::from_millis(10));
+        bus.push_all_fb();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let pwr: serde_json::Value = client
+            .get(format!("http://{addr}/api/v1/diagnostics/power"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ready = pwr["enabled"] == true
+            && pwr["torque_backoff"]["trips_total"].as_u64().unwrap_or(0) >= 1
+            && pwr["fast_a"].as_f64().unwrap_or(0.0) > 0.5
+            && pwr["max_a"].as_f64().unwrap_or(0.0) > 0.5
+            && pwr["last_valid_bus_a"].as_f64().is_some()
+            && pwr["last_valid_fast_a"].as_f64().is_some();
+        if ready || Instant::now() >= deadline {
+            break pwr;
+        }
+    };
     assert_eq!(pwr["enabled"], true, "RT /diagnostics/power: {pwr}");
     let trips = pwr["torque_backoff"]["trips_total"].as_u64().unwrap_or(0);
     assert!(
@@ -1026,7 +1046,6 @@ async fn m13_rt_executor_diagnostics_power_reads_live_state_hub() {
         "R2-M5: RT /diagnostics/power must report last_valid_bus_a/fast_a: {pwr}"
     );
 
-    feeder.abort();
     drop(handle);
     server.abort();
 }

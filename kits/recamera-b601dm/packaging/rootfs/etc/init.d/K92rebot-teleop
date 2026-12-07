@@ -75,6 +75,7 @@ RT_SETTLE_TICKS=${RT_SETTLE_TICKS:-30}
 # 默认配置参数
 FOLLOWER_MODEL="rebot-dm"
 FOLLOWER_PORT="can0"
+FOLLOWER_PROFILE=""
 PORT="8765"
 AP_SSID=""      # empty: reCamera-Arm-Teleop-XXXX (XXXX = last 4 hex digits of the wlan1/wlan0 MAC)
 AP_PASS="12345678"
@@ -107,6 +108,8 @@ try:
     sec = cfg.get('security', {})
     if 'follower_model' in arm and arm['follower_model']: put('FOLLOWER_MODEL', arm['follower_model'])
     if 'serial_port' in arm and arm['serial_port']: put('FOLLOWER_PORT', arm['serial_port'])
+    prof = str(arm.get('profile', '') or '').strip()
+    if prof: put('FOLLOWER_PROFILE', prof)
     tool_cfg = cfg.get('tool', {}) if isinstance(cfg.get('tool'), dict) else {}
     raw_tool_path = tool_cfg.get('path') if 'path' in tool_cfg and tool_cfg.get('path') is not None else arm.get('tool_path')
     tool_path = str(raw_tool_path or '').strip()
@@ -407,6 +410,7 @@ ap_guard() {
         fi
         STA=$(sta_channel) || STA=""
         if [ -n "$STA" ] && [ "$STA" != "$LAST_STA" ]; then
+            disable_wlan0_power_save "sta-associated"
             if ap_channel_pinned; then
                 [ "${STA#* }" != "$C" ] && warn_pinned_channel "$C" "${STA#* }"
                 LAST_STA=$STA
@@ -454,12 +458,42 @@ has_wifi() {
     [ -e /sys/class/net/wlan0 ] || [ -e /sys/class/net/wlan1 ]
 }
 
+# True when wlan0 exists, iw is available, and wlan0 is a managed (station) interface.
+wlan0_is_managed() {
+    [ -e /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1 || return 1
+    case "$(iw dev wlan0 info 2>/dev/null | sed -n 's/^[ 	]*type[ 	][ 	]*\([^ 	]*\).*/\1/p' | head -n 1)" in
+        managed|station) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Disable Wi-Fi power save on wlan0 when it is a managed STA interface, and verify via
+# `iw dev wlan0 get power_save`. Failures are logged only and never interrupt startup.
+disable_wlan0_power_save() {
+    wlan0_is_managed || return 0
+    if ! iw dev wlan0 set power_save off >/dev/null 2>&1; then
+        logger -t "$NAME" "wlan0 power_save off failed${1:+ ($1)}" 2>/dev/null || true
+        return 0
+    fi
+    PS_STATE=$(iw dev wlan0 get power_save 2>/dev/null || true)
+    case "$PS_STATE" in
+        *"Power save: off"*) ;;
+        *)
+            logger -t "$NAME" "wlan0 power_save verification failed${1:+ ($1)}: ${PS_STATE:-no output}" 2>/dev/null || true
+            ;;
+    esac
+    return 0
+}
+
 start_wifi() {
     if ! has_wifi; then
         echo "[rebot-teleop] no Wi-Fi interface on this device; Wi-Fi client and AP hotspot skipped"
         logger -t "$NAME" "no Wi-Fi interface (wlan0/wlan1); Wi-Fi client and AP hotspot skipped" 2>/dev/null || true
         return 0
     fi
+    # Wi-Fi power save on wlan0 drops ~80% of packets to armd (office unit 2026-11-30:
+    # on 80% ping loss, off 53 ms avg / 7% loss); keep it off when wlan0 is a managed STA.
+    disable_wlan0_power_save "start"
     # 1. 启动 STA 外部 WiFi（如果配置了 sta_ssid）
     if [ -n "$STA_SSID" ]; then
         echo "[rebot-teleop] Connecting to external Wi-Fi: $STA_SSID..."
@@ -477,6 +511,21 @@ start_wifi() {
             fi
             wpa_cli -i wlan0 enable_network "$NID" >/dev/null 2>&1 || true
             wpa_cli -i wlan0 select_network "$NID" >/dev/null 2>&1 || true
+        fi
+        # Wait boundedly for STA association, then re-apply and verify power save off
+        # (the driver may re-enable power save on (re)association).
+        if wlan0_is_managed; then
+            w=0
+            while [ "$w" -lt "${STA_ASSOC_WAIT_TICKS:-10}" ]; do
+                iw dev wlan0 link 2>/dev/null | grep -q '^Connected to' && break
+                sleep "${STA_ASSOC_WAIT_SECS:-0.5}"
+                w=$((w + 1))
+            done
+            if iw dev wlan0 link 2>/dev/null | grep -q '^Connected to'; then
+                disable_wlan0_power_save "post-assoc"
+            else
+                logger -t "$NAME" "wlan0 not associated after STA select; skipping post-assoc power_save off" 2>/dev/null || true
+            fi
         fi
     fi
 
@@ -904,6 +953,58 @@ launch_armd() {
     )
 }
 
+# Resolve the --config profile path from arm.profile (explicit override) or the selected
+# follower's kit profile (preferring /userdata/rebot-teleop/profile over /usr/share/rebot-teleop/profile).
+resolve_follower_profile() {
+    if [ -n "$FOLLOWER_PROFILE" ]; then
+        case "$FOLLOWER_PROFILE" in
+            /*) printf '%s\n' "$FOLLOWER_PROFILE" ;;
+            *)
+                if [ -f "/userdata/rebot-teleop/profile/$FOLLOWER_PROFILE" ]; then
+                    printf '%s\n' "/userdata/rebot-teleop/profile/$FOLLOWER_PROFILE"
+                else
+                    printf '%s\n' "/usr/share/rebot-teleop/profile/$FOLLOWER_PROFILE"
+                fi
+                ;;
+        esac
+        return 0
+    fi
+    case "$FOLLOWER_MODEL" in
+        rebot-dm|mock)
+            [ -f "$PROFILE" ] && printf '%s\n' "$PROFILE"
+            ;;
+        so-arm101)
+            if [ -f "/userdata/rebot-teleop/profile/so_arm101.json" ]; then
+                printf '%s\n' "/userdata/rebot-teleop/profile/so_arm101.json"
+            elif [ -f "/usr/share/rebot-teleop/profile/so_arm101.json" ]; then
+                printf '%s\n' "/usr/share/rebot-teleop/profile/so_arm101.json"
+            fi
+            ;;
+        so-arm100)
+            if [ -f "/userdata/rebot-teleop/profile/so_arm100.json" ]; then
+                printf '%s\n' "/userdata/rebot-teleop/profile/so_arm100.json"
+            elif [ -f "/usr/share/rebot-teleop/profile/so_arm100.json" ]; then
+                printf '%s\n' "/usr/share/rebot-teleop/profile/so_arm100.json"
+            fi
+            ;;
+        rebot-rs)
+            if [ -f "/userdata/rebot-teleop/profile/rebot_b601_rs.json" ]; then
+                printf '%s\n' "/userdata/rebot-teleop/profile/rebot_b601_rs.json"
+            else
+                printf '%s\n' "/usr/share/rebot-teleop/profile/rebot_b601_rs.json"
+            fi
+            ;;
+        fashionstar|star-arm102)
+            if [ -f "/userdata/rebot-teleop/profile/star_arm102.json" ]; then
+                printf '%s\n' "/userdata/rebot-teleop/profile/star_arm102.json"
+            else
+                printf '%s\n' "/usr/share/rebot-teleop/profile/star_arm102.json"
+            fi
+            ;;
+    esac
+    return 0
+}
+
 start() {
     echo "Starting $NAME..."
     if [ -f $PIDFILE ]; then
@@ -946,6 +1047,12 @@ start() {
                 FOLLOWER_PORT="/dev/ttySC0"
             fi
         fi
+    elif [ "$FOLLOWER_MODEL" = "fashionstar" ] || [ "$FOLLOWER_MODEL" = "star-arm102" ]; then
+        # Leave default can0 unset so armd uses fashionstar.port from the selected profile unless
+        # an explicit serial device was configured in arm.serial_port.
+        if [ -z "$FOLLOWER_PORT" ] || [ "$FOLLOWER_PORT" = "can0" ]; then
+            FOLLOWER_PORT=""
+        fi
     elif [ "$FOLLOWER_PORT" = "can0" ]; then
         echo "[rebot-teleop] Ensuring can0 interface is up (1Mbps, restart-ms 100, qlen 1000)..."
         ip link set can0 down 2>/dev/null || true
@@ -961,23 +1068,15 @@ start() {
     fi
 
     set -- --follower "$FOLLOWER_MODEL"
-    # armd rejects --follower-port for the mock follower (no hardware).
-    if [ "$FOLLOWER_MODEL" != "mock" ]; then
+    # armd rejects --follower-port for the mock follower (no hardware); FashionStar omits it when
+    # using the profile's fashionstar.port.
+    if [ "$FOLLOWER_MODEL" != "mock" ] && [ -n "$FOLLOWER_PORT" ]; then
         set -- "$@" --follower-port "$FOLLOWER_PORT"
     fi
     set -- "$@" --port "$PORT"
-    # The profile is for the 7-joint B601-DM; the mock follower uses it too so that it simulates
-    # that arm (7 joints, Cartesian actions). Other followers keep their built-in profile.
-    if { [ "$FOLLOWER_MODEL" = "rebot-dm" ] || [ "$FOLLOWER_MODEL" = "mock" ]; } && [ -f "$PROFILE" ]; then
-        set -- "$@" --config "$PROFILE"
-    elif [ "$FOLLOWER_MODEL" = "so-arm101" ] && [ -f "/userdata/rebot-teleop/profile/so_arm101.json" ]; then
-        set -- "$@" --config "/userdata/rebot-teleop/profile/so_arm101.json"
-    elif [ "$FOLLOWER_MODEL" = "so-arm101" ] && [ -f "/usr/share/rebot-teleop/profile/so_arm101.json" ]; then
-        set -- "$@" --config "/usr/share/rebot-teleop/profile/so_arm101.json"
-    elif [ "$FOLLOWER_MODEL" = "so-arm100" ] && [ -f "/userdata/rebot-teleop/profile/so_arm100.json" ]; then
-        set -- "$@" --config "/userdata/rebot-teleop/profile/so_arm100.json"
-    elif [ "$FOLLOWER_MODEL" = "so-arm100" ] && [ -f "/usr/share/rebot-teleop/profile/so_arm100.json" ]; then
-        set -- "$@" --config "/usr/share/rebot-teleop/profile/so_arm100.json"
+    SELECTED_PROFILE=$(resolve_follower_profile)
+    if [ -n "$SELECTED_PROFILE" ]; then
+        set -- "$@" --config "$SELECTED_PROFILE"
     fi
 
     # armd runs as root; it falls back to stdout only when these cannot be written

@@ -190,7 +190,7 @@ pub fn update(inner: &mut SupervisorInner, body: &serde_json::Value) -> Result<(
 /// agree; a load that fails leaves it `Reconciling` (the file stays on disk, the profile
 /// boxes stay active).
 pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) -> Result<(), String> {
-    use crate::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
+    use crate::rt_core::config_iface::ConfigDomain;
     persist::remove_staged_leftovers(path);
     let reconciling = supervisor.inner().write().await.begin_reconcile(ConfigDomain::Keepout);
     let loaded = load_file_into(supervisor, path).await;

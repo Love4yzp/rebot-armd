@@ -89,6 +89,14 @@ pub struct TargetFrame {
     pub q: [f32; MAX_DOF],
     /// The protocol lets a newer frame replace this one before it is consumed.
     pub replaceable: bool,
+    /// Hash of the jog kinematic content used to compute this frame (`model_rev` of a WS
+    /// servo frame); 0 = absent. A non-zero value other than the current generation is refused
+    /// at consumption with `MODEL_STALE`.
+    pub kin_hash: u64,
+    /// `jog_gen` armed by the client for this jog frame (`0` = not a jog frame).
+    pub jog_armed: u64,
+    /// Client-assigned per-gesture sequence number (`0` = not a jog frame).
+    pub jog_seq: u32,
 }
 
 /// Why a target (or a command) was refused: the code and what the client needs to act on
@@ -265,6 +273,8 @@ pub struct TargetWriter {
     last: Option<TargetFrame>,
     coalesced: u64,
     policy_refusal_gen: Arc<AtomicU64>,
+    jog_gen: Arc<AtomicU64>,
+    last_busy_was_jog: bool,
 }
 
 /// The RT's side. Not `Clone`, not `Sync`: one consumer.
@@ -293,6 +303,8 @@ pub fn target_mailbox() -> (TargetWriter, TargetReader) {
             last: None,
             coalesced: 0,
             policy_refusal_gen: Arc::clone(&policy_refusal_gen),
+            jog_gen: Arc::new(AtomicU64::new(1)),
+            last_busy_was_jog: false,
         },
         TargetReader {
             consumer,
@@ -304,6 +316,31 @@ pub fn target_mailbox() -> (TargetWriter, TargetReader) {
 }
 
 impl TargetWriter {
+    /// Attaches the arm's read-only `jog_gen` atomic so the mailbox enforces the §2.1 replacement invariant.
+    pub fn set_jog_gen(&mut self, gen: Arc<AtomicU64>) {
+        self.jog_gen = gen;
+    }
+
+    /// Current published `jog_gen` observed by this writer (read-only).
+    #[inline]
+    pub fn jog_gen_current(&self) -> u64 {
+        self.jog_gen.load(Ordering::Acquire)
+    }
+
+    /// True when the most recent `Submitted::Busy` was caused by an unconsumed active jog frame.
+    #[inline]
+    pub fn last_busy_was_jog(&self) -> bool {
+        self.last_busy_was_jog
+    }
+
+    /// True when an unconsumed jog frame for the active `jog_gen` is waiting in the mailbox.
+    pub fn has_active_jog_pending(&self) -> bool {
+        self.producer.unconsumed()
+            && self
+                .last
+                .is_some_and(|l| l.jog_armed != 0 && l.jog_armed == self.jog_gen_current())
+    }
+
     pub fn submit(&mut self, frame: TargetFrame) -> Submitted {
         self.submit_with_validity(frame, PolicyValidityBounds::default())
     }
@@ -323,8 +360,29 @@ impl TargetWriter {
                 None => return Submitted::StreamsFull,
             },
         };
+        self.last_busy_was_jog = false;
         // conservative: the reader may take the unconsumed frame right after this check
-        if self.producer.unconsumed() && self.last.is_some_and(|l| !l.replaceable) { return Submitted::Busy; }
+        if self.producer.unconsumed() {
+            if let Some(last) = self.last {
+                if !last.replaceable {
+                    return Submitted::Busy;
+                }
+                if last.jog_armed != 0
+                    && last.jog_armed == self.jog_gen_current()
+                    && (frame.stream != last.stream || frame.jog_armed != last.jog_armed)
+                {
+                    self.last_busy_was_jog = true;
+                    return Submitted::Busy;
+                }
+                if frame.jog_armed != 0
+                    && frame.stream == last.stream
+                    && frame.jog_armed == last.jog_armed
+                    && frame.jog_seq <= last.jog_seq
+                {
+                    return Submitted::OutOfOrder;
+                }
+            }
+        }
         let slot = self.producer.back_mut();
         slot.frame = Some(frame);
         slot.validity = validity;
@@ -402,7 +460,7 @@ mod tests {
     fn frame(stream: u64, seq: u64, replaceable: bool) -> TargetFrame {
         let now = Instant::now();
         TargetFrame { arm: ArmId::LOCAL, boot: BootId(1), stream: StreamId(stream), seq, authority: Authority::default(), policy_generation: 0,
-            input_at: now, vision_at: None, vision_frame_id: None, deadline: now + Duration::from_secs(5), dof: 2, q: [seq as f32; MAX_DOF], replaceable }
+            input_at: now, vision_at: None, vision_frame_id: None, deadline: now + Duration::from_secs(5), dof: 2, q: [seq as f32; MAX_DOF], replaceable, kin_hash: 0, jog_armed: 0, jog_seq: 0}
     }
 
     #[test]

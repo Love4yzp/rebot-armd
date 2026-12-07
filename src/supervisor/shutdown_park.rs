@@ -40,6 +40,9 @@ impl SupervisorInner {
         #[cfg(not(target_arch = "wasm32"))]
         self.revoke_sessions_on_stop("HANDBACK");
         self.active_trajectory = None;
+        if self.has_tagged_servo_intent() {
+            self.j7_admitted_stamp = None;
+        }
         self.release_servo_target();
         self.servo_stream_active = false;
         self.macro_run = None;
@@ -177,7 +180,7 @@ impl SupervisorInner {
                 );
             }
             self.stop_motion();
-            self.servo_target = None;
+            self.discard_servo_target();
             self.servo_stream_active = false;
             self.drop_macro_run("failed", Some("INTERNAL_FAULT"));
             #[cfg(feature = "policy-runtime")]

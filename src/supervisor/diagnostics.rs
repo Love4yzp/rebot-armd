@@ -4,6 +4,12 @@
 use super::*;
 
 impl ArmSupervisor {
+    /// Off-RT expiring preview proposal store for `/api/v1/action/identify_servo`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn servo_id_proposals(&self) -> &crate::servo_identification::ServoIdProposalStore {
+        &self.servo_id_proposals
+    }
+
     /// Owner-aware storage of a `measure_multiview` measurement payload for action `id`.
     /// On `OWNER_EXECUTOR`, stores in `self.hub` (never touching `SupervisorLock` or `armd-control`)
     /// so `StateHub::refresh` attaches `action.measurement` into every published observation and
@@ -17,6 +23,12 @@ impl ArmSupervisor {
                 .await
                 .update_action(id, |a| a.measurement = Some(value));
         }
+    }
+
+    /// Off-RT sidecar store of published `measure_multiview` evidence records (`measurement_ref`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn multiview_evidence(&self) -> &Arc<crate::measure_multiview::MultiviewEvidenceStore> {
+        &self.multiview_evidence
     }
 
     /// Owner-aware readback of the measurement payload recorded for action `id`.
@@ -605,7 +617,20 @@ impl ArmSupervisor {
         }
     }
 
+    pub async fn set_mock_servo_spec(&self, spec: Option<&str>) -> Result<(), String> {
+        let mut inner = self.inner.write().await;
+        if self.check_legacy_under_guard(&inner).is_ok() {
+            inner.set_mock_servo_spec(spec)?;
+        }
+        Ok(())
+    }
+
     pub async fn gripper_calibration_response(&self) -> crate::gripper_calib::GripperCalibrationResponse {
+        if self.owner_mode() != OWNER_LEGACY {
+            if let Ok(pub_cfg) = self.published_config().await {
+                return pub_cfg.gripper_calibration_response();
+            }
+        }
         self.inner.read().await.gripper_calibration_response()
     }
 }

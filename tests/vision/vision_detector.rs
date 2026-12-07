@@ -500,7 +500,12 @@ async fn unsettled_pending_generation_blocks_grasp_preflight_even_when_old_resid
     });
     let pending = {
         let inner = sup_g.inner().read().await;
-        armd::grasp::prepare(&inner, &grasp_body, inner.safety.epoch_id()).unwrap()
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+            &inner,
+            inner.current_admission_stamp(),
+            std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+        );
+        armd::grasp::prepare_from_snapshot(&snap, &grasp_body, snap.owner.authority.epoch).unwrap()
     };
     let mut planned = armd::grasp::plan(pending).unwrap();
     let err = armd::grasp::preflight(p.as_ref(), &mut planned)

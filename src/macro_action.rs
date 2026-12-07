@@ -44,6 +44,7 @@ pub use crate::rt_core::ops::{ChildSpec, ChildTicket, ContactGuard};
 pub const POLL: Duration = Duration::from_millis(20);
 /// The worker ends an overdue child itself only when no control tick did within this.
 pub const OVERDUE_GRACE: Duration = Duration::from_millis(500);
+const MAX_CHILD_PLAN_RETRIES: usize = 4;
 
 /// How an orchestrator phase ended early.
 #[derive(Debug, Clone, PartialEq)]
@@ -474,19 +475,6 @@ impl MacroCtx {
     /// None when no child of this macro is installed.
     pub fn arm_child(&self, inner: &mut SupervisorInner, phase: &str, limit_s: f64) -> Option<ChildTicket> {
         inner.arm_macro_child(self.id, self.child_deadline(limit_s), self.timeout_code, format!("Phase {phase} did not finish in time"))
-    }
-
-    /// Wait for the installed sub-motion for at most `limit_s` (arms its RT deadline first; an
-    /// install site that holds the guard uses [`arm_child`](Self::arm_child) and
-    /// [`wait_child`](Self::wait_child) instead).
-    pub async fn wait_sub(&self, phase: &str, limit_s: f64) -> Result<SubDone, Stop> {
-        let ticket = {
-            let mut inner = self.sup.inner().write().await;
-            if !inner.macro_alive(self.id) { return Err(Stop::Cancelled); }
-            self.arm_child(&mut inner, phase, limit_s)
-        };
-        let Some(ticket) = ticket else { return Err(Stop::Cancelled); };
-        self.wait_child(ticket).await
     }
 
     /// Wait for child `ticket`:
@@ -923,7 +911,6 @@ impl MacroCtx {
     ) -> Result<(SubDone, ContactWatch), (Stop, bool)> {
         Box::pin(async {
         use crate::rt_core::requests::actions as req;
-        const MAX_CHILD_PLAN_RETRIES: usize = 4;
         let before = |s: Stop| (s, false);
         let mut attempt = 0usize;
         let (input, goal, ticket) = loop {
@@ -1521,8 +1508,34 @@ impl MacroCtx {
         workspace_rev_override: Option<u64>,
         calibration_rev: Option<u64>,
     ) -> Result<SubDone, (Stop, bool)> {
+        self.install_joint_child_scoped_timed(
+            phase,
+            target,
+            limits,
+            scope,
+            check_workspace_rev,
+            workspace_rev_override,
+            calibration_rev,
+        )
+        .await
+        .map(|(done, _, _)| done)
+    }
+
+    /// Same as [`Self::install_joint_child_scoped`], also returning `(plan_ms, travel_ms)`:
+    /// wall-clock time spent planning/installing the joint child vs waiting for travel to finish.
+    pub async fn install_joint_child_scoped_timed(
+        &self,
+        phase: &str,
+        target: Vec<f32>,
+        limits: Vec<crate::model::JointLimit>,
+        scope: Option<crate::model::PlanningScope>,
+        check_workspace_rev: bool,
+        workspace_rev_override: Option<u64>,
+        calibration_rev: Option<u64>,
+    ) -> Result<(SubDone, f64, f64), (Stop, bool)> {
         Box::pin(async {
         use crate::rt_core::requests::actions as req;
+        let t_plan = Instant::now();
         let before = |s: Stop| (s, false);
         if !self.alive().await {
             return Err(before(Stop::Cancelled));
@@ -1547,7 +1560,6 @@ impl MacroCtx {
         }
 
         let ticket = if self.is_executor() {
-            const MAX_CHILD_PLAN_RETRIES: usize = 4;
             let mut attempt = 0usize;
             let mut cur_snap = snap;
             let mut cur_stamp = child_stamp;
@@ -1702,7 +1714,11 @@ impl MacroCtx {
                 }
             }
         };
-        self.wait_child(ticket).await.map_err(|s| (s, true))
+        let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+        let t_travel = Instant::now();
+        let done = self.wait_child(ticket).await.map_err(|s| (s, true))?;
+        let travel_ms = t_travel.elapsed().as_secs_f64() * 1000.0;
+        Ok((done, plan_ms, travel_ms))
         }).await
     }
 

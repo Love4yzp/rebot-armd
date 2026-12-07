@@ -6,7 +6,45 @@ use serde_json::Value;
 use crate::api::rest::ApiError;
 use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
 
-use super::{expected_duration, plan, preflight, prepare, run, DetectionSource, PlannedGrasp};
+use super::{
+    expected_duration, plan, preflight, prepare_from_snapshot_with_evidence, run, DetectionSource,
+    PlannedGrasp,
+};
+
+fn recheck_multiview_inner(
+    inner: &SupervisorInner, supervisor: &ArmSupervisor, planned: &PlannedGrasp, epoch: u64, lease_generation: Option<u64>,
+) -> Result<(), ArmError> {
+    let Some(ref_id) = planned.request.measurement_ref.as_deref() else { return Ok(()); };
+    let ctx = super::multiview::BindingContext {
+        boot_id: inner.boot_id.0, epoch, lease_generation,
+        workspace_revision: inner.workspace_revision, calibration_revision: inner.calibration_revision,
+        poses_revision: inner.poses.revision, grasp_setup_revision: inner.grasp_setup_revision,
+        gripper_calib_revision: inner.gripper_calib_revision, power_budget_revision: inner.power_budget_revision,
+        arm_joints: inner.measured_positions.clone(), arm_dof: inner.config.arm_dof(),
+        pose_end: planned.input.arm.fk(&planned.input.q0),
+        cam: super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam),
+    };
+    super::multiview::recheck_before_motion(supervisor.multiview_evidence(), Some(ref_id), &ctx)
+}
+
+fn recheck_multiview_executor(
+    supervisor: &ArmSupervisor, planned: &PlannedGrasp, stamp: &crate::supervisor::AdmissionStamp,
+) -> Result<(), ArmError> {
+    let Some(ref_id) = planned.request.measurement_ref.as_deref() else { return Ok(()); };
+    let (Some(env), Some(snap)) = (supervisor.hub().prep_env(), supervisor.hub().latest()) else {
+        return Err(ArmError::Rejected { status: 503, code: "EXECUTOR_UNAVAILABLE".into(), message: "RT executor snapshot unavailable to verify measurement_ref".into() });
+    };
+    let ctx = super::multiview::BindingContext {
+        boot_id: snap.rt.owner.boot.0, epoch: stamp.estop_epoch, lease_generation: Some(stamp.lease_gen),
+        workspace_revision: env.workspace_revision, calibration_revision: env.calibration_revision,
+        poses_revision: env.poses_revision, grasp_setup_revision: env.grasp_setup_revision,
+        gripper_calib_revision: env.gripper_calib_revision, power_budget_revision: env.power_budget_revision,
+        arm_joints: snap.rt.positions.to_vec(), arm_dof: env.config.arm_dof(),
+        pose_end: planned.input.arm.fk(&planned.input.q0),
+        cam: super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam),
+    };
+    super::multiview::recheck_before_motion(supervisor.multiview_evidence(), Some(ref_id), &ctx)
+}
 
 /// Build the A7 [`BeginMacroSpec`] for a planned `grasp` macro (shared by Legacy and RT Executor).
 /// For `strategy: "adaptive"`, builds P's [`crate::grasp_select::SelectedGraspMacro`] directly
@@ -66,6 +104,50 @@ pub fn begin_macro_spec(
     Ok(spec)
 }
 
+/// Populate atomic `measurement_ref` fence fields (expiry + all 6 revisions + recorded return
+/// pose + boot/epoch/lease) on both `spec` and `action_stamp` so `armd-control` enforces them in
+/// the same commit step that installs the macro (M1).
+pub fn apply_measurement_ref_fence(
+    supervisor: &ArmSupervisor,
+    planned: &PlannedGrasp,
+    spec: &mut crate::rt_core::requests::actions::BeginMacroSpec,
+    action_stamp: Option<&mut crate::rt_core::requests::actions::ActionStamp>,
+) -> Result<(), ArmError> {
+    let Some(ref_id) = planned.request.measurement_ref.as_deref() else {
+        return Ok(());
+    };
+    let Some(rec) = supervisor.multiview_evidence().get(ref_id) else {
+        return Err(ArmError::Rejected {
+            status: 422,
+            code: "MEASUREMENT_REF_INVALID".into(),
+            message: format!("measurement_ref '{ref_id}' is no longer present before motion admission"),
+        });
+    };
+    spec.check_workspace_revision = true;
+    spec.calibration_revision = Some(rec.calibration_revision);
+    spec.poses_revision = Some(rec.poses_revision);
+    spec.grasp_setup_revision = Some(rec.grasp_setup_revision);
+    spec.gripper_calib_revision = Some(rec.gripper_calib_revision);
+    spec.power_budget_revision = Some(rec.power_budget_revision);
+    spec.measurement_ref_expires_at = Some(rec.captured_at + rec.max_age);
+    if spec.set_measurement_ref_return_joints(&rec.return_joints).is_err() {
+        return Err(ArmError::Rejected {
+            status: 422,
+            code: "MEASUREMENT_REF_STALE".into(),
+            message: format!("measurement_ref '{ref_id}' has invalid return_joints"),
+        });
+    }
+    if let Some(st) = action_stamp {
+        st.config_revision = rec.workspace_revision;
+        st.calibration_revision = Some(rec.calibration_revision);
+        st.poses_revision = Some(rec.poses_revision);
+        st.grasp_setup_revision = Some(rec.grasp_setup_revision);
+        st.gripper_calib_revision = Some(rec.gripper_calib_revision);
+        st.power_budget_revision = Some(rec.power_budget_revision);
+    }
+    Ok(())
+}
+
 /// Begin a planned grasp under a short write lock through the single owner-side
 /// [`crate::rt_core::requests::actions::install_begin_macro`] function and spawn its orchestrator.
 /// Returns (action id, expected duration).
@@ -74,16 +156,17 @@ pub fn begin_with_stamp(
     stamp: crate::supervisor::AdmissionStamp,
     supervisor: &Arc<ArmSupervisor>,
     source: Arc<dyn DetectionSource>,
-    planned: PlannedGrasp,
+    mut planned: PlannedGrasp,
 ) -> Result<(u64, f64), ArmError> {
     if planned.suction {
         super::check_suction_tool_io_ready(supervisor)?;
     }
     use crate::rt_core::requests::actions::{
-        install_begin_macro, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
+        ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
+    recheck_multiview_inner(inner, supervisor, &planned, stamp.estop_epoch, Some(stamp.lease_gen))?;
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
-    let spec = begin_macro_spec(
+    let mut spec = begin_macro_spec(
         &planned,
         inner.boot_id,
         inner.config.dof,
@@ -91,7 +174,7 @@ pub fn begin_with_stamp(
         deadline,
     )?;
     let adaptive_rev = planned.adaptive.as_ref().map(|pa| pa.revisions);
-    let action_stamp = ActionStamp {
+    let mut action_stamp = ActionStamp {
         arm: inner.core.id(),
         boot: inner.boot_id,
         admission: stamp,
@@ -105,19 +188,21 @@ pub fn begin_with_stamp(
         parent_generation: 0,
         deadline: Instant::now() + DEFAULT_ACTION_DEADLINE,
     };
+    apply_measurement_ref_fence(supervisor, &planned, &mut spec, Some(&mut action_stamp))?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
         crate::vision_detector::vision_action_in_flight()
     } else {
         crate::vision_detector::try_begin_vision_action()?
     };
     let owner_ctx = OwnerCheckCtx::for_legacy(inner);
-    let id = install_begin_macro(
+    let id = crate::rt_core::requests::actions::install_begin_macro_with_measurement(
         inner,
         &action_stamp,
         &owner_ctx,
         &spec,
         planned.request.tag.clone(),
         planned.request.task.clone(),
+        planned.selection_measurement.take(),
     )
     .map_err(|r| r.into_arm_error(inner))?;
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
@@ -130,60 +215,23 @@ pub fn begin_with_stamp(
     Ok((id, duration))
 }
 
-/// Begin a planned grasp under the write lock: the action record (with its `task`) and the
-/// orchestrator. Returns (action id, expected duration).
-pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupervisor>, source: Arc<dyn DetectionSource>, planned: PlannedGrasp) -> Result<(u64, f64), ArmError> {
-    if planned.suction {
-        super::check_suction_tool_io_ready(supervisor)?;
-    }
-    let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
-    let (inner, proof) = admitted.consume()?;
-    let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
-        crate::vision_detector::vision_action_in_flight()
-    } else {
-        crate::vision_detector::try_begin_vision_action()?
-    };
-    if planned.adaptive.is_some() {
-        inner.j7_admitted_stamp = None;
-    }
-    let stamp = proof.stamp();
-    let spec = begin_macro_spec(
-        &planned,
-        inner.boot_id,
-        inner.config.dof,
-        inner.config.gripper_index(),
-        deadline,
-    )?;
-    let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
-        expected_duration(&planned)
-    } else {
-        expected_duration(&planned) + inner.approach_estimate_s("grasp_final", planned.request.approach)
-    };
-    let ws_rev = planned
-        .adaptive
-        .as_ref()
-        .map_or(planned.input.workspace_revision, |pa| pa.revisions.workspace_revision);
-    let id = crate::rt_core::requests::actions::install_begin_macro_with_proof(
-        inner,
-        &proof,
-        &spec,
-        Some(ws_rev),
-        planned.request.tag.clone(),
-        planned.request.task.clone(),
-    )?;
-    spawn_with_deadline_guarded(supervisor.clone(), source, id, planned, stamp, deadline, vision_guard);
-    Ok((id, duration))
-}
-
 /// Start a grasp (tests, in-process agents): caller passes the `AdmissionStamp` captured at
-/// admission (never re-sampled internally). Prepares, plans, runs task preflight, validates
-/// `stamp` under the owner lock through [`begin_with_stamp`], and spawns the orchestrator.
-/// Returns (action id, expected duration).
+/// admission (never re-sampled internally). Prepares via [`prepare_from_snapshot`], plans,
+/// runs task preflight, validates `stamp` under the owner lock through [`begin_with_stamp`],
+/// and spawns the orchestrator. Returns (action id, expected duration).
 pub async fn start(supervisor: &Arc<ArmSupervisor>, stamp: crate::supervisor::AdmissionStamp, source: Arc<dyn DetectionSource>, body: &Value) -> Result<(u64, f64), ApiError> {
-    let pending = {
-        let inner = supervisor.inner().read().await;
-        prepare(&inner, body, stamp.estop_epoch)?
-    };
+    let snap = crate::rt_core::requests::actions::ActionSnapshot::capture(
+        supervisor,
+        stamp,
+        Instant::now() + crate::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    )
+    .await?;
+    let pending = prepare_from_snapshot_with_evidence(
+        &snap,
+        supervisor.multiview_evidence(),
+        body,
+        stamp.estop_epoch,
+    )?;
     if pending.suction {
         super::check_suction_tool_io_ready(supervisor)?;
     }
@@ -243,7 +291,7 @@ async fn begin_executor_inner(
     supervisor: &Arc<ArmSupervisor>,
     stamp: crate::supervisor::AdmissionStamp,
     source: Arc<dyn DetectionSource>,
-    planned: PlannedGrasp,
+    mut planned: PlannedGrasp,
     policy: crate::rt_core::reply_router::ExternalDestinationPolicy,
     require_ack_commit: bool,
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
@@ -252,6 +300,7 @@ async fn begin_executor_inner(
     if planned.suction {
         super::check_suction_tool_io_ready(supervisor)?;
     }
+    recheck_multiview_executor(supervisor, &planned, &stamp)?;
     let handle = supervisor.executor_handle().ok_or_else(|| ArmError::Rejected {
         status: 503,
         code: "EXECUTOR_UNAVAILABLE".into(),
@@ -273,7 +322,7 @@ async fn begin_executor_inner(
     let mut spec = begin_macro_spec(&planned, boot, dof, gripper_idx, deadline)?;
     spec.admission_request_id = stamp.request_id;
     let adaptive_rev = planned.adaptive.as_ref().map(|pa| pa.revisions);
-    let action_stamp = ActionStamp {
+    let mut action_stamp = ActionStamp {
         arm,
         boot,
         admission: stamp,
@@ -287,6 +336,7 @@ async fn begin_executor_inner(
         parent_generation: 0,
         deadline: now + DEFAULT_ACTION_DEADLINE,
     };
+    apply_measurement_ref_fence(supervisor, &planned, &mut spec, Some(&mut action_stamp))?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
         crate::vision_detector::vision_action_in_flight()
     } else {
@@ -302,6 +352,9 @@ async fn begin_executor_inner(
         wire_tracker,
     )
     .await?;
+    if let Some(val) = planned.selection_measurement.take() {
+        supervisor.hub().record_action_measurement(id, val);
+    }
     let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
     } else {

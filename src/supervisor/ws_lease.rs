@@ -495,12 +495,9 @@ impl ArmSupervisor {
         if local_gen > 0 {
             self.atomic_fenced_lease_gen
                 .fetch_max(local_gen, Ordering::SeqCst);
-            let _ = self.lease_gen_mirror.compare_exchange(
-                local_gen,
-                0,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
+            let _ = self
+                .lease_gen_mirror
+                .compare_exchange(local_gen, 0, Ordering::SeqCst, Ordering::SeqCst);
         }
         if conn.id() != 0 {
             self.closed_bitset.mark_closed(conn.id());

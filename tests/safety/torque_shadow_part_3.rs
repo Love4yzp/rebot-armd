@@ -53,7 +53,10 @@ fn realarm_dev21_legacy_soak_and_boot_resync_zero_divergences() {
             inner.tick_control(0.02);
         }
         inner.disable_torque().unwrap();
-        for _ in 0..5 {
+        // 6 ticks so the final repeat pass staged by `service_legacy_pending_disable` on tick 5 is
+        // drained by tick 6's `poll_hardware_rx` before remount (matching disable #1's post-disable
+        // tick without adding a pre-poll wake on the legacy stopped path).
+        for _ in 0..6 {
             clock.advance(Duration::from_millis(25));
             bus.with(|s| s.push_all_feedback());
             inner.tick_control(0.02);
@@ -86,7 +89,10 @@ fn realarm_dev21_legacy_soak_and_boot_resync_zero_divergences() {
             inner.tick_control(0.02);
         }
         inner.disable_torque().unwrap();
-        for _ in 0..5 {
+        // 6 ticks so the final repeat pass staged by `service_legacy_pending_disable` on tick 5 is
+        // drained by tick 6's `poll_hardware_rx` before remount (matching disable #1's post-disable
+        // tick without adding a pre-poll wake on the legacy stopped path).
+        for _ in 0..6 {
             clock.advance(Duration::from_millis(25));
             bus.with(|s| s.push_all_feedback());
             inner.tick_control(0.02);
@@ -166,6 +172,7 @@ fn realarm_dev21_legacy_soak_and_boot_resync_zero_divergences() {
             t0,
             ShadowInputKind::EnableStart {
                 live_op_id: op_cancel,
+                enable_deadline_at: None,
                 live_refusal: None,
                 live_intent: TorqueIntent::On,
                 live_is_torqued: false,
@@ -218,6 +225,7 @@ fn realarm_dev21_legacy_soak_and_boot_resync_zero_divergences() {
             t1,
             ShadowInputKind::EnableStart {
                 live_op_id: op_en,
+                enable_deadline_at: None,
                 live_refusal: None,
                 live_intent: TorqueIntent::On,
                 live_is_torqued: true,
@@ -612,6 +620,7 @@ fn realarm_dev22_executor_multicycle_window2_wake_zero_divergences() {
         t0,
         ShadowInputKind::EnableStart {
             live_op_id: op,
+            enable_deadline_at: None,
             live_refusal: None,
             live_intent: TorqueIntent::On,
             live_is_torqued: true,
@@ -808,6 +817,7 @@ fn shadow_followup_feetech_partial_damiao_refusal_and_panic_contended_loss() {
             t0,
             ShadowInputKind::EnableStart {
                 live_op_id: 1,
+                enable_deadline_at: None,
                 live_refusal: None,
                 live_intent: TorqueIntent::On,
                 live_is_torqued: false,
@@ -905,6 +915,7 @@ fn shadow_followup_feetech_partial_damiao_refusal_and_panic_contended_loss() {
             t0,
             ShadowInputKind::EnableStart {
                 live_op_id: 1,
+                enable_deadline_at: None,
                 live_refusal: None,
                 live_intent: TorqueIntent::On,
                 live_is_torqued: false,

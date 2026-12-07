@@ -87,6 +87,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             // Protective TX has its own one-attempt release allowance. An
             // E-stop can close ordinary I/O without revoking this allowance.
             if let Some(io) = self.line.release {
+                let _probe_prot_guard = crate::rt_core::probe::urgent_tx_guard!(protection);
                 self.rt_attempt_goal_protection(io.tx_cutoff);
             }
         }

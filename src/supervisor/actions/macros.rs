@@ -945,7 +945,7 @@ impl SupervisorInner {
         let motion = motion.with_baseline(baseline, learn);
         self.releasing = matches!(motion.request.command, GripperCommand::Open);
         self.gripper_hold_vel_ceiling = Some(motion.wire_velocity_ceiling());
-        self.servo_target = None;
+        self.discard_servo_target();
         self.servo_settled_ticks.fill(0);
         self.clear_servo_ws_min_depths_rt();
         let mut target = self.commanded_positions.clone();
@@ -1048,7 +1048,7 @@ impl SupervisorInner {
         if moves_gripper {
             self.gripper_hold_vel_ceiling = None;
         }
-        self.servo_target = None;
+        self.discard_servo_target();
         self.servo_settled_ticks.fill(0);
         self.target_positions = target;
         self.safety.mark_motion_started()?;

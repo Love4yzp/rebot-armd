@@ -100,6 +100,7 @@ impl SupervisorInner {
             budget.schedule = None;
         }
         self.pending_rx_poll.feetech_schedule = budget.schedule;
+        self.update_jog_served_period(budget.schedule.is_some());
         if let Some(d) = self.driver.as_mut() {
             let seq = self.control_release_seq;
             #[cfg(not(target_arch = "wasm32"))]
@@ -121,7 +122,7 @@ impl SupervisorInner {
                     release_seq: self.control_release_seq,
                     live_intent: self.shadow_live_intent(),
                     live_is_torqued: self.is_torqued,
-                    live_stopped: self.safety.state().is_stopped(),
+                    live_stopped: !matches!(self.safety.state(), SafetyState::Moving),
                 },
             );
         let was_thermal_active = self.thermal_protection_active();
@@ -754,7 +755,8 @@ impl SupervisorInner {
                     driver,
                 );
                 #[cfg(not(target_arch = "wasm32"))]
-                self.torque_shadow.drain_from_driver(driver);
+                self.torque_shadow
+                    .tap_driver_read_post_call(driver, &sc.states, self.config.dof);
             };
             let poll_res = if use_try {
                 d.try_with_mut(run_poll)
@@ -789,10 +791,28 @@ impl SupervisorInner {
                 }
             }
         } else {
-            // Driverless simulation mode: each control tick produces a fresh joint sample.
+            // Driverless simulation mode: follow hardware poll-before-push ordering. When a mock
+            // servo model is installed, step it here against the previous tick's released command
+            // before Step 3 computes this tick's command, and emit exact per-axis refresh events.
             self.driver_feedback_confirmed_cached = false;
             let sim_now = Instant::now();
-            self.core.simulate_feedback(self.config.dof, sim_now);
+            if let Some(model) = self.mock_servo.as_mut() {
+                let default_dt = 1.0 / f64::from(self.config.control_frequency_hz.max(1));
+                let step_dt = model.next_step_dt(default_dt);
+                model.step(
+                    &self.commanded_positions,
+                    &self.commanded_velocities,
+                    step_dt,
+                    self.is_torqued,
+                    &mut self.measured_positions,
+                    &mut self.measured_velocities,
+                );
+                let mask = model.last_refreshed_mask();
+                self.core
+                    .simulate_feedback_masked(self.config.dof, sim_now, mask);
+            } else {
+                self.core.simulate_feedback(self.config.dof, sim_now);
+            }
             if self.feedback_numeric_valid {
                 crate::rt_core::requests::park_continuation::qualify_feedback(
                     &mut self.park_continuation,

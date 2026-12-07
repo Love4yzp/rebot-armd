@@ -8,7 +8,7 @@ impl SupervisorInner {
         if self.active_trajectory.is_some() || self.macro_run.is_some() || self.pending_normal_unload
             || self.gravity_comp.is_some() || self.last_motion_frame.elapsed() > self.motion_frame_timeout {
             // stream end: no further advance, the last command stays (it may hold a grip)
-            self.gripper_stream_target = None;
+            self.clear_gripper_stream_target();
         }
         // E-stop, fault, torque off or the stream's lease gone (lost, released, preempted)
         let stream_lease_gone = self.lease_enabled
@@ -226,7 +226,7 @@ impl SupervisorInner {
                 self.gripper_high_torque_ticks = 0;
                 self.gripper_low_torque_ticks = 0;
                 self.gripper_stall_window.reset();
-                self.gripper_stream_target = None;
+                self.clear_gripper_stream_target();
                 self.gripper_stream_contact = None;
                 self.gripper_stream_contact_detector.reset();
                 let hold_q = if p_meas.is_finite() {

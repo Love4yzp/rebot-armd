@@ -461,13 +461,31 @@ impl SupervisorInner {
     /// Commits validated candidate driver limits in place and retires any previous error string
     /// off-thread (zero heap ops; invoked ONLY after `clear_check` passes).
     pub(crate) fn commit_driver_limits_bounded(&mut self, cand: &CandidateDriverLimits) {
+        if self.install_driver_limits_bounded(cand) {
+            // Publish side words before the active hash, which certifies the complete config.
+            let mut lim = [[0.0f32; 3]; crate::rt_core::mailbox::MAX_DOF];
+            for (i, l) in self.config.limits.iter().take(crate::rt_core::mailbox::MAX_DOF).enumerate() {
+                lim[i] = [l.min_position, l.max_position, l.max_velocity];
+            }
+            let n = self.config.limits.len().min(crate::rt_core::mailbox::MAX_DOF);
+            self.core.hub().kin_model().request_limits_publication(&lim[..n]);
+            self.bump_motion_config_revision();
+        } else {
+            self.bump_motion_config_revision_only();
+        }
+    }
+
+    fn install_driver_limits_bounded(&mut self, cand: &CandidateDriverLimits) -> bool {
+        let mut changed = false;
         for i in 0..cand.dof {
+            let l = &self.config.limits[i];
+            changed |= l.min_position.to_bits() != cand.min[i].to_bits() || l.max_position.to_bits() != cand.max[i].to_bits()
+                || l.max_velocity.to_bits() != cand.vel[i].to_bits();
             self.config.limits[i].min_position = cand.min[i];
             self.config.limits[i].max_position = cand.max[i];
             self.config.limits[i].max_velocity = cand.vel[i];
             self.cached_driver_pos_limits[i] = cand.raw_pos[i];
         }
-        self.bump_motion_config_revision();
         if let Some(prev) = self.driver_config_error.take() {
             if self.retired_driver_config_error.is_none() {
                 self.retired_driver_config_error = Some(prev);
@@ -475,6 +493,7 @@ impl SupervisorInner {
                 self.driver_config_error = Some(prev);
             }
         }
+        changed
     }
 
     /// Pure read-only check of `positions` against either validated candidate limits (if
@@ -534,7 +553,9 @@ impl SupervisorInner {
     pub(crate) fn reapply_driver_limits_bounded(&mut self) -> Option<crate::safety::BoundedText<256>> {
         match self.probe_driver_limits_bounded() {
             Ok(cand) => {
-                self.commit_driver_limits_bounded(&cand);
+                self.install_driver_limits_bounded(&cand);
+                // The enclosing joint-zero activation publishes the final config after all swaps.
+                self.bump_motion_config_revision_only();
                 None
             }
             Err(err) => Some(err),
@@ -635,5 +656,87 @@ impl SupervisorInner {
             .map(|&i| self.core.feedback().seq(i))
             .collect();
         (self.measured_positions.clone(), vels, instants, seqs)
+    }
+}
+
+#[cfg(test)]
+mod jog_model_tests {
+    use super::super::CandidateDriverLimits;
+    use crate::model::ArmConfig;
+    use crate::supervisor::SupervisorInner;
+
+    fn current(inner: &SupervisorInner) -> CandidateDriverLimits {
+        let mut c = CandidateDriverLimits {
+            dof: inner.config.dof,
+            min: [0.0; crate::rt_core::mailbox::MAX_DOF],
+            max: [0.0; crate::rt_core::mailbox::MAX_DOF],
+            vel: [0.0; crate::rt_core::mailbox::MAX_DOF],
+            raw_pos: [None; crate::rt_core::mailbox::MAX_DOF],
+        };
+        for i in 0..c.dof {
+            let l = &inner.config.limits[i];
+            (c.min[i], c.max[i], c.vel[i]) = (l.min_position, l.max_position, l.max_velocity);
+        }
+        c
+    }
+
+    /// A Clear re-commits the driver limits (clear_fault_executor -> commit_driver_limits_bounded):
+    /// unchanged limits keep the hash, while a real change invalidates the old token.
+    #[test]
+    fn unchanged_driver_limits_keep_the_jog_hash() {
+        let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
+        inner.rt_executor_owned = true;
+        inner.update_jog_served_period(false);
+        let h0 = inner.active_kin_hash;
+        let rev0 = inner.motion_config_revision;
+        let same = current(&inner);
+        inner.commit_driver_limits_bounded(&same);
+        assert_eq!(inner.active_kin_hash, h0, "unchanged Clear rekeyed the model");
+        assert_ne!(inner.motion_config_revision, rev0);
+        let mut narrower = current(&inner);
+        narrower.max[0] -= 0.1;
+        inner.commit_driver_limits_bounded(&narrower);
+        assert_ne!(inner.active_kin_hash, h0);
+        assert_eq!(inner.core.hub().kin_model().active_kin_hash(), inner.active_kin_hash);
+        assert!(inner.core.hub().kin_model().observation_rev().is_none(), "pending after a real change");
+    }
+
+    /// A Clear with changed limits (the owner-local driver-limit commit, no config commit):
+    /// the worker publishes the exact limits and the token returns without a fetch.
+    #[test]
+    fn a_changed_limit_clear_gets_its_token_back_without_a_fetch() {
+        use crate::rt_core::requests::config::{PublishedConfig, PublishedConfigHub};
+        let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
+        let kin = std::sync::Arc::clone(inner.core.hub().kin_model());
+        inner.rt_executor_owned = true;
+        inner.update_jog_served_period(false);
+        let cfgs = std::sync::Arc::new(PublishedConfigHub::new(PublishedConfig::from_inner(&inner), 0));
+        kin.ensure(&cfgs, true);
+        let rev1 = kin.observation_rev().expect("first token");
+        kin.spawn_worker(
+            &cfgs,
+            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(crate::supervisor::OWNER_EXECUTOR)),
+            std::time::Duration::from_millis(5),
+        );
+        let mut narrower = current(&inner);
+        narrower.max[0] -= 0.1;
+        inner.commit_driver_limits_bounded(&narrower);
+        let hash = inner.active_kin_hash;
+        let t0 = std::time::Instant::now();
+        loop {
+            if let Some(r) = kin.observation_rev() {
+                if r.as_str() != rev1.as_str() {
+                    assert_eq!(r.as_str(), format!("{hash:016x}"));
+                    break;
+                }
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_millis(500), "token pending after a changed-limit Clear");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let pubd = cfgs.latest().unwrap();
+        assert_eq!(pubd.config.limits[0].max_position, narrower.max[0]);
+        assert_eq!(kin.current().unwrap().snapshot.position_limits[0][1], narrower.max[0]);
+        eprintln!("token back {} ms after the Clear", t0.elapsed().as_millis());
+        kin.stop_worker();
     }
 }

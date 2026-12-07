@@ -141,7 +141,7 @@ impl SupervisorInner {
             } else {
                 run.stop_reason = Some("SUPERSEDED".to_string());
                 if run.mode == crate::policy_runtime::PolicyMode::Live {
-                    self.servo_target = None;
+                    self.discard_servo_target();
                     self.servo_settled_ticks.fill(0);
                     self.servo_ws_min_depths = None;
                 }
@@ -217,6 +217,7 @@ impl SupervisorInner {
             phase_ms: std::collections::BTreeMap::new(), motions: Vec::new(),
             constraint_id: None, geometry_id: None, violation_phase: None, reason: None,
             durability_confirmed: None, durability_warning: None, policy_stats: None, measurement: None,
+            evidence_from: None, multiview_fallback_reason: None,
         });
         if !self.rt_executor_owned && !self.defer_terminal_capture {
             if let Some(a) = self.last_action.as_ref().filter(|a| a.tag.is_some()) {
@@ -1010,6 +1011,9 @@ impl SupervisorInner {
     /// Zero-allocation mirror of [`Self::action_preconditions`] returning static terminal codes
     /// for RT commit paths (`armd-control`).
     pub(crate) fn action_preconditions_static(&self) -> Result<(), &'static str> {
+        if self.is_doc_based_unqualified() {
+            return Err(crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE);
+        }
         if self.handover_settling_since.is_some() { return Err("REJECTED"); }
         if self.e_stop_latched.load(Ordering::SeqCst) { return Err("ESTOP_ACTIVE"); }
         match self.safety.state() {
@@ -1030,6 +1034,9 @@ impl SupervisorInner {
 
     /// Preconditions shared by Cartesian and gripper actions.
     pub(crate) fn action_preconditions(&self) -> Result<(), ArmError> {
+        if self.is_doc_based_unqualified() {
+            return Err(crate::supervisor::bench_gate::adapter_unqualified_arm_error("action"));
+        }
         if self.handover_settling_since.is_some() { return Err(SafetyError::HandoverSettling.into()); }
         if self.e_stop_latched.load(Ordering::SeqCst) { return Err(SafetyError::EStopActive.into()); }
         match self.safety.state() {

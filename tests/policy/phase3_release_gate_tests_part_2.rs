@@ -55,25 +55,18 @@
             sup.inner().read().await.active_calibration_digest(),
             EMPTY_CALIBRATION_DIGEST
         );
+        let _exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(20),
+            ))
+            .await
+            .unwrap();
 
         let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
-        });
-
-        let tick_sup = sup.clone();
-        let tick_stop = Arc::new(Mutex::new(false));
-        let tick_stop_c = tick_stop.clone();
-        let tick_task = tokio::spawn(async move {
-            loop {
-                if *tick_stop_c.lock().unwrap() {
-                    break;
-                }
-                tick_sup.tick(0.02).await;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
         });
 
         let client = reqwest::Client::new();
@@ -162,9 +155,6 @@
         .unwrap();
         assert_eq!(rej["type"], "command_reject", "{rej}");
         assert_eq!(rej["code"], "RELEASE_GATE_INVALID", "{rej}");
-
-        *tick_stop.lock().unwrap() = true;
-        let _ = tick_task.await;
     }
 
     #[tokio::test]
@@ -193,25 +183,18 @@
         cfg.profile_id = Some("b601dm".into());
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()).with_driver(Box::new(DummyRealDriver::new(6))));
         sup.set_follower("rebot-dm").await;
+        let _exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(20),
+            ))
+            .await
+            .unwrap();
         let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
-        });
-
-        let tick_sup = sup.clone();
-        let tick_stop = Arc::new(Mutex::new(false));
-        let tick_stop_c = tick_stop.clone();
-        let tick_task = tokio::spawn(async move {
-            loop {
-                if *tick_stop_c.lock().unwrap() {
-                    break;
-                }
-                tick_sup.tick(0.02).await;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
         });
 
         let client = reqwest::Client::new();
@@ -277,11 +260,16 @@
 
         // Direct SupervisorInner check: sim_only rejected even with i_am_at_the_arm and valid gate.
         {
-            let mut inner = sup.inner().write().await;
+            let direct_sup = Arc::new(ArmSupervisor::new(cfg.clone()).with_driver(Box::new(DummyRealDriver::new(6))));
+            direct_sup.set_follower("rebot-dm").await;
+            let direct_gen = direct_sup.acquire_lease("direct").await.unwrap();
+            direct_sup.enable_torque(direct_sup.capture_admission_stamp()).await.unwrap();
+            direct_sup.tick(0.02).await;
+            let mut inner = direct_sup.inner().write().await;
             let err = { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).map_err(armd::ArmError::from).and_then(|__a| armd::SupervisorInner::begin_policy_run(__a, PolicyRunStart {
                     epoch_id: 1,
                     connection_id: "direct".into(),
-                    lease_generation: gen,
+                    lease_generation: direct_gen,
                     policy_id: "live_sim_p".into(),
                     artifact_digest: digest.clone(),
                     backend: "mlp".into(),
@@ -335,9 +323,6 @@
         assert_eq!(rej["type"], "command_reject", "{rej}");
         assert_eq!(rej["status"], 403, "{rej}");
         assert_eq!(rej["code"], "POLICY_SIM_ONLY", "{rej}");
-
-        *tick_stop.lock().unwrap() = true;
-        let _ = tick_task.await;
     }
 
     #[test]
@@ -378,25 +363,18 @@
         cfg.profile_id = Some("b601dm".into());
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(DummyRealDriver::new(6))));
         sup.set_follower("rebot-dm").await;
+        let _exec = sup
+            .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+                Duration::from_millis(20),
+            ))
+            .await
+            .unwrap();
         let router = create_router_with_sandbox(sup.clone(), OperatorAuth::disabled(), sandbox.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
-        });
-
-        let tick_sup = sup.clone();
-        let tick_stop = Arc::new(Mutex::new(false));
-        let tick_stop_c = tick_stop.clone();
-        let tick_task = tokio::spawn(async move {
-            loop {
-                if *tick_stop_c.lock().unwrap() {
-                    break;
-                }
-                tick_sup.tick(0.02).await;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
         });
 
         let client = reqwest::Client::new();
@@ -514,17 +492,10 @@
         assert!(terminated, "expected live_gated policy to terminate after scene change");
 
         {
-            let inner = sup.inner().read().await;
-            assert!(
-                inner.servo_target.is_none(),
-                "DEPLOYMENT_CHANGED must clear servo_target"
-            );
-            assert_eq!(inner.last_action.as_ref().unwrap().state, "failed");
-            let pol = inner.policy_observation().unwrap();
+            let obs = sup.get_observation().await;
+            assert_eq!(obs.action.as_ref().unwrap().state, "failed");
+            let pol = obs.policy.unwrap();
             assert_eq!(pol.stop_reason.as_deref(), Some("DEPLOYMENT_CHANGED"));
             assert!(pol.steps >= 1);
         }
-
-        *tick_stop.lock().unwrap() = true;
-        let _ = tick_task.await;
     }

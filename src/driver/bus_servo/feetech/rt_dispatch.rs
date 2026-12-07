@@ -125,6 +125,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.cached_states[axis].position = pos_rad;
         self.motor_status[axis] = error | self.rt.torque_status[axis];
         self.last_feedback_instant[axis] = Some(req_started_at.unwrap_or(rx_at));
+        if let Some(slot) = self.last_feedback_rx_instant.get_mut(axis) {
+            *slot = Some(rx_at);
+        }
         self.feedback_seq[axis] = self.feedback_seq[axis].wrapping_add(1);
         self.record_rest_pose_only(axis, req_started_at.unwrap_or(rx_at), error == 0);
         self.rt_check_enable_drift(axis, raw_pos, req_started_at, rx_at);

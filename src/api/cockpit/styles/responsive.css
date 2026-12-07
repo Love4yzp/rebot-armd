@@ -297,7 +297,7 @@ body::before {
     padding: 2px 8px 6px; border-radius: 16px; background: rgba(255,255,255,0.72); border: 1px solid rgba(255,255,255,0.6);
     box-shadow: 0 6px 18px rgba(0,0,0,0.18); backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%);
   }
-  body.ui-simple:not(.cart-view) .pose-card { --pc-btn: 54px; }
+  body.ui-simple:not(.wrist-stick) .pose-card { --pc-btn: 54px; }
   body.ui-simple .pose-card .pc-head { min-height: 32px; margin: 1px 0 3px; justify-content: flex-end; }
   body.ui-simple .pose-card .pc-title, body.ui-simple .pose-card .pc-hint { display: none; }
   body.ui-simple .pose-card canvas { height: clamp(32px, calc(100dvh - var(--pc-top) - 44px - var(--pc-btn) - var(--disc) - 16px - 10px), 86px); background: rgba(255,255,255,0.5); }
@@ -417,6 +417,15 @@ body::before {
   body.ui-simple .move-hint { top: 80px; }
   /* between the left column and the presets (same span as the recognition popover) */
   body.ui-simple .move-hint { left: var(--pop-l, 50%); max-width: var(--pop-w, calc(100vw - 24px)); white-space: normal; text-align: center; }
+  body.ui-simple #s-wj-line {
+    position: fixed; z-index: 145; top: 48px; left: var(--pop-l, 50%); transform: translateX(-50%);
+    width: max-content; max-width: var(--pop-w, calc(100vw - 24px));
+    align-items: center; padding: 4px 10px 4px 6px; border-radius: 16px;
+    color: #f8fafc; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(255, 255, 255, 0.22);
+    backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
+  }
+  body.ui-simple #s-wj-line .wj-msg { flex: 0 1 auto; padding-top: 0; }
   body.ui-simple .toasts { top: 130px; left: var(--pop-l, 50%); max-width: var(--pop-w, calc(100vw - 32px)); }
 }
 
@@ -460,19 +469,19 @@ body .disc.vslot .knob { width: 44px; height: 44px; margin: -22px 0 0 -22px; z-i
 .vz.b { bottom: 5px; }
 .vz.hot { color: var(--sc-color-primary-dark); }
 @media (max-width: 360px) { .ck-mid { --disc: 140px; } }
-/* camera-view frame: look stick next to the move stick, pose toggle not needed */
+/* Simple mode, every Cartesian family: wrist stick next to the move stick (view frame: look stick), pose toggle not needed */
 .ck-rot { display: flex; flex: none; }
-body:not(.cart-view) .ck-rot { display: none; }
-body.cart-view #btn-pose, body.cart-view .cap-base, body:not(.cart-view) .cap-view { display: none; }
+body:not(.wrist-stick) .ck-rot { display: none; }
+body.wrist-stick #btn-pose, body.cart-view .cap-base, body:not(.cart-view) .cap-view { display: none; }
 .frame-seg[hidden], .frame-row[hidden] { display: none !important; }
 .frame-row { flex-wrap: wrap; }
 /* two-character look labels: stack arrow over text on the sides too so they clear the knob */
 #pad-srot .dir.l, #pad-srot .dir.r { flex-direction: column; gap: 0; }
 @media (max-width: 639px) {
   /* two sticks share the first row; sliders sit on the right of the second */
-  body.cart-view .ck-mid { justify-content: space-around; align-items: flex-end; }
-  body.cart-view .ck-right { margin-left: auto; }
-  body.cart-view .ck-mid { --disc: min(160px, calc((100vw - 64px) / 2)); }
+  body.wrist-stick .ck-mid { justify-content: space-around; align-items: flex-end; }
+  body.wrist-stick .ck-right { margin-left: auto; }
+  body.wrist-stick .ck-mid { --disc: min(160px, calc((100vw - 64px) / 2)); }
 }
 
 @media (orientation: landscape) and (max-height: 1200px), body.is-fs.ui-simple, body.is-hud.ui-simple {
@@ -485,7 +494,7 @@ body.cart-view #btn-pose, body.cart-view .cap-base, body:not(.cart-view) .cap-vi
   }
   body.ui-simple .pose-btn.on { background: rgba(140,192,32,0.85); border-color: rgba(217,249,157,0.9); box-shadow: 0 0 24px rgba(140,192,32,0.45), inset 0 1px 0 rgba(255,255,255,0.5); }
   body.ui-simple .ck-rot { display: contents; }
-  body.ui-simple:not(.cart-view) .ck-rot #pad-srot { display: none; }
+  body.ui-simple:not(.wrist-stick) .ck-rot #pad-srot { display: none; }
   body.ui-simple #pad-srot { left: auto; right: calc(max(16px, env(safe-area-inset-right)) + 54px + 14px + 54px + 18px); }
   body.ui-simple .disc.vslot#pad-sz {
     left: auto; top: auto; bottom: 16px; width: 54px; height: 160px; border-radius: 27px;

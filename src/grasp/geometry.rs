@@ -230,7 +230,11 @@ pub fn acquisition_z(r_cd: &Mat3, setup: &GraspSetup, pts: &[Vec3]) -> f64 {
 pub fn camera_down_pose(r_now: &Mat3, target: &Vec3, setup: &GraspSetup, cam: &CamModel, pts: &[Vec3]) -> Pose {
     let r = camera_down(&look_down(r_now), &cam.rec);
     let off = kinematics::mat_vec(&r, &cam.offset);
-    Pose::new(r, [target[0] - off[0], target[1] - off[1], acquisition_z(&r, setup, pts)])
+    // For tall measured targets (e.g. multiview 120 mm box where target[2] > table_z + grasp_height_m),
+    // lift camera-down acquisition proportionally so the top face stays well inside the image frame.
+    let base_z = setup.table_z_m + setup.grasp_height_m;
+    let extra_z = ((target[2] - base_z) * 1.6).clamp(0.0, 0.09);
+    Pose::new(r, [target[0] - off[0], target[1] - off[1], acquisition_z(&r, setup, pts) + extra_z])
 }
 
 /// Camera-down → tool-vertical transition from the centred `pose`: the ray through pixel `px`

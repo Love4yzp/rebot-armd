@@ -14,8 +14,10 @@ pub(in crate::supervisor) struct MotionBaseline {
 
 impl MotionBaseline {
     fn from_owner(owner: &SupervisorInner) -> Self {
-        let mut baseline =
-            Self { positions: [0.0; crate::model::MAX_MOTION_DOF], velocities: [0.0; crate::model::MAX_MOTION_DOF] };
+        let mut baseline = Self {
+            positions: [0.0; crate::model::MAX_MOTION_DOF],
+            velocities: [0.0; crate::model::MAX_MOTION_DOF],
+        };
         let n = owner.config.dof;
         baseline.positions[..n].copy_from_slice(&owner.commanded_positions);
         baseline.velocities[..n].copy_from_slice(&owner.commanded_velocities);
@@ -124,6 +126,7 @@ impl SupervisorInner {
         feedback_fresh: bool,
         done: &mut Option<DeferredActionDone>,
     ) -> (RefStep, Option<AcceptedStep>) {
+        self.jog_rt.stream_output_attempted = false;
         if schedule.is_none() && self.feetech_motion_baseline.is_none() {
             return (self.tick_step_reference(servo_dt, dt, feedback_fresh, done), None);
         }
@@ -315,6 +318,7 @@ impl SupervisorInner {
     }
 
     fn restore_feetech_anchor(&mut self) {
+        self.jog_rt.working_tag = None;
         if let Some(accepted) = &self.feetech_motion_baseline {
             self.commanded_positions.copy_from_slice(&accepted.positions[..self.config.dof]);
             copy_into(&mut self.target_positions, &self.commanded_positions);
@@ -438,12 +442,16 @@ impl SupervisorInner {
         if schedule.is_some() {
             if let TickOutput::Complete { is_hold: false, sent_mask, .. } = &mut output {
                 *sent_mask = self.read_driver_for_tick().map_or(0, |drv| drv.tx().last_target_tx_sent_mask());
-                if *sent_mask == (1u64 << self.config.dof) - 1 {
+                let full_mask = self.full_dof_mask();
+                if (*sent_mask & full_mask) == full_mask {
                     if let Some(accepted) = self.feetech_motion_baseline.as_mut() {
                         for (i, target) in self.scratch.targets.iter().enumerate() {
                             accepted.positions[i] = target.position;
                             accepted.velocities[i] = target.velocity.unwrap_or(0.0);
                         }
+                    }
+                    if !served {
+                        self.record_jog_echo_from_targets();
                     }
                 }
             }

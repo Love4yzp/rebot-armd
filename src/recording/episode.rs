@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use super::parquet_writer::{write_frames_to_parquet, ParquetRecordingError};
+use super::parquet_writer::{write_frames_to_parquet_with_meta, ParquetRecordingError};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordFrame {
@@ -130,7 +130,7 @@ impl EpisodeRecorder {
     /// Commit the recording and save to Parquet file
     pub fn save(&mut self) -> Result<PathBuf, RecordingError> {
         let (path, frames) = self.begin_save()?;
-        let result = write_frames_to_parquet(&path, &frames);
+        let result = write_frames_to_parquet_with_meta(&path, &frames, None);
         self.finish_save(frames, result)
     }
 

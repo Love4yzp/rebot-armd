@@ -14,7 +14,7 @@
 use super::*;
 use super::dispatch::{
     AdmissionClass, AuthRequirement, DispatchEntry, DispatchHandler, DispatchKey, ExecutorWsRoute,
-    FrameKind, LeaseRequirement, OwnerDispatchCtx, OwnerReply, ReplyPolicy,
+    FrameKind, LeaseRequirement, ReplyPolicy,
 };
 use crate::api::routes::{FaultAvailability, RouteOwnership};
 use crate::model::{HolderLabel, KeepoutBox};
@@ -31,8 +31,8 @@ macro_rules! config_entry {
     ($path:expr) => {
         DispatchEntry {
             key: DispatchKey::command($path),
-            handler: DispatchHandler::Owner(dispatch_config_entry),
-            handler_name: "ws::config::dispatch_config_entry",
+            handler: DispatchHandler::ExecutorOnly,
+            handler_name: "ws::config::handle_executor_ws_command",
             admission: AdmissionClass::Ordinary,
             lease: LeaseRequirement::Required,
             auth: AuthRequirement::Operator(None),
@@ -62,7 +62,7 @@ pub(super) fn is_config_path(path: &str) -> bool {
     ENTRIES.iter().any(|e| e.key.path == Some(path))
 }
 
-/// Deferred config job captured under the short legacy ingress check (zero JSON/FK/IO under lock).
+/// Deferred config job captured under the off-lock ingress check.
 pub(super) struct PendingConfigJob {
     pub(super) request_id: Value,
     pub(super) path: &'static str,
@@ -71,23 +71,6 @@ pub(super) struct PendingConfigJob {
     pub(super) epoch: u64,
     pub(super) stamp: AdmissionStamp,
     pub(super) require_expected_revision: bool,
-}
-
-fn dispatch_config_entry(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {
-    let static_path = ENTRIES
-        .iter()
-        .find_map(|e| e.key.path.filter(|&p| p == ctx.path))
-        .expect("registered config path");
-    *ctx.pending_config_write = Some(PendingConfigJob {
-        request_id: ctx.value["request_id"].clone(),
-        path: static_path,
-        body: ctx.value["body"].clone(),
-        generation: ctx.local_generation,
-        epoch: ctx.epoch,
-        stamp: ctx.stamp,
-        require_expected_revision: ctx.ws_auth.is_enforced(),
-    });
-    None
 }
 
 /// Domain-specific off-thread payload and metadata prepared from [`PublishedConfig`].
@@ -958,9 +941,7 @@ async fn prepare_config_write_off_thread(
                 crate::grasp::refuse_calibrated_fields(&base, &patch, "")?;
             }
             let width_patched = patch.contains_key("max_grasp_width_m");
-            let setup = base
-                .patched(&Value::Object(patch))
-                .map_err(MotionError::InvalidCommand)?;
+            let setup = base.patched_arm(&Value::Object(patch))?;
             match pub_cfg.grasp_width_check(setup.max_grasp_width_m) {
                 Some(crate::model::GraspWidthCheck::Clamped { curve_max_m }) if width_patched => {
                     return Err(MotionError::InvalidCommand(format!(
@@ -1577,17 +1558,6 @@ pub(super) async fn handle_executor_ws_command(
 
     let request_id_val = value.get("request_id").cloned().unwrap_or(Value::Null);
     let epoch = current_epoch_off_lock(recv_supervisor, 1);
-
-    // Out-of-scope hardware calibration / motor-zero / MIT ops fail closed unconditionally
-    // on the RT executor before touching any file or live state.
-    if is_cal
-        && calibration::is_executor_calibration_unsupported(path, &value["body"], recv_supervisor)
-            .await
-    {
-        return Some(Some(calibration::dispatch_executor_calibration_command(
-            path, value, epoch,
-        )));
-    }
 
     // 1. Lease check (same rules as `lease::check_lease_authority`, without `SupervisorLock`).
     let local_generation = recv_generation.load(Ordering::SeqCst);

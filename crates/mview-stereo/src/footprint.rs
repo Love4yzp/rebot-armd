@@ -627,6 +627,148 @@ pub fn footprint(cams: &[Camera], sils: &[Silhouette], plane: [f64; 4], height_m
     })
 }
 
+// ---- top-band footprint from 3D object points ----
+
+/// Fraction of measured height included in the top band for tall-object footprint estimation.
+pub const TOP_BAND_FRAC: f64 = 0.15;
+/// Minimum thickness of the top band (m).
+pub const TOP_BAND_MIN_M: f64 = 0.010;
+/// Minimum number of object points in the top band required to fit a top-band outline.
+pub const TOP_BAND_MIN_POINTS: usize = 6;
+/// Objects at or above this measured height (m) prefer the top-band 3D outline over the
+/// mid-height 2D silhouette (which smears oblique side faces).
+pub const TALL_OBJECT_MIN_HEIGHT_M: f64 = 0.060;
+
+/// Footprint estimated from the 3D object points within the top band of the measured height,
+/// projected onto the table plane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopBandFootprint {
+    pub length_m: f64,
+    pub width_m: f64,
+    pub centroid_m: Vec3,
+    pub top_z_m: f64,
+    pub yaw_deg: f64,
+    pub yaw_determinate: bool,
+    pub n_points: usize,
+    pub band_m: f64,
+}
+
+/// Top-band thickness (m) for an object of measured height `height_m`:
+/// `max(TOP_BAND_FRAC * height_m, TOP_BAND_MIN_M)` (15 %, at least 10 mm).
+pub fn top_band_thickness_m(height_m: f64) -> f64 {
+    (TOP_BAND_FRAC * height_m).max(TOP_BAND_MIN_M)
+}
+
+/// Estimate width, length, yaw and centre from the 3D object points within the top band of
+/// `height_m` above `frame` (`[height_m - band, height_m + band]`), projected onto the table
+/// plane and fitted with a minimum-area enclosing rectangle of their convex hull. Returns `None`
+/// when fewer than [`TOP_BAND_MIN_POINTS`] points lie in the band or their projection is degenerate.
+pub fn top_band_footprint(
+    points: &[&crate::Point],
+    frame: &PlaneFrame,
+    height_m: f64,
+    square_ratio: f64,
+) -> Option<TopBandFootprint> {
+    if !(height_m.is_finite() && height_m > 0.0) {
+        return None;
+    }
+    let band_m = top_band_thickness_m(height_m);
+    let lo = height_m - band_m;
+    let hi = height_m + band_m;
+    let uvs: Vec<[f64; 2]> = points
+        .iter()
+        .filter_map(|q| {
+            let h = kinematics::dot(&frame.n, &q.x) + frame.d;
+            (h >= lo && h <= hi).then(|| frame.uv(&q.x))
+        })
+        .collect();
+    if uvs.len() < TOP_BAND_MIN_POINTS {
+        return None;
+    }
+    let filtered: Vec<[f64; 2]> = if uvs.len() >= TOP_BAND_MIN_POINTS + 2 {
+        let k = crate::ISOLATION_K.min(uvs.len() - 1);
+        let kth: Vec<f64> = uvs
+            .iter()
+            .map(|a| {
+                let mut ds: Vec<f64> = uvs
+                    .iter()
+                    .map(|b| (a[0] - b[0]).hypot(a[1] - b[1]))
+                    .collect();
+                ds.select_nth_unstable_by(k, f64::total_cmp);
+                ds[k]
+            })
+            .collect();
+        let mut sorted = kth.clone();
+        sorted.sort_by(f64::total_cmp);
+        let lim = (3.0 * crate::quantile(&sorted, 0.5)).max(crate::ISOLATION_MIN_M);
+        uvs.into_iter()
+            .zip(kth)
+            .filter(|(_, d)| *d <= lim)
+            .map(|(p, _)| p)
+            .collect()
+    } else {
+        uvs
+    };
+    if filtered.len() < TOP_BAND_MIN_POINTS {
+        return None;
+    }
+    let hull = convex_hull(&filtered);
+    let rect = min_area_rect(&hull)?;
+    if !(rect.long.is_finite() && rect.short.is_finite() && rect.long > 1e-4 && rect.short > 1e-4)
+    {
+        return None;
+    }
+    let centroid_m = frame.point(rect.centre, 0.5 * height_m);
+    let top_z_m = frame.at_xy(centroid_m[0], centroid_m[1], height_m)[2];
+    Some(TopBandFootprint {
+        length_m: rect.long,
+        width_m: rect.short,
+        centroid_m,
+        top_z_m,
+        yaw_deg: frame.yaw_deg(rect.angle),
+        yaw_determinate: rect.long - rect.short >= square_ratio * rect.long,
+        n_points: filtered.len(),
+        band_m,
+    })
+}
+
+/// Legacy PCA + 2nd..98th percentile extent fallback over all 3D object points.
+pub(crate) fn pca_all_points_footprint(
+    points: &[&crate::Point],
+    top_h: f64,
+    table_z_at: impl Fn(f64, f64) -> f64,
+) -> (Vec3, f64, f64, f64, f64) {
+    let n = points.len() as f64;
+    let (mx, my) = (
+        points.iter().map(|q| q.x[0]).sum::<f64>() / n,
+        points.iter().map(|q| q.x[1]).sum::<f64>() / n,
+    );
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for q in points {
+        let (dx, dy) = (q.x[0] - mx, q.x[1] - my);
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+    }
+    let theta = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    let (c, s) = (theta.cos(), theta.sin());
+    let mut u: Vec<f64> = points.iter().map(|q| (q.x[0] - mx) * c + (q.x[1] - my) * s).collect();
+    let mut v: Vec<f64> = points.iter().map(|q| -(q.x[0] - mx) * s + (q.x[1] - my) * c).collect();
+    u.sort_by(f64::total_cmp);
+    v.sort_by(f64::total_cmp);
+    let (u0, u1, v0, v1) = (
+        crate::quantile(&u, 0.02),
+        crate::quantile(&u, 0.98),
+        crate::quantile(&v, 0.02),
+        crate::quantile(&v, 0.98),
+    );
+    let (uc, vc) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let centre = [mx + uc * c - vc * s, my + uc * s + vc * c];
+    let yaw = (theta.to_degrees() + 90.0).rem_euclid(180.0) - 90.0;
+    let tz = table_z_at(centre[0], centre[1]);
+    ([centre[0], centre[1], tz + 0.5 * top_h], tz + top_h, v1 - v0, u1 - u0, yaw)
+}
+
 // ---- contours of binary masks ----
 
 /// Exterior contour of the largest 4-connected component of a binary mask (`w` x `h`, row-major,

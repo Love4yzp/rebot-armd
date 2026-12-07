@@ -46,10 +46,13 @@ use can_servo::{
 pub use handshake::{TorqueOutcome, TorqueProgress};
 pub use ext::{
     BoundedTxExt, BusRecoveryExt, CommissioningExt, JointModeExt, JointZeroExt, MitExt, ModeSwitchExt,
-    NoExt, PosForceExt,
+    MotorScanJointSlot, MotorScanKind, MotorScanSnapshot, MotorScanTorqueState, MotorScanVendor,
+    NoExt, PosForceExt, UnqualifiedScanStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use ext::ShadowExt;
+pub use ext::{
+    ShadowAxisRxMeta, ShadowDisableDispatch, ShadowExt, ShadowRxReject, ShadowRxRejectKind,
+};
 use handshake::{ConfirmWindow, Deadline, Service, TorqueDirection};
 
 include!("driver/command_types.rs");
@@ -740,6 +743,9 @@ pub trait ArmDriver: Send {
     fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.feedback_instants()); }
     /// [`Self::feedback_seqs`] into `out`.
     fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); out.extend_from_slice(&self.feedback_seqs()); }
+    /// True iff this driver maintains genuine per-frame monotonic feedback sequence counters
+    /// (incremented on every distinct received actuator frame, never synthesized from polls).
+    fn has_per_frame_feedback_seq(&self) -> bool { false }
     /// [`Self::feedback_queue_bounds`] into `out`.
     fn feedback_queue_bounds_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.feedback_queue_bounds()); }
     /// [`Self::feedback_receive_instants`] into `out`.
@@ -767,6 +773,12 @@ pub trait ArmDriver: Send {
 
     /// Fixed device-side velocity ceiling, when the active output mode has one.
     fn max_command_velocity(&self, _joint: usize) -> Option<f32> { None }
+
+    /// True when this driver is implemented from vendor documentation without hardware
+    /// qualification (`doc_based_unqualified`), restricting admission to bench-only mode.
+    fn is_doc_based_unqualified(&self) -> bool {
+        self.rt_ext().is_some_and(|rt| rt.doc_based_unqualified())
+    }
 
     /// Device-side position limits (min, max) in radians, when the hardware derives them.
     fn position_limits(&self, _joint: usize) -> Option<(f32, f32)> { None }

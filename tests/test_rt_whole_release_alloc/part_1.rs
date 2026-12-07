@@ -788,11 +788,13 @@ async fn stalled_consumers_normal_refused_commits_urgent_stop_terminal_retiremen
             commanded_positions: from.to_vec(),
             commanded_velocities: v0.to_vec(),
             measured_positions: from.to_vec(),
+            measured_velocities: v0.to_vec(),
             torque_hold: None,
             power_hold: None,
             static_restricted: false,
             holding_after_clear: false,
             mit_active: false,
+            has_active_trajectory: false,
             authority: PlanAuthority {
                 boot: armd::rt_core::broker::BootId(1),
                 epoch: init_epoch,

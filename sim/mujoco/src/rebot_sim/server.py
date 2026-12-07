@@ -51,6 +51,7 @@ from .scene import Scene, parse_objects
 
 PROTOCOL_VERSION = 2
 STATE_EVERY = 2  # physics steps per state datagram (250 Hz at 500 Hz physics)
+REST_HOLD_TOL_RAD = 0.08  # re-hold on disable only near the folded start pose (armd rest tolerance)
 TEMPERATURE_C = 35.0
 # POS_VEL loop gains (assumed; not identified on the motors). KPOS in 1/s, KV in N·m·s/rad.
 KPOS = np.array([25.0, 25.0, 25.0, 25.0, 25.0, 25.0, 25.0])
@@ -391,6 +392,7 @@ class Simulator:
             self.objects,
         ) = self._build_world(scene=scene, tool=tool, objects=objects, seed=seed)
         self._startup_hold = None
+        self._rest_hold = None
         if hold_start_pose:
             idx = self.motors.idx
             qpos, qvel = idx.qpos, idx.qvel
@@ -399,6 +401,8 @@ class Simulator:
                 qpos = np.append(qpos, idx.right_qpos)
                 qvel = np.append(qvel, self.model.jnt_dofadr[joint])
             self._startup_hold = (self.data, qpos, qvel, self.data.qpos[qpos].copy())
+        # The real arm rests on its stops at the folded pose; the scene has no J4 support.
+        self._rest_hold = self._startup_hold
         self.dr = SimDomainRandomizer(self.model, self.dr_config)
         self.dr_generation = 0
         self.dr_seed: int | None = None
@@ -581,6 +585,10 @@ class Simulator:
             self.enable_seq = seq
             if enable:
                 self._startup_hold = None
+            elif self._rest_hold is not None:
+                data, qpos, qvel, start = self._rest_hold
+                if self.data is data and np.max(np.abs(data.qpos[qpos] - start)) <= REST_HOLD_TOL_RAD:
+                    self._startup_hold = (data, qpos, qvel, data.qpos[qpos].copy())
         if targets is not None:
             self.motors.set_targets(targets)
         if hold_targets is not None:
@@ -642,13 +650,17 @@ class Simulator:
         with self.lock:
             try:
                 for item in self._resets:
-                    if len(item) == 4:
+                    if len(item) == 5:
+                        seed, dr_cfg, poses_arg, done, out = item
+                    elif len(item) == 4:
                         seed, dr_cfg, done, out = item
+                        poses_arg = None
                     else:
                         seed, done, out = item
                         dr_cfg = None
+                        poses_arg = None
                     try:
-                        out.update(self._reset_locked(seed, dr=dr_cfg))
+                        out.update(self._reset_locked(seed, dr=dr_cfg, poses=poses_arg))
                     except Exception as exc:
                         out["error"] = f"reset failed: {exc}"
                     finally:
@@ -688,19 +700,24 @@ class Simulator:
             raise ValueError("seed must be a non-negative integer or null")
         return seed
 
-    def request_reset(self, seed: int | None, timeout: float = 2.0, dr=None) -> dict:
-        """Place the objects for `seed` at the next physics step; returns the state after it."""
+    def request_reset(self, seed: int | None, timeout: float = 2.0, dr=None, poses=None) -> dict:
+        """Place the objects for `seed` (or explicit `poses`) at the next physics step."""
         self._validate_seed_arg(seed)
         dr_cfg = coerce_dr_config(dr) if dr is not None else None
         done, out = threading.Event(), {}
-        item = (seed, dr_cfg, done, out) if dr_cfg is not None else (seed, done, out)
+        if poses is not None:
+            item = (seed, dr_cfg, poses, done, out)
+        elif dr_cfg is not None:
+            item = (seed, dr_cfg, done, out)
+        else:
+            item = (seed, done, out)
         with self.lock:
             self._resets.append(item)
         if not done.wait(timeout):  # physics loop not running (tests): apply here
             with self.lock:
                 if item in self._resets:
                     self._resets.remove(item)
-                    out.update(self._reset_locked(seed, dr=dr_cfg))
+                    out.update(self._reset_locked(seed, dr=dr_cfg, poses=poses))
         return out
 
     def _apply_dr_locked(self, seed: int | None) -> None:
@@ -729,8 +746,8 @@ class Simulator:
             self.dr_seed = None
             self.dr_summary = None
 
-    def _reset_locked(self, seed, dr=None) -> dict:
-        """Reset the scene; a seed the scene rejects gives {"error": ...} and changes nothing."""
+    def _reset_locked(self, seed, dr=None, poses=None) -> dict:
+        """Reset the scene; a seed or pose list the scene rejects gives {"error": ...} and changes nothing."""
         if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or seed < 0):
             return {"error": f"reset with seed {seed!r} failed: seed must be a non-negative integer or null"}
         if dr is not None:
@@ -741,7 +758,7 @@ class Simulator:
         else:
             new_dr = None
         try:
-            self.scene.reset(self.data, seed)
+            self.scene.reset(self.data, seed, poses=poses)
         except (ValueError, TypeError, OverflowError) as exc:
             return {"error": f"reset with seed {seed!r} failed: {exc}"}
         if new_dr is not None:
@@ -2021,7 +2038,8 @@ class Simulator:
                     self.cam_conn.send((rid, one_arg_ops[op](msg[2])))
                 elif op == "reset":
                     dr_arg = msg[3] if len(msg) > 3 else None
-                    self.cam_conn.send((rid, self._reset_locked(msg[2], dr=dr_arg)))
+                    poses_arg = msg[4] if len(msg) > 4 else None
+                    self.cam_conn.send((rid, self._reset_locked(msg[2], dr=dr_arg, poses=poses_arg)))
                 elif op == "dr_set":
                     dr_arg = msg[2]
                     seed_arg = msg[3] if len(msg) > 3 else None

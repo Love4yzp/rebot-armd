@@ -24,6 +24,7 @@ set -euo pipefail
 #                      -> dist/armd-lite_<VERSION>_riscv64.tar.gz
 #                      VERSION default: Cargo.toml
 #   --dry-run          print the cargo build command for the selected flavor and exit 0
+#   ARMD_EXTRA_FEATURES  optional comma-separated Cargo features appended to --features (default empty)
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -141,14 +142,44 @@ cd "${REPO_ROOT}"
 # between compilation and the copy into the package.
 TARGET_DIR="${CUSTOM_TARGET_DIR:-${REPO_ROOT}/target/deb-${FLAVOR}}"
 CARGO_ARGS=(build --release --target "${TARGET_TRIPLE}" --target-dir "${TARGET_DIR}")
+FEATURES_LIST=()
 if [ "$FLAVOR" = "recamera" ]; then
-    CARGO_ARGS+=(--features xthead-ncc)
+    FEATURES_LIST+=(xthead-ncc)
+fi
+EXTRA_FEATURES_CLEAN="$(printf '%s' "${ARMD_EXTRA_FEATURES:-}" | tr -d '[:space:]' | sed -E 's/,+/,/g; s/^,//; s/,$//')"
+if [ -n "${EXTRA_FEATURES_CLEAN}" ]; then
+    FEATURES_LIST+=("${EXTRA_FEATURES_CLEAN}")
+fi
+if [ "${#FEATURES_LIST[@]}" -gt 0 ]; then
+    FEATURES_ARG="$(IFS=,; echo "${FEATURES_LIST[*]}")"
+    CARGO_ARGS+=(--features "${FEATURES_ARG}")
 fi
 echo "      + cargo ${CARGO_ARGS[*]}"
 if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 mkdir -p "${TARGET_DIR}"
+# The cockpit's jog WASM module, embedded in armd (build.rs reads ARMD_JOG_WASM). The digest
+# pin ARMD_JOG_WASM_SHA256 (the sha256 the CI jog-wasm job reports for the tested artifact) is
+# required: a preset ARMD_JOG_WASM (the CI artifact) must match it, and a rebuild through
+# scripts/build_jog_wasm.sh (the CI build path, without the riscv RUSTFLAGS above) must
+# reproduce it. Without the pin the build stops.
+if [ -z "${ARMD_JOG_WASM_SHA256:-}" ]; then
+    echo "Error: set ARMD_JOG_WASM_SHA256 to the CI-tested jog WASM digest (and ARMD_JOG_WASM to its file)" >&2
+    exit 1
+fi
+if [ -n "${ARMD_JOG_WASM:-}" ]; then
+    JOG_WASM="${ARMD_JOG_WASM}"
+else
+    JOG_WASM="${TARGET_DIR}/jog-wasm/armd_jog.wasm"
+    env -u RUSTFLAGS "${REPO_ROOT}/scripts/build_jog_wasm.sh" "${JOG_WASM}"
+fi
+if [ "$(sha256sum "${JOG_WASM}" | cut -d' ' -f1)" != "${ARMD_JOG_WASM_SHA256}" ]; then
+    echo "Error: ${JOG_WASM} sha256 differs from ARMD_JOG_WASM_SHA256 ${ARMD_JOG_WASM_SHA256}" >&2
+    exit 1
+fi
+echo "      jog wasm: ${JOG_WASM} sha256 ${ARMD_JOG_WASM_SHA256}"
+export ARMD_JOG_WASM="${JOG_WASM}"
 cargo "${CARGO_ARGS[@]}"
 
 BIN_PATH="${TARGET_DIR}/${TARGET_TRIPLE}/release/armd"
@@ -239,7 +270,7 @@ cp -r "${PACKAGING_DIR}/rootfs/usr/share/rebot-teleop/"* "${STAGING_DIR}/usr/sha
 }
 
 # Arm profiles (the kit's is loaded by the init script with --config), their URDFs and the cockpit
-# 3D models: B601-DM, SO-ARM101, B601-RS. Fails when a declared file is missing.
+# 3D models: B601-DM, SO-ARM101, B601-RS, Star ARM102. Fails when a declared file is missing.
 "${SCRIPT_DIR}/stage_model_assets.sh" "${REPO_ROOT}" "${STAGING_DIR}/usr/share/rebot-teleop"
 if [ -f "${REPO_ROOT}/profiles/so_arm100.json" ]; then
     cp -f "${REPO_ROOT}/profiles/so_arm100.json" "${STAGING_DIR}/usr/share/rebot-teleop/profile/so_arm100.json"
@@ -362,16 +393,17 @@ dpkg-deb -I "${OUTPUT_DEB}"
 echo "---------------------------------------------------------------------"
 dpkg-deb -c "${OUTPUT_DEB}"
 DEB_LIST="$(dpkg-deb -c "${OUTPUT_DEB}" | awk '{print $NF}')"
-for f in profile/rebot-b601dm.json profile/so_arm101.json profile/rebot_b601_rs.json \
+for f in profile/rebot-b601dm.json profile/so_arm101.json profile/rebot_b601_rs.json profile/rebot_b601_rs_bench1.json profile/star_arm102.json profile/star_arm102_bench1.json \
     assets/reBot-DevArm_gripper.urdf assets/meshes/manifest.json assets/meshes/arm.bin assets/meshes/NOTICE.md \
     assets/so101_new_calib.urdf assets/so101_meshes/manifest.json assets/so101_meshes/arm.bin assets/so101_meshes/NOTICE.md \
-    assets/ReBot_Arm_RS.urdf assets/b601rs_meshes/manifest.json assets/b601rs_meshes/arm.bin assets/b601rs_meshes/NOTICE.md; do
+    assets/ReBot_Arm_RS.urdf assets/b601rs_meshes/manifest.json assets/b601rs_meshes/arm.bin assets/b601rs_meshes/NOTICE.md \
+    assets/star_arm102.placeholder.urdf; do
     if ! printf '%s\n' "${DEB_LIST}" | grep -qx "./usr/share/rebot-teleop/${f}"; then
         echo "Error: ${OUTPUT_DEB} lacks /usr/share/rebot-teleop/${f}" >&2
         exit 1
     fi
 done
-echo "Model assets present: B601-DM, SO-ARM101, B601-RS (URDF, manifest, arm.bin, notices)"
+echo "Model assets present: B601-DM, SO-ARM101, B601-RS, Star ARM102 (profiles, URDFs, meshes, notices)"
 
 DEB_BYTES=$(wc -c < "${OUTPUT_DEB}" | tr -d ' ')
 echo "====================================================================="

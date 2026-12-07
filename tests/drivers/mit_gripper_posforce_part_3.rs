@@ -622,10 +622,15 @@ fn pos_force_full_stroke_close_plans_at_close_speed_without_timeout() {
                 }
             }
 
-            // 8d. sequences::expected_duration with a pos-force close step returns slow-close duration (~19 s).
+            // 8d. sequences::expected_duration_from_snapshot with a pos-force close step returns slow-close duration (~19 s).
             let (sup_seq, _, _) = make_sup(Some(0.30), -5.7);
-            let seq_dur = armd::sequences::expected_duration(
+            let seq_snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
                 &sup_seq,
+                sup_seq.current_admission_stamp(),
+                std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+            );
+            let seq_dur = armd::sequences::expected_duration_from_snapshot(
+                &seq_snap,
                 &[(0, armd::sequences::PinnedStep::Gripper { action: armd::sequences::GripperAction::Close, fraction: None })],
                 1,
                 false,

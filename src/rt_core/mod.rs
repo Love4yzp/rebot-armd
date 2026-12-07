@@ -24,6 +24,8 @@
 //!   consume target, config reservation, poll hardware) and the release-stepping fixture.
 
 pub mod ids;
+pub mod jog_fence;
+pub mod probe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod publish;
 #[cfg(not(target_arch = "wasm32"))]

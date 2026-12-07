@@ -1027,6 +1027,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     }
     fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.last_feedback_instant); }
     fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); out.extend_from_slice(&self.feedback_seq); }
+    fn has_per_frame_feedback_seq(&self) -> bool { true }
     fn feedback_queue_bounds_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.feedback_queue_bound); }
     fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.last_feedback_instant); }
     fn motor_status_into(&self, out: &mut Vec<u8>) -> bool { out.clear(); out.extend_from_slice(&self.motor_status); true }
@@ -1106,6 +1107,13 @@ impl<C: CanTransport> ShadowExt for DamiaoArmDriver<C> {
         }
     }
 
+    fn attach_shadow_overflow(
+        &mut self,
+        overflow: Option<std::sync::Arc<crate::torque::shadow::ShadowOverflowAtomics>>,
+    ) {
+        self.shadow_staging.attach_overflow(overflow);
+    }
+
     fn drain_shadow_observations(
         &mut self,
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
@@ -1119,5 +1127,25 @@ impl<C: CanTransport> ShadowExt for DamiaoArmDriver<C> {
             );
         }
         self.shadow_staging.drain_into(out)
+    }
+
+    fn uses_post_call_write_tap(&self) -> bool {
+        self.rt_no_sleep
+    }
+
+    fn stages_own_write_results(&self) -> bool {
+        !self.rt_no_sleep
+    }
+
+    fn enable_attempt_id(&self) -> u64 {
+        if self.rt_no_sleep { self.shadow_enable_attempt_id } else { 0 }
+    }
+
+    fn enable_dispatched_mask(&self) -> u64 {
+        if self.rt_no_sleep { self.shadow_enable_dispatched_mask } else { 0 }
+    }
+
+    fn enable_unproven_mask(&self) -> u64 {
+        if self.rt_no_sleep { self.shadow_enable_unproven_mask } else { 0 }
     }
 }

@@ -43,7 +43,7 @@ impl SupervisorInner {
         let (motor, software) = (support.supported, self.config.zero_reference.is_some());
         let methods: Vec<String> = [(software, "software"), (motor, "motor")].into_iter().filter(|(ok, _)| *ok).map(|(_, m)| m.to_string()).collect();
         if software && !motor {
-            support = crate::model::MotorZeroSupport { supported: true, notes: support.reason.take().map(|r| vec![format!("motor zero: {r}")]).unwrap_or_default(), ..Default::default() };
+            support = crate::model::MotorZeroSupport { supported: true, reason_code: support.reason_code.take(), notes: support.reason.take().map(|r| vec![format!("motor zero: {r}")]).unwrap_or_default(), ..Default::default() };
         }
         let any = motor || software;
         let motor_zero = MotorZeroTool {
@@ -92,7 +92,10 @@ impl SupervisorInner {
         let old = std::mem::replace(&mut self.joint_zero_offsets, offsets.to_vec());
         let changed = old != offsets;
         self.tracking.invalidate();
-        if changed { self.calibration_revision += 1; self.refresh_effective_floor(); }
+        if changed {
+            self.calibration_revision += 1;
+            self.refresh_effective_floor();
+        }
         if let Some(d) = self.driver.as_mut() {
             let dof = self.config.dof;
             #[cfg(not(target_arch = "wasm32"))]
@@ -103,9 +106,15 @@ impl SupervisorInner {
                     shadow_rt.drain_from_driver(drv);
                     drv.joint_zero_mut().set_joint_zero_offsets(offsets);
                     (0..dof).any(|i| drv.position_limits(i).is_some())
-                })
-                .ok_or_else(|| "driver unavailable".to_string())?;
+                });
+            let Some(has_pos_limits) = has_pos_limits else {
+                self.recompute_active_kin_hash();
+                return Err("driver unavailable".to_string());
+            };
             if has_pos_limits { self.reapply_driver_limits(); }
+        }
+        if changed {
+            self.recompute_active_kin_hash();
         }
         let mut gripper_zero_moved = false;
         for (i, (o, n)) in old.iter().zip(offsets).enumerate() {
@@ -257,12 +266,13 @@ impl SupervisorInner {
     /// Install a camera mount (calibration apply / restore / startup): bumps the workspace
     /// revision when it changes and keeps the grasp setup's tilt in sync with the mount's.
     pub fn set_camera_mount(&mut self, mount: crate::model::CameraMount) {
-        if self.config.camera_mount != mount {
+        let changed = self.config.camera_mount != mount;
+        self.config.camera_mount = mount;
+        if changed {
             self.workspace_revision += 1;
             self.bump_motion_config_revision();
             self.clear_servo_ws_min_depths_rt();
         }
-        self.config.camera_mount = mount;
         let tilt = f64::from(self.config.camera_mount.tilt_deg);
         if let Some(g) = self.config.grasp.as_mut() { g.camera_tilt_deg = tilt; }
         self.refresh_effective_floor();
@@ -296,12 +306,14 @@ impl SupervisorInner {
 
     /// Replace the runtime setup; `camera_tilt_deg` also sets `camera_mount.tilt_deg`.
     pub fn set_grasp_setup(&mut self, setup: crate::grasp::GraspSetup) {
-        if self.config.camera_mount.tilt_deg != setup.camera_tilt_deg as f32 {
+        let tilt = setup.camera_tilt_deg as f32;
+        let changed = self.config.camera_mount.tilt_deg != tilt;
+        self.config.camera_mount.tilt_deg = tilt;
+        if changed {
             self.workspace_revision += 1;
             self.bump_motion_config_revision();
             self.clear_servo_ws_min_depths_rt();
         }
-        self.config.camera_mount.tilt_deg = setup.camera_tilt_deg as f32;
         self.config.grasp = Some(setup);
     }
 
@@ -842,8 +854,8 @@ impl SupervisorInner {
         proposal: &crate::rt_core::config_iface::ConfigProposal,
         ctx: &crate::rt_core::ops::CommitCtx,
     ) -> Result<crate::rt_core::config_iface::Reservation, ArmError> {
-        use crate::rt_core::config_iface::{ConfigAuthority, Reserved};
-        match ConfigAuthority::reserve(self, proposal, ctx) {
+        use crate::rt_core::config_iface::Reserved;
+        match crate::supervisor::SupervisorInner::reserve(self, proposal, ctx) {
             Reserved::Granted(r) => Ok(r),
             Reserved::Refused { code: "REVISION_MISMATCH", current } => {
                 Err(ArmError::PolicyRevisionMismatch { expected: proposal.expected_revision, current })
@@ -877,12 +889,11 @@ impl SupervisorInner {
     /// ([`crate::rt_core::config_iface::ConfigAuthority::persisted`]). On refusal the
     /// reservation is released and the error returned.
     pub fn config_persisted(&mut self, r: crate::rt_core::config_iface::Reservation, durability: crate::rt_core::config_iface::Durability) -> Result<crate::rt_core::config_iface::Reservation, ArmError> {
-        use crate::rt_core::config_iface::ConfigAuthority;
-        match ConfigAuthority::persisted(self, &r, durability) {
+        match crate::supervisor::SupervisorInner::persisted(self, &r, durability) {
             Ok(()) => Ok(r),
             Err(code) => {
                 let domain = r.domain();
-                let _ = ConfigAuthority::release(self, r);
+                let _ = crate::supervisor::SupervisorInner::release(self, r);
                 Err(ArmError::Internal(format!("{domain:?} configuration persisted outside its reservation: {code}")))
             }
         }
@@ -898,28 +909,28 @@ impl SupervisorInner {
         r: crate::rt_core::config_iface::Reservation,
         apply: impl FnOnce(&mut Self) -> Result<T, ArmError>,
     ) -> Result<(T, u64), ArmError> {
-        use crate::rt_core::config_iface::{Activated, ConfigAuthority};
+        use crate::rt_core::config_iface::Activated;
         let (domain, from) = (r.domain(), r.from());
         if self.core.config_held(domain).is_none_or(|h| h.grant != Some(r.grant())) {
-            let _ = ConfigAuthority::release(self, r);
+            let _ = crate::supervisor::SupervisorInner::release(self, r);
             return Err(ArmError::Internal(format!("{domain:?} configuration activated without its reservation")));
         }
         let value = match apply(self) {
             Ok(v) => v,
             Err(e) => {
-                if ConfigAuthority::revision(self, domain) == from {
-                    let _ = ConfigAuthority::release(self, r);
+                if crate::supervisor::SupervisorInner::revision(self, domain) == from {
+                    let _ = crate::supervisor::SupervisorInner::release(self, r);
                 } else {
                     // partly applied: activation ends the hold (or reconciles) at the revision reached
-                    if let Activated::Refused { reservation, .. } = ConfigAuthority::activate(self, r) { let _ = ConfigAuthority::release(self, reservation); }
+                    if let Activated::Refused { reservation, .. } = crate::supervisor::SupervisorInner::activate(self, r) { let _ = crate::supervisor::SupervisorInner::release(self, reservation); }
                 }
                 return Err(e);
             }
         };
-        match ConfigAuthority::activate(self, r) {
+        match crate::supervisor::SupervisorInner::activate(self, r) {
             Activated::Active { revision, .. } => Ok((value, revision)),
             Activated::Refused { code, reservation } => {
-                let _ = ConfigAuthority::release(self, reservation);
+                let _ = crate::supervisor::SupervisorInner::release(self, reservation);
                 Err(ArmError::Internal(format!("{domain:?} configuration not activated: {code}")))
             }
             Activated::Reconciling { code } => {

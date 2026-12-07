@@ -8,7 +8,7 @@ use super::geometry::{self as g, V2};
 use crate::grasp::{self, CamModel, GraspSetup, PendingGrasp};
 use crate::kinematics::{self, Pose, Vec3};
 use crate::motion::{GoalFrame, MotionError, PlanInput};
-use crate::supervisor::{ArmError, SupervisorInner};
+use crate::supervisor::ArmError;
 
 /// Evidence of the target beyond the request's `box_norm`, from the request's `evidence`
 /// object (fields of the same detection as `box_norm`, rebot-vision names).
@@ -211,6 +211,34 @@ pub struct Budget {
 
 pub const DEFAULT_BUDGET_MS: u64 = 2000;
 pub const MAX_BUDGET_MS: u64 = 10_000;
+/// TEST-ONLY / SIM-ONLY benchmark flag: when set to `"1"` under `--follower sim`, adaptive grasp
+/// planning skips the `-top` vertical route and admits only checked chord candidates through normal
+/// admission (no admissible chord fails). Not for production use: `armd` refuses to start if this
+/// env var is set with any follower other than `--follower sim`.
+pub const SIM_CHORD_ONLY_ENV: &str = "ARMD_SIM_CHORD_ONLY";
+
+/// Startup guard for [`SIM_CHORD_ONLY_ENV`]: refuses to load unless `--follower sim`.
+/// Unset or empty values are allowed; any non-empty value on a non-sim follower returns an error.
+pub fn validate_sim_chord_only_env(follower: &str, env_val: Option<&str>) -> Result<(), String> {
+    let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if follower != "sim" {
+        return Err(format!(
+            "{SIM_CHORD_ONLY_ENV} is a test-only benchmark flag and is only permitted with '--follower sim' (got '--follower {follower}', value {raw:?})"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn sim_chord_only_from_val(is_sim_follower: bool, strict: bool, env_val: Option<&str>) -> bool {
+    is_sim_follower && strict && env_val == Some("1")
+}
+
+pub(crate) fn sim_chord_only_enabled(is_sim_follower: bool, strict: bool) -> bool {
+    let val = std::env::var(SIM_CHORD_ONLY_ENV).ok();
+    sim_chord_only_from_val(is_sim_follower, strict, val.as_deref())
+}
 
 /// Everything a selection reads, fixed at capture.
 #[derive(Debug, Clone)]
@@ -239,6 +267,13 @@ pub struct Snapshot {
     pub budget: Budget,
     /// Residuals of the calibration in effect (reported margin, [`super::margin`]).
     pub calib: super::margin::CalibQuality,
+    /// Sim-only chord-only benchmark mode (never enabled on non-sim followers).
+    pub chord_only: bool,
+    /// Validated multiview measurement evidence bound to this snapshot (None on single-view or
+    /// after quality-gate fallback).
+    pub multiview: Option<super::multiview::MultiviewEvidence>,
+    /// Why a supplied `measurement_ref` fell back to single-view evidence, if any.
+    pub multiview_fallback_reason: Option<String>,
 }
 
 /// Request fields of the adaptive strategy (besides the legacy grasp fields).
@@ -251,36 +286,6 @@ pub fn parse_budget(body: &Value) -> Result<u64, String> {
 
 fn invalid(m: String) -> ArmError { MotionError::InvalidCommand(m).into() }
 
-/// Under the lock: bind the parsed request (`pending`) and the request's evidence to the
-/// supervisor state.
-pub fn capture(inner: &SupervisorInner, pending: &PendingGrasp, body: &Value) -> Result<Snapshot, ArmError> {
-    capture_mode(inner, pending, body, true)
-}
-
-/// [`capture`] with `strict` = the adaptive rules (6-DOF only, malformed `evidence`,
-/// `pose_preferences` or `budget_ms` refused). Legacy requests (`strict` false) capture on any
-/// arm and ignore those adaptive-only fields when malformed.
-pub fn capture_mode(inner: &SupervisorInner, pending: &PendingGrasp, body: &Value, strict: bool) -> Result<Snapshot, ArmError> {
-    let policy = inner.config.gripper_policy.clone()
-        .ok_or_else(|| ArmError::from(MotionError::Unsupported("Grasp needs a gripper policy".into())))?;
-    let accept_ctx = super::margin::AcceptanceContext {
-        camera_mount: &inner.config.camera_mount,
-        joint_zero_offsets: &inner.joint_zero_offsets,
-        active_tool: &inner.config.active_tool,
-    };
-    capture_from_parts(
-        pending,
-        body,
-        &policy,
-        inner.requires_real_jaw_curve(),
-        inner.config.gravity_comp.as_ref(),
-        inner.config.damiao_ranges.as_deref(),
-        inner.calibration.as_ref(),
-        &accept_ctx,
-        strict,
-    )
-}
-
 /// Zero-lock capture from a published [`crate::rt_core::requests::actions::ActionPrepEnv`]
 /// (used by both live `ActionSnapshot` and lease-free `ReadOnlySnapshot` on `OWNER_EXECUTOR`).
 pub fn capture_from_env(
@@ -291,7 +296,9 @@ pub fn capture_from_env(
     capture_from_env_mode(env, pending, body, true)
 }
 
-/// [`capture_from_env`] with the `strict` rules of [`capture_mode`].
+/// [`capture_from_env`] with `strict` = the adaptive rules (6-DOF only, malformed `evidence`,
+/// `pose_preferences` or `budget_ms` refused). Legacy requests (`strict` false) capture on any
+/// arm and ignore those adaptive-only fields when malformed.
 pub fn capture_from_env_mode(
     env: &crate::rt_core::requests::actions::ActionPrepEnv,
     pending: &PendingGrasp,
@@ -310,6 +317,7 @@ pub fn capture_from_env_mode(
         body,
         &policy,
         env.requires_real_jaw_curve,
+        env.follower.as_deref() == Some("sim"),
         env.config.gravity_comp.as_ref(),
         env.config.damiao_ranges.as_deref(),
         env.calibration.as_ref(),
@@ -324,6 +332,7 @@ fn capture_from_parts(
     body: &Value,
     policy: &crate::model::GripperPolicy,
     requires_real_jaw_curve: bool,
+    is_sim_follower: bool,
     gravity_comp: Option<&crate::model::GravityCompPolicy>,
     damiao_ranges: Option<&[crate::model::DamiaoRange]>,
     calibration: Option<&crate::calibration::CalibrationFile>,
@@ -369,6 +378,9 @@ fn capture_from_parts(
         tool: ToolVolumes::b601dm_assumed_with_cap(open_width, max_w, max_w_cap), torque_limits, prefs,
         budget: Budget { wall_ms, cancel: None },
         calib: super::margin::quality_for(calibration, Some(accept_ctx)),
+        chord_only: sim_chord_only_enabled(is_sim_follower, strict),
+        multiview: None,
+        multiview_fallback_reason: None,
     };
     snap.id = snapshot_id(&snap);
     Ok(snap)
@@ -411,6 +423,18 @@ pub fn snapshot_id(s: &Snapshot) -> String {
         eat(f64::from(ws.floor_z_m));
         for k in &ws.keepout_boxes { k.min_m.iter().chain(&k.max_m).for_each(|v| eat(f64::from(*v))); }
     }
+    if s.chord_only {
+        eat(1.0);
+    }
+    if let Some(mv) = &s.multiview {
+        eat(mv.height_interval_m[0]);
+        eat(mv.height_interval_m[1]);
+        eat(mv.centroid_m[0]);
+        eat(mv.centroid_m[1]);
+        eat(mv.width_m);
+        eat(mv.length_m);
+        eat(mv.yaw_deg);
+    }
     format!("{h:016x}")
 }
 
@@ -430,6 +454,27 @@ impl FootprintSource {
 pub struct Target {
     /// Counter-clockwise base-frame footprint, projected at the mid-height plane.
     pub poly: Vec<V2>,
+    /// Union of footprints for collision, pregrasp clearance, insertion sweep, and off-pad
+    /// contact: single-view projection(s) plus measured rectangle inflated by measured XY error.
+    /// Narrowing (`poly`) is reserved for width cap / opening / chord estimates.
+    pub collision_polys: Vec<Vec<V2>>,
+    /// Union of lower-plane footprints (at `table_z`) for the carried-object bounding box.
+    pub carried_lo: Vec<Vec<V2>>,
+    /// Union of upper-plane footprints (at `table_z + collision_height_hi_m`) for the carried-object
+    /// bounding box.
+    pub carried_hi: Vec<Vec<V2>>,
+    /// Single-view OBB orientation preserved for the carried-object box so multiview never rotates
+    /// or shrinks `ObjectBox` relative to single-view.
+    pub carried_axis: V2,
+    /// Conservative lower height bound (m) for off-pad / finger-shank collision sampling:
+    /// `min(measured lower bound, single-view lower bound)`.
+    pub collision_height_lo_m: f64,
+    /// Conservative upper height bound (m) for all collision/clearance volumes:
+    /// `max(measured upper bound, single-view upper bound)`.
+    pub collision_height_hi_m: f64,
+    /// Conservative hard position error (m) for all collision/clearance volumes:
+    /// `max(measured-centroid hard error, single-view hard error)`.
+    pub collision_hard_error_m: f64,
     /// Base-frame footprint projected onto the table plane (`table_z`).
     pub poly_lo: Vec<V2>,
     /// Base-frame footprint projected onto the object top plane (`table_z + height[1]`).
@@ -447,6 +492,13 @@ pub struct Target {
     pub aspect: f64,
     /// Long axis ambiguous (box only, or nearly round): stations are taken along both axes.
     pub axis_ambiguous: bool,
+    /// True when `axis` was seeded from a multiview OBB yaw (allows top-down face alignment on
+    /// square boxes while keeping `axis_ambiguous` for chord search across both faces).
+    pub axis_from_multiview: bool,
+    /// Where the target geometry came from (`"multiview"` or `"single_view"`).
+    pub evidence_from: &'static str,
+    /// Why multiview evidence fell back to single-view, if it did.
+    pub multiview_fallback_reason: Option<String>,
     /// Distance between the projections at the table and at the top (half), m.
     pub projection_spread_m: f64,
     /// Position error of the whole object used by the hard clearance checks (m): the larger
@@ -473,8 +525,115 @@ pub const TABLE_ERROR_M: f64 = 0.005;
 pub const DEFAULT_HEIGHT_M: [f64; 2] = [0.02, 0.06];
 
 /// The target from the snapshot's evidence: contour, else OBB, else a confident angle with the
-/// box, else the box.
+/// box, else the box. When `s.multiview` is present, applies the bounded height interval and clips
+/// the projected footprint to the measured multiview OBB (preserving concave contour shape and
+/// falling back cleanly to single-view with a reason if the geometry disagrees).
 pub fn target(s: &Snapshot) -> Result<Target, String> {
+    if let Some(mv) = s.multiview.as_ref() {
+        match target_with_multiview(s, mv) {
+            Ok(t) => return Ok(t),
+            Err(reason) => return target_single_view(s, Some(reason)),
+        }
+    }
+    target_single_view(s, s.multiview_fallback_reason.clone())
+}
+
+fn pick_footprint_px(
+    s: &Snapshot,
+    pose_end: &Pose,
+    z_mid: f64,
+) -> (Vec<V2>, FootprintSource, Option<String>) {
+    let to_px = |n: &[V2]| -> Vec<V2> { n.iter().map(|p| s.cam.to_px(*p)).collect() };
+    let b = s.box_norm;
+    let box_px = to_px(&[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]);
+    let mut fallback: Option<String> = s.evidence.contour_error.clone().map(|e| format!("contour: {e}"));
+    if let Some(c) = &s.evidence.contour_norm {
+        let c_px = to_px(c);
+        let ok: Option<Vec<V2>> = c_px
+            .iter()
+            .map(|p| s.cam.plane_point(pose_end, *p, z_mid).map(|q| [q[0], q[1]]))
+            .collect();
+        match ok {
+            Some(p) if p.len() >= 3 => return (c_px, FootprintSource::Contour, None),
+            Some(_) => {}
+            None => fallback = Some("contour: a vertex ray misses the plane".into()),
+        }
+    }
+    if let Some(o) = &s.evidence.obb_corners_norm {
+        return (to_px(o), FootprintSource::Obb, fallback);
+    }
+    if let (Some(a), Some(conf)) = (s.evidence.angle_deg, s.evidence.angle_conf) {
+        if conf >= s.setup.align_min_angle_conf {
+            if let Some(r) = oriented_rect_px(&box_px, a) {
+                return (r, FootprintSource::Angle, fallback);
+            }
+        }
+    }
+    (box_px, FootprintSource::Box, fallback)
+}
+
+fn target_with_multiview(s: &Snapshot, mv: &super::multiview::MultiviewEvidence) -> Result<Target, String> {
+    let sv = target_single_view(s, None)?;
+    let st = &s.setup;
+    let pose_end = s.input.arm.fk(&s.input.q0);
+    // M4: measured top = (fitted plane at object) + height, expressed above configured `table_z_m`.
+    let height = mv.height_interval_above_table_m();
+    let top_z = mv.top_z_interval_m();
+    let table = st.table_z_m;
+    let z_mid = mv.table_base_z_m + 0.5 * (mv.height_interval_m[0] + mv.height_interval_m[1]) / 2.0;
+    let project = |px: &[V2], z: f64| -> Option<Vec<V2>> {
+        px.iter().map(|p| s.cam.plane_point(&pose_end, *p, z).map(|q| [q[0], q[1]])).collect()
+    };
+    let (px, source, fallback) = pick_footprint_px(s, &pose_end, z_mid);
+    let mut raw_poly = project(&px, z_mid).ok_or("the box rays do not meet the table plane in front of the camera")?;
+    g::ensure_ccw(&mut raw_poly);
+    if g::signed_area(&raw_poly) < 1e-8 { return Err("the projected footprint has no area".into()); }
+    let poly = super::multiview::narrow_footprint(&raw_poly, mv)?;
+    // Rule 2: collision/clearance volumes NEVER shrink below single-view.
+    let collision_height_lo_m = height[0].min(sv.height[0]);
+    let collision_height_hi_m = height[1].max(sv.height[1]);
+    let mv_col = mv.collision_rect_ccw();
+    let collision_polys = vec![sv.poly, raw_poly, mv_col.clone()];
+    let carried_lo = vec![sv.poly_lo, mv_col.clone()];
+    let mut carried_hi = vec![sv.poly_hi, mv_col];
+    if let Some(hi_col) = project(&px, table + collision_height_hi_m) {
+        carried_hi.push(hi_col);
+    }
+    let raw_lo = project(&px, top_z[0]).unwrap_or_else(|| mv.footprint_poly.clone());
+    let raw_hi = project(&px, top_z[1]).unwrap_or_else(|| mv.footprint_poly.clone());
+    let lo = super::multiview::clip_or_fallback_poly(&raw_lo, &mv.footprint_poly);
+    let hi = super::multiview::clip_or_fallback_poly(&raw_hi, &mv.footprint_poly);
+    let spread = raw_lo.iter().zip(&raw_hi).map(|(a, b)| g::norm2(g::sub2(*a, *b))).fold(0.0, f64::max) / 2.0;
+    let c = g::centroid(&poly);
+    let (pca_axis, aspect) = g::principal_axis(&poly);
+    let (axis, axis_from_multiview) = if aspect < 1.2 { (mv.yaw_axis(), true) } else { (pca_axis, false) };
+    let cam_o = s.cam.origin(&pose_end);
+    let dist = kinematics::norm(&kinematics::sub(&cam_o, &[c[0], c[1], z_mid]));
+    let scale_e = SCALE_ERROR * c[0].hypot(c[1]);
+    let he_e = HAND_EYE_ERROR_DEG.to_radians().tan() * dist;
+    let contour_e = CONTOUR_ERROR_PX * dist / s.cam.fx.min(s.cam.fy);
+    let cam_tan = (cam_o[0] - c[0]).hypot(cam_o[1] - c[1]) / (cam_o[2] - z_mid).abs().max(1e-3);
+    let hard_error_m = scale_e.max(he_e) + contour_e;
+    let collision_hard_error_m = hard_error_m.max(sv.hard_error_m);
+    let margin = super::margin::margin(&s.calib, hard_error_m, contour_e, dist, cam_tan);
+    Ok(Target {
+        poly, collision_polys, carried_lo, carried_hi, carried_axis: sv.axis,
+        collision_height_lo_m, collision_height_hi_m, collision_hard_error_m,
+        poly_lo: lo, poly_hi: hi, source,
+        fallback_reason: if source == FootprintSource::Contour { None } else { fallback },
+        table_z: table, height, height_source: "multiview", centroid: c, axis, aspect,
+        axis_ambiguous: source == FootprintSource::Box || aspect < 1.2,
+        axis_from_multiview,
+        evidence_from: "multiview",
+        multiview_fallback_reason: None,
+        projection_spread_m: spread,
+        hard_error_m,
+        scale_error_m: scale_e, hand_eye_error_m: he_e, contour_error_m: contour_e,
+        view_distance_m: dist, margin,
+    })
+}
+
+fn target_single_view(s: &Snapshot, multiview_fallback_reason: Option<String>) -> Result<Target, String> {
     let st = &s.setup;
     let pose_end = s.input.arm.fk(&s.input.q0);
     let prior = st
@@ -492,28 +651,7 @@ pub fn target(s: &Snapshot) -> Result<Target, String> {
     let project = |px: &[V2], z: f64| -> Option<Vec<V2>> {
         px.iter().map(|p| s.cam.plane_point(&pose_end, *p, z).map(|q| [q[0], q[1]])).collect()
     };
-    let to_px = |n: &[V2]| -> Vec<V2> { n.iter().map(|p| s.cam.to_px(*p)).collect() };
-    let b = s.box_norm;
-    let box_px = to_px(&[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]);
-    let mut fallback: Option<String> = s.evidence.contour_error.clone().map(|e| format!("contour: {e}"));
-    let mut pick: Option<(Vec<V2>, FootprintSource)> = None;
-    if let Some(c) = &s.evidence.contour_norm {
-        match project(&to_px(c), z_mid) {
-            Some(p) => pick = (p.len() >= 3).then(|| (to_px(c), FootprintSource::Contour)),
-            None => fallback = Some("contour: a vertex ray misses the plane".into()),
-        }
-    }
-    if pick.is_none() {
-        if let Some(o) = &s.evidence.obb_corners_norm { pick = Some((to_px(o), FootprintSource::Obb)); }
-    }
-    if pick.is_none() {
-        if let (Some(a), Some(conf)) = (s.evidence.angle_deg, s.evidence.angle_conf) {
-            if conf >= st.align_min_angle_conf {
-                pick = oriented_rect_px(&box_px, a).map(|r| (r, FootprintSource::Angle));
-            }
-        }
-    }
-    let (px, source) = pick.unwrap_or((box_px, FootprintSource::Box));
+    let (px, source, fallback) = pick_footprint_px(s, &pose_end, z_mid);
     let mut poly = project(&px, z_mid).ok_or("the box rays do not meet the table plane in front of the camera")?;
     g::ensure_ccw(&mut poly);
     if g::signed_area(&poly) < 1e-8 { return Err("the projected footprint has no area".into()); }
@@ -528,11 +666,20 @@ pub fn target(s: &Snapshot) -> Result<Target, String> {
     let he_e = HAND_EYE_ERROR_DEG.to_radians().tan() * dist;
     let contour_e = CONTOUR_ERROR_PX * dist / s.cam.fx.min(s.cam.fy);
     let cam_tan = (cam_o[0] - c[0]).hypot(cam_o[1] - c[1]) / (cam_o[2] - z_mid).abs().max(1e-3);
-    let margin = super::margin::margin(&s.calib, scale_e.max(he_e) + contour_e, contour_e, dist, cam_tan);
+    let hard_error_m = scale_e.max(he_e) + contour_e;
+    let margin = super::margin::margin(&s.calib, hard_error_m, contour_e, dist, cam_tan);
+    let collision_polys = vec![poly.clone()];
+    let carried_lo = vec![lo.clone()];
+    let carried_hi = vec![hi.clone()];
     Ok(Target {
-        poly, poly_lo: lo, poly_hi: hi, source, fallback_reason: if source == FootprintSource::Contour { None } else { fallback }, table_z: table, height, height_source,
+        poly, collision_polys, carried_lo, carried_hi, carried_axis: axis,
+        collision_height_lo_m: height[0], collision_height_hi_m: height[1], collision_hard_error_m: hard_error_m,
+        poly_lo: lo, poly_hi: hi, source, fallback_reason: if source == FootprintSource::Contour { None } else { fallback }, table_z: table, height, height_source,
         centroid: c, axis, aspect, axis_ambiguous: source == FootprintSource::Box || aspect < 1.2,
-        projection_spread_m: spread, hard_error_m: scale_e.max(he_e) + contour_e, scale_error_m: scale_e, hand_eye_error_m: he_e,
+        axis_from_multiview: false,
+        evidence_from: "single_view",
+        multiview_fallback_reason,
+        projection_spread_m: spread, hard_error_m, scale_error_m: scale_e, hand_eye_error_m: he_e,
         contour_error_m: contour_e, view_distance_m: dist, margin,
     })
 }
@@ -595,5 +742,30 @@ mod tests {
         let w = g::norm2(g::sub2(r[2], r[1]));
         assert!((l - 100.0).abs() < 1e-6 && (w - 20.0).abs() < 1e-6, "{l} {w}");
         assert!(oriented_rect_px(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 45.0).is_none());
+    }
+
+    #[test]
+    fn sim_chord_only_requires_sim_follower_and_strict_adaptive() {
+        assert!(sim_chord_only_from_val(true, true, Some("1")));
+        assert!(!sim_chord_only_from_val(false, true, Some("1")));
+        assert!(!sim_chord_only_from_val(true, false, Some("1")));
+        assert!(!sim_chord_only_from_val(true, true, Some("0")));
+        assert!(!sim_chord_only_from_val(true, true, None));
+    }
+
+    #[test]
+    fn sim_chord_only_env_refuses_non_sim_followers() {
+        assert!(validate_sim_chord_only_env("sim", Some("1")).is_ok());
+        assert!(validate_sim_chord_only_env("sim", Some("0")).is_ok());
+        assert!(validate_sim_chord_only_env("sim", None).is_ok());
+        assert!(validate_sim_chord_only_env("mock", None).is_ok());
+        assert!(validate_sim_chord_only_env("rebot-dm", Some("")).is_ok());
+        assert!(validate_sim_chord_only_env("rebot-dm", Some("   ")).is_ok());
+        let err_mock = validate_sim_chord_only_env("mock", Some("1")).unwrap_err();
+        assert!(err_mock.contains(SIM_CHORD_ONLY_ENV) && err_mock.contains("--follower sim"), "{err_mock}");
+        let err_hw = validate_sim_chord_only_env("rebot-dm", Some("1")).unwrap_err();
+        assert!(err_hw.contains("rebot-dm"), "{err_hw}");
+        let err_zero = validate_sim_chord_only_env("so-arm101", Some("0")).unwrap_err();
+        assert!(err_zero.contains("so-arm101"), "{err_zero}");
     }
 }

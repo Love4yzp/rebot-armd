@@ -285,7 +285,7 @@ async fn wait_action(ws: &mut common::TestSocket, sup: &ArmSupervisor, generatio
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mock_follower_move_to_pose_ends_at_the_target_from_one_side() {
     let supervisor = Arc::new(ArmSupervisor::new(on()));
-    let (mut ws, generation, epoch, supervisor, _addr) = common::torqued_rig(supervisor, &INSPECT).await;
+    let (mut ws, generation, epoch, supervisor, _addr, _exec) = common::executor_torqued_rig(supervisor, &INSPECT).await;
     let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/poses/save", json!({"name": "ready", "positions": READY})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
     let schema: serde_json::Value = serde_json::to_value(supervisor.get_schema().await).unwrap();

@@ -1,14 +1,17 @@
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
-use arrow::array::{Array, ArrayRef, AsArray, Float32Array, Float64Array, ListArray, RecordBatch};
-use arrow::buffer::OffsetBuffer;
+use arrow::array::{
+    Array, ArrayRef, AsArray, Float32Array, Float64Array, ListArray, RecordBatch, UInt64Array,
+};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Schema};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use super::episode::RecordFrame;
+use super::telemetry::FrameTelemetry;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct EpisodeMetadata {
@@ -79,26 +82,41 @@ fn metadata_kv(meta: Option<&EpisodeMetadata>) -> std::collections::HashMap<Stri
 
 /// Create the canonical LeRobot parquet Arrow schema with optional metadata
 pub fn lerobot_arrow_schema_with_meta(meta: Option<&EpisodeMetadata>) -> Arc<Schema> {
-    schema_with_kv(metadata_kv(meta))
+    schema_with_kv(metadata_kv(meta), true)
 }
 
-fn schema_with_kv(metadata: std::collections::HashMap<String, String>) -> Arc<Schema> {
-    Arc::new(Schema::new_with_metadata(
-        vec![
-            Field::new("timestamp", DataType::Float64, false),
-            Field::new(
-                "observation.state",
-                DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
-                false,
-            ),
-            Field::new(
-                "action",
-                DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
-                false,
-            ),
-        ],
-        metadata,
-    ))
+fn schema_with_kv(
+    metadata: std::collections::HashMap<String, String>,
+    include_telemetry: bool,
+) -> Arc<Schema> {
+    let mut fields = vec![
+        Field::new("timestamp", DataType::Float64, false),
+        Field::new(
+            "observation.state",
+            DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+            false,
+        ),
+        Field::new(
+            "action",
+            DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+            false,
+        ),
+    ];
+    if include_telemetry {
+        fields.push(Field::new("release_seq", DataType::UInt64, true));
+        fields.push(Field::new(
+            "fb_rx_t",
+            DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
+            true,
+        ));
+        fields.push(Field::new(
+            "fb_seq",
+            DataType::List(Arc::new(Field::new("item", DataType::UInt64, true))),
+            true,
+        ));
+        fields.push(Field::new("cmd_submit_t", DataType::Float64, true));
+    }
+    Arc::new(Schema::new_with_metadata(fields, metadata))
 }
 
 /// Create the canonical LeRobot parquet Arrow schema
@@ -112,7 +130,17 @@ pub fn write_frames_to_parquet_with_meta(
     frames: &[RecordFrame],
     meta: Option<&EpisodeMetadata>,
 ) -> Result<(), ParquetRecordingError> {
-    write_parquet_kv(path, frames, metadata_kv(meta))?;
+    write_frames_to_parquet_with_telemetry(path, frames, None, meta)
+}
+
+/// Write RecordFrames and optional per-row timing telemetry to a Parquet file, with optional metadata.
+pub fn write_frames_to_parquet_with_telemetry(
+    path: &Path,
+    frames: &[RecordFrame],
+    telemetry: Option<&[FrameTelemetry]>,
+    meta: Option<&EpisodeMetadata>,
+) -> Result<(), ParquetRecordingError> {
+    write_parquet_kv(path, frames, telemetry, metadata_kv(meta))?;
 
     if let Some(m) = meta {
         let meta_path = path.with_extension("meta.json");
@@ -132,9 +160,20 @@ pub fn write_frames_to_parquet_with_meta(
 /// Episode file of the episode store: the LeRobot columns with `meta` and `extra` as
 /// key-value metadata, written to `<path>.tmp` and renamed (no `.meta.json` file).
 pub fn write_episode_parquet(path: &Path, frames: &[RecordFrame], meta: Option<&EpisodeMetadata>, extra: &[(&str, String)]) -> Result<(), ParquetRecordingError> {
+    write_episode_parquet_with_telemetry(path, frames, None, meta, extra)
+}
+
+/// Same as [`write_episode_parquet`], additionally populating the optional timing telemetry columns.
+pub fn write_episode_parquet_with_telemetry(
+    path: &Path,
+    frames: &[RecordFrame],
+    telemetry: Option<&[FrameTelemetry]>,
+    meta: Option<&EpisodeMetadata>,
+    extra: &[(&str, String)],
+) -> Result<(), ParquetRecordingError> {
     let mut kv = metadata_kv(meta);
     for (k, v) in extra { kv.insert((*k).to_string(), v.clone()); }
-    write_parquet_kv(path, frames, kv)
+    write_parquet_kv(path, frames, telemetry, kv)
 }
 
 /// Key-value metadata of a parquet file (footer only; the rows are not read).
@@ -150,16 +189,31 @@ pub fn read_parquet_kv_from_bytes(bytes: axum::body::Bytes) -> Result<std::colle
     Ok(builder.schema().metadata().iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
-fn write_parquet_kv(path: &Path, frames: &[RecordFrame], kv: std::collections::HashMap<String, String>) -> Result<(), ParquetRecordingError> {
+fn write_parquet_kv(
+    path: &Path,
+    frames: &[RecordFrame],
+    telemetry: Option<&[FrameTelemetry]>,
+    kv: std::collections::HashMap<String, String>,
+) -> Result<(), ParquetRecordingError> {
     if frames.is_empty() {
         return Err(ParquetRecordingError::EmptyFrames);
+    }
+    if let Some(t) = telemetry {
+        if t.len() != frames.len() {
+            return Err(ParquetRecordingError::Corrupted(format!(
+                "telemetry row count ({}) does not match frame count ({})",
+                t.len(),
+                frames.len()
+            )));
+        }
     }
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let schema = schema_with_kv(kv);
+    let include_telemetry = telemetry.is_some_and(|t| t.iter().any(FrameTelemetry::has_any));
+    let schema = schema_with_kv(kv, include_telemetry);
     let num_rows = frames.len();
 
     // 1. Timestamps
@@ -191,16 +245,78 @@ fn write_parquet_kv(path: &Path, frames: &[RecordFrame], kv: std::collections::H
     }
     let act_offsets = OffsetBuffer::from_lengths(act_lengths);
     let act_list_arr: ArrayRef = Arc::new(ListArray::new(
-        item_field.clone(),
+        item_field,
         act_offsets,
         Arc::new(Float32Array::from(act_flat)),
         None,
     ));
 
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![timestamps_arr, obs_list_arr, act_list_arr],
-    )?;
+    let mut columns = vec![timestamps_arr, obs_list_arr, act_list_arr];
+    if let Some(telemetry) = telemetry.filter(|_| include_telemetry) {
+        // 4-6. Optional nullable timing telemetry columns
+        let release_seq_arr: ArrayRef = Arc::new(UInt64Array::from_iter(
+            (0..num_rows).map(|i| telemetry[i].release_seq),
+        ));
+
+        let mut fb_rx_flat: Vec<Option<f64>> = Vec::new();
+        let mut fb_rx_lengths: Vec<usize> = Vec::with_capacity(num_rows);
+        let mut fb_rx_valid: Vec<bool> = Vec::with_capacity(num_rows);
+        for row in telemetry {
+            match row.fb_rx_t.as_ref() {
+                Some(vals) => {
+                    fb_rx_valid.push(true);
+                    fb_rx_lengths.push(vals.len());
+                    fb_rx_flat.extend_from_slice(vals);
+                }
+                None => {
+                    fb_rx_valid.push(false);
+                    fb_rx_lengths.push(0);
+                }
+            }
+        }
+        let fb_rx_nulls = fb_rx_valid.iter().any(|&v| !v).then(|| NullBuffer::from(fb_rx_valid));
+        let fb_rx_list_arr: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Float64, true)),
+            OffsetBuffer::from_lengths(fb_rx_lengths),
+            Arc::new(Float64Array::from(fb_rx_flat)),
+            fb_rx_nulls,
+        ));
+
+        let mut fb_seq_flat: Vec<Option<u64>> = Vec::new();
+        let mut fb_seq_lengths: Vec<usize> = Vec::with_capacity(num_rows);
+        let mut fb_seq_valid: Vec<bool> = Vec::with_capacity(num_rows);
+        for row in telemetry {
+            match row.fb_seq.as_ref() {
+                Some(vals) => {
+                    fb_seq_valid.push(true);
+                    fb_seq_lengths.push(vals.len());
+                    fb_seq_flat.extend_from_slice(vals);
+                }
+                None => {
+                    fb_seq_valid.push(false);
+                    fb_seq_lengths.push(0);
+                }
+            }
+        }
+        let fb_seq_nulls = fb_seq_valid.iter().any(|&v| !v).then(|| NullBuffer::from(fb_seq_valid));
+        let fb_seq_list_arr: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::UInt64, true)),
+            OffsetBuffer::from_lengths(fb_seq_lengths),
+            Arc::new(UInt64Array::from(fb_seq_flat)),
+            fb_seq_nulls,
+        ));
+
+        let cmd_submit_arr: ArrayRef = Arc::new(Float64Array::from_iter(
+            (0..num_rows).map(|i| telemetry[i].cmd_submit_t),
+        ));
+
+        columns.push(release_seq_arr);
+        columns.push(fb_rx_list_arr);
+        columns.push(fb_seq_list_arr);
+        columns.push(cmd_submit_arr);
+    }
+
+    let batch = RecordBatch::try_new(schema.clone(), columns)?;
 
     let tmp_path = path.with_extension("parquet.tmp");
     let file = File::create(&tmp_path)?;
@@ -321,8 +437,19 @@ pub fn read_frames_from_bytes(bytes: axum::body::Bytes) -> Result<Vec<RecordFram
     read_frames_from(bytes)
 }
 
+/// Read optional timing telemetry rows from a Parquet file (returns all-`None` rows when the
+/// optional columns are absent, as in older 3-column episodes).
+pub fn read_frame_telemetry_from_parquet(path: &Path) -> Result<Vec<FrameTelemetry>, ParquetRecordingError> {
+    read_frame_telemetry_from(File::open(path)?)
+}
+
+/// Read optional timing telemetry rows from an in-memory Parquet payload.
+pub fn read_frame_telemetry_from_bytes(bytes: axum::body::Bytes) -> Result<Vec<FrameTelemetry>, ParquetRecordingError> {
+    read_frame_telemetry_from(bytes)
+}
+
 /// Columns `timestamp` (float64), `observation.state` and `action` (list<float32>), by name
-/// (else positions 0, 1, 2). Any other type is [`ParquetRecordingError::Corrupted`].
+/// (else positions 0, 1, 2). Extra columns are ignored. Any other type is [`ParquetRecordingError::Corrupted`].
 fn read_frames_from<R: parquet::file::reader::ChunkReader + 'static>(input: R) -> Result<Vec<RecordFrame>, ParquetRecordingError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(input)?;
     let reader = builder.build()?;
@@ -359,4 +486,88 @@ fn read_frames_from<R: parquet::file::reader::ChunkReader + 'static>(input: R) -
         }
     }
     Ok(frames)
+}
+
+fn read_frame_telemetry_from<R: parquet::file::reader::ChunkReader + 'static>(
+    input: R,
+) -> Result<Vec<FrameTelemetry>, ParquetRecordingError> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(input)?;
+    let reader = builder.build()?;
+    let mut telemetry = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res?;
+        let schema = batch.schema();
+
+        let rel_seq_col = match schema.index_of("release_seq") {
+            Ok(i) => Some(
+                batch.column(i).as_any().downcast_ref::<UInt64Array>()
+                    .ok_or_else(|| ParquetRecordingError::Corrupted("release_seq column is not uint64".into()))?,
+            ),
+            Err(_) => None,
+        };
+        let fb_rx_col = match schema.index_of("fb_rx_t") {
+            Ok(i) => {
+                let a = batch.column(i).as_any().downcast_ref::<ListArray>()
+                    .ok_or_else(|| ParquetRecordingError::Corrupted("fb_rx_t column is not a list".into()))?;
+                if a.value_type() != DataType::Float64 {
+                    return Err(ParquetRecordingError::Corrupted(format!(
+                        "fb_rx_t items are {}, not float64",
+                        a.value_type()
+                    )));
+                }
+                Some(a)
+            }
+            Err(_) => None,
+        };
+        let fb_seq_col = match schema.index_of("fb_seq") {
+            Ok(i) => {
+                let a = batch.column(i).as_any().downcast_ref::<ListArray>()
+                    .ok_or_else(|| ParquetRecordingError::Corrupted("fb_seq column is not a list".into()))?;
+                if a.value_type() != DataType::UInt64 {
+                    return Err(ParquetRecordingError::Corrupted(format!(
+                        "fb_seq items are {}, not uint64",
+                        a.value_type()
+                    )));
+                }
+                Some(a)
+            }
+            Err(_) => None,
+        };
+
+        let cmd_submit_col = match schema.index_of("cmd_submit_t") {
+            Ok(i) => Some(
+                batch.column(i).as_any().downcast_ref::<Float64Array>()
+                    .ok_or_else(|| ParquetRecordingError::Corrupted("cmd_submit_t column is not float64".into()))?,
+            ),
+            Err(_) => None,
+        };
+
+        for i in 0..batch.num_rows() {
+            let fb_rx_t = fb_rx_col.and_then(|c| {
+                (!c.is_null(i)).then(|| {
+                    let v = c.value(i);
+                    let arr = v.as_primitive::<arrow::datatypes::Float64Type>();
+                    (0..arr.len())
+                        .map(|k| (!arr.is_null(k)).then(|| arr.value(k)))
+                        .collect()
+                })
+            });
+            let fb_seq = fb_seq_col.and_then(|c| {
+                (!c.is_null(i)).then(|| {
+                    let v = c.value(i);
+                    let arr = v.as_primitive::<arrow::datatypes::UInt64Type>();
+                    (0..arr.len())
+                        .map(|k| (!arr.is_null(k)).then(|| arr.value(k)))
+                        .collect()
+                })
+            });
+            telemetry.push(FrameTelemetry {
+                release_seq: rel_seq_col.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
+                fb_rx_t,
+                fb_seq,
+                cmd_submit_t: cmd_submit_col.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
+            });
+        }
+    }
+    Ok(telemetry)
 }

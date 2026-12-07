@@ -41,6 +41,8 @@ impl RestEvidence {
         caps: DriverCapabilities,
         now: Instant,
     ) -> Result<Option<Instant>, RestEnvelopeViolation> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_evidence_check();
         env.check_capabilities(caps)?;
         // A queued moving veto can report settling only with fresh full evidence
         // for every joint and no non-velocity violation.

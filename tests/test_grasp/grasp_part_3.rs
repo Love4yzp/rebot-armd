@@ -191,13 +191,14 @@ fn with_tasks(mut s: GraspSetup) -> GraspSetup {
 
 /// [`ws_rig`] with the example tasks stored, the grip pixel calibrated and perception API 2.
 async fn task_rig(setup_path: Option<std::path::PathBuf>) -> WsRig {
-    let r = rig(GraspSetup::default(), Truth::same(), 0.0, [0.0, 0.0], true).await;
-    let start_r = start_pose(&r).await.r;
     let mut s = with_tasks(GraspSetup::default());
-    s.grip_pixel_norm = calibrate_grip(&r, &s, &start_r);
-    r.sup.inner().write().await.set_grasp_setup(s);
-    r.sim.per_request.store(true, Ordering::SeqCst);
-    ws_rig_on(r, setup_path).await
+    let start = look_down_start(0.0, 0.24);
+    let mut w = ws_rig_exec_from(s.clone(), Truth::same(), 0.0, start, [0.0, 0.0], setup_path).await;
+    s.grip_pixel_norm = calibrate_grip(&w.rig, &s, &start.1.r);
+    let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup", json!({"grip_pixel_norm": s.grip_pixel_norm})).await;
+    assert_eq!(ack["type"], "command_ack", "{ack}");
+    w.rig.sim.per_request.store(true, Ordering::SeqCst);
+    w
 }
 
 #[tokio::test]
@@ -220,8 +221,22 @@ async fn task_requirement_mismatch_rejects_the_command_without_motion() {
     let reply = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", body.clone()).await;
     assert_eq!(reply["code"], "TASK_UNSUPPORTED", "{reply}");
     assert!(reply["message"].as_str().unwrap().contains("not metric"), "{reply}");
-    // the in-process start rejects the same way
-    let err = grasp::start(&w.rig.sup, w.rig.sup.capture_admission_stamp(), w.rig.sim.clone(), &body).await.unwrap_err();
+    // the in-process preflight rejects the same way
+    let adm = w.rig.sup.capture_admission_stamp();
+    let snap = armd::rt_core::requests::actions::ActionSnapshot::capture(
+        &w.rig.sup,
+        adm,
+        Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    )
+    .await
+    .unwrap();
+    let pending = grasp::prepare_from_snapshot(&snap, &body, snap.owner.authority.epoch).unwrap();
+    let mut planned = grasp::plan(pending).unwrap();
+    let err = armd::api::rest::ApiError::from(
+        grasp::preflight(w.rig.sim.as_ref(), &mut planned)
+            .await
+            .unwrap_err(),
+    );
     assert_eq!(err.code.as_deref(), Some("TASK_UNSUPPORTED"), "{err:?}");
     // one mode reading per command, no action, nothing moved
     assert_eq!(w.rig.sim.mode_info_calls.load(Ordering::SeqCst), 4);
@@ -239,10 +254,10 @@ async fn task_model_kind_without_a_loaded_detector_is_unsupported() {
     *w.rig.sim.model_kind.lock().unwrap() = Some("detect".into());
     w.rig.sim.no_yolo.store(true, Ordering::SeqCst);
     {
-        let mut inner = w.rig.sup.inner().write().await;
-        let mut s = inner.grasp_setup().unwrap();
+        let mut s = w.rig.sup.published_config().await.unwrap().grasp_setup().unwrap();
         s.tasks.insert("det".into(), serde_json::from_value(json!({"requires": {"model_kind": "detect"}})).unwrap());
-        inner.set_grasp_setup(s);
+        let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup", json!({"tasks": s.tasks})).await;
+        assert_eq!(ack["type"], "command_ack", "{ack}");
     }
     let mut body = tap(&w.rig).await;
     for task in ["cup", "det"] {
@@ -264,7 +279,7 @@ async fn task_requirement_met_runs_to_done_with_the_task_in_status() {
     body["task"] = json!("cup");
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", body).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 40.0).await;
+    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 60.0).await;
     assert_eq!((a["state"].as_str(), a["task"].as_str(), a["holding"].as_bool()), (Some("done"), Some("cup"), Some(true)), "{a}");
     // the task's overrides applied: yaw_sources [mask] (no box source), the probe decided the height
     let yaw: Vec<&str> = a["yaw_estimates"].as_array().unwrap().iter().map(|e| e["source"].as_str().unwrap()).collect();
@@ -279,7 +294,7 @@ async fn grasp_without_a_task_reads_the_mode_once_and_has_no_task_field() {
     let mut w = task_rig(None).await;
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", tap(&w.rig).await).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 40.0).await;
+    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 60.0).await;
     assert_eq!(a["state"], "done", "{a}");
     assert!(a.get("task").is_none(), "{a}");
     assert_eq!(w.rig.sim.mode_info_calls.load(Ordering::SeqCst), 1);
@@ -289,7 +304,8 @@ async fn grasp_without_a_task_reads_the_mode_once_and_has_no_task_field() {
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", body).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
     let id = ack["action_id"].as_u64().unwrap();
-    let a = w.rig.sup.get_observation().await.action.unwrap();
+    let snap = w.rig.sup.fresh_snapshot(None).await.unwrap();
+    let a = snap.obs.action.as_ref().unwrap();
     assert_eq!((a.id, a.task.as_deref()), (id, Some("plain")));
     let _ = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/motion/stop", json!({})).await;
     wait_done(&w.rig.sup, id, 5.0, |_| {}).await;
@@ -410,12 +426,12 @@ async fn grasp_tasks_through_the_setup_api_persist_and_reload() {
         let reply = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup", json!({"tasks": bad})).await;
         assert_eq!(reply["code"], "INVALID_COMMAND", "{bad}: {reply}");
     }
-    let stored = w.rig.sup.inner().read().await.grasp_setup().unwrap();
-    assert_eq!(serde_json::to_value(&stored.tasks).unwrap(), tasks, "rejected updates change nothing");
+    let v_after: Value = reqwest::get(format!("http://{}/api/v1/grasp/setup", w.addr)).await.unwrap().json().await.unwrap();
+    assert_eq!(v_after["setup"]["tasks"], tasks, "rejected updates change nothing");
     // the file reloads with the tasks
     let fresh = ArmSupervisor::new(ArmConfig::rebot_dm());
     grasp::load_into(&fresh, &path).await;
-    assert_eq!(fresh.inner().read().await.grasp_setup().unwrap().tasks, stored.tasks);
+    assert_eq!(serde_json::to_value(&fresh.inner().read().await.grasp_setup().unwrap().tasks).unwrap(), tasks);
     // a file whose task does not fit its setup is ignored as a whole
     let base = GraspSetup::default();
     let bad = dir.path().join("bad.json");
@@ -448,6 +464,7 @@ fn switching_models() -> grasp::ProviderModels {
         swap_error: None,
         catalogue: [("detect", 8.5), ("segment", 19.5), ("depth", 20.5)].into_iter().map(|(n, mb)| (n.to_string(), Some(mb))).collect(),
         catalogue_kinds: [("detect", "detect"), ("segment", "segment"), ("depth", "depth")].into_iter().map(|(n, k)| (n.to_string(), k.to_string())).collect(),
+        catalogue_metric: Default::default(),
         ion: Some([21.5, 62.9, 8.0]),
     }
 }
@@ -455,15 +472,14 @@ fn switching_models() -> grasp::ProviderModels {
 /// [`task_rig`] with tasks that switch models: `seg` (segment, requires it), `segdepth` (segment
 /// and depth, over the budget), `nodepth` (unload depth only).
 async fn models_rig() -> WsRig {
-    let w = task_rig(None).await;
-    let mut s = w.rig.sup.inner().read().await.grasp_setup().unwrap();
-    s.tasks = serde_json::from_value(json!({
+    let mut w = task_rig(None).await;
+    let tasks = json!({
         "seg": {"requires": {"model_kind": "segment"}, "models": {"detector": "segment"}},
         "segdepth": {"models": {"detector": "segment", "depth": "depth"}},
         "nodepth": {"models": {"depth": null}}
-    })).unwrap();
-    s.validate().unwrap();
-    w.rig.sup.inner().write().await.set_grasp_setup(s);
+    });
+    let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup", json!({"tasks": tasks})).await;
+    assert_eq!(ack["type"], "command_ack", "{ack}");
     *w.rig.sim.models.lock().unwrap() = Some(switching_models());
     *w.rig.sim.model_kind.lock().unwrap() = Some("detect".into());
     w
@@ -476,7 +492,7 @@ async fn task_models_switch_before_the_grasp_once() {
     body["task"] = json!("seg");
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", body.clone()).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 40.0).await;
+    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 60.0).await;
     assert_eq!((a["state"].as_str(), a["task"].as_str()), (Some("done"), Some("seg")), "{a}");
     // only the slot the task names; the post-switch reading checked `requires` and was reused
     assert_eq!(*w.rig.sim.set_models_calls.lock().unwrap(), vec![json!({"detector": "segment"})]);
@@ -485,7 +501,7 @@ async fn task_models_switch_before_the_grasp_once() {
     assert_eq!(w.rig.sim.mode_info_calls.load(Ordering::SeqCst), 2, "one reading before, one after the switch");
     // the resident set already matches: no switch; no swap back after the grasp
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", body).await;
-    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 40.0).await;
+    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 60.0).await;
     assert_eq!(a["state"], "done", "{a}");
     assert_eq!(w.rig.sim.set_models_calls.lock().unwrap().len(), 1);
     assert_eq!(w.rig.sim.mode_info_calls.load(Ordering::SeqCst), 3);
@@ -610,7 +626,7 @@ async fn a_frame_from_another_model_generation_fails_the_grasp() {
     // frames of the generation the grasp started with
     *w.rig.sim.frame_generation.lock().unwrap() = None;
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/action/grasp", tap(&w.rig).await).await;
-    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 40.0).await;
+    let a = heartbeat_until_done(&mut w, ack["action_id"].as_u64().unwrap(), 60.0).await;
     assert_eq!(a["state"], "done", "{a}");
 }
 

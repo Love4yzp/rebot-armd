@@ -72,12 +72,33 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+pub mod evidence_store;
+mod footprint_select;
+mod height_range;
+mod pgm;
+mod timing;
+
+pub use evidence_store::{MultiviewEvidenceRecord, MultiviewEvidenceStore};
+pub use footprint_select::{
+    footprint_value, object_result, object_value, silhouettes, view_silhouette, ObjectResult,
+    SilInput, ViewSilhouette,
+};
+pub use height_range::{
+    compute, compute_full, compute_full_with_max_height, Computed, MAX_HEIGHT_M,
+};
+pub use pgm::{encode_pgm, parse_pgm, write_pgm};
+use pgm::exact_camera_dims;
+pub use timing::{
+    feedback_cadence, overlap_ms, timing_value, timings_value, RunTiming, ViewTiming,
+};
+use timing::settle;
+
 use crate::grasp::{self, CamModel, Detection, DetectionSource, GraspSetup};
 use crate::kinematics::{self, Pose, Vec3};
 use crate::macro_action::{arm_fail, fail, MacroCtx, Stop, POLL};
 use crate::motion::{self, MotionError, PathOpts};
 use crate::mview_stereo::{self, Camera, Gray, Params, View};
-use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
+use crate::supervisor::{ArmError, ArmSupervisor};
 
 pub const PATH: &str = "/api/v1/action/measure_multiview";
 pub const MIN_VIEWS: usize = 2;
@@ -93,10 +114,12 @@ pub const DEFAULT_SPEED_SCALE: f64 = 0.3;
 /// stillness rule on new feedback samples and the bracket check, 1.0 s gave no `MOVED` in 2 orbit
 /// runs on 1.5.0-rc4 (settle 2.8 s instead of 4.7 s per run, same sizes); default 1.0 s since then.
 pub const MIN_SETTLE_S: f64 = 1.0;
-/// Bounds of the request's `settle_min_s` (the wait above at the view poses; default
-/// [`MIN_SETTLE_S`]), for tuning it on the real arm. The still windows and the bracket check apply
-/// whatever its value; a shorter wait trades time for more `MOVED` retries.
+/// Bounds of the request's `settle_min_s` (legacy alias; default [`MIN_SETTLE_S`]).
 pub const SETTLE_MIN_S: [f64; 2] = [0.5, 3.0];
+/// Bounds of the request's `settle_dwell_s` (fixed post-motion dwell before the still windows;
+/// default [`MIN_SETTLE_S`] = 1.0 s; `0.0` = stillness gate only). The still windows and bracket
+/// check still apply whatever its value.
+pub const SETTLE_DWELL_S: [f64; 2] = [0.0, 3.0];
 /// After the trigger: a snapshot equal to the one before the trigger is polled again every
 /// [`REFRESH_POLL`], for at most [`REFRESH_MAX`] (real B601-DM, 2026-11-22: the snapshot changed
 /// 0.03-0.08 s after the trigger returned, and up to 1.1 s later when it was not the trigger's frame;
@@ -146,7 +169,7 @@ pub const BRACKET_RAD: f32 = 0.002;
 pub const BRACKET_REFINED_RAD: f32 = 0.005;
 pub const SNAPSHOT_TRIES: usize = 3;
 pub const SNAPSHOT_GAP_RETRY: Duration = Duration::from_millis(500);
-pub const FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
+pub use crate::driver::common::feedback::FEEDBACK_MAX_AGE;
 /// Maximum time to wait after a gray frame fetch for every arm joint to receive fresh hardware
 /// feedback (`ts >= fetch_completed`) before failing with `STALE_TELEMETRY`.
 pub const FEEDBACK_WAIT_MAX: Duration = Duration::from_millis(500);
@@ -332,8 +355,12 @@ pub struct Request {
     /// Write a debug bundle ([`debug_dir`]).
     pub debug: bool,
     pub pose_refine: PoseRefine,
-    /// Minimum wait after a view motion before the still windows ([`SETTLE_MIN_S`]).
+    /// Minimum wait after a view motion before the still windows ([`SETTLE_MIN_S`] / [`SETTLE_DWELL_S`]).
     pub settle_min_s: f64,
+    /// Fixed dwell after a view motion before the still windows ([`SETTLE_DWELL_S`], default 1.0; 0 = stillness gate only).
+    pub settle_dwell_s: f64,
+    /// Optional upper bound cap for the in-box depth sweep above the table plane ([`MAX_HEIGHT_M`]); can only narrow geometry.
+    pub max_height_m: Option<f64>,
 }
 
 fn num(o: &Map<String, Value>, key: &str, default: f64, lo: f64, hi: f64) -> Result<f64, ArmError> {
@@ -347,7 +374,7 @@ fn num(o: &Map<String, Value>, key: &str, default: f64, lo: f64, hi: f64) -> Res
 pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
     let empty = Map::new();
     let o = match body { Value::Null => &empty, Value::Object(o) => o, _ => return Err(invalid("Command body must be an object")) };
-    const KEYS: [&str; 12] = ["label", "min_score", "target", "motion", "axes", "views", "baseline_m", "speed_scale", "return_to_start", "debug", "pose_refine", "settle_min_s"];
+    const KEYS: [&str; 14] = ["label", "min_score", "target", "motion", "axes", "views", "baseline_m", "speed_scale", "return_to_start", "debug", "pose_refine", "settle_min_s", "settle_dwell_s", "max_height_m"];
     if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) { return Err(invalid(format!("unknown field {k} ({})", KEYS.join(", ")))); }
     let label = match o.get("label") {
         None | Some(Value::Null) => None,
@@ -404,6 +431,21 @@ pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
         Some(_) => return Err(invalid("pose_refine must be \"auto\", \"aruco\" or \"off\"")),
     };
 
+    let has_settle_min = matches!(o.get("settle_min_s"), Some(v) if !v.is_null());
+    let has_settle_dwell = matches!(o.get("settle_dwell_s"), Some(v) if !v.is_null());
+    if has_settle_min && has_settle_dwell {
+        return Err(invalid("specify settle_dwell_s or settle_min_s, not both"));
+    }
+    let settle_dwell_s = if has_settle_dwell {
+        num(o, "settle_dwell_s", MIN_SETTLE_S, SETTLE_DWELL_S[0], SETTLE_DWELL_S[1])?
+    } else {
+        num(o, "settle_min_s", MIN_SETTLE_S, SETTLE_MIN_S[0], SETTLE_MIN_S[1])?
+    };
+    let max_height_m = match o.get("max_height_m") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(num(o, "max_height_m", MAX_HEIGHT_M[1], MAX_HEIGHT_M[0], MAX_HEIGHT_M[1])?),
+    };
+
     Ok(Request {
         label,
         min_score: num(o, "min_score", 0.3, 0.0, 1.0)?,
@@ -411,7 +453,9 @@ pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
         baseline_m: num(o, "baseline_m", DEFAULT_BASELINE_M, BASELINE_M[0], BASELINE_M[1])?,
         speed_scale: num(o, "speed_scale", DEFAULT_SPEED_SCALE, SPEED_SCALE[0], SPEED_SCALE[1])?,
         return_to_start, debug, pose_refine,
-        settle_min_s: num(o, "settle_min_s", MIN_SETTLE_S, SETTLE_MIN_S[0], SETTLE_MIN_S[1])?,
+        settle_min_s: settle_dwell_s,
+        settle_dwell_s,
+        max_height_m,
     })
 }
 
@@ -549,51 +593,17 @@ pub fn decode_frame_rgb(jpeg: &[u8], size: [f64; 2]) -> Result<mview_stereo::foo
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub request: Request,
+    pub boot_id: u64,
+    pub lease_generation: u64,
     pub epoch: u64,
     pub workspace_revision: u64,
     pub calibration_revision: u64,
-    pub setup: GraspSetup,
-    pub cam: CamModel,
-    pub tcp_offset: [f64; 3],
-    /// Commanded joints at the start (all joints).
-    pub start: Vec<f32>,
-    pub arm_dof: usize,
-    pub deadline_s: f64,
-}
-
-/// Check the run under the lock.
-pub fn prepare(inner: &SupervisorInner, body: &Value, epoch: u64) -> Result<Plan, ArmError> {
-    inner.check_commissioning_for_ordinary_motion("measure_multiview")?;
-    let request = parse_request(body)?;
-    if epoch != inner.safety.epoch_id() {
-        return Err(crate::safety::SafetyError::EpochMismatch { expected: inner.safety.epoch_id(), received: epoch }.into());
-    }
-    let Some(setup) = inner.grasp_setup() else {
-        return Err(MotionError::Unsupported("measure_multiview needs a profile with kinematics, a gripper policy and a grasp setup (camera intrinsics)".into()).into());
-    };
-    inner.plan_input()?;
-    if !inner.is_torqued { return Err(crate::safety::SafetyError::NotArmed(inner.safety.state().clone()).into()); }
-    crate::motion::check_start_planning_limits_f32(
-        &inner.commanded_positions,
-        &inner.config.limits,
-        crate::model::PlanningScope::arm_only(&inner.config),
-        Some(0.0),
-    )?;
-    let cam = CamModel::assumed(&inner.config.arm_model, &setup, &inner.config.camera_mount);
-    // bound: per view one joint move (up to 2 rad at the slowest planning speed), settle, captures
-    let vmin = inner.planning_limits().iter().take(inner.config.arm_dof()).map(|l| l.max_velocity).fold(f32::INFINITY, f32::min).max(0.05);
-    let move_s = 2.0 / (f64::from(vmin) * request.speed_scale) + crate::motion::SETTLE_MAX_S;
-    // a snapshot takes at most 3 s (3.5 s budgeted); per try: the triggers, the refresh polls
-    // (the last one may start just before REFRESH_MAX) and the retry gap
-    let try_s = SNAPSHOT_GAP_RETRY.as_secs_f64() + TRIGGERS as f64 * (TRIGGER_WAIT_MS as f64 / 1000.0 + 2.0)
-        + 3.5 + REFRESH_MAX.as_secs_f64() + 3.5;
-    let capture_s = max_settle_s(request.settle_min_s) + 3.5 + SNAPSHOT_TRIES as f64 * try_s;
-    let moves = request.views + 1 + 2 * FALLBACK_SCALES.len();
-    let deadline_s = moves as f64 * move_s + request.views as f64 * capture_s + 30.0;
-    Ok(Plan {
-        request, epoch, workspace_revision: inner.workspace_revision, calibration_revision: inner.calibration_revision,
-        setup, cam, tcp_offset: inner.config.tcp_offset, start: inner.commanded_positions.clone(), arm_dof: inner.config.arm_dof(), deadline_s,
-    })
+    pub poses_revision: u64,
+    pub grasp_setup_revision: u64,
+    pub gripper_calib_revision: u64,
+    pub power_budget_revision: u64,
+    pub setup: GraspSetup, pub cam: CamModel, pub tcp_offset: [f64; 3],
+    pub start: Vec<f32>, pub arm_dof: usize, pub deadline_s: f64,
 }
 
 /// Prepare a `measure_multiview` run from a published [`ActionSnapshot`] (0 `SupervisorLock` on
@@ -653,9 +663,11 @@ pub fn prepare_from_snapshot(
     let deadline_s = moves as f64 * move_s + request.views as f64 * capture_s + 30.0;
     Ok(Plan {
         request,
+        boot_id: snap.owner.boot.0,
+        lease_generation: snap.owner.authority.lease_generation,
         epoch,
-        workspace_revision: snap.env.workspace_revision,
-        calibration_revision: snap.env.calibration_revision,
+        workspace_revision: snap.env.workspace_revision, calibration_revision: snap.env.calibration_revision, poses_revision: snap.env.poses_revision,
+        grasp_setup_revision: snap.env.grasp_setup_revision, gripper_calib_revision: snap.env.gripper_calib_revision, power_budget_revision: snap.env.power_budget_revision,
         setup,
         cam,
         tcp_offset: snap.env.config.tcp_offset,
@@ -820,67 +832,6 @@ fn spawn_measure_worker(
     (id, deadline_s)
 }
 
-/// Begin the action under a short write lock through the single owner-side
-/// [`crate::rt_core::requests::actions::install_begin_macro`] function and spawn its orchestrator.
-pub fn begin_with_stamp(
-    inner: &mut SupervisorInner,
-    stamp: crate::supervisor::AdmissionStamp,
-    sup: &Arc<ArmSupervisor>,
-    plan: Plan,
-    source: Arc<dyn DetectionSource>,
-) -> Result<(u64, f64), ArmError> {
-    use crate::rt_core::requests::actions::{
-        install_begin_macro, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
-    };
-    let vision_guard = crate::vision_detector::try_begin_vision_action()?;
-    let deadline_at = Instant::now() + Duration::from_secs_f64(plan.deadline_s);
-    let spec = begin_macro_spec(&plan, inner.boot_id, deadline_at);
-    let action_stamp = ActionStamp {
-        arm: inner.core.id(),
-        boot: inner.boot_id,
-        admission: stamp,
-        config_revision: plan.workspace_revision,
-        calibration_revision: Some(plan.calibration_revision),
-        poses_revision: None,
-        sequences_revision: None,
-        grasp_setup_revision: None,
-        gripper_calib_revision: None,
-        power_budget_revision: None,
-        parent_generation: 0,
-        deadline: Instant::now() + DEFAULT_ACTION_DEADLINE,
-    };
-    let owner_ctx = OwnerCheckCtx::for_legacy(inner);
-    let id = install_begin_macro(inner, &action_stamp, &owner_ctx, &spec, None, None)
-        .map_err(|r| r.into_arm_error(inner))?;
-    Ok(spawn_measure_worker(sup, id, plan, source, stamp, deadline_at, vision_guard))
-}
-
-/// Begin the action and spawn its orchestrator. Returns (action id, deadline bound s).
-pub fn begin(admitted: crate::supervisor::Admitted<'_>, sup: &Arc<ArmSupervisor>, plan: Plan, source: Arc<dyn DetectionSource>) -> Result<(u64, f64), ArmError> {
-    let deadline_at = Instant::now() + Duration::from_secs_f64(plan.deadline_s);
-    let (inner, proof) = admitted.consume()?;
-    let stamp = proof.stamp();
-    if inner.safety.epoch_id() != plan.epoch {
-        return Err(crate::safety::SafetyError::EpochMismatch {
-            expected: inner.safety.epoch_id(),
-            received: plan.epoch,
-        }
-        .into());
-    }
-    let vision_guard = crate::vision_detector::try_begin_vision_action()?;
-    let spec = begin_macro_spec(&plan, inner.boot_id, deadline_at);
-    let ws_rev = plan.workspace_revision;
-    let id = crate::rt_core::requests::actions::install_begin_macro_with_proof(
-        inner,
-        &proof,
-        &spec,
-        Some(ws_rev),
-        None,
-        None,
-    )?;
-    Ok(spawn_measure_worker(sup, id, plan, source, stamp, deadline_at, vision_guard))
-}
-
 /// Alive, nothing the run was checked against changed, telemetry fresh, torque on.
 async fn recheck(ctx: &MacroCtx, plan: &Plan) -> Result<(), Stop> {
     if ctx.is_executor() {
@@ -1015,89 +966,6 @@ async fn sample_fresh_after(
     }
 }
 
-/// Wait until the arm is still (see [`STILL_WINDOW`]): `min_s`, then sliding windows until
-/// `min_s` + ([`MAX_SETTLE_S`] - [`MIN_SETTLE_S`]). Returns the seconds it took. The start view
-/// passes 0 (the arm stood at the start pose before the action; the still windows and the
-/// bracket check still apply), the view poses the request's `settle_min_s` (default [`MIN_SETTLE_S`]).
-async fn settle(ctx: &MacroCtx, plan: &Plan, min_s: f64) -> Result<f64, Stop> {
-    let t0 = Instant::now();
-    let until = t0 + Duration::from_secs_f64(min_s);
-    let max_s = max_settle_s(min_s);
-    while Instant::now() < until {
-        ctx.check().await?;
-        tokio::time::sleep(POLL).await;
-    }
-    recheck(ctx, plan).await?;
-    let arm = arm_joint_indices_ctx(ctx).await;
-    let mut win: std::collections::VecDeque<(Vec<f32>, Vec<f32>)> = std::collections::VecDeque::new();
-    // the sequence counters of the last sample taken (the first read only sets them): a sample
-    // enters the window only when every arm joint has new feedback since the previous one, so the
-    // window holds STILL_WINDOW distinct samples, never re-reads of a cached one
-    let mut last_seqs: Option<Vec<u64>> = None;
-    // per arm joint: the sequence counter at the start of the still rule and the largest feedback
-    // age seen (for the failure's diagnostics)
-    let t_rule = Instant::now();
-    let mut first_seqs: Option<Vec<u64>> = None;
-    let mut cur_seqs: Vec<u64> = Vec::new();
-    let mut max_age_ms: Vec<f64> = vec![0.0; arm.len()];
-    loop {
-        ctx.check().await?;
-        let (pos, vel, instants, seqs) = if ctx.is_executor() {
-            if let Some(s) = ctx.sup.hub().latest() {
-                let instants = arm
-                    .iter()
-                    .map(|&i| s.rt.feedback_instants.get(i).copied().flatten())
-                    .collect();
-                let seqs = arm
-                    .iter()
-                    .map(|&i| s.rt.feedback_seqs.get(i).copied().unwrap_or(0))
-                    .collect();
-                (s.rt.positions.clone(), s.rt.velocities.clone(), instants, seqs)
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            }
-        } else {
-            ctx.sup.arm_feedback_snapshot(&arm).await
-        };
-        let now = Instant::now();
-        for (m, t) in max_age_ms.iter_mut().zip(&instants) {
-            let age = t.map_or(f64::INFINITY, |t| now.saturating_duration_since(t).as_secs_f64() * 1000.0);
-            *m = m.max(age);
-        }
-        if first_seqs.is_none() { first_seqs = Some(seqs.clone()); }
-        cur_seqs.clone_from(&seqs);
-        if last_seqs.as_deref().is_some_and(|prev| feedback_advanced(prev, &seqs)) {
-            win.push_back((pos, vel));
-            if win.len() > STILL_WINDOW { win.pop_front(); }
-        }
-        if last_seqs.as_deref().is_none_or(|prev| feedback_advanced(prev, &seqs)) { last_seqs = Some(seqs); }
-        if win.len() == STILL_WINDOW && is_still(&win, &arm) { return Ok(t0.elapsed().as_secs_f64()); }
-        if t0.elapsed().as_secs_f64() > max_s {
-            let span_s = t_rule.elapsed().as_secs_f64();
-            let first = first_seqs.clone().unwrap_or_default();
-            let joints: Vec<Value> = arm.iter().enumerate().map(|(k, &j)| {
-                let n = cur_seqs.get(k).zip(first.get(k)).map_or(0, |(c, f)| c.wrapping_sub(*f));
-                json!({"joint": j + 1, "updates": n, "rate_hz": (n as f64 / span_s.max(1e-3) * 10.0).round() / 10.0,
-                    "max_age_ms": if max_age_ms[k].is_finite() { json!(max_age_ms[k].round()) } else { Value::Null }})
-            }).collect();
-            let summary: Vec<String> = joints.iter().map(|v| format!("J{} {} ({} Hz, max age {} ms)", v["joint"], v["updates"], v["rate_hz"], v["max_age_ms"])).collect();
-            // the window never filled: too few samples with new feedback on every arm joint to
-            // judge rest (a stalled or slow joint), not an arm seen moving
-            let code = if win.len() < STILL_WINDOW { "FEEDBACK_SLOW" } else { "NOT_SETTLED" };
-            let raw = json!({"code": code, "max_settle_s": max_s, "rule_s": (span_s * 100.0).round() / 100.0, "window_samples": win.len(),
-                "window_needed": STILL_WINDOW, "joints": joints});
-            ctx.sup.record_action_measurement(ctx.id, json!({"why": code, "settle": raw})).await;
-            let msg = if code == "FEEDBACK_SLOW" {
-                format!("arm joint feedback too slow to judge rest within {max_s} s: {} of {STILL_WINDOW} samples with new feedback on every arm joint; feedback updates per joint over {span_s:.2} s: {}", win.len(), summary.join(", "))
-            } else {
-                format!("the arm did not come to rest within {max_s} s (median |velocity| <= {STILL_VEL} rad/s and range <= {STILL_RANGE_RAD} rad over {STILL_WINDOW} samples with new feedback; {} taken); feedback updates per joint over {span_s:.2} s: {}", win.len(), summary.join(", "))
-            };
-            return Err(fail(code, msg));
-        }
-        tokio::time::sleep(STILL_SAMPLE).await;
-    }
-}
-
 /// Every arm joint's feedback sequence counter moved on from `prev` (a new hardware sample per
 /// joint, not a re-read of the cached one).
 pub fn feedback_advanced(prev: &[u64], cur: &[u64]) -> bool {
@@ -1178,66 +1046,6 @@ fn tracked_spread(a: &[f32], between: &[Vec<f32>], b: &[f32], arm: &[usize]) -> 
     bracket_range(&all, arm)
 }
 
-/// Wall-clock phases of one view (ms), `views[].timing`: the view motion including its planning
-/// and refused fallback plans (0 for the start view), the settle wait, the time inside detection
-/// triggers and inside frame fetches (gray frame, or the snapshot before the trigger plus the wait
-/// for the refreshed one), all tries summed, and the capture from the end of the settle wait to the
-/// accepted frame (triggers, fetches, bracket samples, retry gaps, decode).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ViewTiming {
-    pub motion_ms: f64,
-    pub settle_ms: f64,
-    pub trigger_ms: f64,
-    pub fetch_ms: f64,
-    pub capture_ms: f64,
-}
-
-impl ViewTiming {
-    pub fn to_json(&self) -> Value {
-        let r1 = |x: f64| (x * 10.0).round() / 10.0;
-        json!({"motion_ms": r1(self.motion_ms), "settle_ms": r1(self.settle_ms), "trigger_ms": r1(self.trigger_ms),
-            "fetch_ms": r1(self.fetch_ms), "capture_ms": r1(self.capture_ms)})
-    }
-}
-
-/// Wall-clock phases of the action (ms), `measurement.timing`.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RunTiming {
-    /// `GET /api/mode` of the vision provider (and the camera hold, when used).
-    pub negotiate_ms: f64,
-    /// The start view: settle check, trigger and fetch, until the target is picked.
-    pub detect_ms: f64,
-    /// From the start capture to the last view capture (motions, settles, captures).
-    pub views_ms: f64,
-    /// The return to the start joints (0 without `return_to_start`).
-    pub return_ms: f64,
-    /// The reconstruction (in `spawn_blocking`), and how much of it ran during the return.
-    pub compute_ms: f64,
-    pub overlap_ms: f64,
-    /// From the start of the run until the measurement is complete (after the return and the
-    /// reconstruction; the debug bundle is written afterwards).
-    pub total_ms: f64,
-}
-
-/// Length (ms) of the intersection of two time intervals.
-pub fn overlap_ms(a: (Instant, Instant), b: (Instant, Instant)) -> f64 {
-    let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
-    if hi > lo { (hi - lo).as_secs_f64() * 1000.0 } else { 0.0 }
-}
-
-/// `measurement.timing`: the action phases and the per-view phases summed over the views.
-pub fn timing_value(run: &RunTiming, views: &[ViewTiming]) -> Value {
-    let r1 = |x: f64| (x * 10.0).round() / 10.0;
-    let sum = |f: fn(&ViewTiming) -> f64| r1(views.iter().map(f).sum::<f64>());
-    json!({
-        "negotiate_ms": r1(run.negotiate_ms), "detect_ms": r1(run.detect_ms), "views_ms": r1(run.views_ms),
-        "motion_ms": sum(|v| v.motion_ms), "settle_ms": sum(|v| v.settle_ms), "trigger_ms": sum(|v| v.trigger_ms),
-        "fetch_ms": sum(|v| v.fetch_ms), "capture_ms": sum(|v| v.capture_ms),
-        "return_ms": r1(run.return_ms), "compute_ms": r1(run.compute_ms), "compute_return_overlap_ms": r1(run.overlap_ms),
-        "total_ms": r1(run.total_ms),
-    })
-}
-
 /// One view's capture.
 struct Capture {
     offset: [f64; 2],
@@ -1245,6 +1053,7 @@ struct Capture {
     img: Gray,
     frame_source: FrameSource,
     instance_id: Option<String>,
+    model_generation: Option<u64>,
     frame_id: u64,
     detections: Vec<Detection>,
     decode_ms: f64,
@@ -1335,7 +1144,8 @@ async fn capture_gray(
     markers: bool,
     min_settle_s: f64,
 ) -> Result<Capture, Stop> {
-    let settle_s = settle(ctx, plan, min_settle_s).await?;
+    let settle_timing = settle(ctx, plan, min_settle_s).await?;
+    let settle_s = settle_timing.total_s;
     let t_cap = Instant::now();
     let (mut trig_total_ms, mut fetch_total_ms) = (0.0, 0.0);
     let arm = arm_joint_indices_ctx(ctx).await;
@@ -1367,6 +1177,7 @@ async fn capture_gray(
                 trig = Some((r, t_a, a, track, age_a_ms, call_ms));
                 break;
             }
+            retry_reasons.push("trigger_timeout".into());
         }
         let (trig, t_a, a, track, age_a_ms, trigger_ms) =
             trig.ok_or_else(|| fail("DETECTION_UNAVAILABLE", format!("no detection frame in {TRIGGERS} triggers")))?;
@@ -1432,14 +1243,15 @@ async fn capture_gray(
         tries.push((spread, joint));
         if spread <= bracket_limit {
             let mean: Vec<f32> = a.iter().zip(&b).map(|(x, y)| 0.5 * (x + y)).collect();
-            got = Some((gray, instance_id, mean, a, b, trig, trigger_ms, frame_fetch_ms, bracket_duration_ms, feedback_wait_b_ms, age_a_ms, age_b_ms));
+            let frame_exposure_age_ms = Some(t_b.saturating_duration_since(trig.frame.captured_at).as_secs_f64() * 1000.0);
+            got = Some((gray, instance_id, mean, a, b, trig, trigger_ms, frame_fetch_ms, bracket_duration_ms, feedback_wait_b_ms, age_a_ms, age_b_ms, frame_exposure_age_ms));
             break;
         }
         retry_reasons.push("moved".into());
         last_acq_err = None;
     }
 
-    let Some((gray, instance_id, joints, bracket_a, bracket_b, mut trig, trigger_ms, frame_fetch_ms, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms)) = got else {
+    let Some((gray, instance_id, joints, bracket_a, bracket_b, mut trig, trigger_ms, frame_fetch_ms, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms, frame_exposure_age_ms)) = got else {
         if let Some(err) = last_acq_err {
             return Err(fail("DETECTION_UNAVAILABLE", err));
         }
@@ -1452,15 +1264,33 @@ async fn capture_gray(
         .ok_or_else(|| fail("INTERNAL", "no FK pose for the measured joints"))?;
     rescale_markers_and_frame(plan, &mut trig.frame, &mut trig.markers);
     let convert_ms = trig.gray_ms.or(Some(gray.convert_ms));
+    let retry_count = retry_reasons.len();
+    let timing = ViewTiming {
+        motion_ms: 0.0,
+        ik_plan_ms: 0.0,
+        travel_ms: 0.0,
+        settle_ms: settle_s * 1000.0,
+        dwell_ms: settle_timing.dwell_ms,
+        stillness_gate_ms: settle_timing.stillness_gate_ms,
+        feedback_cadence_hz: settle_timing.feedback_cadence_hz,
+        feedback_sample_period_ms: settle_timing.feedback_sample_period_ms,
+        frame_exposure_age_ms,
+        trigger_ms: trig_total_ms,
+        detection_ms: trig_total_ms,
+        fetch_ms: fetch_total_ms,
+        capture_ms: t_cap.elapsed().as_secs_f64() * 1000.0,
+        retry_count,
+        retry_reasons: retry_reasons.clone(),
+    };
     Ok(Capture {
         offset, pose, img: gray.img, frame_source: FrameSource::Gray, instance_id: Some(instance_id),
+        model_generation: trig.frame.model_generation,
         frame_id: trig.frame.frame_id, detections: trig.frame.detections, decode_ms: 0.0,
         frame_fetch_ms, gray_convert_ms: convert_ms, parse_ms: gray.parse_ms, shift_px, margin_px,
         joints, bracket: [bracket_a, bracket_b], snapshot_tries: tries.iter().map(|t| t.0).collect(),
         retry_reasons, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms,
         settle_s, trigger_ms, snapshot_wait_ms: 0.0, snapshot_polls: 0, jpeg: None, markers: trig.markers, selected: None,
-        timing: ViewTiming { motion_ms: 0.0, settle_ms: settle_s * 1000.0, trigger_ms: trig_total_ms, fetch_ms: fetch_total_ms,
-            capture_ms: t_cap.elapsed().as_secs_f64() * 1000.0 },
+        timing,
     })
 }
 
@@ -1475,7 +1305,8 @@ async fn capture_snapshot(
     markers: bool,
     min_settle_s: f64,
 ) -> Result<Capture, Stop> {
-    let settle_s = settle(ctx, plan, min_settle_s).await?;
+    let settle_timing = settle(ctx, plan, min_settle_s).await?;
+    let settle_s = settle_timing.total_s;
     let t_cap = Instant::now();
     let snap = || async { src.snapshot_jpeg().await.map_err(|e| source_fail(format!("snapshot: {e}"))) };
     // possibly a frame from before the motion settled (the idle camera runs at 1 fps)
@@ -1503,6 +1334,7 @@ async fn capture_snapshot(
                 frame = Some((f, t_a, a, track, age_a_ms, t_reply, (t_reply - t_trigger).as_secs_f64() * 1000.0));
                 break;
             }
+            retry_reasons.push("trigger_timeout".into());
         }
         let (frame, t_a, a, track, age_a_ms, t_reply, trigger_ms) =
             frame.ok_or_else(|| fail("DETECTION_UNAVAILABLE", format!("no detection frame in {TRIGGERS} triggers")))?;
@@ -1532,17 +1364,20 @@ async fn capture_snapshot(
         tries.push((spread, joint));
         if spread <= bracket_limit {
             let mean: Vec<f32> = a.iter().zip(&b).map(|(x, y)| 0.5 * (x + y)).collect();
-            got = Some((jpeg, mean, a, b, frame, trigger_ms, wait_ms, polls, bracket_duration_ms, feedback_wait_b_ms, age_a_ms, age_b_ms));
+            let frame_exposure_age_ms = Some(t_b.saturating_duration_since(frame.0.captured_at).as_secs_f64() * 1000.0);
+            got = Some((jpeg, mean, a, b, frame, trigger_ms, wait_ms, polls, bracket_duration_ms, feedback_wait_b_ms, age_a_ms, age_b_ms, frame_exposure_age_ms));
             break;
         }
         retry_reasons.push("moved".into());
         s0 = jpeg;
     }
-    let Some((jpeg, joints, bracket_a, bracket_b, (mut frame, mut marks), trigger_ms, snapshot_wait_ms, snapshot_polls, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms)) = got else {
+    let Some((jpeg, joints, bracket_a, bracket_b, (mut frame, mut marks), trigger_ms, snapshot_wait_ms, snapshot_polls, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms, frame_exposure_age_ms)) = got else {
         let mrad: Vec<String> = tries.iter().map(|(t, j)| format!("J{} {:.1}", j + 1, t * 1000.0)).collect();
         return Err(fail("MOVED", format!("the arm moved during {SNAPSHOT_TRIES} snapshots (largest joint change across each trigger and snapshot: {} mrad, limit {:.1})", mrad.join(", "), bracket_limit * 1000.0)));
     };
     recheck(ctx, plan).await?;
+    let instance_id = frame.instance_id.clone();
+    let model_generation = frame.model_generation;
     let pose = fk_pose_ctx(ctx, &joints)
         .await
         .ok_or_else(|| fail("INTERNAL", "no FK pose for the measured joints"))?;
@@ -1553,15 +1388,32 @@ async fn capture_snapshot(
     let (img, decode_ms) = tokio::task::spawn_blocking(move || { let t0 = Instant::now(); let r = decode_frame(&jpeg, size); (r, t0.elapsed().as_secs_f64() * 1000.0) }).await
         .map_err(|e| fail("INTERNAL", format!("decode task failed: {e}")))?;
     let img = img.map_err(|e| fail("DETECTION_UNAVAILABLE", e))?;
+    let retry_count = retry_reasons.len();
+    let timing = ViewTiming {
+        motion_ms: 0.0,
+        ik_plan_ms: 0.0,
+        travel_ms: 0.0,
+        settle_ms: settle_s * 1000.0,
+        dwell_ms: settle_timing.dwell_ms,
+        stillness_gate_ms: settle_timing.stillness_gate_ms,
+        feedback_cadence_hz: settle_timing.feedback_cadence_hz,
+        feedback_sample_period_ms: settle_timing.feedback_sample_period_ms,
+        frame_exposure_age_ms,
+        trigger_ms: trig_total_ms,
+        detection_ms: trig_total_ms,
+        fetch_ms: fetch_total_ms,
+        capture_ms: t_cap.elapsed().as_secs_f64() * 1000.0,
+        retry_count,
+        retry_reasons: retry_reasons.clone(),
+    };
     Ok(Capture {
-        offset, pose, img, frame_source: FrameSource::Snapshot, instance_id: None,
+        offset, pose, img, frame_source: FrameSource::Snapshot, instance_id, model_generation,
         frame_id: frame.frame_id, detections: frame.detections, decode_ms, frame_fetch_ms: 0.0,
         gray_convert_ms: None, parse_ms: 0.0, shift_px, margin_px, joints,
         bracket: [bracket_a, bracket_b], snapshot_tries: tries.iter().map(|t| t.0).collect(),
         retry_reasons, bracket_duration_ms, feedback_wait_b_ms, feedback_age_a_ms, feedback_age_b_ms,
         settle_s, trigger_ms, snapshot_wait_ms, snapshot_polls, jpeg: Some(keep), markers: marks, selected: None,
-        timing: ViewTiming { motion_ms: 0.0, settle_ms: settle_s * 1000.0, trigger_ms: trig_total_ms, fetch_ms: fetch_total_ms,
-            capture_ms: t_cap.elapsed().as_secs_f64() * 1000.0 },
+        timing,
     })
 }
 
@@ -1592,9 +1444,10 @@ fn pick_view_index(target: &Detection, min_score: f64, dets: &[Detection], shift
         .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i)| i)
 }
 
-/// Plan and run the joint-space move to the arm joints solving `goal`. The `bool` of the error
-/// is true when the motion was installed (a failure after the arm moved).
-async fn move_to_goal(ctx: &MacroCtx, plan: &Plan, phase: &str, goal: Pose) -> Result<(), (Stop, bool)> {
+/// Plan and run the joint-space move to the arm joints solving `goal`. Returns `(ik_plan_ms, travel_ms)`.
+/// The `bool` of the error is true when the motion was installed (a failure after the arm moved).
+async fn move_to_goal(ctx: &MacroCtx, plan: &Plan, phase: &str, goal: Pose) -> Result<(f64, f64), (Stop, bool)> {
+    let t_ik = Instant::now();
     let before = |s: Stop| (s, false);
     if !ctx.alive().await {
         return Err(before(Stop::Cancelled));
@@ -1611,11 +1464,22 @@ async fn move_to_goal(ctx: &MacroCtx, plan: &Plan, phase: &str, goal: Pose) -> R
     let q = tokio::task::spawn_blocking(move || motion::solve_goal_joints(&input, &goal, opts, &seeds)).await
         .map_err(|e| before(fail("INTERNAL", format!("IK task failed: {e}"))))?
         .map_err(|e| before(arm_fail(e.into())))?;
-    move_joints(ctx, plan, phase, &q).await
+    let ik_ms = t_ik.elapsed().as_secs_f64() * 1000.0;
+    let (plan_ms, travel_ms) = move_joints(ctx, plan, phase, &q).await?;
+    Ok((ik_ms + plan_ms, travel_ms))
 }
 
-/// Joint-space quintic sub-motion to the arm joints `q` (gripper kept).
-async fn move_joints(ctx: &MacroCtx, plan: &Plan, phase: &str, q: &[f64; 6]) -> Result<(), (Stop, bool)> {
+async fn set_phase(ctx: &MacroCtx, phase: &str, progress: f32) {
+    if ctx.is_executor() {
+        ctx.publish_executor_phase(phase, progress);
+    } else {
+        ctx.sup.inner().write().await.set_action_phase(ctx.id, phase, progress, None, None);
+    }
+}
+
+/// Joint-space quintic sub-motion to the arm joints `q` (gripper kept). Returns `(plan_ms, travel_ms)`.
+async fn move_joints(ctx: &MacroCtx, plan: &Plan, phase: &str, q: &[f64; 6]) -> Result<(f64, f64), (Stop, bool)> {
+    let t_prep = Instant::now();
     let before = |s: Stop| (s, false);
     if !ctx.alive().await {
         return Err(before(Stop::Cancelled));
@@ -1628,21 +1492,21 @@ async fn move_joints(ctx: &MacroCtx, plan: &Plan, phase: &str, q: &[f64; 6]) -> 
         snap.env.config.gripper_index(),
     );
     let limits = snap.env.planning_limits(Some(plan.request.speed_scale));
-    if !ctx.is_executor() {
-        ctx.sup.inner().write().await.set_action_phase(ctx.id, phase, 0.0, None, None);
-    }
+    set_phase(ctx, phase, 0.0).await;
     let scope = Some(crate::model::PlanningScope::arm_only(&snap.env.config));
-    ctx.install_joint_child_scoped(
-        phase,
-        target,
-        limits,
-        scope,
-        true,
-        Some(plan.workspace_revision),
-        Some(plan.calibration_revision),
-    )
-    .await
-    .map(|_| ())
+    let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+    let (_, child_plan_ms, travel_ms) = ctx
+        .install_joint_child_scoped_timed(
+            phase,
+            target,
+            limits,
+            scope,
+            true,
+            Some(plan.workspace_revision),
+            Some(plan.calibration_revision),
+        )
+        .await?;
+    Ok((prep_ms + child_plan_ms, travel_ms))
 }
 
 fn is_refusal(s: &Stop) -> bool { matches!(s, Stop::Fail(code, _) if PLAN_REFUSALS.contains(&code.as_str())) }
@@ -1712,27 +1576,11 @@ fn measurement_value(plan: &Plan, frame_source: FrameSource, caps: &[Capture], t
         "table_z_m": plan.setup.table_z_m,
         "baseline_m": r4(span(&offsets)),
         "settle_min_s": plan.request.settle_min_s,
+        "settle_dwell_s": plan.request.settle_dwell_s,
         "fallbacks": fallbacks,
         "stats": st,
         "ncc_backend": ncc_backend,
         "compute_ms": compute_ms.round(),
-    })
-}
-
-/// One `objects` entry: the stereo height and point diagnostics (`views_used`: the stereo views),
-/// the footprint (length, width, yaw, centroid, top) and its source, views and grades.
-pub fn object_value(target: &Detection, o: &ObjectResult, views_used: usize) -> Value {
-    let r1 = |x: f64| (x * 10.0).round() / 10.0;
-    let r2 = |x: f64| (x * 100.0).round() / 100.0;
-    let m = &o.m;
-    json!({
-        "label": target.label, "score": target.score,
-        "centroid_m": m.centroid_m.map(r4), "top_z_m": r4(m.top_z_m), "height_m": r4(m.height_m),
-        "width_m": r4(m.width_m), "length_m": r4(m.length_m), "yaw_deg": r1(m.yaw_deg),
-        "n_points": m.n_points, "n_edge_points": m.n_edge_points, "n_top_points": m.n_top_points, "top_method": m.top_method,
-        "reproj_rms_px": r2(m.reproj_rms_px), "views_used": views_used,
-        "footprint_source": o.footprint_source, "footprint_views": o.footprint_views.len(),
-        "length_confidence": o.length_confidence, "width_confidence": o.width_confidence,
     })
 }
 
@@ -1774,10 +1622,9 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
     for (k, &i) in order.iter().enumerate() {
         let o = offsets[i];
         if is_start(&o) { continue; } // the start capture
-        if !ctx.is_executor() {
-            ctx.sup.inner().write().await.set_action_phase(ctx.id, &format!("view:{k}"), k as f32 / (total + 1.0), None, None);
-        }
+        set_phase(ctx, &format!("view:{k}"), k as f32 / (total + 1.0)).await;
         let t_view = Instant::now();
+        let mut ik_plan_ms = 0.0;
         let mut candidates = vec![o];
         let mut tried = 0;
         let mut last_refusal: Option<Stop> = None;
@@ -1785,6 +1632,7 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
         while tried < candidates.len() {
             let c = candidates[tried];
             tried += 1;
+            let t_cand = Instant::now();
             recheck(ctx, plan).await.map_err(|s| (s, true))?;
             let goal = view_pose(&pose0, &cam0.c, pivot, &axes, c, plan.request.motion);
             let (shift, margin) = frame_prediction(&plan.cam, &goal, pivot, start_px, box_px);
@@ -1794,18 +1642,19 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
                 move_to_goal(ctx, plan, &format!("move:{k}"), goal).await
             };
             match moved {
-                Ok(()) => {
+                Ok((cand_ik_plan_ms, travel_ms)) => {
                     let motion_ms = t_view.elapsed().as_secs_f64() * 1000.0;
+                    ik_plan_ms += cand_ik_plan_ms;
                     if c != o {
                         fallbacks.push(json!({"offset_m": o.map(r4), "used_offset_m": c.map(r4), "code": last_refusal.as_ref().map(|s| match s { Stop::Fail(c, _) => c.clone(), Stop::Cancelled => String::new() })}));
                         used.retain(|u| dist2(u, &o) > 1e-9);
                         used.push(c);
                     }
-                    if !ctx.is_executor() {
-                        ctx.sup.inner().write().await.set_action_phase(ctx.id, &format!("capture:{k}"), k as f32 / (total + 1.0), None, None);
-                    }
+                    set_phase(ctx, &format!("capture:{k}"), k as f32 / (total + 1.0)).await;
                     let mut cap = capture(ctx, plan, src, frame_source, negotiated_gray, c, shift, margin, markers, plan.request.settle_min_s).await.map_err(|s| (s, true))?;
                     cap.timing.motion_ms = motion_ms;
+                    cap.timing.ik_plan_ms = ik_plan_ms;
+                    cap.timing.travel_ms = travel_ms;
                     // where the look-at point is in the captured view (measured joints)
                     let seen = camera_at(&plan.cam, &cap.pose).project(pivot).map_or(shift, |q| [q[0] - start_px[0], q[1] - start_px[1]]);
                     cap.selected = pick_view_index(target, plan.request.min_score, &cap.detections, plan.cam.to_norm(seen));
@@ -1817,6 +1666,7 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
                     break;
                 }
                 Err((s, false)) if is_refusal(&s) => {
+                    ik_plan_ms += t_cand.elapsed().as_secs_f64() * 1000.0;
                     if let Stop::Fail(code, msg) = &s { tracing::info!("measure_multiview {}: view offset [{:+.3}, {:+.3}] m refused ({code}: {msg})", ctx.id, c[0], c[1]); }
                     if tried == 1 { candidates.extend(fallback_offsets(o, &used)); }
                     last_refusal = Some(s);
@@ -1835,148 +1685,6 @@ async fn run_views(ctx: &MacroCtx, plan: &Plan, src: &dyn DetectionSource, frame
         return Err((fail("IK_UNREACHABLE", format!("the reachable view poses span {:.3} m (minimum {MIN_EFFECTIVE_BASELINE_M})", span(&got))), true));
     }
     Ok(())
-}
-
-/// What one view offers for its silhouette: its detections, the target among them, whether the
-/// image pixels are known to be of the trigger's frame, and the snapshot JPEG (colour) if any.
-#[derive(Debug, Clone, Default)]
-pub struct SilInput {
-    pub detections: Vec<Detection>,
-    pub selected: Option<usize>,
-    /// The image is the trigger's frame (gray frames are fetched by frame id; a refreshed
-    /// snapshot is only known to be newer than the trigger request).
-    pub frame_verified: bool,
-    pub jpeg: Option<Vec<u8>>,
-    pub min_score: f64,
-}
-
-/// A view's silhouette or why it has none.
-#[derive(Debug, Clone)]
-pub struct ViewSilhouette {
-    pub sil: Option<mview_stereo::footprint::Silhouette>,
-    /// Why the model contour (if any) or the classical mask was not used.
-    pub rejected: Vec<String>,
-}
-
-/// The silhouette of view `view` (camera model of `size` px): the target detection's model contour
-/// when valid; else the classical colour mask in its box, from the snapshot's colour, only when
-/// the snapshot is the trigger's frame or the target is the only detection of its label (so a box
-/// from another frame cannot select another object). The gripper jaws are its occluder.
-pub fn view_silhouette(view: usize, input: &SilInput, size: [f64; 2]) -> ViewSilhouette {
-    use mview_stereo::footprint::{classical_silhouette, ClassicalParams, MaskSource, Silhouette};
-    let mut rejected = Vec::new();
-    let Some(det) = input.selected.and_then(|i| input.detections.get(i)) else {
-        return ViewSilhouette { sil: None, rejected: vec!["no_target".into()] };
-    };
-    let occluders_px = vec![gripper_region_px(size)];
-    match &det.contour_norm {
-        Some(Ok(c)) => {
-            let poly_px = c.iter().map(|q| [q[0] * size[0], q[1] * size[1]]).collect();
-            return ViewSilhouette { sil: Some(Silhouette { view, poly_px, source: MaskSource::Seg, occluders_px }), rejected };
-        }
-        Some(Err(e)) => rejected.push(format!("contour: {e}")),
-        None => {}
-    }
-    let Some(jpeg) = input.jpeg.as_deref() else {
-        rejected.push("classical: no_colour_image".into());
-        return ViewSilhouette { sil: None, rejected };
-    };
-    let same_label = input.detections.iter().filter(|d| d.score >= input.min_score && d.label.eq_ignore_ascii_case(&det.label)).count();
-    if !input.frame_verified && same_label != 1 {
-        rejected.push("classical: frame_unverified_ambiguous".into());
-        return ViewSilhouette { sil: None, rejected };
-    }
-    let b = det.box_norm;
-    let box_px = [b[0] * size[0], b[1] * size[1], b[2] * size[0], b[3] * size[1]];
-    let res = decode_frame_rgb(jpeg, size).and_then(|rgb| classical_silhouette(&rgb, box_px, &ClassicalParams::default()).map_err(str::to_string));
-    match res {
-        Ok(poly_px) => ViewSilhouette { sil: Some(Silhouette { view, poly_px, source: MaskSource::Classical, occluders_px }), rejected },
-        Err(e) => { rejected.push(format!("classical: {e}")); ViewSilhouette { sil: None, rejected } }
-    }
-}
-
-/// The silhouettes of all views ([`view_silhouette`]).
-pub fn silhouettes(inputs: &[SilInput], size: [f64; 2]) -> Vec<ViewSilhouette> {
-    inputs.iter().enumerate().map(|(k, i)| view_silhouette(k, i, size)).collect()
-}
-
-/// The measured object: the stereo measurement with the footprint (length, width, yaw, centre)
-/// from the silhouettes when they agree, else the stereo points' footprint with low grades.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ObjectResult {
-    pub m: mview_stereo::ObjectMeasure,
-    /// `seg_mask`, `classical_mask`, `mixed_mask` or `stereo_points`.
-    pub footprint_source: &'static str,
-    /// Views whose silhouettes were fused (empty for `stereo_points`).
-    pub footprint_views: Vec<usize>,
-    pub length_confidence: &'static str,
-    pub width_confidence: &'static str,
-    pub yaw_determinate: bool,
-}
-
-/// [`ObjectResult`] from the stereo measurement and the footprint (heights stay the stereo's).
-pub fn object_result(m: &mview_stereo::ObjectMeasure, fp: &Result<mview_stereo::footprint::Footprint, String>) -> ObjectResult {
-    match fp {
-        Ok(f) => {
-            let mut o = m.clone();
-            o.length_m = f.length_m;
-            o.width_m = f.width_m;
-            o.yaw_deg = f.yaw_deg;
-            o.centroid_m = f.centroid_m;
-            o.top_z_m = f.top_z_m;
-            ObjectResult { m: o, footprint_source: f.source, footprint_views: f.views.clone(), length_confidence: f.length_confidence.name(),
-                width_confidence: f.width_confidence.name(), yaw_determinate: f.yaw_determinate }
-        }
-        Err(_) => ObjectResult { m: m.clone(), footprint_source: "stereo_points", footprint_views: Vec::new(), length_confidence: "low", width_confidence: "low",
-            yaw_determinate: m.length_m - m.width_m >= mview_stereo::footprint::FootprintParams::default().square_ratio * m.length_m },
-    }
-}
-
-/// The `footprint` diagnostics of the measurement.
-pub fn footprint_value(sils: &[ViewSilhouette], fp: &Option<Result<mview_stereo::footprint::Footprint, String>>) -> Value {
-    let r1 = |x: f64| (x * 10.0).round() / 10.0;
-    let views: Vec<Value> = sils.iter().map(|v| json!({
-        "source": v.sil.as_ref().map(|s| s.source.name()),
-        "n_vertices": v.sil.as_ref().map(|s| s.poly_px.len()),
-        "rejected": v.rejected,
-    })).collect();
-    let (result, why) = match fp {
-        Some(Ok(f)) => (json!({
-            "source": f.source, "views": f.views, "length_mm": r1(f.length_m * 1000.0), "width_mm": r1(f.width_m * 1000.0), "yaw_deg": r1(f.yaw_deg),
-            "yaw_determinate": f.yaw_determinate, "length_confidence": f.length_confidence.name(), "width_confidence": f.width_confidence.name(),
-            "view_spans_mm": f.view_spans_m.iter().map(|s| [r1(s[0] * 1000.0), r1(s[1] * 1000.0)]).collect::<Vec<_>>(),
-            "height_sensitivity_mm": f.height_sensitivity_m.map(|x| if x.is_finite() { json!(r1(x * 1000.0)) } else { Value::Null }),
-            "max_ray_angle_deg": r1(f.max_ray_angle_deg),
-            "view_shifts_mm": f.view_shifts_m.iter().map(|s| [r1(s[0] * 1000.0), r1(s[1] * 1000.0)]).collect::<Vec<_>>(),
-            "chord_length_mm": r1(f.chord_length_m * 1000.0), "chord_width_mm": r1(f.chord_width_m * 1000.0),
-            "rejected": f.rejected.iter().map(|(v, r)| json!({"view": v, "reason": r})).collect::<Vec<_>>(),
-        }), Value::Null),
-        Some(Err(e)) => (Value::Null, json!(e)),
-        None => (Value::Null, json!("no_stereo_height")),
-    };
-    json!({"views": views, "result": result, "why": why})
-}
-
-/// What [`compute`] returns.
-pub struct Computed {
-    pub measure: Result<mview_stereo::ObjectMeasure, &'static str>,
-    pub table: mview_stereo::TableCheck,
-    pub rec: mview_stereo::Reconstruction,
-    pub region_px: [f64; 4],
-    /// The per-view rotation refinement ([`mview_stereo::pose`]); its cameras were used.
-    pub pose: Option<mview_stereo::PoseRefinement>,
-    /// The fitted table plane the heights are measured from (None: z = table_z).
-    pub plane: Option<mview_stereo::TablePlane>,
-    /// The object threshold used (m).
-    pub object_min_h_m: f64,
-    /// Active NCC backend, selection reason, and kernel call counts for this run.
-    pub ncc_backend: mview_stereo::BackendDiagnostics,
-    /// Per-view silhouettes and the footprint fused from them (None: no stereo height).
-    pub silhouettes: Vec<ViewSilhouette>,
-    pub footprint: Option<Result<mview_stereo::footprint::Footprint, String>>,
-    /// The stereo measurement with the footprint applied ([`object_result`]).
-    pub object: Option<ObjectResult>,
-    pub ms: f64,
 }
 
 /// The feature region: the reference box grown by [`REGION_GROW`] + [`REGION_PAD_PX`].
@@ -2007,64 +1715,6 @@ pub fn shared_marker_corners(markers: &[Vec<mview_stereo::Marker>], reference: u
     };
     let r = markers.get(reference).map(|m| keys(m)).unwrap_or_default();
     markers.iter().map(|m| 4 * keys(m).intersection(&r).count()).collect()
-}
-
-/// The reconstruction of the captures (blocking; spawn_blocking): the per-view rotation
-/// refinement (`mode`; `markers` per view, camera model pixels), then the reconstruction with
-/// the refined cameras.
-pub fn compute(views: &[View], reference: usize, ref_box_px: [f64; 4], table_z: f64, mode: PoseRefine, markers: &[Vec<mview_stereo::Marker>]) -> Computed {
-    compute_full(views, reference, ref_box_px, table_z, mode, markers, Vec::new())
-}
-
-/// [`compute`] with the views' silhouettes ([`silhouettes`]): after the stereo height, the
-/// footprint from the silhouettes with the cameras the reconstruction used and the fitted table
-/// plane (else z = table_z).
-pub fn compute_full(views: &[View], reference: usize, ref_box_px: [f64; 4], table_z: f64, mode: PoseRefine, markers: &[Vec<mview_stereo::Marker>],
-    sils: Vec<ViewSilhouette>) -> Computed {
-    let t0 = Instant::now();
-    let region_px = feature_region(ref_box_px);
-    let mut p = Params::new(table_z);
-    p.exclude_px = views.get(reference).map(|v| gripper_region_px([v.img.w as f64, v.img.h as f64]));
-    mview_stereo::reset_kernel_counts();
-    // one half-resolution image per view (and the reference corner map) for the pose
-    // refinement and the reconstruction
-    let prep = mview_stereo::Prepared::new(views);
-    let pose = (mode != PoseRefine::Off).then(|| {
-        let mut pp = mview_stereo::PoseParams::default();
-        let exclude = views.get(reference).map(|v| vec![gripper_region_px([v.img.w as f64, v.img.h as f64])]).unwrap_or_default();
-        let corners = mview_stereo::marker_corrs(markers, reference, ref_box_px);
-        if mode == PoseRefine::Aruco { pp.min_points = MIN_MARKER_CORNERS; }
-        mview_stereo::refine_views_prepared(views, &prep, reference, ref_box_px, &exclude, table_z, &corners, mode == PoseRefine::Auto, &pp)
-    });
-    // the refined cameras with the same images and half-resolution images (no copies)
-    let rec = mview_stereo::reconstruct_prepared(views, pose.as_ref().map(|pr| pr.cams.as_slice()), &prep, reference, region_px, ref_box_px, &p);
-    let ncc_backend = mview_stereo::backend_diagnostics();
-    // heights from the table plane fitted to the points outside the box (else z = table_z)
-    let cam0 = views.get(reference).map(|v| v.cam);
-    let centre = cam0.and_then(|c| {
-        let d = c.ray([0.5 * (ref_box_px[0] + ref_box_px[2]), 0.5 * (ref_box_px[1] + ref_box_px[3])]);
-        (d[2] < -1e-3).then(|| { let t = (table_z - c.c[2]) / d[2]; [c.c[0] + t * d[0], c.c[1] + t * d[1]] })
-    }).unwrap_or([0.0; 2]);
-    let plane = mview_stereo::fit_table_plane(&rec.points, &p, centre);
-    let mut pm = p;
-    if let Some(t) = &plane {
-        pm.plane = Some(t.plane);
-        pm.object_min_h_m = t.threshold_mm / 1000.0;
-    }
-    let measure = mview_stereo::measure(&rec.points, &pm);
-    let table = mview_stereo::table_check(&rec.points, &p);
-    let (footprint, object) = match &measure {
-        Ok(m) => {
-            let cams: Vec<Camera> = pose.as_ref().map(|pr| pr.cams.clone()).unwrap_or_else(|| views.iter().map(|v| v.cam).collect());
-            let plane_v = plane.as_ref().map_or([0.0, 0.0, 1.0, -table_z], |t| t.plane);
-            let list: Vec<mview_stereo::footprint::Silhouette> = sils.iter().filter_map(|v| v.sil.clone()).collect();
-            let fp = mview_stereo::footprint::footprint(&cams, &list, plane_v, m.height_m, &mview_stereo::footprint::FootprintParams::default());
-            let o = object_result(m, &fp);
-            (Some(fp), Some(o))
-        }
-        Err(_) => (None, None),
-    };
-    Computed { measure, table, rec, region_px, pose, plane, object_min_h_m: pm.object_min_h_m, ncc_backend, silhouettes: sils, footprint, object, ms: t0.elapsed().as_secs_f64() * 1000.0 }
 }
 
 /// The `table_plane` value of the measurement: the fitted plane, or null (heights from table_z).
@@ -2141,106 +1791,6 @@ impl BundleImage {
             Self::Gray(_) => "pgm",
         }
     }
-}
-
-/// Validate exact integer pixel dimensions from a camera model `[w, h]` (no rounding of
-/// fractional sizes).
-fn exact_camera_dims(size: [f64; 2], label: &str) -> Result<(usize, usize), String> {
-    let [w, h] = size;
-    if !w.is_finite()
-        || !h.is_finite()
-        || w <= 0.0
-        || h <= 0.0
-        || w.fract() != 0.0
-        || h.fract() != 0.0
-        || w > usize::MAX as f64
-        || h > usize::MAX as f64
-    {
-        return Err(format!("{label} must be positive integer pixels, got {w}x{h}"));
-    }
-    Ok((w as usize, h as usize))
-}
-
-/// Stream a grayscale image directly as canonical binary PGM (`P5\n<w> <h>\n255\n` + exact `w * h`
-/// bytes) without allocating an extra copy of the pixel buffer.
-pub fn write_pgm<W: std::io::Write>(mut out: W, img: &Gray) -> std::io::Result<()> {
-    write!(out, "P5\n{} {}\n255\n", img.w, img.h)?;
-    out.write_all(&img.px)
-}
-
-/// Encode a grayscale image as canonical binary PGM (`P5\n<w> <h>\n255\n` + exact `w * h` bytes).
-pub fn encode_pgm(img: &Gray) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + img.px.len());
-    let _ = write_pgm(&mut out, img);
-    out
-}
-
-/// Parse a binary PGM (`P5`, maxval 255) into a [`Gray`] matching `expected_size` exactly (no
-/// letterbox crop). Consumes **exactly one** ASCII whitespace byte after the maxval token so a
-/// first pixel equal to whitespace (`0x20`, `0x0A`, `0x09`, `0x0D`) or `#` (`0x23`) survives.
-pub fn parse_pgm(data: &[u8], expected_size: [f64; 2]) -> Result<Gray, String> {
-    let mut pos = 0usize;
-    let skip_ws_and_comments = |pos: &mut usize| -> Result<(), String> {
-        loop {
-            while *pos < data.len() && matches!(data[*pos], b' ' | b'\t' | b'\r' | b'\n') {
-                *pos += 1;
-            }
-            if *pos < data.len() && data[*pos] == b'#' {
-                while *pos < data.len() && data[*pos] != b'\n' {
-                    *pos += 1;
-                }
-                if *pos < data.len() {
-                    *pos += 1;
-                } else {
-                    return Err("PGM header truncated inside comment".into());
-                }
-            } else {
-                return Ok(());
-            }
-        }
-    };
-    let next_token = |pos: &mut usize| -> Result<&[u8], String> {
-        skip_ws_and_comments(pos)?;
-        let start = *pos;
-        while *pos < data.len() && !matches!(data[*pos], b' ' | b'\t' | b'\r' | b'\n' | b'#') {
-            *pos += 1;
-        }
-        if *pos == start {
-            return Err("PGM header missing token".into());
-        }
-        Ok(&data[start..*pos])
-    };
-
-    let magic = next_token(&mut pos)?;
-    if magic != b"P5" {
-        return Err("PGM magic must be P5".into());
-    }
-    let parse_dim = |tok: &[u8], what: &str| -> Result<usize, String> {
-        let s = std::str::from_utf8(tok).map_err(|_| format!("PGM {what} is not ASCII"))?;
-        s.parse::<usize>().map_err(|_| format!("PGM invalid {what}: {s}"))
-    };
-    let w = parse_dim(next_token(&mut pos)?, "width")?;
-    let h = parse_dim(next_token(&mut pos)?, "height")?;
-    let maxval = parse_dim(next_token(&mut pos)?, "maxval")?;
-    if maxval != 255 {
-        return Err(format!("PGM maxval must be 255, got {maxval}"));
-    }
-    // Consume EXACTLY one whitespace delimiter byte; do not skip subsequent bytes or '#'.
-    if pos >= data.len() || !matches!(data[pos], b' ' | b'\t' | b'\r' | b'\n') {
-        return Err("PGM missing single whitespace delimiter after maxval".into());
-    }
-    pos += 1;
-
-    let (cw, ch) = exact_camera_dims(expected_size, "camera model (intrinsics size)")?;
-    if w == 0 || h == 0 || w != cw || h != ch {
-        return Err(format!("PGM is {w}x{h}; the camera model (intrinsics size) is {cw}x{ch}"));
-    }
-    let expected_bytes = w.checked_mul(h).ok_or_else(|| "PGM dimensions overflow".to_string())?;
-    let payload = &data[pos..];
-    if payload.len() != expected_bytes {
-        return Err(format!("PGM payload length mismatch: expected {expected_bytes} bytes, got {}", payload.len()));
-    }
-    Gray::new(w, h, payload.to_vec()).ok_or_else(|| "PGM buffer creation failed".to_string())
 }
 
 fn mat_json(m: &kinematics::Mat3) -> Value { json!(m) }
@@ -2326,7 +1876,8 @@ fn bundle_doc(id: u64, plan: &Plan, frame_source: FrameSource, caps: &[Capture],
         "created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "request": {"motion": plan.request.motion.name(), "axes": plan.request.axes.name(), "views": plan.request.views,
             "baseline_m": plan.request.baseline_m, "speed_scale": plan.request.speed_scale, "label": plan.request.label, "min_score": plan.request.min_score,
-            "pose_refine": plan.request.pose_refine.name(), "settle_min_s": plan.request.settle_min_s},
+            "pose_refine": plan.request.pose_refine.name(), "settle_min_s": plan.request.settle_min_s, "settle_dwell_s": plan.request.settle_dwell_s,
+            "max_height_m": plan.request.max_height_m},
         "intrinsics": {"fx": plan.cam.fx, "fy": plan.cam.fy, "cx": plan.cam.cx, "cy": plan.cam.cy, "size": plan.cam.size},
         "cam_mount": {"r_end_cam": mat_json(&plan.cam.rec), "offset_m": plan.cam.offset},
         "table_z_m": tz, "reference": reference, "ref_box_px": ref_box_px, "region_px": c.region_px,
@@ -2479,7 +2030,7 @@ pub fn replay_bundle(dir: &std::path::Path) -> Result<(Bundle, Computed), String
 pub fn replay_bundle_with(dir: &std::path::Path, mode: Option<PoseRefine>) -> Result<(Bundle, Computed), String> {
     let b = read_bundle(dir)?;
     let sils = silhouettes(&b.sil_inputs, b.size);
-    let c = compute_full(&b.views, b.reference, b.ref_box_px, b.table_z_m, mode.unwrap_or(b.pose_refine), &b.markers, sils);
+    let c = compute_full_with_max_height(&b.views, b.reference, b.ref_box_px, b.table_z_m, mode.unwrap_or(b.pose_refine), &b.markers, sils, b.doc["request"]["max_height_m"].as_f64());
     Ok((b, c))
 }
 
@@ -2540,7 +2091,7 @@ async fn back_to_start(ctx: &MacroCtx, plan: &Plan) -> Result<(), Stop> {
     if !plan.request.return_to_start { return Ok(()); }
     recheck(ctx, plan).await?;
     let q = kinematics::q6(&plan.start[..plan.arm_dof.min(plan.start.len())]);
-    move_joints(ctx, plan, "return", &q).await.map_err(|(s, _)| s)
+    move_joints(ctx, plan, "return", &q).await.map(|_| ()).map_err(|(s, _)| s)
 }
 
 /// The silhouette inputs of the captures (detections, target, colour snapshot; gray frames are
@@ -2585,9 +2136,7 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let held = hold.insert(CameraHold::start(src_arc.clone(), frame_source == FrameSource::Gray, camera_hold_client(ctx.id)).await);
     let camera_hold = held.status;
     timing.negotiate_ms = t_neg.elapsed().as_secs_f64() * 1000.0;
-    if !ctx.is_executor() {
-        ctx.sup.inner().write().await.set_action_phase(ctx.id, "capture:start", 0.0, None, None);
-    }
+    set_phase(ctx, "capture:start", 0.0).await;
     let t_detect = Instant::now();
     // the start view: no minimum wait (the arm was not moved by this action), still windows only
     let first = capture(ctx, plan, src, frame_source, negotiated_gray_format.as_ref(), [0.0, 0.0], [0.0, 0.0], f64::NAN, markers, 0.0).await?;
@@ -2646,13 +2195,12 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let keep_views_for_debug = plan.request.debug && frame_source == FrameSource::Gray;
     let sil_inputs = sil_inputs(&caps, plan.request.min_score);
     let size = plan.cam.size;
-    if !ctx.is_executor() {
-        ctx.sup.inner().write().await.set_action_phase(ctx.id, "compute", 0.9, None, None);
-    }
+    let max_height_m = plan.request.max_height_m;
+    set_phase(ctx, "compute", 0.9).await;
     let task = tokio::task::spawn_blocking(move || {
         let t0 = Instant::now();
         let sils = silhouettes(&sil_inputs, size);
-        let c = compute_full(&views, reference, ref_box_px, table_z, mode, &marks, sils);
+        let c = compute_full_with_max_height(&views, reference, ref_box_px, table_z, mode, &marks, sils, max_height_m);
         let span = (t0, Instant::now());
         let returned_views = if keep_views_for_debug { views } else { Vec::new() };
         (c, returned_views, span)
@@ -2677,12 +2225,21 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
     let in_box = box_heights(&c.rec.points, table_z);
     let mut value = measurement_value(plan, frame_source, &caps, &ref_det, &c.measure, c.object.as_ref(), &c.table, &stats, &c.ncc_backend, &fallbacks, c.ms);
     value["footprint"] = footprint_value(&c.silhouettes, &c.footprint);
+    value["sweep_height_range_m"] = json!(c.sweep_height_range_m.map(r4));
+    value["height_range_m"] = json!({
+        "min_m": r4(c.sweep_height_range_m[0]),
+        "max_m": r4(c.sweep_height_range_m[1]),
+        "geometry_max_m": r4(c.geometry_max_height_m),
+        "requested_max_m": c.requested_max_height_m.map(r4),
+        "coarse_step_px": (c.coarse_step_px * 100.0).round() / 100.0,
+    });
     value["in_box"] = in_box.clone();
     value["outcomes"] = outcome_counts(&c.rec, ref_box_px);
     value["table_plane"] = plane_value(&c.plane);
     timing.total_ms = t_run.elapsed().as_secs_f64() * 1000.0;
-    let view_timing: Vec<ViewTiming> = caps.iter().map(|c| c.timing).collect();
+    let view_timing: Vec<ViewTiming> = caps.iter().map(|c| c.timing.clone()).collect();
     value["timing"] = timing_value(&timing, &view_timing);
+    value["timings"] = timings_value(&timing, &view_timing);
     value["camera_hold"] = json!(camera_hold);
     let (mut pose, per_view) = pose_value(mode, &c.pose);
     pose["markers_requested"] = json!(markers);
@@ -2702,6 +2259,34 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
             Err(e) => json!({"written": false, "error": e.to_string()}),
         };
     }
+    let return_ok = back.is_ok() && recheck(ctx, plan).await.is_ok();
+    let return_joints = ctx.sup.measured_positions().await;
+    let return_pose = fk_pose_ctx(ctx, &return_joints).await;
+    let unique_same_label = caps.iter().all(|cap| {
+        evidence_store::view_association_is_unique(&cap.detections, cap.selected, &ref_det.label, plan.request.min_score, evidence_store::footprint_check_for_view(c.object.as_ref(), c.plane.as_ref(), table_z, &plan.cam, &cap.pose).as_ref())
+    });
+    let provider_instance_id = evidence_store::uniform_provider_instance_id(caps.iter().map(|c| c.instance_id.as_deref()));
+    let model_generation = evidence_store::uniform_model_generation(caps.iter().map(|c| c.model_generation));
+    let (measurement_ref, measurement_ref_reason) = evidence_store::maybe_publish(
+        ctx.sup.multiview_evidence(),
+        evidence_store::PublishInput {
+            action_id: ctx.id, boot_id: plan.boot_id, lease_generation: plan.lease_generation, epoch: plan.epoch,
+            workspace_revision: plan.workspace_revision, calibration_revision: plan.calibration_revision, poses_revision: plan.poses_revision,
+            grasp_setup_revision: plan.grasp_setup_revision, gripper_calib_revision: plan.gripper_calib_revision, power_budget_revision: plan.power_budget_revision,
+            provider_instance_id, model_generation,
+            return_to_start: plan.request.return_to_start, return_ok,
+            start_joints: &plan.start, return_joints: &return_joints, return_pose,
+            arm_dof: plan.arm_dof, cam: plan.cam.clone(), table_z_m: table_z,
+            orig_box_norm: plan.request.target_box, orig_frame_id: plan.request.target_frame_id,
+            ref_det: &ref_det, ref_frame_id: caps[reference].frame_id, reference_joints: &caps[reference].joints,
+            unique_same_label_all_views: unique_same_label, views_used: caps.len(),
+            object: c.object.as_ref(), table_plane: c.plane.as_ref(), table_check: &c.table,
+        },
+    );
+    value["measurement_ref"] = json!(measurement_ref);
+    if let Some(reason) = measurement_ref_reason {
+        value["measurement_ref_reason"] = json!(reason);
+    }
     ctx.sup.record_action_measurement(ctx.id, value).await;
     back?;
     let p = Params::new(table_z);
@@ -2715,6 +2300,7 @@ async fn measure_run(ctx: &MacroCtx, plan: &Plan, src_arc: &Arc<dyn DetectionSou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SupervisorInner;
 
     #[test]
     fn request_parsing_and_bounds() {
@@ -2722,9 +2308,24 @@ mod tests {
         assert_eq!((r.views, r.baseline_m, r.speed_scale, r.return_to_start, r.min_score), (3, 0.08, 0.3, true, 0.3));
         assert_eq!((r.motion, r.axes), (Motion::Orbit, Axes::X));
         assert_eq!(r.settle_min_s, MIN_SETTLE_S);
+        assert_eq!(r.settle_dwell_s, MIN_SETTLE_S);
         assert_eq!(parse_request(&json!({"settle_min_s": 0.5})).unwrap().settle_min_s, 0.5);
         assert_eq!(parse_request(&json!({"settle_min_s": 3})).unwrap().settle_min_s, 3.0);
-        for bad in [json!({"settle_min_s": 0.4}), json!({"settle_min_s": 3.01}), json!({"settle_min_s": "1"}), json!({"settle_min_s": -1})] {
+        let r_zero = parse_request(&json!({"settle_dwell_s": 0.0})).unwrap();
+        assert_eq!((r_zero.settle_dwell_s, r_zero.settle_min_s), (0.0, 0.0));
+        assert_eq!(parse_request(&json!({"settle_dwell_s": 1.0})).unwrap().settle_dwell_s, 1.0);
+        assert_eq!(parse_request(&json!({"settle_dwell_s": 3.0})).unwrap().settle_dwell_s, 3.0);
+        assert_eq!(r.max_height_m, None);
+        assert_eq!(parse_request(&json!({"max_height_m": 0.05})).unwrap().max_height_m, Some(0.05));
+        assert_eq!(parse_request(&json!({"max_height_m": 0.35})).unwrap().max_height_m, Some(0.35));
+        assert_eq!(parse_request(&json!({"max_height_m": 0.60})).unwrap().max_height_m, Some(0.60));
+        assert_eq!(parse_request(&json!({"max_height_m": null})).unwrap().max_height_m, None);
+        for bad in [
+            json!({"settle_min_s": 0.4}), json!({"settle_min_s": 3.01}), json!({"settle_min_s": "1"}), json!({"settle_min_s": -1}),
+            json!({"settle_dwell_s": -0.01}), json!({"settle_dwell_s": 3.01}), json!({"settle_dwell_s": "0"}),
+            json!({"settle_min_s": 1.0, "settle_dwell_s": 0.0}),
+            json!({"max_height_m": 0.04}), json!({"max_height_m": 0.61}), json!({"max_height_m": "0.2"}), json!({"max_height_m": -0.1}),
+        ] {
             assert!(parse_request(&bad).is_err(), "{bad}");
         }
         let r = parse_request(&json!({"motion": "translate"})).unwrap();
@@ -2938,22 +2539,6 @@ mod tests {
             }
             println!("  planned motion {total:.2} s (+ the settle hold of at least {SETTLE_HOLD_S} s per move)", SETTLE_HOLD_S = crate::motion::SETTLE_HOLD_S);
         }
-    }
-
-    #[test]
-    fn timing_overlap_and_sums() {
-        let t = Instant::now();
-        let ms = |x: u64| t + Duration::from_millis(x);
-        // compute 0..800 ms, return 300..2300 ms: 500 ms overlap; disjoint and nested intervals
-        assert!((overlap_ms((ms(0), ms(800)), (ms(300), ms(2300))) - 500.0).abs() < 1e-6);
-        assert_eq!(overlap_ms((ms(0), ms(100)), (ms(200), ms(300))), 0.0);
-        assert!((overlap_ms((ms(100), ms(200)), (ms(0), ms(300))) - 100.0).abs() < 1e-6);
-        let v = |m: f64, s: f64| ViewTiming { motion_ms: m, settle_ms: s, trigger_ms: 100.0, fetch_ms: 20.0, capture_ms: 150.0 };
-        let run = RunTiming { negotiate_ms: 5.0, detect_ms: 2400.0, views_ms: 9000.0, return_ms: 3000.0, compute_ms: 800.0, overlap_ms: 500.0, total_ms: 14800.0 };
-        let j = timing_value(&run, &[v(0.0, 2200.0), v(3000.0, 2200.0), v(3500.0, 2200.0)]);
-        assert_eq!((j["motion_ms"].as_f64(), j["settle_ms"].as_f64(), j["trigger_ms"].as_f64(), j["fetch_ms"].as_f64()), (Some(6500.0), Some(6600.0), Some(300.0), Some(60.0)), "{j}");
-        assert_eq!((j["compute_return_overlap_ms"].as_f64(), j["total_ms"].as_f64(), j["detect_ms"].as_f64()), (Some(500.0), Some(14800.0), Some(2400.0)), "{j}");
-        assert_eq!(v(1.0, 2.0).to_json()["settle_ms"], 2.0);
     }
 
     #[test]
@@ -3239,9 +2824,11 @@ mod tests {
         let cam = CamModel::assumed(&arm, &setup, &crate::model::CameraMount::default());
         let plan = Plan {
             request: parse_request(&Value::Null).unwrap(),
+            boot_id: 1,
             epoch: 1,
-            workspace_revision: 1,
-            calibration_revision: 1,
+            lease_generation: 1,
+            workspace_revision: 1, calibration_revision: 1, poses_revision: 1,
+            grasp_setup_revision: 1, gripper_calib_revision: 1, power_budget_revision: 1,
             setup,
             cam,
             tcp_offset: [0.0; 3],
@@ -3254,7 +2841,7 @@ mod tests {
             pose: Pose::new(r, [ox, 0.0, 0.40]),
             img: Gray { w: 0, h: 0, px: Vec::new() },
             frame_source: FrameSource::Snapshot,
-            instance_id: None,
+            instance_id: None, model_generation: None,
             frame_id: i as u64 + 1,
             detections: Vec::new(),
             decode_ms: if i == 0 { 1.236 } else { 1.0 },
@@ -3277,7 +2864,7 @@ mod tests {
             snapshot_polls: 1,
             jpeg: None,
             markers: Vec::new(),
-            selected: None, timing: ViewTiming { motion_ms: 1000.0, settle_ms: 2000.0, trigger_ms: 100.0, fetch_ms: 10.0, capture_ms: 150.0 },
+            selected: None, timing: ViewTiming { motion_ms: 1000.0, settle_ms: 2000.0, trigger_ms: 100.0, detection_ms: 100.0, fetch_ms: 10.0, capture_ms: 150.0, ..ViewTiming::default() },
         }).collect();
         let det = Detection {
             label: "box".into(),

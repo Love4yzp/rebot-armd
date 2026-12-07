@@ -30,106 +30,56 @@ pub fn step(state: &mut TorqueState, event: Event) -> ActionSet {
         Event::TransitionWake { now_us: _ } => handle_transition_wake(state, now_us, &mut actions),
         Event::CausalSample(sample) => handle_causal_sample(state, sample, now_us, &mut actions),
         Event::WriteResult(wr) => handle_write_result(state, wr, now_us, &mut actions),
-        Event::HandshakeResult {
-            group,
-            attempt_id,
-            now_us: _,
-            confirmed_mask,
-            outcome,
-        } => handle_handshake_result(
-            state,
-            group,
-            attempt_id,
-            confirmed_mask,
-            outcome,
-            now_us,
-            &mut actions,
-        ),
-        Event::EnableStart { group, now_us: _ } => {
-            handle_enable_start(state, group, now_us, &mut actions)
+        Event::HandshakeResult { group, attempt_id, now_us: _, confirmed_mask, outcome } => {
+            handle_handshake_result(state, group, attempt_id, confirmed_mask, outcome, now_us, &mut actions)
         }
-        Event::EnableCancelledPreTx {
-            group,
-            attempt_id,
-            now_us: _,
-        } => handle_enable_cancelled_pre_tx(state, group, attempt_id, now_us, &mut actions),
-        Event::DisableRequest {
-            group,
-            now_us: _,
-            explicit_release_authorized,
-            recipient_mask_override,
-        } => handle_disable_request(
-            state,
-            group,
-            explicit_release_authorized,
-            recipient_mask_override,
-            now_us,
-            &mut actions,
-        ),
-        Event::Stop {
-            groups,
-            kind,
-            now_us: _,
-        } => handle_stop(state, groups, kind, now_us, &mut actions),
-        Event::FaultClear { groups, now_us: _ } => {
-            handle_fault_clear(state, groups, now_us, &mut actions)
+        Event::EnableStart { group, now_us: _, enable_deadline_us } => {
+            handle_enable_start(state, group, enable_deadline_us, now_us, &mut actions)
         }
-        Event::Thermal {
-            channel,
-            temperature_c,
-            now_us: _,
-        } => apply_thermal(state, channel, temperature_c, now_us, now_us, &mut actions),
-        Event::MitOwnershipChange {
-            group,
-            channels,
-            target_mode,
-            device_wide,
-            now_us: _,
-        } => handle_mit_ownership_change(
-            state,
-            group,
-            channels,
-            target_mode,
-            device_wide,
-            now_us,
-            &mut actions,
-        ),
-        Event::ModeVerified {
-            channel,
-            mode,
-            now_us: _,
-        } => handle_mode_verified(state, channel, mode, now_us, &mut actions),
-        Event::TimeoutReadback {
-            channel,
-            timeout_reg,
-            now_us: _,
-        } => handle_timeout_readback(state, channel, timeout_reg),
-        Event::MotionCommand {
-            group,
-            channels,
-            now_us: _,
-        } => handle_motion_command(state, group, channels, &mut actions),
+        Event::EnableCancelledPreTx { group, attempt_id, now_us: _ } => {
+            handle_enable_cancelled_pre_tx(state, group, attempt_id, now_us, &mut actions)
+        }
+        Event::DisableRequest { group, now_us: _, explicit_release_authorized, recipient_mask_override } => {
+            handle_disable_request(state, group, explicit_release_authorized, recipient_mask_override, now_us, &mut actions)
+        }
+        Event::Stop { groups, kind, now_us: _ } => handle_stop(state, groups, kind, now_us, &mut actions),
+        Event::FaultClear { groups, now_us: _ } => handle_fault_clear(state, groups, now_us, &mut actions),
+        Event::Thermal { channel, temperature_c, now_us: _ } => {
+            apply_thermal(state, channel, temperature_c, now_us, now_us, &mut actions)
+        }
+        Event::MitOwnershipChange { group, channels, target_mode, device_wide, now_us: _ } => {
+            handle_mit_ownership_change(state, group, channels, target_mode, device_wide, now_us, &mut actions)
+        }
+        Event::ModeVerified { channel, mode, now_us: _ } => {
+            handle_mode_verified(state, channel, mode, now_us, &mut actions)
+        }
+        Event::TimeoutReadback { channel, timeout_reg, now_us: _ } => {
+            handle_timeout_readback(state, channel, timeout_reg)
+        }
+        Event::MotionCommand { group, channels, now_us: _ } => {
+            handle_motion_command(state, group, channels, &mut actions)
+        }
         Event::SerialTimeout { device, now_us: _ } => handle_serial_timeout(state, device, now_us),
-        Event::GraspStateUpdate {
-            channel,
-            setpoint_rad,
-            force_limit_raw,
-            now_us: _,
-        } => handle_grasp_state_update(state, channel, setpoint_rad, force_limit_raw),
-        Event::ParkAccepted {
-            group,
-            park_id,
-            now_us: _,
-        } => handle_park_accepted(state, group, park_id),
-        Event::ParkSettled {
-            group,
-            park_id,
-            succeeded,
-            now_us: _,
-        } => handle_park_settled(state, group, park_id, succeeded, now_us),
+        Event::GraspStateUpdate { channel, setpoint_rad, force_limit_raw, now_us: _ } => {
+            handle_grasp_state_update(state, channel, setpoint_rad, force_limit_raw)
+        }
+        Event::ParkAccepted { group, park_id, now_us: _ } => handle_park_accepted(state, group, park_id),
+        Event::ParkSettled { group, park_id, succeeded, now_us: _ } => {
+            handle_park_settled(state, group, park_id, succeeded, now_us)
+        }
         Event::Panic { tier, now_us: _ } => handle_panic(state, tier, now_us, &mut actions),
         Event::ProcessExit { now_us: _ } => handle_process_exit(state, now_us, &mut actions),
         Event::BusLoss { device, now_us: _ } => handle_bus_loss(state, device, now_us, &mut actions),
+        Event::BootSync { sync, now_us: _ } => super::pr3_model::handle_boot_sync(state, sync),
+        Event::AxisFenceUpdate { device, inhibit_mask, isolated_mask, now_us: _ } => {
+            super::pr3_model::handle_axis_fence_update(state, device, inhibit_mask, isolated_mask)
+        }
+        Event::RestEnvelopeUpdate { group, verdict, now_us: _ } => {
+            super::pr3_model::handle_rest_envelope_update(state, group, verdict, &mut actions)
+        }
+        Event::ProcessExitDeferred { group, deadline_us, now_us: _ } => {
+            super::pr3_model::handle_process_exit_deferred(state, group, deadline_us, now_us)
+        }
     }
 
     populate_telemetry(state, now_us, &mut actions);
@@ -214,7 +164,11 @@ pub const fn event_now_us(event: &Event) -> u64 {
         | Event::ParkSettled { now_us, .. }
         | Event::Panic { now_us, .. }
         | Event::ProcessExit { now_us }
-        | Event::BusLoss { now_us, .. } => now_us,
+        | Event::BusLoss { now_us, .. }
+        | Event::BootSync { now_us, .. }
+        | Event::AxisFenceUpdate { now_us, .. }
+        | Event::RestEnvelopeUpdate { now_us, .. }
+        | Event::ProcessExitDeferred { now_us, .. } => now_us,
         Event::CausalSample(s) => s.now_us,
         Event::WriteResult(w) => w.now_us,
     }
@@ -396,7 +350,7 @@ fn revoke_unconsumed_rest_auth(state: &mut TorqueState, group: u8) {
 }
 
 #[inline]
-fn is_rest_gate_participant(role: JointRole) -> bool {
+pub(crate) fn is_rest_gate_participant(role: JointRole) -> bool {
     !matches!(
         role,
         JointRole::PassiveSensor | JointRole::Gripper(GripperReleasePolicy::LegacyJ7)
@@ -689,7 +643,16 @@ fn handle_release(state: &mut TorqueState, now_us: u64, actions: &mut ActionSet)
             }
         }
 
-        // 4. Non-protective disable transaction progression.
+        // 4. Non-protective disable transaction progression + deferred ProcessExit proof check.
+        if state.groups[gi].process_exit_deferred {
+            if super::pr3_model::deferred_process_exit_proof_holds(state, g, now_us) {
+                state.groups[gi].process_exit_deferred = false;
+                trigger_protective_disable(state, g, DisableOrigin::ProtectiveProcessExit, now_us, actions);
+                continue;
+            } else if now_us >= state.groups[gi].process_exit_deadline_us {
+                state.groups[gi].process_exit_deferred = false;
+            }
+        }
         if state.groups[gi]
             .disable_tx
             .is_some_and(|tx| !tx.origin.is_protective())
@@ -1846,7 +1809,7 @@ fn try_authorize_rest_gate(
     if now_us >= tx.deadline_us || tx.auth_generation != state.groups[gi].stop_generation {
         return;
     }
-    if tx.recipient_mask.is_empty() {
+    if tx.recipient_mask.is_empty() || super::pr3_model::envelope_blocks_rest_gate(state, g) {
         return;
     }
 
@@ -2005,7 +1968,7 @@ fn handle_disable_write_result(
     for r in matched_recipients.iter() {
         match wr.outcomes[r as usize] {
             MotorWriteOutcome::Sent => sent_mask.insert(r),
-            MotorWriteOutcome::Ambiguous => ambiguous_mask.insert(r),
+            MotorWriteOutcome::Ambiguous | MotorWriteOutcome::Unknown => ambiguous_mask.insert(r),
             MotorWriteOutcome::Failed => failed_mask.insert(r),
             MotorWriteOutcome::Deferred | MotorWriteOutcome::LockContended => {
                 deferred_mask.insert(r)
@@ -2150,7 +2113,13 @@ fn handle_disable_write_result(
 // Enable, Handshake, Mode, Timeout, Motion
 // =========================================================================
 
-fn handle_enable_start(state: &mut TorqueState, group: u8, now_us: u64, actions: &mut ActionSet) {
+fn handle_enable_start(
+    state: &mut TorqueState,
+    group: u8,
+    enable_deadline_us: Option<u64>,
+    now_us: u64,
+    actions: &mut ActionSet,
+) {
     if group >= state.config.group_count {
         set_refusal_safe(actions, group, RefusalCode::GroupOutOfRange, None);
         return;
@@ -2221,6 +2190,14 @@ fn handle_enable_start(state: &mut TorqueState, group: u8, now_us: u64, actions:
         });
         return;
     }
+    if !super::pr3_model::group_axis_fence_mask(state, group).is_empty() {
+        actions.refusals[gi] = Some(RefusalEvent {
+            group,
+            code: RefusalCode::FaultLatched,
+            channel: super::pr3_model::group_axis_fence_mask(state, group).iter().next(),
+        });
+        return;
+    }
     if device_wide_mode_fenced(state, grp_cfg.devices) {
         actions.refusals[gi] = Some(RefusalEvent {
             group,
@@ -2255,7 +2232,8 @@ fn handle_enable_start(state: &mut TorqueState, group: u8, now_us: u64, actions:
     // `any_write_sent = true` so pre-TX cancellation can never disarm an already-energized arm.
     let was_already_enabled = grp.drive_state == DriveState::OperationEnabled;
     let attempt_id = state.alloc_capability_id();
-    let deadline_us = now_us.saturating_add(grp_cfg.enable_deadline_us);
+    let deadline_us =
+        enable_deadline_us.unwrap_or_else(|| now_us.saturating_add(grp_cfg.enable_deadline_us));
     let gen = grp.stop_generation;
     state.groups[gi].torque_intent = TorqueIntent::On;
     state.groups[gi].drive_state = DriveState::ReadyToSwitchOn;
@@ -2409,7 +2387,9 @@ fn handle_handshake_result(
 fn validate_enable_postconditions(state: &TorqueState, group: u8) -> bool {
     let gi = group as usize;
     let grp_cfg = state.config.groups[gi];
-    if device_wide_mode_fenced(state, grp_cfg.devices) {
+    if !super::pr3_model::group_axis_fence_mask(state, group).is_empty()
+        || device_wide_mode_fenced(state, grp_cfg.devices)
+    {
         return false;
     }
     let active = group_active_channels(state, group);
@@ -2633,6 +2613,14 @@ fn handle_motion_command(
         });
         return;
     }
+    if !super::pr3_model::group_axis_fence_mask(state, group).is_empty() {
+        actions.refusals[gi] = Some(RefusalEvent {
+            group,
+            code: RefusalCode::FaultLatched,
+            channel: super::pr3_model::group_axis_fence_mask(state, group).iter().next(),
+        });
+        return;
+    }
     if device_wide_mode_fenced(state, grp_cfg.devices) {
         actions.refusals[gi] = Some(RefusalEvent {
             group,
@@ -2643,7 +2631,16 @@ fn handle_motion_command(
     }
 
     let active = group_active_channels(state, group);
+    let fenced = super::pr3_model::group_axis_fence_mask(state, group);
     let target = channels.intersect(active);
+    if !target.intersect(fenced).is_empty() {
+        actions.refusals[gi] = Some(RefusalEvent {
+            group,
+            code: RefusalCode::FaultLatched,
+            channel: target.intersect(fenced).iter().next(),
+        });
+        return;
+    }
     let mut scales = [1.0f32; MAX_CHANNELS];
     for c in target.iter() {
         let rt = &state.joints[c as usize];

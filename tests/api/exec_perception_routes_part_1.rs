@@ -526,7 +526,7 @@ impl DetectionSource for SwitchProvider {
                 image_size_px: [640.0, 480.0],
                 detections: Vec::new(),
                 depth: None,
-                model_generation: Some(0),
+                model_generation: Some(0), instance_id: None
             }))
         })
     }
@@ -1183,7 +1183,7 @@ impl DetectionSource for SyntheticMeasureSource {
                     metric_model: true,
                     table_samples,
                 }),
-                model_generation: Some(1),
+                model_generation: Some(1), instance_id: None
             }))
         })
     }

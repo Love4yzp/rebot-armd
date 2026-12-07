@@ -604,6 +604,7 @@ pub enum DriverTryError {
 pub struct DriverLock {
     lock: std::sync::Mutex<Box<dyn crate::driver::ArmDriver>>,
     control_thread_attempts: Arc<AtomicU64>,
+    doc_based_unqualified: bool,
 }
 
 impl DriverLock {
@@ -615,20 +616,32 @@ impl DriverLock {
         driver: Box<dyn crate::driver::ArmDriver>,
         control_thread_attempts: Arc<AtomicU64>,
     ) -> Self {
+        let doc_based_unqualified = driver.is_doc_based_unqualified();
         Self {
             lock: std::sync::Mutex::new(driver),
             control_thread_attempts,
+            doc_based_unqualified,
         }
     }
 
     pub fn from_mutex(
-        lock: std::sync::Mutex<Box<dyn crate::driver::ArmDriver>>,
+        mut lock: std::sync::Mutex<Box<dyn crate::driver::ArmDriver>>,
         control_thread_attempts: Arc<AtomicU64>,
     ) -> Self {
+        let doc_based_unqualified = lock
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_doc_based_unqualified();
         Self {
             lock,
             control_thread_attempts,
+            doc_based_unqualified,
         }
+    }
+
+    #[inline]
+    pub fn is_doc_based_unqualified(&self) -> bool {
+        self.doc_based_unqualified
     }
 
     /// Forbidden acquisition attempts observed on a marked RT control thread.
@@ -728,6 +741,7 @@ impl DriverLock {
 pub struct ExclusiveDriver {
     driver: Box<dyn crate::driver::ArmDriver>,
     owner_thread: u64,
+    doc_based_unqualified: bool,
 }
 
 static NEXT_EXCLUSIVE_THREAD_KEY: AtomicU64 = AtomicU64::new(1);
@@ -745,10 +759,17 @@ fn current_exclusive_thread_key() -> u64 {
 
 impl ExclusiveDriver {
     pub fn new(driver: Box<dyn crate::driver::ArmDriver>) -> Self {
+        let doc_based_unqualified = driver.is_doc_based_unqualified();
         Self {
             driver,
             owner_thread: current_exclusive_thread_key(),
+            doc_based_unqualified,
         }
+    }
+
+    #[inline]
+    pub fn is_doc_based_unqualified(&self) -> bool {
+        self.doc_based_unqualified
     }
 
     #[inline]
@@ -842,6 +863,14 @@ impl DriverSlot {
     #[inline]
     pub fn is_legacy(&self) -> bool {
         matches!(self, Self::Legacy(_))
+    }
+
+    #[inline]
+    pub fn is_doc_based_unqualified(&self) -> bool {
+        match self {
+            Self::Legacy(lock) => lock.is_doc_based_unqualified(),
+            Self::Exclusive(drv) => drv.is_doc_based_unqualified(),
+        }
     }
 
     pub fn attach_counter(&mut self, counter: Arc<AtomicU64>) {
@@ -945,6 +974,8 @@ impl DriverSlot {
         &self,
         f: impl FnOnce(&dyn crate::driver::ArmDriver) -> R,
     ) -> Result<R, DriverTryError> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Ok(f(drv.get_ref())),
             Self::Legacy(lock) => match lock.try_lock() {
@@ -962,6 +993,8 @@ impl DriverSlot {
         &self,
         f: impl FnOnce(&dyn crate::driver::ArmDriver) -> R,
     ) -> Option<R> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Some(f(drv.get_ref())),
             Self::Legacy(lock) => match lock.try_lock() {
@@ -979,6 +1012,8 @@ impl DriverSlot {
         &mut self,
         f: impl FnOnce(&mut dyn crate::driver::ArmDriver) -> R,
     ) -> Option<R> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Some(f(drv.get_mut().as_mut())),
             Self::Legacy(lock) => lock.lock().ok().map(|mut g| f(&mut **g)),
@@ -991,6 +1026,8 @@ impl DriverSlot {
         &mut self,
         f: impl FnOnce(&mut dyn crate::driver::ArmDriver) -> R,
     ) -> R {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => f(drv.get_mut().as_mut()),
             Self::Legacy(lock) => {
@@ -1006,6 +1043,8 @@ impl DriverSlot {
         &mut self,
         f: impl FnOnce(&mut dyn crate::driver::ArmDriver) -> R,
     ) -> Result<R, DriverTryError> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Ok(f(drv.get_mut().as_mut())),
             Self::Legacy(lock) => match lock.try_lock() {
@@ -1023,6 +1062,8 @@ impl DriverSlot {
         &mut self,
         f: impl FnOnce(&mut dyn crate::driver::ArmDriver) -> R,
     ) -> Option<R> {
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+        crate::torque::shadow_tap::shadow_work_counters::inc_lock_attempt();
         match self {
             Self::Exclusive(drv) => Some(f(drv.get_mut().as_mut())),
             Self::Legacy(lock) => match lock.try_lock() {

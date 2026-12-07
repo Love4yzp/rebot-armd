@@ -72,6 +72,7 @@ impl EstopReader {
     fn admit_stop_value(&self, value: &Value) -> bool {
         urgent_stop::handle_urgent_stop_frame(&mut dispatch::UrgentStopCtx {
             value,
+            jog_reply_tag: servo::parse_jog_reply_tag(value),
             reader_supervisor: &self.supervisor,
             reader_ws_auth: &WsAuth::new(crate::auth::OperatorAuth::disabled(), None, false),
             reader_conn_id: 1,
@@ -236,6 +237,8 @@ async fn safe_hold_ws_stop_saturation_flushes_reply_and_closes_connection() {
                 "stop-saturation-test",
                 &mut sender,
                 &fatal,
+                None,
+                None,
                 &reader.writer.fatal_triggered,
                 &reader.writer.fatal_notify,
                 &mut None,

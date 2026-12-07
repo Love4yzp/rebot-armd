@@ -208,21 +208,13 @@ async fn ws_reply(ws: &mut WebSocketStream<DuplexStream>, request: Value, types:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_executor_collision_ws_checks_driver_capability_and_matches_legacy() {
-    for (executor, reports_torque) in [(true, true), (true, false), (false, true), (false, false)] {
+    for reports_torque in [true, false] {
         let driver = CollisionDriver::new(reports_torque, Arc::new(AtomicBool::new(false)));
         let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(driver)));
-        // Start the executor before any legacy ticks. The legacy owner normally captures
-        // config after it has polled the driver, so tick it before the comparison.
-        let handle = if executor {
-            Some(
-                sup.start_executor(ExecutorConfig::for_tests(PERIOD))
-                    .await
-                    .unwrap(),
-            )
-        } else {
-            sup.tick(PERIOD.as_secs_f64()).await;
-            None
-        };
+        let handle = sup
+            .start_executor(ExecutorConfig::for_tests(PERIOD))
+            .await
+            .unwrap();
         let before = sup.published_config().await.unwrap().collision_revision;
         let app = create_router(sup.clone(), OperatorAuth::disabled());
         let (client, server) = tokio::io::duplex(16 * 1024);
@@ -258,19 +250,17 @@ async fn cold_executor_collision_ws_checks_driver_capability_and_matches_legacy(
 
         drop(ws);
         server.abort();
-        if let Some(handle) = handle {
-            handle.stop_and_join();
-        }
+        handle.stop_and_join();
 
         if reports_torque {
-            assert_eq!(reply["type"], "command_ack", "executor={executor}: {reply}");
+            assert_eq!(reply["type"], "command_ack", "reports_torque={reports_torque}: {reply}");
             assert_eq!(reply["collision"]["enabled"], true, "{reply}");
             assert_eq!(reply["collision"]["available"], true, "{reply}");
             assert_eq!(reply["collision"]["revision"], before + 1, "{reply}");
         } else {
             assert_eq!(
                 reply["type"], "command_reject",
-                "executor={executor}: {reply}"
+                "reports_torque={reports_torque}: {reply}"
             );
             assert_eq!(reply["code"], "UNSUPPORTED", "{reply}");
         }

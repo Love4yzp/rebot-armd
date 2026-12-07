@@ -194,9 +194,9 @@ impl SupervisorInner {
                     },
                 );
             }
+            self.end_gripper_stream();
             self.retire_motion_payloads();
             self.pending_deferred_done = None;
-            self.end_gripper_stream();
             crate::rt_core::scratch::copy_into(&mut self.target_positions, &self.commanded_positions);
             self.commanded_velocities.fill(0.0);
             self.disable_requested();
@@ -324,6 +324,7 @@ impl SupervisorInner {
                         started_at: requested_at,
                     };
                     let ctx = mint_spec.mint_at(requested_at);
+                    let prev_dispatched_mask = drv.disable_dispatched_mask();
                     // Run the live disable I/O BEFORE any shadow enqueue/drain so shadow work can
                     // never shift release-cutoff TX deadlines (Major #1).
                     let res = with_requested_disable_context(drv, Some(ctx), |drv| if !watchdog {
@@ -361,7 +362,14 @@ impl SupervisorInner {
                                 live_stopped: safety_stopped,
                             },
                         );
-                        shadow_rt.drain_from_driver(drv);
+                        shadow_rt.tap_driver_torque_progress_post_call(
+                            drv,
+                            crate::torque::WriteKind::DisableRequested,
+                            prev_dispatched_mask,
+                            &res,
+                            dof,
+                            requested_at,
+                        );
                     }
                     let frames_dispatched = drv.disable_frames_dispatched();
                     let dispatched_mask = drv.disable_dispatched_mask();
@@ -487,9 +495,9 @@ impl SupervisorInner {
             };
 
         self.owner_driver_snapshot = snap;
+        self.end_gripper_stream();
         self.retire_motion_payloads();
         self.pending_deferred_done = None;
-        self.end_gripper_stream();
         crate::rt_core::scratch::copy_into(&mut self.target_positions, &self.commanded_positions);
         self.commanded_velocities.fill(0.0);
         self.background_disable_retry = None;

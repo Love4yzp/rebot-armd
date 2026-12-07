@@ -196,6 +196,8 @@ function scheduleAuthExpiryRefresh() {
     }, delayMs);
   }
 }
+// An operator session started (unlock here, or the status reports the operator role): parts that need it retry.
+function opSessionStarted() { if (typeof wjOnOperator === 'function') wjOnOperator(); }
 async function loadAuthStatus() {
   try {
     const res = await fetch('/api/v1/auth/status', { cache: 'no-store' });
@@ -208,6 +210,7 @@ async function loadAuthStatus() {
     if (was === 'operator' && S.auth.role !== 'operator' && S.auth.enforced) opToastExpired();
     scheduleAuthExpiryRefresh();
     renderOpBadge();
+    if (was !== 'operator' && S.auth.role === 'operator') opSessionStarted();
   } catch (_) {}
 }
 // Fit the dialog's box to the visual viewport: an on-screen keyboard shrinks it, the dialog stays above it.
@@ -290,6 +293,7 @@ async function submitOperatorPin(ev) {
     opDropStaleToasts();
     toast(t('op.unlocked_msg'), 'ok');
     opFlushQueue();
+    opSessionStarted();
   } catch (e) {
     setText($('op-status'), e.message || t('err.reqfail'));
   } finally {

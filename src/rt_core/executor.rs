@@ -25,12 +25,12 @@ use super::{
     requests, rt_gate, safe_hold, sched, session, stream, urgent,
 };
 use super::broker::{BootId, Broker, Capacities, ClientId};
-use super::config_iface::{ConfigAuthority, ConfigDomain, ConfigProposal, Reservation};
+use super::config_iface::{ConfigDomain, ConfigProposal, Reservation};
 use super::ids::ArmId;
 use super::mailbox::TargetWriter;
 use super::ops::{
     CoreOps, PlanSlot, PlanningSnapshot, ReleaseEngine, SubReleaseBudget, SubReleaseWakeKind,
-    MAX_SERVICE_WAKES, SUB_RELEASE_SHADOW_MARGIN,
+    MAX_SERVICE_WAKES,
 };
 use super::publish::{Snapshot, StateHub};
 use super::sched::{MemoryLock, RtReadiness, RtSchedConfig};
@@ -83,6 +83,9 @@ const OFFLOAD_RECLAIM_CAPACITY: usize = MAINT_QUEUE_CAPACITY
 
 mod owner;
 pub(crate) mod driver_release;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use driver_release::testing_run_executor_release_end;
 pub use owner::{
     check_adapter_tx_grant, executor_admission, follower_admission,
     follower_admission_with_feetech_qualification, AdapterStatus, AdmissionRefusal,
@@ -635,6 +638,8 @@ fn control_thread_main_inner(
     // caller AFTER `StartupGate::try_settle_ready` wins (R5 Major 2 / M2).
     use super::writer_monitor::Phase;
     let progress = &lifecycle.safe_hold.progress;
+    #[allow(unused_variables)]
+    let probe_session = crate::rt_core::probe::session_enter!();
     let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let core = core_slot.as_deref_mut().expect("core owned during startup init");
         if let Some(ref gate) = hooks.pause_in_startup_init {
@@ -767,10 +772,15 @@ fn control_thread_main_inner(
         core.attach_closed_bitset(closed_bitset_init);
         let staged_prep_env = Arc::new(super::requests::actions::ActionPrepEnv::from_inner(core));
         core.rt_executor_owned = true;
+        // Take-back may follow legacy config edits or a different driver release cadence.
+        core.jog_served_period_bits = 0;
+        core.core.hub().kin_model().set_live_served_period(0.0);
+        core.recompute_active_kin_hash();
+        let _ = core.jog_gen_now();
         core.advance_owner_generation();
         core.schema_revision = core.schema_revision.saturating_add(1).max(1);
         let staged_schema = (core.schema_revision, Arc::new(core.schema()));
-        core.before_publish_hook = hooks.before_publish.clone();
+        core.publish_hooks.before_publish = hooks.before_publish.clone();
         core.safety.set_off_thread_reclaim(true);
         core.prewarm_rt_buffers();
         if let Some(drv) = core
@@ -1126,6 +1136,8 @@ fn control_thread_main_inner(
         estop_state,
         hub,
         state,
+        #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+        probe_session,
     );
 }
 

@@ -242,6 +242,7 @@ impl ArmDriver for ZeroOffsetDriver {
     fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) { self.inner.feedback_age_ms_into(out) }
     fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { self.inner.feedback_instants_into(out) }
     fn feedback_seqs_into(&self, out: &mut Vec<u64>) { self.inner.feedback_seqs_into(out) }
+    fn has_per_frame_feedback_seq(&self) -> bool { self.inner.has_per_frame_feedback_seq() }
     fn feedback_queue_bounds_into(&self, out: &mut Vec<Option<Instant>>) { self.inner.feedback_queue_bounds_into(out) }
     fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) { self.inner.feedback_receive_instants_into(out) }
     fn joint_loads_into(&self, out: &mut Vec<f32>) -> bool { self.inner.joint_loads_into(out) }
@@ -413,6 +414,9 @@ impl ArmDriver for ZeroOffsetDriver {
     fn driver_clock(&self) -> Option<std::sync::Arc<dyn crate::transport::DriverClock>> {
         self.inner.driver_clock()
     }
+    fn is_doc_based_unqualified(&self) -> bool {
+        self.inner.is_doc_based_unqualified()
+    }
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.inner.rt_ext().map(|_| self as &dyn rt_contract::RtDriverExt)
     }
@@ -544,6 +548,17 @@ impl CommissioningExt for ZeroOffsetDriver {
         }
         Some(fb)
     }
+    fn scan_motor_identities(&mut self, deadline: Instant) -> Result<MotorScanSnapshot, &'static str> {
+        let mut snapshot = self.inner.commissioning_mut().scan_motor_identities(deadline)?;
+        let n = snapshot.dof.min(snapshot.joints.len());
+        for (i, slot) in snapshot.joints[..n].iter_mut().enumerate() {
+            if let Some(pos) = slot.position_rad {
+                let shifted = pos - self.off(i);
+                slot.position_rad = shifted.is_finite().then_some(shifted);
+            }
+        }
+        Ok(snapshot)
+    }
 }
 
 impl JointModeExt for ZeroOffsetDriver {
@@ -639,6 +654,12 @@ impl ShadowExt for ZeroOffsetDriver {
     fn set_shadow_enabled(&mut self, enabled: bool) {
         self.inner.shadow_mut().set_shadow_enabled(enabled);
     }
+    fn attach_shadow_overflow(
+        &mut self,
+        overflow: Option<std::sync::Arc<crate::torque::shadow::ShadowOverflowAtomics>>,
+    ) {
+        self.inner.shadow_mut().attach_shadow_overflow(overflow);
+    }
     fn drain_shadow_observations(
         &mut self,
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
@@ -658,6 +679,61 @@ impl ShadowExt for ZeroOffsetDriver {
             }
         }
         (count, dropped)
+    }
+    fn uses_post_call_executor_tap(&self) -> bool {
+        self.inner.shadow().uses_post_call_executor_tap()
+    }
+    fn uses_post_call_write_tap(&self) -> bool {
+        self.inner.shadow().uses_post_call_write_tap()
+    }
+    fn stages_own_write_results(&self) -> bool {
+        self.inner.shadow().stages_own_write_results()
+    }
+    fn enable_dispatch_attribution(&self) -> crate::torque::shadow_dispatch::DispatchAttribution {
+        self.inner.shadow().enable_dispatch_attribution()
+    }
+    fn copy_line_quarantines_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        self.inner.shadow().copy_line_quarantines_since(seen_seq, out)
+    }
+    fn copy_missing_rx_stamps_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(u8, Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        self.inner.shadow().copy_missing_rx_stamps_since(seen_seq, out)
+    }
+    fn copy_axis_rx_meta(&self, out: &mut [ShadowAxisRxMeta]) -> usize {
+        self.inner.shadow().copy_axis_rx_meta(out)
+    }
+    fn copy_disable_dispatches_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [Option<ShadowDisableDispatch>],
+    ) -> (usize, u64, u64) {
+        self.inner.shadow().copy_disable_dispatches_since(seen_seq, out)
+    }
+    fn copy_rx_rejects_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [Option<ShadowRxReject>],
+    ) -> (usize, u64, u64) {
+        self.inner.shadow().copy_rx_rejects_since(seen_seq, out)
+    }
+    fn enable_attempt_id(&self) -> u64 {
+        self.inner.shadow().enable_attempt_id()
+    }
+    fn enable_dispatched_mask(&self) -> u64 {
+        self.inner.shadow().enable_dispatched_mask()
+    }
+    fn enable_unproven_mask(&self) -> u64 {
+        self.inner.shadow().enable_unproven_mask()
+    }
+    fn active_enable_expires(&self) -> Option<Instant> {
+        self.inner.shadow().active_enable_expires()
     }
 }
 

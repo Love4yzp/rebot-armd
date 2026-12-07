@@ -89,7 +89,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         refusal: &TxRefusal,
         targeted_idx: Option<usize>,
     ) {
-        if !self.shadow_staging.is_enabled()
+        if self.rt_no_sleep
+            || !self.shadow_staging.is_enabled()
             || matches!(
                 refusal,
                 TxRefusal::Transport(_) | TxRefusal::DisableWaitEvidence
@@ -605,12 +606,17 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
             }
             if res.is_ok() {
+                crate::rt_core::probe::mark!(transport_tx_ok);
                 self.last_tx_mark = Some((tx_seq_mark, tx_started_mark));
                 if let Some(axis) = startup_hold_axis {
                     self.mark_startup_hold_tx(axis, tx_seq_mark, tx_started_mark, tx_offset_ns_mark);
                 }
                 if let Some(idx) = enable_motor_idx {
                     self.enable_frames_sent_any = true;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if idx < 64 {
+                        self.shadow_enable_dispatched_mask |= 1u64 << idx;
+                    }
                     self.motor_post_enable_feedback[idx] = false;
                     self.motor_enable_seq[idx] = self.rx_seq;
                     self.motor_last_enable_tx[idx] = Some((tx_seq_mark, tx_started_mark));
@@ -689,6 +695,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     }
                     if let Some(idx) = enable_motor_idx.or(pre_enable_pf_hold_idx) {
                         self.enable_frames_sent_any = true;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if enable_motor_idx.is_some() && idx < 64 {
+                            self.shadow_enable_unproven_mask |= 1u64 << idx;
+                        }
                         self.motor_last_enable_tx[idx] = Some((tx_seq_mark, tx_started_mark));
                         self.motor_disarmed_after_enable[idx] = false;
                         self.panic_disable_active = false;
@@ -780,8 +790,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             };
             // Shadow staging runs strictly AFTER live RX clock capture and live TX bookkeeping so
             // the live Damiao 20 ms rest-settle boundary is never perturbed by shadow work.
+            // Disabled in RT mode (`rt_no_sleep == true`): executor uses pure post-call getters.
             #[cfg(not(target_arch = "wasm32"))]
-            if self.shadow_staging.is_enabled() {
+            if !self.rt_no_sleep && self.shadow_staging.is_enabled() {
                 let shadow_info = match kind {
                     TxKind::DisableRequested { .. }
                     | TxKind::MitRecoveryDisable { .. }
@@ -892,7 +903,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Err(ref refusal) = res {
-            if !self.defer_disable_shadow {
+            if !self.rt_no_sleep && self.shadow_staging.is_enabled() && !self.defer_disable_shadow {
                 let target_idx = match tx_kind {
                     TxKind::RollbackHold(j) | TxKind::MeasuredHold(j) => Some(j),
                     _ => built_frame_for_shadow.and_then(|f| {

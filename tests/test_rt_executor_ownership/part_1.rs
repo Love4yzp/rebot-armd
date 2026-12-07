@@ -28,7 +28,7 @@ use armd::rt_core::broker::{
     Authority, BootId, Capacities, ClientId, ImmediateOp, Outcome, Reply, RequestId, Submit,
     TransitionOp,
 };
-use armd::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
+use armd::rt_core::config_iface::ConfigDomain;
 use armd::rt_core::executor::{
     assert_not_in_rt_release, in_rt_release, ExecutorClock, ExecutorConfig, MaintenanceOp,
     OwnerError, PanicPolicy, PersistTestHooks, ReleaseGuard, RtExecutorHandle,
@@ -1024,7 +1024,7 @@ fn exact_release_order_and_unconditional_checkpoints() {
         deadline,
         dof: 7,
         q: [0.0; MAX_DOF],
-        replaceable: true,
+        replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0,
     };
     tw.submit(frame(10));
     tw.submit(frame(11));

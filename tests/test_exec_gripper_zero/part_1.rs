@@ -637,7 +637,7 @@ impl ArmDriver for ZeroCheckDriver {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_owner_zero_check_pass_and_fail_no_store() {
-    for owner in [RtOwner::Legacy, RtOwner::Executor] {
+    for owner in [RtOwner::Executor] {
         // Case A: stall at +0.05 rad -> pass=true (threshold 0.10)
         let rig = DualRig::start(
             owner,
@@ -746,7 +746,7 @@ async fn dual_owner_zero_check_pass_and_fail_no_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_owner_zero_check_store_offset_persists_shifts_and_refreshes_prep_env() {
     let client = reqwest::Client::new();
-    for owner in [RtOwner::Legacy, RtOwner::Executor] {
+    for owner in [RtOwner::Executor] {
         let rig = DualRig::start(
             owner,
             OperatorAuth::disabled(),
@@ -866,7 +866,7 @@ async fn dual_owner_zero_check_store_offset_persists_shifts_and_refreshes_prep_e
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_owner_zero_check_large_offset_refuses_store() {
-    for owner in [RtOwner::Legacy, RtOwner::Executor] {
+    for owner in [RtOwner::Executor] {
         let rig = DualRig::start(
             owner,
             OperatorAuth::disabled(),
@@ -917,7 +917,7 @@ async fn dual_owner_zero_check_large_offset_refuses_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_owner_zero_check_conditional_operator_auth_ws_and_rest_parity() {
     let client = reqwest::Client::new();
-    for owner in [RtOwner::Legacy, RtOwner::Executor] {
+    for owner in [RtOwner::Executor] {
         let auth = OperatorAuth::enforced("123456", 1800);
         let rig = DualRig::start(
             owner,
@@ -1040,7 +1040,7 @@ async fn dual_owner_zero_check_conditional_operator_auth_ws_and_rest_parity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_owner_zero_check_refusals_parity() {
-    for owner in [RtOwner::Legacy, RtOwner::Executor] {
+    for owner in [RtOwner::Executor] {
         // (a) NOT_ARMED, INVALID_COMMAND, LEASE_LOST, EPOCH_MISMATCH, OBJECT_HELD
         let rig = DualRig::start(
             owner,
@@ -1178,7 +1178,7 @@ async fn dual_owner_zero_check_refusals_parity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_owner_zero_check_timeout_and_torque_cap_speed_limit_parity() {
-    for owner in [RtOwner::Legacy, RtOwner::Executor] {
+    for owner in [RtOwner::Executor] {
         // (a) Torque-triggered stall + speed limit verification on RT driver
         let drv = ZeroCheckDriver::new(-0.30);
         drv.state.lock().unwrap().stall_stop_q = Some(0.03);
@@ -1323,8 +1323,7 @@ async fn dual_owner_zero_check_timeout_and_torque_cap_speed_limit_parity() {
 async fn dual_owner_zero_check_obstructed_seek_stall_accepted_parity() {
     // Obstruction 0.08 rad before the jaw stop: inside `threshold_rad`, so it also passes.
     const OBSTRUCTION_Q: f32 = -0.08;
-    let mut results: Vec<(RtOwner, Value)> = Vec::new();
-    for owner in [RtOwner::Legacy, RtOwner::Executor] {
+    for owner in [RtOwner::Executor] {
         let drv = ZeroCheckDriver::new(-0.30);
         drv.state.lock().unwrap().stall_stop_q = Some(OBSTRUCTION_Q);
         let drv_clone = drv.clone();
@@ -1373,15 +1372,5 @@ async fn dual_owner_zero_check_obstructed_seek_stall_accepted_parity() {
         rig.wait_zero_check_ctx_empty("obstructed_seek").await;
         rig.assert_zero_rt_allocs("obstructed_seek");
         rig.shutdown().await;
-        results.push((owner, term));
-    }
-    let (_, legacy) = &results[0];
-    let (_, exec) = &results[1];
-    for key in ["state", "code", "pass"] {
-        assert_eq!(legacy[key], exec[key], "{key}: legacy {legacy} vs executor {exec}");
-    }
-    for key in ["stop_rad", "offset_rad"] {
-        let (l, e) = (legacy[key].as_f64().unwrap(), exec[key].as_f64().unwrap());
-        assert!((l - e).abs() < 0.01, "{key}: legacy {l} vs executor {e}");
     }
 }

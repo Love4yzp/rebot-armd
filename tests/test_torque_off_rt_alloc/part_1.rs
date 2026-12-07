@@ -1,4 +1,4 @@
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -28,15 +28,15 @@ fn bump(c: &'static std::thread::LocalKey<Cell<u64>>) {
     }
 }
 
-// SAFETY: forwards to System; thread-local counters are const-initialized without destructors.
+// SAFETY: forwards to TimedAlloc (which delegates to System); thread-local counters are const-initialized without destructors.
 unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 { bump(&ALLOCS); unsafe { System.alloc(l) } }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 { bump(&ALLOCS); unsafe { System.alloc_zeroed(l) } }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) { bump(&FREES); unsafe { System.dealloc(p, l) } }
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 { bump(&ALLOCS); unsafe { armd::diagnostics::alloc::TimedAlloc.alloc(l) } }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 { bump(&ALLOCS); unsafe { armd::diagnostics::alloc::TimedAlloc.alloc_zeroed(l) } }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) { bump(&FREES); unsafe { armd::diagnostics::alloc::TimedAlloc.dealloc(p, l) } }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         bump(&ALLOCS);
         bump(&FREES);
-        unsafe { System.realloc(p, l, n) }
+        unsafe { armd::diagnostics::alloc::TimedAlloc.realloc(p, l, n) }
     }
 }
 

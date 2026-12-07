@@ -127,7 +127,9 @@ fn indep_recipient_passes(
     if matches!(rec.role, JointRole::LoadBearing) && !rec.rest_evidence_qualified {
         return false;
     }
-    if now_us < dev.poisoned_until_us {
+    if now_us < dev.poisoned_until_us
+        || super::pr3_model::envelope_blocks_rest_gate(state, rec.group)
+    {
         return false;
     }
     // LegacyJ7 gripper never gates rest-pose disable (matches live arm drivers' arm-joint-only rest gate).
@@ -864,7 +866,8 @@ fn check_dispatch_invariants(
         if prev.groups[gi].torque_intent == TorqueIntent::On
             && state.groups[gi].torque_intent == TorqueIntent::Off
         {
-            let valid_commit = is_valid_pre_tx_enable_cancel(prev, event, actions, g)
+            let valid_commit = matches!(event, Event::BootSync { .. })
+                || is_valid_pre_tx_enable_cancel(prev, event, actions, g)
                 || match (event, prev.groups[gi].pending_disable_dispatch) {
                     (Event::WriteResult(wr), Some(pend)) => {
                         let expected_kind = match pend.kind {
@@ -1069,6 +1072,7 @@ fn check_enable_invariants(
             && state.groups[gi].torque_intent == TorqueIntent::Off
             && is_valid_pre_tx_enable_cancel(prev, event, actions, g);
         if prev.groups[gi].drive_state == DriveState::ReadyToSwitchOn
+            && !matches!(event, Event::BootSync { .. })
             && state.groups[gi].drive_state != DriveState::ReadyToSwitchOn
             && state.groups[gi].drive_state != DriveState::OperationEnabled
             && !clean_pre_tx_cancel

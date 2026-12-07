@@ -105,6 +105,7 @@ function applyObservation(o, fromWs) {
   const st = parseState(o.safety_state), wasStopped = isStopped();
   S.state = st.name; S.fault = st.detail; S.faultCode = o.fault && typeof o.fault.code === 'string' ? o.fault.code : null;
   if (isStopped() && !wasStopped) { invalidateControlIntents(); resetPoseMode(); }
+  if (typeof wjObserveAcceptedObs === 'function') wjObserveAcceptedObs(o);
   lgObserve(); // ledger events of this accepted observation (render only projects)
   if (S.presetRunning) {
     const presetAge = S.preset?.startedAt ? (Date.now() - S.preset.startedAt) : 0;
@@ -173,6 +174,7 @@ function connectWS() {
   ws.onmessage = (ev) => {
     let o; try { o = JSON.parse(ev.data); } catch (_) { return; }
     if (S.ws !== ws) return;
+    if (o && o.jog && typeof wjOnReply === 'function' && wjOnReply(o, ws)) return; // replies tagged jog {armed, seq} (?cart=wasm)
     if (o.type === 'command_ack' || o.type === 'command_reject') {
       const pending = pendingCommands.get(o.request_id);
       if (!pending || pending.ws !== ws) return;

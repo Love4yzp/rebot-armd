@@ -263,6 +263,7 @@ impl DetectionSource for SimSuctionCamera {
                 detections,
                 depth: None,
                 model_generation: None,
+                instance_id: None,
             }))
         })
     }
@@ -444,16 +445,21 @@ async fn e01_fail_closed_commissioning_not_ready_and_adaptive_rejected() {
     let sup_uncomm = Arc::new(ArmSupervisor::new(uncomm_cfg));
     {
         let inner = sup_uncomm.inner().read().await;
-        let err_g = grasp::prepare(
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
             &inner,
+            inner.current_admission_stamp(),
+            Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+        );
+        let err_g = grasp::prepare_from_snapshot(
+            &snap,
             &json!({"label": "pcb", "box_norm": [0.4, 0.4, 0.6, 0.6]}),
             inner.safety.epoch_id(),
         )
         .err()
         .expect("uncommissioned grasp must fail");
         assert!(format!("{err_g:?}").contains("CommissioningRequired"));
-        let err_p = place::prepare(
-            &inner,
+        let err_p = place::prepare_from_snapshot(
+            &snap,
             &json!({"position": [0.22, 0.0, 0.05]}),
             inner.safety.epoch_id(),
         )

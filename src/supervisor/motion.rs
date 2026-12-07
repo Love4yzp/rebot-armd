@@ -200,6 +200,7 @@ impl SupervisorInner {
             self.terminate_policy_run_static("STOPPED", "cancelled", Some("STOPPED"), Some("Motion stopped"));
         }
         if self.gripper_reference_active() { self.hold_gripper_at_measured(); }
+        self.end_gripper_stream();
         self.servo_settled_ticks.fill(0);
         self.retire_motion_payloads();
         self.pending_deferred_done = None;
@@ -208,7 +209,6 @@ impl SupervisorInner {
             self.zero_check_persisting = None;
             self.zero_check_persisting_grant = None;
         }
-        self.end_gripper_stream();
         self.j7_admitted_stamp = None;
         crate::rt_core::scratch::copy_into(&mut self.target_positions, &self.commanded_positions);
     }
@@ -269,21 +269,14 @@ impl SupervisorInner {
 
     fn apply_estop_latch_impl(&mut self, ext_driver: Option<&std::sync::Mutex<Box<dyn ArmDriver>>>) {
         self.estop_state.latch();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.torque_shadow
-            .enqueue(crate::torque::shadow::ShadowInputKind::Stop {
-                kind: crate::torque::StopKind::EStop,
-                live_intent: self.shadow_live_intent(),
-                live_is_torqued: self.is_torqued,
-                live_stopped: true,
-            });
+        self.shadow_record_estop();
         // Immediate rigid lock at current position, latch E-Stop, advance epoch.
         // Maintain active restorative torque hold: do NOT cut power or set is_torqued=false.
         self.pending_normal_unload = false;
         self.watchdog_park_pending = None;
         self.retire_motion_payloads();
         self.pending_deferred_done = None;
-        self.gripper_stream_target = None;
+        self.clear_gripper_stream_target();
         self.gripper_stream_contact = None;
         self.gripper_stream_contact_detector.reset();
         self.gripper_stream_lease = None;
@@ -295,7 +288,7 @@ impl SupervisorInner {
         // fresh and finite. In `DriverSlot::Exclusive`, borrows directly with zero lock; in
         // `DriverSlot::Legacy` / external test mutex, uses non-blocking `try_lock`.
         self.measured_hold.clear();
-        const ESTOP_FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as ESTOP_FEEDBACK_MAX_AGE;
         let dof = self.config.dof;
         let feedback_numeric_valid = self.feedback_numeric_valid;
         let has_driver = ext_driver.is_some() || self.driver.is_some();
@@ -498,7 +491,7 @@ impl SupervisorInner {
                         self.pending_normal_unload = false;
                         self.unload_settle = None;
                         self.replace_active_trajectory(None);
-                        self.servo_target = None;
+                        self.discard_servo_target();
                     }
                     return;
                 }
@@ -656,7 +649,7 @@ impl SupervisorInner {
                     self.pending_normal_unload = false;
                     self.unload_settle = None;
                     self.replace_active_trajectory(None);
-                    self.servo_target = None;
+                    self.discard_servo_target();
                     return;
                 }
                 // Already cleanly disarmed (`!is_torqued && torque_intent == Off`): clean up motion state
@@ -700,15 +693,7 @@ impl SupervisorInner {
                 self.record_applied_qualifying_fault_stop();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.revoke_sessions_on_stop("THERMAL_TRIP");
-                #[cfg(not(target_arch = "wasm32"))]
-                self.torque_shadow
-                    .enqueue(crate::torque::shadow::ShadowInputKind::Thermal {
-                        channel: (joint_idx.min(crate::torque::MAX_CHANNELS - 1)) as u8,
-                        temperature_c: temperature,
-                        live_intent: self.shadow_live_intent(),
-                        live_is_torqued: self.is_torqued,
-                        live_stopped: true,
-                    });
+                self.shadow_record_thermal(joint_idx, temperature);
                 self.redispatch_thermal_protective_disable();
             }
             StopPolicy::BusLossFallback => {
@@ -718,7 +703,7 @@ impl SupervisorInner {
                 self.pending_normal_unload = false;
                 self.retire_motion_payloads();
                 self.pending_deferred_done = None;
-                self.gripper_stream_target = None;
+                self.clear_gripper_stream_target();
                 self.gripper_stream_contact = None;
                 self.gripper_stream_contact_detector.reset();
                 self.gripper_stream_lease = None;
@@ -744,21 +729,7 @@ impl SupervisorInner {
                 self.record_applied_qualifying_fault_stop();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.revoke_sessions_on_stop("BUS_LOSS");
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let multi_device_gap = self
-                        .torque_shadow
-                        .state()
-                        .is_some_and(|s| s.config.device_count > 1);
-                    self.torque_shadow
-                        .enqueue(crate::torque::shadow::ShadowInputKind::BusLoss {
-                            device: 0,
-                            multi_device_gap,
-                            live_intent: self.shadow_live_intent(),
-                            live_is_torqued: self.is_torqued,
-                            live_stopped: true,
-                        });
-                }
+                self.shadow_record_bus_loss();
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1099,7 +1070,7 @@ impl SupervisorInner {
             self.pending_normal_unload = false;
             self.retire_motion_payloads();
             self.pending_deferred_done = None;
-            self.gripper_stream_target = None;
+            self.clear_gripper_stream_target();
             self.gripper_stream_contact = None;
             self.gripper_stream_contact_detector.reset();
             self.gripper_stream_lease = None;
@@ -1115,6 +1086,7 @@ impl SupervisorInner {
             crate::safety::FaultKind::WatchdogTimeout,
             crate::safety::FaultDetail::WatchdogTimeout,
         );
+        self.shadow_record_watchdog();
     }
 
     /// Drops the lease if `client_id`/`generation` own it. Returns true only when the
@@ -1691,12 +1663,10 @@ impl SupervisorInner {
         Ok(())
     }
 
-    /// Zero-allocation equivalent of [`Self::check_prepared_fresh`] preserving identical
-    /// refusal precedence and static codes.
+    /// Zero-allocation equivalent of [`Self::check_prepared_fresh`] preserving refusal precedence.
     pub(crate) fn check_prepared_fresh_static(&self, epoch: u64) -> Result<(), &'static str> {
-        if self.safety.epoch_id() != epoch {
-            return Err("PLAN_STALE");
-        }
+        if self.is_doc_based_unqualified() { return Err("ADAPTER_UNQUALIFIED"); }
+        if self.safety.epoch_id() != epoch { return Err("PLAN_STALE"); }
         if self.handover_settling_since.is_some() { return Err("REJECTED"); }
         if self.e_stop_latched.load(Ordering::SeqCst) { return Err("ESTOP_ACTIVE"); }
         match self.safety.state() {
@@ -1831,32 +1801,6 @@ impl SupervisorInner {
         }
     }
 
-    /// Whether the joint-space quintic to the arm joints `q` would pass the checks of
-    /// [`start_quintic`](Self::start_quintic) that depend on the path (soft limits, swept
-    /// workspace); nothing starts. Used for the `path: "joint"` hint of a failed straight line.
-    pub fn joint_goal_feasible(&self, q: &[f64; 6]) -> bool {
-        let target = self.joint_goal_target(q);
-        let limits = self.planning_limits();
-        let scope = crate::model::PlanningScope::arm_only(&self.config);
-        if target.iter().zip(&self.config.limits).any(|(t, l)| !t.is_finite() || *t < l.min_position || *t > l.max_position) {
-            return false;
-        }
-        if crate::motion::check_planning_limits_f32(&self.commanded_positions, &self.config.limits, scope, Some(0.0)).is_err()
-            || crate::motion::check_planning_limits_f32(&target, &self.config.limits, scope, None).is_err()
-        {
-            return false;
-        }
-        let Ok(traj) = crate::trajectory::TrajectoryPlanner::plan(
-            &self.commanded_positions, &vec![0.0; self.config.dof], &target, &vec![0.0; self.config.dof], None, &limits) else { return false; };
-        if crate::motion::check_quintic_planning_limits(&traj, &self.config.limits, scope).is_err() {
-            return false;
-        }
-        match self.workspace_samples_from_measured(&traj, Some(&self.measured_positions)) {
-            Ok(samples) => self.check_workspace_path_from_measured(&self.commanded_positions, Some(&self.measured_positions), samples.iter().map(Vec::as_slice)).is_ok(),
-            Err(_) => false,
-        }
-    }
-
     /// The commanded joints with the arm joints replaced by `q` (gripper and extra joints kept).
     pub(crate) fn joint_goal_target(&self, q: &[f64; 6]) -> Vec<f32> {
         joint_goal_target_from(&self.commanded_positions, q, self.config.arm_dof(), self.config.gripper_index())
@@ -1979,8 +1923,8 @@ impl SupervisorInner {
     /// configuration reservation inhibiting motion (`CONFIG_BUSY`) and valid feedback
     /// (`FEEDBACK_STALE`). None: the install's own checks decide. Changes nothing.
     pub fn motion_commit_blocker(&self, admitted: &crate::rt_core::broker::Authority) -> Option<&'static str> {
-        use crate::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
-        if ConfigAuthority::revision(self, ConfigDomain::Workspace) != admitted.config_revision { return Some("PLAN_STALE"); }
+        use crate::rt_core::config_iface::ConfigDomain;
+        if crate::supervisor::SupervisorInner::revision(self, ConfigDomain::Workspace) != admitted.config_revision { return Some("PLAN_STALE"); }
         if self.core.motion_inhibited_by_config() { return Some("CONFIG_BUSY"); }
         if !self.commit_feedback_valid() { return Some("FEEDBACK_STALE"); }
         None
@@ -2012,6 +1956,7 @@ impl SupervisorInner {
             crate::rt_core::ops::stop_diag().record_park_ignored(self.core.id(), 0.0, 0.0);
             return false;
         }
+        crate::rt_core::probe::mark!(urgent_accepted, Stop);
         if self.gravity_comp.is_some() {
             if self.rt_executor_owned {
                 self.exit_gravity_comp_rt("STOPPED", "Stop command");
@@ -2039,6 +1984,7 @@ impl SupervisorInner {
         }
         self.advance_stop_generation();
         self.abort_legacy_enable_on_authorized_stop();
+        self.shadow_record_user_stop();
         true
     }
 

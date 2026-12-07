@@ -110,7 +110,12 @@ async fn dm_far_banana_from_r2s_scan_is_reachable() {
 
     let pending = {
         let inner = supervisor.inner().read().await;
-        grasp::prepare(&inner, &body, inner.safety.epoch_id()).unwrap()
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+            &inner,
+            inner.current_admission_stamp(),
+            std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+        );
+        grasp::prepare_from_snapshot(&snap, &body, snap.owner.authority.epoch).unwrap()
     };
     let snap = &pending.shared.as_ref().unwrap().snapshot;
     let vertical = grasp::top_down_pose(
@@ -154,7 +159,12 @@ async fn dm_far_banana_from_r2s_scan_is_reachable() {
     angled["evidence"] = json!({"angle_deg": -75.0, "angle_conf": 0.74});
     let pending = {
         let inner = supervisor.inner().read().await;
-        grasp::prepare(&inner, &angled, inner.safety.epoch_id()).unwrap()
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+            &inner,
+            inner.current_admission_stamp(),
+            std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+        );
+        grasp::prepare_from_snapshot(&snap, &angled, snap.owner.authority.epoch).unwrap()
     };
     let snap = &pending.shared.as_ref().unwrap().snapshot;
     let angle_route = admission::plan_legacy_top_down(snap, None, &mut Work::default())
@@ -201,7 +211,12 @@ async fn dm_far_banana_without_tilt_names_transition_limit() {
     let fields = adaptive.fields();
     let pending = {
         let inner = supervisor.inner().read().await;
-        grasp::prepare(&inner, &body, inner.safety.epoch_id()).unwrap()
+        let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+            &inner,
+            inner.current_admission_stamp(),
+            std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+        );
+        grasp::prepare_from_snapshot(&snap, &body, snap.owner.authority.epoch).unwrap()
     };
     let snapshot = &pending.adaptive.as_ref().unwrap().snapshot;
     let target = snapshot::target(snapshot).unwrap();

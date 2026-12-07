@@ -208,6 +208,8 @@ function graspDraw(g, rect, fresh) {
 async function graspGo() {
   const s = GR.sel;
   if (!s || GR.sending) return;
+  const inv = graspSelectedInvalid();
+  if (inv) { toast(inv.reason, 'err'); renderGrasp(); return; }
   if (!armUi.allows('grasp')) { armRefusal('grasp', armUi.why('grasp')); renderGrasp(); return; } // the button is hidden too
   if (isLocked()) { toast(lockReason(), 'err'); flashLock(); return; }
   if (leaseModalOrPending()) return;
@@ -217,7 +219,7 @@ async function graspGo() {
   try {
     const b = s.box.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000);
     const task = graspTaskCur();
-    const ack = await graspRPC('/api/v1/action/grasp', { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', strategy: GR.strategy, ...(task ? { task } : {}) });
+    const ack = await graspRPC('/api/v1/action/grasp', { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', ...(task ? { task } : { strategy: GR.strategy }) });
     GR.id = ack.action_id ?? null;
     if (GR.setup == null) graspLoadSetup(true);
   } catch (_) {
@@ -246,16 +248,22 @@ function renderGrasp() {
   $('grasp-sub').hidden = !!run || !measOk;
   setText($('meas-sub'), t('oc.meas.sub', { cm: (MS_REQ.baseline_m * 50).toFixed(0) }));
   $('grasp-task').hidden = !!run || !(GR.supported || (S.caps && S.caps.grasp));
-  const tk = graspTaskCur();
-  setText($('grasp-task-name'), tk || t('oc.task.def'));
+  const inv = graspSelectedInvalid();
+  const tk = inv ? null : graspTaskCur();
+  const tkObj = tk ? graspTasks()[tk] : null;
+  const orientKey = tk
+    ? (tkObj && tkObj.planner === 'adaptive' ? 'oc.orient.adaptive' : 'oc.orient.legacy')
+    : (GR.strategy === 'legacy' ? 'oc.orient.legacy' : 'oc.orient.adaptive');
+  setText($('grasp-task-name'), inv ? (inv.name + ' — ' + inv.reason) : (tk || t('oc.task.def')));
   $('grasp-orient').hidden = $('grasp-task').hidden;
-  setText($('grasp-orient-name'), t(GR.strategy === 'legacy' ? 'oc.orient.legacy' : 'oc.orient.adaptive'));
+  $('grasp-orient').disabled = !!(tk || inv);
+  setText($('grasp-orient-name'), t(orientKey));
   bar.querySelector('.grasp-acts').classList.toggle('one', !!run || !measOk || !graspOk);
   $('grasp-prog').hidden = !run;
   $('grasp-go').hidden = !!run || !graspOk;
   $('grasp-cancel').hidden = !!run;
   $('grasp-stop').hidden = !run;
-  $('grasp-go').disabled = GR.sending || !GR.sel || !graspOk;
+  $('grasp-go').disabled = GR.sending || !GR.sel || !graspOk || !!inv;
   const mg = $('meas-go');
   mg.hidden = !!run || !measOk;
   mg.disabled = GR.sending || !GR.sel || MS.state === 'running' || MS.state === 'starting';
@@ -453,6 +461,7 @@ async function graspLoadSetup(quiet) {
     const d = await res.json();
     if (!res.ok) throw new Error(d && (d.message || d.error) || 'HTTP ' + res.status);
     GR.supported = !!d.supported; GR.setup = d.setup || null; GR.path = d.path || null;
+    GR.invalidTasks = (d.invalid_tasks && typeof d.invalid_tasks === 'object') ? d.invalid_tasks : {};
     GR.camDown = typeof d.camera_down === 'boolean' ? d.camera_down : null;
     if (typeof d.revision === 'number') GR.rev = d.revision;
     if (typeof renderSVis === 'function') { renderSVis(); renderGrasp(); }
@@ -635,7 +644,12 @@ function initSVis() {
   $('sv-gset').addEventListener('click', () => { visPopOpen(false); gsetOpen(true); });
   $('grasp-x').addEventListener('click', () => { GR.sel = null; renderGrasp(); });
   $('grasp-task').addEventListener('click', () => gsetOpen(true));
-  $('grasp-orient').addEventListener('click', () => { GR.strategy = GR.strategy === 'legacy' ? 'adaptive' : 'legacy'; store('rebot.grasp.strategy', GR.strategy); renderGrasp(); });
+  $('grasp-orient').addEventListener('click', () => {
+    if (graspTaskCur()) return;
+    GR.strategy = GR.strategy === 'legacy' ? 'adaptive' : 'legacy';
+    store('rebot.grasp.strategy', GR.strategy);
+    renderGrasp();
+  });
   i18nHooks.push(renderSVis);
   renderSVis();
 }
@@ -1408,7 +1422,20 @@ GR.task = store('rebot.grasp.task') || null;
 // angled approach; in 1.6.0 it can refuse wide objects that top-down grasps, see the 1.6.1 plan).
 GR.strategy = store('rebot.grasp.strategy') === 'adaptive' ? 'adaptive' : 'legacy';
 function graspTasks() { return (GR.setup && GR.setup.tasks && typeof GR.setup.tasks === 'object') ? GR.setup.tasks : {}; }
-function taskUsable(tk) {
+function taskInvalidReason(name) {
+  if (!name || !GR.invalidTasks || typeof GR.invalidTasks !== 'object') return null;
+  if (!Object.prototype.hasOwnProperty.call(GR.invalidTasks, name)) return null;
+  const why = GR.invalidTasks[name];
+  return typeof why === 'string' && why.length ? why : null;
+}
+function graspSelectedInvalid() {
+  const tasks = graspTasks();
+  if (!GR.task || !Object.prototype.hasOwnProperty.call(tasks, GR.task)) return null;
+  const reason = taskInvalidReason(GR.task);
+  return reason ? { name: GR.task, reason } : null;
+}
+function taskUsable(tk, name) {
+  if (taskInvalidReason(name)) return false;
   if (S.ui !== 'simple' || !tk) return true;
   const kind = tk.requires && tk.requires.model_kind;
   if (kind && kind !== VM.kind) return false;
@@ -1418,7 +1445,7 @@ function taskUsable(tk) {
 }
 function graspTaskCur() {
   const tasks = graspTasks();
-  return GR.task && tasks[GR.task] && taskUsable(tasks[GR.task]) ? GR.task : null;
+  return GR.task && Object.prototype.hasOwnProperty.call(tasks, GR.task) && taskUsable(tasks[GR.task], GR.task) ? GR.task : null;
 }
 function gsetTasksRender() {
   const box = $('gset-tasks');
@@ -1427,20 +1454,27 @@ function gsetTasksRender() {
   box.hidden = !GR.setup;
   const list = $('gset-task-list');
   list.textContent = '';
-  const cur = graspTaskCur();
-  const add = (name, title, desc) => {
+  const invSel = graspSelectedInvalid();
+  const cur = invSel ? invSel.name : graspTaskCur();
+  const add = (name, title, desc, invalidReason) => {
     const b = document.createElement('button');
-    b.type = 'button'; b.className = 'gset-task'; b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', String(cur === name));
+    b.type = 'button'; b.className = invalidReason ? 'gset-task is-invalid' : 'gset-task';
+    b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', String(cur === name));
+    if (invalidReason) { b.disabled = true; b.setAttribute('aria-disabled', 'true'); }
     const d = document.createElement('div');
-    d.append(cwEl('b', '', title), cwEl('small', '', desc));
+    d.append(cwEl('b', '', title), cwEl('small', '', invalidReason || desc));
     b.appendChild(d);
-    b.addEventListener('click', () => { GR.task = name; store('rebot.grasp.task', name || ''); gsetTasksRender(); renderGrasp(); });
+    if (!invalidReason) {
+      b.addEventListener('click', () => { GR.task = name; store('rebot.grasp.task', name || ''); gsetTasksRender(); renderGrasp(); });
+    }
     list.appendChild(b);
   };
-  add(null, t('oc.task.def'), t('gset.task.def.d'));
+  add(null, t('oc.task.def'), t('gset.task.def.d'), null);
   let hidden = 0;
   for (const n of names) {
-    if (!taskUsable(tasks[n])) { hidden++; continue; }
+    const inv = taskInvalidReason(n);
+    if (inv) { add(n, n, '', inv); continue; }
+    if (!taskUsable(tasks[n], n)) { hidden++; continue; }
     let desc = tasks[n].description || '';
     if (S.ui === 'expert') {
       const reqDet = tasks[n].models && tasks[n].models.detector;
@@ -1449,7 +1483,7 @@ function gsetTasksRender() {
       const willLoad = (reqDet && reqDet !== resident) ? reqDet : (reqKind && reqKind !== VM.kind) ? reqKind : null;
       if (willLoad) desc = (desc ? desc + ' · ' : '') + t('ex.task.loads', { m: willLoad });
     }
-    add(n, n, desc);
+    add(n, n, desc, null);
   }
   const note = $('gset-tasks-note');
   note.hidden = !hidden;

@@ -697,7 +697,7 @@ use super::*;
             calls += 1;
             if calls == 1 { t0 } else { rd + Duration::from_millis(5) }
         };
-        let _ = inner.tick_control_inner(0.02, Some(rd), &mut now_fn);
+        let _ = inner.tick_control_inner(0.02, Some(rd), &mut now_fn, false);
         let captured = deadlines.lock().unwrap().clone();
         // DRV-F1 conservative driver-first cutoff translation: since call #2 (`owner_now`) is
         // already past `rd - margin`, expired cutoffs are rejected BEFORE staging any driver

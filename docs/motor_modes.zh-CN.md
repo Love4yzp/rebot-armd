@@ -156,5 +156,5 @@ Profile 可声明可选顶层字段 `control_mode`（长度为 `dof` 的数组�
 |---|---|
 | **B601-DM（办公室样机）** | 采集 `POS_VEL`、`MIT`、`POS_FORCE` 三模式的 CAN 帧与运动轨迹；核验总线拥塞下的带载保持；核验 J7 `0xCC` 刷新/冻结及外部力矩标定（`docs/gripper_pos_force.md` 当前堵转数据仅基于电机自身反馈）。 |
 | **SO-ARM101（Feetech STS3215）** | 核验 `REG_OPERATING_MODE` 与 `REG_TORQUE_ENABLE` 回读、串口回显、sync-read 轮询节奏及带载保持/停止响应。 |
-| **B601-RS（RobStride）** | 核验接线方向与关节限位（`profiles/rebot_b601_rs.json` 尚未经实机验证）、Type-2 实际反馈时序，以及 `TYPE_ENABLE` / `TYPE_STOP` 是否提供因果力矩状态证据。 |
-| **FashionStar** | 在独立台架完成角度应答、功率/时间间隔语义与遥测核验后再声明硬件等价。 |
+| **B601-RS（RobStride）** | 核验接线方向、零位、净空与关节限位（`profiles/rebot_b601_rs.json` 为 `doc_based_unqualified`，尚未经实机验证）、Type-2 实际反馈时序，以及 `TYPE_ENABLE` / `TYPE_STOP` 是否提供因果力矩状态证据。见 [`kits/robstride/README.md`](../kits/robstride/README.md) 与 [`docs/rs_fs_bringup.zh-CN.md`](rs_fs_bringup.zh-CN.md)。 |
+| **FashionStar（Star ARM102）** | 在独立台架完成角度应答、功率/时间间隔语义、遥测、有界串口传输与物理几何核验（替换 `kits/fashionstar/profile/star_arm102.placeholder.urdf`）后再声明硬件等价。见 [`profiles/star_arm102.json`](../profiles/star_arm102.json)、[`kits/fashionstar/README.md`](../kits/fashionstar/README.md) 与 [`docs/rs_fs_bringup.zh-CN.md`](rs_fs_bringup.zh-CN.md)。 |

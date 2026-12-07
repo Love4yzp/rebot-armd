@@ -30,6 +30,7 @@ function msResetScope(scope = msScope()) {
   lgRunChange();
   MSR.pending = null; MSR.fails = 0; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null;
   MSR.scope = scope;
+  if (typeof MS_SCAN !== 'undefined') { MS_SCAN.data = null; MS_SCAN.err = null; MS_SCAN.tableKey = ''; }
 }
 // A new epoch discards the confirmation and display caches (the ledger retires epoch-scoped refusals itself).
 function msSyncScope(scope = msScope()) {
@@ -383,6 +384,7 @@ function msDrawerFinished() { const op = msOp(); if (op && op.nextGate === 'off_
 /* ---- render (render.js frame, ~16 Hz; text and state only, so focus is kept) ---- */
 function msSetReq(id, ok, txt) { const el = $(id); setText(el, txt); el.classList.toggle('ok', ok); }
 function renderMotorSettings() {
+  if (typeof renderMotorCommissioning === 'function') renderMotorCommissioning();
   const box = $('ms-banner');
   if (!box) return;
   // Pure projection of the ledger (refusal, typed J7 refusal, Restore result) and the latest observation.
@@ -495,7 +497,425 @@ function renderMsResult(op, showReady, a, f, readyBlock) {
   rt.disabled = !(a === 'ready' || a === 'pin') || MSR.confirm;
 }
 
+/* ---- Motor commissioning & identity scan (#ms-panel inside #sset) ---- */
+const MS_SCAN_PATH = '/api/v1/commissioning/motor_scan';
+const MS_SCAN = { busy: false, data: null, err: null, scannedAt: 0, tableKey: '', renderedEl: null };
+const msSetText = (el, txt) => { if (el && el.textContent !== txt) el.textContent = txt; };
+const msSetCls = (el, cls) => { if (el && el.className !== cls) el.className = cls; };
+function msEl(tag, cls, txt) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (txt !== undefined && txt !== null) el.textContent = String(txt);
+  return el;
+}
+function msScanBlocked() {
+  return !!(S.obs?.is_torqued || S.obs?.action?.state === 'running' || S.state === 'Moving');
+}
+function msReasonText(code, fallbackKey) {
+  if (typeof code === 'string' && code) {
+    const key = 'ms.reason.' + code;
+    const translated = t(key);
+    if (translated !== key) return translated;
+  }
+  return fallbackKey ? t(fallbackKey) : '';
+}
+function msJointErrText(code) {
+  if (code == null || code === '') return '';
+  const raw = String(code);
+  const key = 'ms.scan.jerr.' + raw;
+  const translated = t(key);
+  return translated !== key ? translated : raw;
+}
+function msScanErrText(err) {
+  if (!err) return '';
+  const detail = err.message ? (LANG === 'zh' ? '：' : ': ') + err.message : '';
+  if (err.code === 'NETWORK') return t('ms.scan.err.network', { detail });
+  if (typeof err.code === 'string' && err.code) {
+    const key = 'ms.scan.err.' + err.code;
+    const translated = t(key, { detail });
+    if (translated !== key) return translated;
+  }
+  return t('ms.scan.err.generic', { detail: detail || (err.code ? ' (' + err.code + ')' : '') });
+}
+function msHwZeroCap() {
+  const scanHw = MS_SCAN.data && MS_SCAN.data.hardware_zero;
+  if (scanHw && typeof scanHw === 'object') {
+    const supported = scanHw.supported === true;
+    const detail = scanHw.detail || scanHw.reason || '';
+    return {
+      supported,
+      reason: supported ? t('ms.cap.hw_zero.avail') : msReasonText(scanHw.reason_code, 'ms.cap.hw_zero.unavail_fallback'),
+      detail,
+    };
+  }
+  const mzCaps = typeof toolsCaps === 'function' ? toolsCaps()?.motor_zero : null;
+  const hasMotor = !!(mzCaps && (mzCaps.motor === true || mzCaps.motor?.supported === true
+    || (Array.isArray(mzCaps.methods) && mzCaps.methods.includes('motor'))));
+  if (mzCaps && hasMotor) {
+    const detail = (typeof mzCaps.motor === 'object' && (mzCaps.motor?.detail || mzCaps.motor?.reason)) || '';
+    return { supported: true, reason: t('ms.cap.hw_zero.avail'), detail };
+  }
+  const motorNote = Array.isArray(mzCaps?.notes)
+    ? mzCaps.notes.find((n) => typeof n === 'string' && /^motor zero:\s*/i.test(n))
+    : null;
+  const code = (typeof mzCaps?.motor === 'object' && mzCaps.motor?.reason_code) || mzCaps?.reason_code || null;
+  const detail = (typeof mzCaps?.motor === 'object' && (mzCaps.motor?.detail || mzCaps.motor?.reason))
+    || (motorNote ? motorNote.replace(/^motor zero:\s*/i, '') : '')
+    || (mzCaps && !mzCaps.supported && mzCaps.reason ? mzCaps.reason : '');
+  return { supported: false, reason: msReasonText(code, 'ms.cap.hw_zero.unavail_fallback'), detail };
+}
+function msWdRestoreCap() {
+  const scanWd = MS_SCAN.data && MS_SCAN.data.watchdog_restore;
+  if (scanWd && typeof scanWd === 'object') {
+    const supported = scanWd.supported === true;
+    const detail = scanWd.detail || scanWd.reason || '';
+    return {
+      supported,
+      reason: supported ? t('ms.cap.wd.avail') : msReasonText(scanWd.reason_code, 'ms.cap.wd.unavail_fallback'),
+      detail,
+    };
+  }
+  if (S.obs && S.obs.motor_settings && S.obs.motor_settings.restore_target) {
+    return { supported: true, reason: t('ms.cap.wd.avail'), detail: '' };
+  }
+  return { supported: false, reason: t('ms.cap.wd.unavail_fallback'), detail: '' };
+}
+function msTelemCap() {
+  const scanTelem = MS_SCAN.data && MS_SCAN.data.telemetry;
+  if (!scanTelem || typeof scanTelem !== 'object') return null;
+  const supported = scanTelem.supported === true;
+  const detail = scanTelem.detail || scanTelem.reason || '';
+  return {
+    supported,
+    reason: supported ? t('ms.cap.telem.avail') : msReasonText(scanTelem.reason_code, 'ms.reason.TELEMETRY_UNAVAILABLE'),
+    detail,
+  };
+}
+function msSwZeroCap() {
+  const scanSw = MS_SCAN.data && MS_SCAN.data.software_zero;
+  if (scanSw && scanSw.supported === false) {
+    return {
+      supported: false,
+      reason: msReasonText(scanSw.reason_code, 'ms.sw_zero.unavail'),
+      detail: scanSw.detail || scanSw.reason || '',
+    };
+  }
+  const capsLoaded = !!(S.caps && typeof S.caps === 'object');
+  const mzCaps = typeof toolsCaps === 'function' ? toolsCaps()?.motor_zero : null;
+  const capsHasSw = !!(mzCaps && Array.isArray(mzCaps.methods) && mzCaps.methods.includes('software'));
+  if (mzCaps) {
+    return capsHasSw
+      ? { supported: true, reason: '', detail: '' }
+      : { supported: false, reason: msReasonText(scanSw?.reason_code || mzCaps.reason_code, 'ms.sw_zero.unavail'), detail: scanSw?.detail || mzCaps.reason || '' };
+  }
+  if (capsLoaded && !(scanSw && scanSw.supported === true)) {
+    return { supported: false, reason: msReasonText(scanSw?.reason_code, 'ms.sw_zero.unavail'), detail: scanSw?.detail || '' };
+  }
+  return { supported: true, reason: '', detail: '' };
+}
+function msFormatFwUid(row) {
+  const fw = row.firmware != null && row.firmware !== '' ? String(row.firmware) : '';
+  const uid = row.uid != null && row.uid !== '' ? String(row.uid) : '';
+  if (!fw && !uid) return { text: '--', title: '' };
+  const shortUid = uid && uid.length > 10 ? uid.slice(0, 8) + '…' : uid;
+  if (fw && uid) return { text: `${fw} · ${shortUid}`, title: `${fw} / ${uid}` };
+  if (fw) return { text: fw, title: fw };
+  return { text: shortUid, title: uid };
+}
+function msFormatPos(posRad) {
+  if (!Number.isFinite(posRad)) return { deg: '--', rad: '', title: '' };
+  const deg = (posRad * 180 / Math.PI).toFixed(1) + '°';
+  const rad = posRad.toFixed(3) + ' rad';
+  return { deg, rad, title: `${deg} (${posRad} rad)` };
+}
+function msScanRow(row) {
+  const tr = document.createElement('tr');
+  if (row.responded === false) tr.className = 'is-no-reply';
+
+  // 1. Joint / ID (primary: J1 #1, secondary: joint_1)
+  const jCell = msEl('td');
+  const jTop = msEl('span', 'ms-primary');
+  if (Number.isInteger(row.joint)) {
+    jTop.appendChild(msEl('b', '', 'J' + row.joint));
+  } else {
+    jTop.appendChild(msEl('b', '', row.name || '--'));
+  }
+  if (row.motor_id != null) jTop.appendChild(msEl('span', 'ms-id-tag mono', '#' + row.motor_id));
+  jCell.appendChild(jTop);
+  if (Number.isInteger(row.joint) && row.name) jCell.appendChild(msEl('small', 'ms-jname', row.name));
+
+  // 2. Model / FW·UID (primary: model, secondary: fw / short uid)
+  const modelCell = msEl('td');
+  const modelText = row.model != null && row.model !== '' ? String(row.model) : '--';
+  modelCell.appendChild(msEl('span', 'ms-primary', modelText));
+  const fwUid = msFormatFwUid(row);
+  if (fwUid.text !== '--') {
+    const fwEl = msEl('small', 'ms-sub mono', fwUid.text);
+    if (fwUid.title) fwEl.title = fwUid.title;
+    modelCell.appendChild(fwEl);
+    if (fwUid.title) modelCell.title = fwUid.title;
+  }
+
+  // 3. Pos / Age (primary: deg, secondary: rad · age_ms)
+  const pos = msFormatPos(row.position_rad);
+  const ageTxt = Number.isFinite(row.feedback_age_ms) ? Math.round(row.feedback_age_ms) + ' ms' : '';
+  const posCell = msEl('td', 'mono');
+  posCell.appendChild(msEl('span', 'ms-primary', pos.deg));
+  const posSubParts = [];
+  if (pos.rad) posSubParts.push(pos.rad);
+  if (ageTxt) posSubParts.push(ageTxt);
+  if (posSubParts.length) {
+    posCell.appendChild(msEl('small', 'ms-pos-rad', posSubParts.join(' · ')));
+  }
+  if (pos.title || ageTxt) {
+    posCell.title = [pos.title, ageTxt].filter(Boolean).join(' · ');
+  }
+
+  // 4. Temp / Voltage (primary: °C, secondary: V)
+  const tvCell = msEl('td', 'mono');
+  const tempTxt = Number.isFinite(row.temperature_c) ? row.temperature_c.toFixed(1) + ' °C' : '--';
+  const voltTxt = Number.isFinite(row.voltage_v) ? row.voltage_v.toFixed(1) + ' V' : '--';
+  tvCell.appendChild(msEl('span', 'ms-primary', tempTxt));
+  tvCell.appendChild(msEl('small', 'ms-sub ms-volt', voltTxt));
+
+  // 5. Status (with honest per-axis torque state)
+  const stCell = msEl('td');
+  if (row.responded === false) {
+    const errText = msJointErrText(row.error);
+    const bd = msEl('span', 'sc-status-badge plain is-danger', t('ms.scan.status.no_reply'));
+    if (row.error) bd.title = String(row.error);
+    stCell.appendChild(bd);
+    if (errText && errText !== t('ms.scan.status.no_reply')) {
+      const sub = msEl('small', 'ms-row-err', errText);
+      sub.title = String(row.error);
+      stCell.appendChild(sub);
+    }
+  } else if (row.error) {
+    const bd = msEl('span', 'sc-status-badge plain is-danger', msJointErrText(row.error));
+    bd.title = String(row.error);
+    stCell.appendChild(bd);
+  } else {
+    stCell.appendChild(msEl('span', 'sc-status-badge plain is-ok', t('ms.scan.status.ok')));
+  }
+  if (row.torque_state === 'unknown' || row.torque_state === 'on') {
+    stCell.appendChild(msEl(
+      'small',
+      'ms-row-err',
+      t(row.torque_state === 'on' ? 'ms.scan.torque.on' : 'ms.scan.torque.unknown'),
+    ));
+  }
+  tr.append(jCell, modelCell, posCell, tvCell, stCell);
+  return tr;
+}
+function renderMotorScanResults() {
+  const meta = $('ms-scan-meta'), wrap = $('ms-scan-table-wrap'), table = $('ms-scan-table'), tbody = $('ms-scan-tbody');
+  const d = MS_SCAN.data;
+  if (!d) {
+    if (meta) { meta.hidden = true; meta.textContent = ''; }
+    if (wrap) wrap.hidden = true;
+    if (table) table.hidden = true;
+    if (tbody && tbody.textContent !== '') tbody.textContent = '';
+    MS_SCAN.tableKey = '';
+    return;
+  }
+  if (meta) meta.hidden = false;
+  if (wrap) wrap.hidden = false;
+  if (table) table.hidden = false;
+  const key = JSON.stringify({ data: d, lang: LANG });
+  if (key === MS_SCAN.tableKey && MS_SCAN.renderedEl === tbody) return;
+  if (meta) {
+    meta.textContent = '';
+    const tq = d.torque_state === 'off' ? 'off' : d.torque_state === 'on' ? 'on' : 'unknown';
+    const tqCls = tq === 'off' ? 'is-ok' : tq === 'on' ? 'is-danger' : 'is-warn';
+    meta.append(
+      msEl('span', 'ms-meta-chip mono', t('ms.scan.meta.vendor', { v: d.vendor || '--' })),
+      msEl('span', 'ms-meta-chip mono', t('ms.scan.meta.kind', { v: d.scan_kind || '--' })),
+      msEl('span', 'ms-meta-chip mono', t('ms.scan.meta.profile', { v: d.profile_id || '--' })),
+      msEl('span', 'sc-status-badge plain ' + (d.read_only !== false ? 'is-ok' : 'is-warn'),
+        t(d.read_only !== false ? 'ms.scan.meta.readonly' : 'ms.scan.meta.writable')),
+      msEl('span', 'sc-status-badge plain ' + tqCls, t('ms.scan.torque.' + tq)),
+    );
+    if (d.motion_admission_blocked === true) {
+      meta.appendChild(msEl('span', 'sc-status-badge plain is-danger', t('ms.scan.interlock.blocked')));
+    }
+  }
+  if (tbody) {
+    tbody.textContent = '';
+    const joints = Array.isArray(d.joints) ? d.joints : [];
+    if (!joints.length) {
+      const tr = document.createElement('tr'), td = msEl('td', '', t('ms.scan.empty'));
+      td.colSpan = 5;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      for (const row of joints) tbody.appendChild(msScanRow(row));
+    }
+  }
+  MS_SCAN.tableKey = key;
+  MS_SCAN.renderedEl = tbody;
+}
+function renderMotorCommissioning() {
+  const ssetBtn = $('btn-sset');
+  if (ssetBtn && ssetBtn.hidden && (S.schemaLoaded || S.ownerDiag)) ssetBtn.hidden = false;
+  msSetText($('ms-comm-title'), t('ms.comm.title'));
+  msSetText($('ms-cap-title'), t('ms.cap.title'));
+  msSetText($('ms-hw-zero-lbl'), t('ms.cap.hw_zero.label'));
+  msSetText($('ms-wd-lbl'), t('ms.cap.wd.label'));
+  msSetText($('ms-telem-lbl'), t('ms.cap.telem.label'));
+  for (const [id, k] of [
+    ['ms-th-joint', 'ms.scan.th.joint'], ['ms-th-model', 'ms.scan.th.model'],
+    ['ms-th-pos', 'ms.scan.th.pos'], ['ms-th-tv', 'ms.scan.th.tv'],
+    ['ms-th-status', 'ms.scan.th.status'],
+  ]) msSetText($(id), t(k));
+  const unq = $('ms-unqualified');
+  if (unq) {
+    const showUnq = !!(S.ownerDiag && S.ownerDiag.startup_notice) || MS_SCAN.data?.doc_based_unqualified === true;
+    unq.hidden = !showUnq;
+    if (showUnq) msSetText(unq, t('ms.comm.unqualified'));
+  }
+  const scanBtn = $('ms-scan-btn'), scanHint = $('ms-scan-hint');
+  const blocked = msScanBlocked();
+  if (scanBtn) {
+    scanBtn.disabled = MS_SCAN.busy || blocked;
+    msSetText(scanBtn, t(MS_SCAN.busy ? 'ms.scan.busy' : 'ms.scan.btn'));
+  }
+  if (scanHint) {
+    msSetText(scanHint, t(S.obs?.is_torqued ? 'ms.scan.hint_armed' : blocked ? 'ms.scan.hint_moving' : 'ms.scan.hint'));
+  }
+  const errEl = $('ms-scan-err');
+  if (errEl) {
+    const errMsg = msScanErrText(MS_SCAN.err);
+    errEl.hidden = !errMsg;
+    msSetText(errEl, errMsg);
+  }
+  renderMotorScanResults();
+  const swBtn = $('ms-sw-zero-btn'), swReason = $('ms-sw-zero-reason'), swCap = msSwZeroCap();
+  if (swBtn) {
+    swBtn.disabled = !swCap.supported;
+    msSetText(swBtn, t('ms.sw_zero.btn'));
+  }
+  if (swReason) {
+    const txt = swCap.supported ? swCap.reason : (swCap.reason || t('ms.sw_zero.unavail'));
+    swReason.hidden = !txt;
+    msSetCls(swReason, 'ms-sw-zero-reason' + (swCap.supported ? '' : ' is-warn'));
+    msSetText(swReason, txt);
+    if (swCap.detail) swReason.title = swCap.detail;
+  }
+  const hwCap = msHwZeroCap(), hwSt = $('ms-hw-zero-status'), hwReason = $('ms-hw-zero-reason');
+  if (hwSt) {
+    msSetText(hwSt, t(hwCap.supported ? 'ms.cap.avail' : 'ms.cap.unavail'));
+    msSetCls(hwSt, 'sc-status-badge plain ' + (hwCap.supported ? 'is-ok' : 'is-warn'));
+  }
+  msSetText(hwReason, hwCap.reason);
+  if (hwReason) hwReason.title = hwCap.detail || '';
+  const wdCap = msWdRestoreCap(), wdSt = $('ms-wd-status'), wdReason = $('ms-wd-reason');
+  if (wdSt) {
+    msSetText(wdSt, t(wdCap.supported ? 'ms.cap.avail' : 'ms.cap.unavail'));
+    msSetCls(wdSt, 'sc-status-badge plain ' + (wdCap.supported ? 'is-ok' : 'is-warn'));
+  }
+  msSetText(wdReason, wdCap.reason);
+  if (wdReason) wdReason.title = wdCap.detail || '';
+  const telemCap = msTelemCap(), telemItem = $('ms-telem-item'), telemSt = $('ms-telem-status'), telemReason = $('ms-telem-reason');
+  if (telemItem) {
+    const showTelem = !!(telemCap && !telemCap.supported);
+    telemItem.hidden = !showTelem;
+    if (showTelem) {
+      if (telemSt) {
+        msSetText(telemSt, t('ms.cap.unavail'));
+        msSetCls(telemSt, 'sc-status-badge plain is-warn');
+      }
+      msSetText(telemReason, telemCap.reason);
+      if (telemReason) telemReason.title = telemCap.detail || '';
+    }
+  }
+}
+async function msScanRun(retried = false) {
+  if (MS_SCAN.busy) return null;
+  if (msScanBlocked()) {
+    MS_SCAN.err = { code: S.obs?.is_torqued ? 'MOTOR_SCAN_ARMED' : 'MOTION_BUSY', message: '' };
+    renderMotorSettings();
+    return null;
+  }
+  if (typeof opLocked === 'function' && opLocked()) {
+    if (typeof opRequire !== 'function') {
+      MS_SCAN.err = { code: 'OPERATOR_REQUIRED', message: '' };
+      renderMotorSettings();
+      return null;
+    }
+    const ok = await opRequire(MS_SCAN_PATH, undefined, { retry: true });
+    if (!ok) {
+      MS_SCAN.err = { code: 'OPERATOR_REQUIRED', message: '' };
+      renderMotorSettings();
+      return null;
+    }
+  }
+  MS_SCAN.busy = true;
+  MS_SCAN.err = null;
+  renderMotorSettings();
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const tm = ctl ? setTimeout(() => ctl.abort(), 10000) : null;
+  let res;
+  try {
+    res = await fetch(MS_SCAN_PATH, ctl ? { method: 'GET', cache: 'no-store', signal: ctl.signal } : { method: 'GET', cache: 'no-store' });
+  } catch (e) {
+    if (tm) clearTimeout(tm);
+    MS_SCAN.busy = false;
+    MS_SCAN.err = { code: 'NETWORK', message: (e && e.message) || '' };
+    renderMotorSettings();
+    return null;
+  } finally {
+    if (tm) clearTimeout(tm);
+  }
+  let data = null;
+  try { data = await res.json(); } catch (_) {}
+  if (res.status === 403 && data && data.code === 'OPERATOR_REQUIRED') {
+    if (typeof opRefused === 'function') opRefused();
+    MS_SCAN.busy = false;
+    if (!retried && typeof opRequire === 'function') {
+      const ok = await opRequire(MS_SCAN_PATH, undefined, { retry: true });
+      if (ok) return msScanRun(true);
+    }
+    MS_SCAN.err = { code: 'OPERATOR_REQUIRED', status: 403, message: data.message || '' };
+    renderMotorSettings();
+    return null;
+  }
+  if (!res.ok || !data || typeof data !== 'object') {
+    if (res.status === 501) MS_SCAN.data = null;
+    MS_SCAN.busy = false;
+    MS_SCAN.err = {
+      code: (data && data.code) || ('HTTP_' + res.status),
+      status: res.status,
+      message: (data && (data.message || data.error)) || ('HTTP ' + res.status),
+    };
+    renderMotorSettings();
+    return null;
+  }
+  MS_SCAN.busy = false;
+  MS_SCAN.data = data;
+  MS_SCAN.err = null;
+  MS_SCAN.scannedAt = Date.now();
+  if (typeof data.doc_based_unqualified === 'boolean' && typeof applyBenchSpeedMode === 'function') {
+    applyBenchSpeedMode(data.doc_based_unqualified);
+  }
+  renderMotorSettings();
+  return data;
+}
+function msOpenSoftwareZero() {
+  const swBtn = $('ms-sw-zero-btn');
+  if (swBtn && swBtn.disabled) return;
+  if (typeof MZ !== 'undefined' && MZ) MZ.method = 'software';
+  if ($('sset')) $('sset').hidden = true;
+  if (typeof ssetOpen === 'function') ssetOpen(false);
+  if (typeof mzOpen === 'function') mzOpen(true);
+}
+
 (() => {
+  const scanBtn = $('ms-scan-btn'), swBtn = $('ms-sw-zero-btn'), ssetBtn = $('btn-sset');
+  if (scanBtn) scanBtn.addEventListener('click', () => { msScanRun(); });
+  if (swBtn) swBtn.addEventListener('click', msOpenSoftwareZero);
+  if (ssetBtn) ssetBtn.addEventListener('click', () => renderMotorSettings());
+  if (typeof i18nHooks !== 'undefined' && Array.isArray(i18nHooks)) i18nHooks.push(renderMotorSettings);
+
   const ul = $('ms-axes');
   if (!ul) return;
   for (let i = 0; i < 6; i++) { const li = document.createElement('li'); li.className = 'ms-axis'; ul.appendChild(li); }

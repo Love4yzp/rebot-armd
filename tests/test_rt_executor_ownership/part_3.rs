@@ -310,13 +310,13 @@ async fn cli_startup_gate_allows_mock_and_rejects_non_mock_and_invalid_env() {
     assert_eq!(jog_resp.status(), reqwest::StatusCode::CONFLICT);
     assert!(jog_resp.text().await.unwrap().contains("LEASE_REQUIRED"));
 
-    let legacy_resp = common::send_legacy_only_rest_probe(
-        &client,
-        &format!("http://127.0.0.1:{port}"),
-        None,
-    )
-    .await;
-    assert_eq!(legacy_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let unreg_resp = client
+        .post(format!("http://127.0.0.1:{port}{}", armd::gripper_calib::CALIBRATE_PATH))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unreg_resp.status(), reqwest::StatusCode::NOT_FOUND);
 
     // Send SIGTERM and verify clean shutdown exit (0).
     // SAFETY: valid PID of child process spawned above.

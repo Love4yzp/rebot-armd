@@ -380,13 +380,15 @@ fn terminal_capture_action_completion_dwell_saturation_and_positive_control_zero
             let msnap = armd::rt_core::requests::motion::MotionPlanSnapshot {
                 config: Arc::clone(&motion_cfg),
                 commanded_positions: from.clone(),
-                commanded_velocities: v0,
+                commanded_velocities: v0.clone(),
                 measured_positions: from,
+                measured_velocities: v0,
                 torque_hold: None,
                 power_hold: None,
                 static_restricted: false,
                 holding_after_clear: false,
                 mit_active: false,
+                has_active_trajectory: false,
                 authority: armd::rt_core::requests::motion::PlanAuthority {
                     boot: snap.rt.boot_id,
                     epoch: snap.obs.epoch_id,

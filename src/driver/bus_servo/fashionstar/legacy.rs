@@ -13,16 +13,33 @@ use crate::transport::{Transport, TransportError};
 
 #[path = "rt.rs"]
 mod rt;
+#[path = "telemetry.rs"]
+mod telemetry;
+#[path = "discovery.rs"]
+mod discovery;
+
+const FASHIONSTAR_POISON_HISTORY_CAP: usize = 32;
+const _: () = assert!(FASHIONSTAR_POISON_HISTORY_CAP.is_power_of_two());
 
 pub struct FashionStarArmDriver<T: Transport> {
     transport: T,
+    port: Option<String>,
+    baud_rate: Option<u32>,
     servo_ids: Vec<u8>,
+    angle_params: Vec<fashionstar::FashionStarAngleParams>,
     zero_offsets: Vec<u16>,
     pub(in crate::driver) cached_states: Vec<JointState>,
     pub(in crate::driver) last_feedback_instant: Vec<Option<Instant>>,
     feedback_seq: Vec<u64>,
     feedback_continuity_epoch: Vec<u64>,
     poll_cursor: usize,
+    status_poll_config: fashionstar::FashionStarStatusPollConfig,
+    status_samples: Vec<Option<fashionstar::FashionStarStatusSample>>,
+    status_seq: Vec<u64>,
+    status_poll_cursor: usize,
+    model_check: Option<fashionstar::FashionStarModelCheckConfig>,
+    power_reset_detected_mask: u64,
+    diagnostics: fashionstar::FashionStarDiagnostics,
     rx_buffer: Vec<u8>,
     rx_timestamps: Vec<Instant>,
     control_release_id: u64,
@@ -38,6 +55,8 @@ pub struct FashionStarArmDriver<T: Transport> {
     /// only after `TORQUE_CAUSAL_SETTLE_WINDOW` passes with no stray bytes.
     line_poisoned: bool,
     line_poison_quiet_until: Option<Instant>,
+    poison_history: [(Option<Instant>, u64); FASHIONSTAR_POISON_HISTORY_CAP],
+    poison_seq: u64,
     clock: Option<Arc<dyn crate::transport::DriverClock>>,
     abort_flag: Option<Arc<AtomicBool>>,
     estop_gate: Option<crate::rt_core::urgent::EstopGate>,
@@ -56,13 +75,23 @@ impl<T: Transport> FashionStarArmDriver<T> {
         let clock = transport.clock();
         Self {
             transport,
+            port: None,
+            baud_rate: None,
             servo_ids,
+            angle_params: vec![fashionstar::FashionStarAngleParams::default(); dof],
             zero_offsets: vec![fashionstar::DEFAULT_ZERO_OFFSET; dof],
             cached_states: vec![JointState::default(); dof],
             last_feedback_instant: vec![None; dof],
             feedback_seq: vec![0; dof],
             feedback_continuity_epoch: vec![0; dof],
             poll_cursor: 0,
+            status_poll_config: fashionstar::FashionStarStatusPollConfig::default(),
+            status_samples: vec![None; dof],
+            status_seq: vec![0; dof],
+            status_poll_cursor: 0,
+            model_check: None,
+            power_reset_detected_mask: 0,
+            diagnostics: fashionstar::FashionStarDiagnostics::default(),
             rx_buffer: Vec::with_capacity(256),
             rx_timestamps: Vec::with_capacity(256),
             control_release_id: 0,
@@ -72,6 +101,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
             rx_needs_post_motion_flush: false,
             line_poisoned: false,
             line_poison_quiet_until: None,
+            poison_history: [(None, 0); FASHIONSTAR_POISON_HISTORY_CAP],
+            poison_seq: 0,
             clock,
             abort_flag: None,
             estop_gate: None,
@@ -91,8 +122,12 @@ impl<T: Transport> FashionStarArmDriver<T> {
         for w in &mut self.rest_pose_window {
             w.reset();
         }
+        // O(1) fixed-slot poison history for pure read-only post-call shadow getter.
+        self.poison_seq = self.poison_seq.saturating_add(1);
+        let slot = (self.poison_seq.wrapping_sub(1) as usize) & (FASHIONSTAR_POISON_HISTORY_CAP - 1);
+        self.poison_history[slot] = (Some(now), self.poison_seq);
         #[cfg(not(target_arch = "wasm32"))]
-        if self.shadow_staging.is_enabled() {
+        if !self.rt_active() && self.shadow_staging.is_enabled() {
             self.shadow_staging
                 .push(crate::torque::shadow::ShadowDriverObs::SerialTimeout { device: 0, now });
         }
@@ -270,6 +305,18 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         self.rt_probe_disarmed(deadline)
     }
 
+    fn qualify_rt_executor(&self) -> Result<(), &'static str> {
+        if self.rt_available() {
+            Ok(())
+        } else {
+            Err("FashionStar RT requires 1–8 unique servo IDs and Linux half-duplex bounded serial I/O")
+        }
+    }
+
+    fn is_doc_based_unqualified(&self) -> bool {
+        true
+    }
+
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }
@@ -303,7 +350,10 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         Some(())
     }
     fn motor_zero_support(&self) -> MotorZeroSupport {
-        MotorZeroSupport::unsupported("FashionStar: armd implements no zero command for these servos")
+        MotorZeroSupport::unsupported_with_code(
+            "HW_ZERO_UNSUPPORTED",
+            "FashionStar: armd implements no zero command for these servos",
+        )
     }
 
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
@@ -315,9 +365,30 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         self.control_release_id = release_seq;
     }
 
-    fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            temperature_feedback: self.has_fresh_status_all(),
+            ..DriverCapabilities::default()
+        }
+    }
 
     fn enable_state(&self) -> EnableState { EnableState::Unknown }
+
+    fn check_hardware_status(&self) -> Result<(), ArmDriverError> {
+        self.check_fresh_status_faults()
+    }
+
+    fn motor_status(&self) -> Option<Vec<u8>> {
+        self.fresh_raw_statuses()
+    }
+
+    fn decode_motor_error(&self, code: u8) -> Option<String> {
+        self.decode_motor_error_static(code).map(str::to_string)
+    }
+
+    fn decode_motor_error_static(&self, code: u8) -> Option<&'static str> {
+        fashionstar::decode_status_flags(code, &self.status_poll_config.status_bits).fault_label()
+    }
 
     fn has_driver_fresh_position_api(&self) -> bool { true }
 
@@ -426,7 +497,7 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         if self.last_feedback_instant.is_empty() {
             return false;
         }
-        const FRESHNESS_LIMIT: Duration = Duration::from_millis(250);
+        use crate::driver::common::feedback::FEEDBACK_MAX_AGE as FRESHNESS_LIMIT;
         self.last_feedback_instant
             .iter()
             .all(|opt| opt.is_some_and(|instant| self.since(instant) <= FRESHNESS_LIMIT))
@@ -475,6 +546,9 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             })
         } else {
             self.disable_dispatched_mask = 0;
+            self.rt.shadow_enable_attempt_id = self.rt.shadow_enable_attempt_id.wrapping_add(1).max(1);
+            self.rt.shadow_enable_dispatched_mask = 0;
+            self.rt.shadow_enable_unproven_mask = self.axis_mask();
             let start_stamp = self.current_stop_stamp();
             for (idx, &id) in self.servo_ids.iter().enumerate() {
                 self.strict_stop_check(Some(start_stamp))?;
@@ -486,29 +560,6 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             self.strict_stop_check(Some(start_stamp))?;
             self.transport.flush()?;
             self.record_motion_write_done_all();
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.shadow_staging.is_enabled() {
-                let now = self.now();
-                let mut mask = crate::torque::ChannelMask::EMPTY;
-                let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
-                    crate::torque::MAX_CHANNELS];
-                for i in 0..self.servo_ids.len().min(crate::torque::MAX_CHANNELS) {
-                    mask.insert(i as u8);
-                    outcomes[i] = crate::torque::MotorWriteOutcome::Sent;
-                }
-                if !mask.is_empty() {
-                    self.shadow_staging
-                        .push(crate::torque::shadow::ShadowDriverObs::WriteResult {
-                            device: 0,
-                            kind: crate::torque::WriteKind::Enable,
-                            write_done: now,
-                            now,
-                            target_mask: mask,
-                            outcomes,
-                            ambiguous_gap: false,
-                        });
-                }
-            }
             Ok(())
         }
     }
@@ -716,7 +767,13 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             };
             let is_stale = fresh.is_none();
             let angle_tenth = fashionstar::rad_to_tenth_deg(pos);
-            let pkt = fashionstar::build_set_angle(self.servo_ids[i], angle_tenth, 20, 1000);
+            let params = self.angle_params[i];
+            let pkt = fashionstar::build_set_angle(
+                self.servo_ids[i],
+                angle_tenth,
+                params.interval_ms,
+                params.power_limit,
+            );
             self.pending_stop_check(Some(start_stamp))?;
             self.transport.write_all(&pkt)?;
             if is_stale {
@@ -777,12 +834,22 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                 actual: targets.len(),
             });
         }
+        self.rt.last_target_sent_mask = 0;
 
         for (i, target) in targets.iter().enumerate() {
             self.rest_pose_window[i].reset();
             let angle_tenth = fashionstar::rad_to_tenth_deg(target.position);
-            let pkt = fashionstar::build_set_angle(self.servo_ids[i], angle_tenth, 20, 1000);
+            let params = self.angle_params[i];
+            let pkt = fashionstar::build_set_angle(
+                self.servo_ids[i],
+                angle_tenth,
+                params.interval_ms,
+                params.power_limit,
+            );
             self.transport.write_all(&pkt)?;
+            if i < 64 {
+                self.rt.last_target_sent_mask |= 1u64 << i;
+            }
         }
         self.transport.flush()?;
         self.record_motion_write_done_all();
@@ -909,10 +976,16 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                         if header == fashionstar::FASHIONSTAR_RESPONSE_HEADER
                             && pkt_id == id
                             && cmd_id == fashionstar::CMD_QUERY_SERVO_ANGLE
-                            && content.len() >= 2
+                            && content.len() == 2
                         {
-                            got_reply = true;
                             let decode_now = self.now();
+                            // Reject delayed same-shape replies buffered before this query was sent.
+                            if pkt_first_rx_at < req_written_at {
+                                self.diagnostics.stale_or_unexpected_replies += 1;
+                                self.poison_line(decode_now);
+                                continue;
+                            }
+                            got_reply = true;
                             if pkt_rx_at > decode_now {
                                 self.rest_pose_window[joint_idx].reset();
                                 #[cfg(not(target_arch = "wasm32"))]
@@ -952,6 +1025,7 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                             }
                             self.last_feedback_instant[joint_idx] = Some(pkt_rx_at);
                             self.feedback_seq[joint_idx] = self.feedback_seq[joint_idx].wrapping_add(1);
+                            self.diagnostics.angle_replies_accepted += 1;
                             let correlated_after_query = pkt_first_rx_at >= req_written_at;
                             let after_motion = self.last_motion_write_at[joint_idx].is_none_or(|w| {
                                 req_written_at > w
@@ -1024,16 +1098,25 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
                             // Unsolicited/mismatched response on half-duplex RS485 line: fail closed
                             // until the line stays quiet for `TORQUE_CAUSAL_SETTLE_WINDOW`.
                             let now = self.now();
+                            self.diagnostics.stale_or_unexpected_replies += 1;
                             self.poison_line(now);
                         }
                     }
                     Err(fashionstar::FashionStarError::IncompleteFrame { .. }) => {
                         // Incomplete frame; read more bytes from transport
                     }
-                    Err(_) => {
+                    Err(err) => {
                         // Checksum mismatch or corruption: slide window by 1 byte to recover and
                         // fail-closed rest evidence until the RS485 line settles.
                         let now = self.now();
+                        match err {
+                            fashionstar::FashionStarError::ChecksumMismatch { .. } => {
+                                self.diagnostics.checksum_errors += 1;
+                            }
+                            _ => {
+                                self.diagnostics.framing_noise_bytes += 1;
+                            }
+                        }
                         self.poison_line(now);
                         if !self.rx_buffer.is_empty() {
                             self.rx_buffer.remove(0);
@@ -1069,16 +1152,27 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             }
             if !got_reply {
                 let now = self.now();
+                self.diagnostics.query_timeouts += 1;
                 self.poison_line(now);
             }
         }
 
         Ok(self.cached_states.clone())
     }
+    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.rt_available().then_some(self) }
+    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { self.rt_available().then_some(self) }
+    fn commissioning_ext(&self) -> Option<&dyn CommissioningExt> { Some(self) }
+    fn commissioning_ext_mut(&mut self) -> Option<&mut dyn CommissioningExt> { Some(self) }
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
+}
+
+impl<T: Transport> BoundedTxExt for FashionStarArmDriver<T> {
+    fn last_target_tx_sent_mask(&self) -> u64 {
+        self.rt.last_target_sent_mask
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1091,10 +1185,84 @@ impl<T: Transport> ShadowExt for FashionStarArmDriver<T> {
         self.shadow_staging.set_enabled(enabled);
     }
 
+    fn attach_shadow_overflow(
+        &mut self,
+        overflow: Option<std::sync::Arc<crate::torque::shadow::ShadowOverflowAtomics>>,
+    ) {
+        self.shadow_staging.attach_overflow(overflow);
+    }
+
     fn drain_shadow_observations(
         &mut self,
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
     ) -> (usize, u64) {
         self.shadow_staging.drain_into(out)
+    }
+
+    fn uses_post_call_executor_tap(&self) -> bool {
+        true
+    }
+
+    fn copy_line_quarantines_since(
+        &self,
+        seen_seq: u64,
+        out: &mut [(Option<Instant>, u64)],
+    ) -> (usize, u64, u64) {
+        let latest = self.poison_seq;
+        if latest <= seen_seq {
+            return (0, seen_seq, 0);
+        }
+        let oldest_kept = latest.saturating_sub(FASHIONSTAR_POISON_HISTORY_CAP as u64);
+        let dropped = oldest_kept.saturating_sub(seen_seq);
+        let start_seq = seen_seq.max(oldest_kept).saturating_add(1);
+        let mut copied = 0usize;
+        let mut cur_seen = seen_seq.max(oldest_kept);
+        for seq in start_seq..=latest {
+            if copied >= out.len() {
+                break;
+            }
+            let slot = (seq.wrapping_sub(1) as usize) & (FASHIONSTAR_POISON_HISTORY_CAP - 1);
+            if let (Some(at), stored_seq) = self.poison_history[slot] {
+                if stored_seq == seq {
+                    out[copied] = (Some(at), seq);
+                    copied += 1;
+                    cur_seen = seq;
+                }
+            }
+        }
+        (copied, cur_seen, dropped)
+    }
+
+    fn copy_axis_rx_meta(&self, out: &mut [crate::driver::ShadowAxisRxMeta]) -> usize {
+        let count = self.servo_ids.len().min(out.len());
+        let settle = crate::driver::TORQUE_CAUSAL_SETTLE_WINDOW;
+        for (axis, slot) in out.iter_mut().take(count).enumerate() {
+            let rx_at = self.last_feedback_instant.get(axis).copied().flatten();
+            let last_mw = self.last_motion_write_at.get(axis).copied().flatten();
+            let live_post_settle = match (rx_at, last_mw) {
+                (Some(r), Some(w)) => r > w + settle,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            *slot = crate::driver::ShadowAxisRxMeta {
+                poll_issued: rx_at,
+                last_motion_write_at: last_mw,
+                reported_enabled: None,
+                live_post_settle,
+            };
+        }
+        count
+    }
+
+    fn enable_attempt_id(&self) -> u64 {
+        self.rt.shadow_enable_attempt_id
+    }
+
+    fn enable_dispatched_mask(&self) -> u64 {
+        self.rt.shadow_enable_dispatched_mask
+    }
+
+    fn enable_unproven_mask(&self) -> u64 {
+        self.rt.shadow_enable_unproven_mask
     }
 }

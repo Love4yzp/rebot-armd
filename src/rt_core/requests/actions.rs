@@ -29,7 +29,7 @@ use crate::rt_core::broker::{
     ActionId, Authority, BootId, Broker, ClientId, CommandRefusalDetail, DeliveryDecision, Descriptor, PlanHandle,
     PlanSlotRef, Reply, RequestId, Stamp,
 };
-use crate::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
+use crate::rt_core::config_iface::ConfigDomain;
 use crate::rt_core::ids::ArmId;
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::ops::{
@@ -187,6 +187,7 @@ pub enum MacroKind {
     CalibHover,
     MeasureMultiview,
     GripperCalibrate,
+    ServoIdentify,
 }
 
 impl MacroKind {
@@ -198,6 +199,7 @@ impl MacroKind {
             Self::CalibHover => "calib_hover",
             Self::MeasureMultiview => "measure_multiview",
             Self::GripperCalibrate => "gripper_calibrate",
+            Self::ServoIdentify => "identify_servo",
         }
     }
 }
@@ -793,16 +795,8 @@ impl ActionRefusal {
                     "another motion, session, or torque transition is running".into(),
                 ))
             }
-            "IK_UNREACHABLE" => ArmError::Rejected {
-                status: 422,
-                code: "IK_UNREACHABLE".into(),
-                message: "Trajectory exceeds joint planning limits at commit".into(),
-            },
-            other => ArmError::Rejected {
-                status: 409,
-                code: other.into(),
-                message: format!("Action refused: {other}"),
-            },
+            "IK_UNREACHABLE" => ArmError::Rejected { status: 422, code: "IK_UNREACHABLE".into(), message: "Trajectory exceeds joint planning limits at commit".into() },
+            other => begin_macro::map_measurement_refusal(other).unwrap_or_else(|| ArmError::Rejected { status: 409, code: other.into(), message: format!("Action refused: {other}") }),
         }
     }
 
@@ -891,7 +885,7 @@ fn check_action_authority_ex(
         epoch: inner.safety.epoch_id(),
         stop_generation: ctx.stop_generation,
         config_revision: if check_workspace_rev {
-            ConfigAuthority::revision(inner, ConfigDomain::Workspace)
+            crate::supervisor::SupervisorInner::revision(inner, ConfigDomain::Workspace)
         } else {
             stamp.config_revision
         },
@@ -4457,14 +4451,17 @@ fn check_adaptive_begin_fence(spec: &BeginMacroSpec) -> Result<(), ActionRefusal
 /// active macro, allocates parent `ActionId`, and records [`MacroRun`] with optional
 /// owner-enforced whole-macro deadline.
 pub fn install_begin_macro(
-    inner: &mut SupervisorInner,
-    stamp: &ActionStamp,
-    ctx: &OwnerCheckCtx,
-    spec: &BeginMacroSpec,
-    legacy_tag: Option<String>,
-    legacy_task: Option<String>,
+    inner: &mut SupervisorInner, stamp: &ActionStamp, ctx: &OwnerCheckCtx, spec: &BeginMacroSpec,
+    legacy_tag: Option<String>, legacy_task: Option<String>,
+) -> Result<u64, ActionRefusal> {
+    install_begin_macro_with_measurement(inner, stamp, ctx, spec, legacy_tag, legacy_task, None)
+}
+pub(crate) fn install_begin_macro_with_measurement(
+    inner: &mut SupervisorInner, stamp: &ActionStamp, ctx: &OwnerCheckCtx, spec: &BeginMacroSpec,
+    legacy_tag: Option<String>, legacy_task: Option<String>, initial_measurement: Option<serde_json::Value>,
 ) -> Result<u64, ActionRefusal> {
     check_adaptive_begin_fence(spec)?;
+    begin_macro::check_measurement_ref_fence(inner, stamp, ctx.now, spec)?;
     check_action_authority(inner, stamp, ctx, spec.check_workspace_revision, true)?;
     if spec.kind == MacroKind::GripperCalibrate {
         if !inner.rt_executor_owned {
@@ -4517,13 +4514,7 @@ pub fn install_begin_macro(
     let (this, proof) = admitted
         .consume()
         .map_err(|e| ActionRefusal::new(static_code(e.into())))?;
-    Ok(install_begin_macro_committed(
-        this,
-        &proof,
-        spec,
-        legacy_tag,
-        legacy_task,
-    ))
+    Ok(install_begin_macro_committed(this, &proof, spec, legacy_tag, legacy_task, initial_measurement))
 }
 
 /// Legacy adapter entry point for callers that already hold an A1 [`Admitted<'_>`] token
@@ -4551,12 +4542,15 @@ pub fn install_begin_macro_admitted(
 /// Same single owner-side `BeginMacro` commit path when the caller already consumed `Admitted`
 /// to inspect `SupervisorInner` (e.g. computing approach estimate or reading `boot_id`/`dof`).
 pub(crate) fn install_begin_macro_with_proof(
-    this: &mut SupervisorInner,
-    proof: &crate::supervisor::AdmittedProof,
-    spec: &BeginMacroSpec,
-    expected_workspace_revision: Option<u64>,
-    legacy_tag: Option<String>,
-    legacy_task: Option<String>,
+    this: &mut SupervisorInner, proof: &crate::supervisor::AdmittedProof, spec: &BeginMacroSpec,
+    expected_workspace_revision: Option<u64>, legacy_tag: Option<String>, legacy_task: Option<String>,
+) -> Result<u64, ArmError> {
+    install_begin_macro_with_proof_and_measurement(this, proof, spec, expected_workspace_revision, legacy_tag, legacy_task, None)
+}
+pub(crate) fn install_begin_macro_with_proof_and_measurement(
+    this: &mut SupervisorInner, proof: &crate::supervisor::AdmittedProof, spec: &BeginMacroSpec,
+    expected_workspace_revision: Option<u64>, legacy_tag: Option<String>, legacy_task: Option<String>,
+    initial_measurement: Option<serde_json::Value>,
 ) -> Result<u64, ArmError> {
     if spec.kind == MacroKind::GripperCalibrate
         || (spec.j7_intent_only
@@ -4565,15 +4559,15 @@ pub(crate) fn install_begin_macro_with_proof(
         return Err(ActionRefusal::new("INVALID_COMMAND").into_arm_error(this));
     }
     let now = Instant::now();
+    begin_macro::check_measurement_ref_proof(this, expected_workspace_revision, now, spec).map_err(|r| r.into_arm_error(this))?;
     if let Some(ws_rev) = expected_workspace_revision.filter(|_| spec.check_workspace_revision) {
-        if this.workspace_revision != ws_rev {
-            return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(this));
-        }
+        if this.workspace_revision != ws_rev { return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(this)); }
     }
     if let Some(cal_rev) = spec.calibration_revision {
-        if this.calibration_revision != cal_rev {
-            return Err(ActionRefusal::new("CALIBRATION_CHANGED").into_arm_error(this));
-        }
+        if this.calibration_revision != cal_rev { return Err(ActionRefusal::new("CALIBRATION_CHANGED").into_arm_error(this)); }
+    }
+    if let Some(poses_rev) = spec.poses_revision {
+        if this.poses.revision != poses_rev { return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(this)); }
     }
     if let Some(gs_rev) = spec.grasp_setup_revision {
         if this.grasp_setup_revision != gs_rev {
@@ -4608,28 +4602,19 @@ pub(crate) fn install_begin_macro_with_proof(
         this.action_preconditions()?;
     }
     this.gravity_comp_motion_busy()?;
-    Ok(install_begin_macro_committed(
-        this,
-        proof,
-        spec,
-        legacy_tag,
-        legacy_task,
-    ))
+    Ok(install_begin_macro_committed(this, proof, spec, legacy_tag, legacy_task, initial_measurement))
 }
 
 fn install_begin_macro_committed(
-    this: &mut SupervisorInner,
-    proof: &crate::supervisor::AdmittedProof,
-    spec: &BeginMacroSpec,
-    legacy_tag: Option<String>,
-    legacy_task: Option<String>,
+    this: &mut SupervisorInner, proof: &crate::supervisor::AdmittedProof, spec: &BeginMacroSpec,
+    legacy_tag: Option<String>, legacy_task: Option<String>, initial_measurement: Option<serde_json::Value>,
 ) -> u64 {
     if let Some(old_id) = this.macro_run.as_ref().map(|m| m.id) {
         let _ = this.quiesce_macro_children_rt(old_id);
     }
     let id = if this.rt_executor_owned {
-        this.begin_action_rt_tagged(spec.kind.action_kind_str(),
-            (spec.kind == MacroKind::GripperCalibrate && spec.tag_present).then_some(spec.tag))
+        let tag = (spec.kind == MacroKind::GripperCalibrate && spec.tag_present).then_some(spec.tag);
+        this.begin_action_rt_tagged(spec.kind.action_kind_str(), tag)
     } else {
         let tag = legacy_tag.or_else(|| (!spec.tag.is_empty()).then(|| spec.tag.as_str().to_owned()));
         this.begin_action(spec.kind.action_kind_str(), tag)
@@ -4647,14 +4632,11 @@ fn install_begin_macro_committed(
         this.j7_admitted_stamp = None;
     }
     if let Some(d) = spec.macro_deadline {
-        let tc = if spec.timeout_code.is_empty() {
-            "TIMEOUT"
-        } else {
-            spec.timeout_code.as_str()
-        };
+        let tc = if spec.timeout_code.is_empty() { "TIMEOUT" } else { spec.timeout_code.as_str() };
         run = run.with_deadline(Some(d), tc);
     }
     this.macro_run = Some(run);
+    if let Some(m) = initial_measurement { if let Some(a) = this.last_action.as_mut().filter(|a| a.id == id) { a.measurement = Some(m); } }
     this.set_action_phase(id, "start", 0.0, None, None);
     begin_macro::set_request_metadata(this, id, spec, legacy_task);
     id

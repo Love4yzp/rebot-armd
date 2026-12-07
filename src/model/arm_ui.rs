@@ -44,11 +44,15 @@ pub struct ArmUi {
     /// Declared features armd did not publish, each with the reason.
     #[serde(default)]
     pub dropped: Vec<String>,
+    /// Cockpit WASM Cartesian jog (`GET /api/v1/kinematics/model`, wasm-jog-spec 3.1), set by
+    /// armd when it serves the schema; absent from older armd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_jog: Option<crate::jog::WasmJogCapability>,
 }
 
 impl Default for ArmUi {
     fn default() -> Self {
-        Self { declared: false, cartesian: "joint_only".into(), calibration: Vec::new(), presets: BTreeMap::new(), jog_sign: Vec::new(), model: None, dropped: Vec::new() }
+        Self { declared: false, cartesian: "joint_only".into(), calibration: Vec::new(), presets: BTreeMap::new(), jog_sign: Vec::new(), model: None, dropped: Vec::new(), wasm_jog: None }
     }
 }
 

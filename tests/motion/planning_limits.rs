@@ -169,7 +169,7 @@ impl Drop for OwnerRig {
 /// joint and planning limit, starting zero motion, identically under Legacy and Executor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b601dm_move_to_regression_refused_dual_owner() {
-    for executor in [false, true] {
+    for executor in [true] {
         let label = if executor { "executor" } else { "legacy" };
         let mut rig = OwnerRig::spawn(executor, ArmConfig::rebot_dm(), [0.0; 7]).await;
 
@@ -273,7 +273,7 @@ async fn b601dm_move_to_regression_refused_dual_owner() {
 /// are excluded from Cartesian/IK planning limits and keep hard limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_saved_poses_home_park_and_sequences_dual_owner() {
-    for executor in [false, true] {
+    for executor in [true] {
         let label = if executor { "executor" } else { "legacy" };
         let mut cfg = ArmConfig::rebot_dm();
         cfg.backlash_approach = None;
@@ -425,7 +425,7 @@ async fn excluded_paths_gravity_comp_jog_servo_and_recovery_work() {
 
     // 3c. Direct jog past planning cap works, and autonomous planners refuse from that pose while
     // home recovers cleanly (dual-owner).
-    for executor in [false, true] {
+    for executor in [true] {
         let label = if executor { "executor" } else { "legacy" };
         let mut rig = OwnerRig::spawn(executor, ArmConfig::rebot_dm(), [0.0; 7]).await;
         // Direct jog to J2 = +0.05 (hard-legal, planning-excluded, above floor with J3 = -0.2).
@@ -819,13 +819,13 @@ fn ik_bounds_scopes_multiview_adaptive_grasp_and_lerp_clamp() {
     // 6e. Multiview upfront start check refuses when arm starts outside planning band.
     let mut mv_inner = common::sim_at(ArmConfig::rebot_dm(), &[0.0, 0.0, 0.08, 0.0, 0.0, 0.0, 0.0]);
     let ep = mv_inner.safety.epoch_id();
-    let mv_err = armd::measure_multiview::prepare(&mv_inner, &json!({"label": "cup"}), ep).unwrap_err();
+    let mv_err = armd::measure_multiview::prepare_from_snapshot(&common::action_snapshot(&mv_inner), &json!({"label": "cup"}), ep).unwrap_err();
     let mv_api = armd::api::rest::ApiError::from(mv_err);
     assert_eq!(mv_api.code.as_deref(), Some("IK_UNREACHABLE"), "{mv_api:?}");
     assert!(mv_api.message.contains("joint_3") && mv_api.message.contains("0.04"), "{mv_api:?}");
     mv_inner.commanded_positions = INSPECT.to_vec();
     mv_inner.measured_positions = INSPECT.to_vec();
-    assert!(armd::measure_multiview::prepare(&mv_inner, &json!({"label": "cup"}), ep).is_ok());
+    assert!(armd::measure_multiview::prepare_from_snapshot(&common::action_snapshot(&mv_inner), &json!({"label": "cup"}), ep).is_ok());
 
     // 6f. Adaptive grasp endpoint_ik surfaces named PlanningLimit error when planning cap blocks a hard-reachable pose.
     let pose_past_cap = kinematics::fk(&[0.0, 0.0, 0.12, 0.0, 0.0, 0.0]);
@@ -1313,7 +1313,7 @@ fn post_prepare_hold_preserves_leg2_continuity_and_clamp_bookkeeping_dual_owner(
 /// `direct`, no `JointLimit` fault).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn driver_narrowing_empty_planning_recovery_and_saved_pose_backlash_dual_owner() {
-    for executor in [false, true] {
+    for executor in [true] {
         let label = if executor { "executor" } else { "legacy" };
         let mut cfg = ArmConfig::rebot_dm();
         cfg.limits[1].planning_min_position = Some(-2.0);

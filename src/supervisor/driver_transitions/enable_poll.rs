@@ -243,7 +243,15 @@ impl SupervisorInner {
                             &mut scratch_bounds,
                         );
                         #[cfg(not(target_arch = "wasm32"))]
-                        shadow_rt.drain_from_driver(drv);
+                        shadow_rt.tap_driver_torque_progress_post_call_in_phase(
+                            drv,
+                            crate::torque::WriteKind::Enable,
+                            0,
+                            &r,
+                            dof,
+                            drv_now,
+                            crate::torque::shadow_dispatch::ProgressTapPhase::Poll,
+                        );
                         let timeout_readbacks = drv.take_enable_timeout_readbacks();
                         (r, rx, enable_fb, temp_fb, drv_now, cached_temps_read, snap, expired_defer, timeout_readbacks)
                     };
@@ -656,7 +664,11 @@ impl SupervisorInner {
                             }
                         }
                         #[cfg(not(target_arch = "wasm32"))]
-                        self.torque_shadow.drain_from_driver(driver);
+                        self.torque_shadow.tap_driver_read_post_call(
+                            driver,
+                            &scratch_states,
+                            self.config.dof,
+                        );
                         (Err("post-enable feedback invalid or enable unconfirmed"), temp_fb)
                     } else {
                         driver.feedback_ages_into(&mut scratch_ages);
@@ -865,7 +877,7 @@ impl SupervisorInner {
         self.clear_unload_settle();
         self.watchdog_park = None;
         self.watchdog_park_pending = None;
-        self.servo_target = None;
+        self.discard_servo_target();
         self.servo_stream_active = false;
         self.clear_servo_ws_min_depths_rt();
         self.gripper_hold_vel_ceiling = None;
@@ -987,6 +999,7 @@ impl SupervisorInner {
                     self.enable_lifecycle = EnableLifecycle::Armed;
                     self.measured_hold.clear();
                     self.is_torqued = true;
+                    self.clear_jog_echo_rt();
                     self.pending_rearm = false;
                     self.disable_pending = false;
                     self.background_disable_retry = None;
@@ -1033,6 +1046,7 @@ impl SupervisorInner {
                     self.enable_lifecycle = EnableLifecycle::Armed;
                     self.measured_hold.clear();
                     self.is_torqued = true;
+                    self.clear_jog_echo_rt();
                     self.pending_rearm = false;
                     self.disable_pending = false;
                     self.background_disable_retry = None;

@@ -3,6 +3,14 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Point-in-time lease and disconnect-fence sample for coherent snapshot publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LeaseSample {
+    pub fenced_gen: u64,
+    pub active_conn_closed: bool,
+    pub active_gen: u64,
+}
+
 impl SupervisorInner {
     pub fn new(config: ArmConfig) -> Self {
         Self::new_inner(config, true, true)
@@ -16,6 +24,7 @@ impl SupervisorInner {
                 .validate_runtime_narrowed()
                 .expect("Invalid ArmConfig: invariant violation");
         }
+        crate::jog::content_hash::prepare_jog_bulk_digest(&mut config);
         let dof = config.dof;
         let collision_policy = config.collision.unwrap_or_default();
         // power planning: build the dynamics chain now (the built-in model parses the embedded
@@ -62,6 +71,13 @@ impl SupervisorInner {
         let profile_floor_z_m = config.workspace.as_ref().map(|w| w.floor_z_m);
         let profile_grasp = config.grasp.clone();
         let mock_gripper_stall_offset = std::env::var("ARMD_MOCK_GRIPPER_STALL_OFFSET").ok().and_then(|s| s.parse::<f32>().ok());
+        let mock_servo = match mock_servo::MockServoModel::from_env(config.arm_dof(), &positions) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::error!("Ignoring invalid {}: {e}", mock_servo::MOCK_SERVO_ENV);
+                None
+            }
+        };
         let unload_settle_cap = ((UNLOAD_SETTLE_HOLD.as_secs_f64() * f64::from(config.control_frequency_hz.max(1)))
             .ceil() as usize
             + 16)
@@ -150,6 +166,10 @@ impl SupervisorInner {
             target_positions,
             servo_target: None,
             servo_target_spare: Vec::with_capacity(crate::rt_core::mailbox::MAX_DOF.max(dof)),
+            servo_target_kin_hash: 0,
+            jog_rt: streams::servo_target::JogTargetState::default(),
+            active_kin_hash: 0,
+            jog_served_period_bits: 0,
             servo_stream_active: false,
             servo_settled_ticks: vec![0; dof],
             servo_lead_stall: vec![None; dof],
@@ -230,6 +250,7 @@ impl SupervisorInner {
             gripper_force_trips: 0,
             gripper_motion_hold: None,
             gripper_stream_target: None,
+            gripper_stream_kin_hash: 0,
             gripper_stream_contact: None,
             gripper_stream_contact_detector: crate::motion::GripperContactDetector::default(),
             gripper_stream_lease: None,
@@ -359,6 +380,7 @@ impl SupervisorInner {
             mock_gripper_stall_offset,
             mock_gripper_stall_torque: false,
             mock_gripper_object: None,
+            mock_servo,
             driver_config_error: None,
             startup_fault_status: None,
             retired_driver_config_error: None,
@@ -430,7 +452,7 @@ impl SupervisorInner {
             #[cfg(any(test, feature = "testing"))]
             terminal_capture_test_hook: None,
             safety_log_ring_dropped: 0,
-            before_publish_hook: None,
+            publish_hooks: observation::PublishTestHooks::default(),
             tx_joint_no_progress_ticks: vec![0; dof],
             tx_joint_no_progress_since: vec![None; dof],
             hold_tx_no_progress_ticks: vec![0; dof.saturating_mul(2)],
@@ -493,8 +515,10 @@ impl SupervisorInner {
                 inner.rt_policy_auth.clone(),
             ));
         }
+        inner.jog_rt.seen = inner.current_jog_key_at(Instant::now());
         inner.prepare_workspace_eval_bufs();
         inner.prepare_park_release_spare();
+        inner.recompute_active_kin_hash();
         inner.refresh_schema_cache();
         inner
     }
@@ -636,6 +660,11 @@ impl SupervisorInner {
                 }
                 if !self.lease_loss_preserves_park() {
                     self.stop_motion();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.shadow_record_lease_loss_for(
+                        crate::torque::shadow::ShadowLeaseLossCause::DisplacedLease,
+                        expired_gen,
+                    );
                 }
             } else {
                 let stop_client_motion = !self.lease_loss_preserves_park();
@@ -643,9 +672,18 @@ impl SupervisorInner {
             }
             fenced_any = true;
         }
-        if self.pending_disconnect_hold.load(Ordering::SeqCst) > 0 {
+        let disconnect_hold = self.pending_disconnect_hold.load(Ordering::SeqCst);
+        if disconnect_hold > 0 {
             if !self.lease_loss_preserves_park() {
                 self.stop_motion();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let lease_gen = self.shadow_current_lease_gen();
+                    self.shadow_record_lease_loss_for(
+                        crate::torque::shadow::ShadowLeaseLossCause::DisconnectHold,
+                        lease_gen,
+                    );
+                }
                 self.core.revoke_stream();
             }
             fenced_any = true;
@@ -665,6 +703,10 @@ impl SupervisorInner {
                 fenced_any = true;
             }
         }
+        let lease = self.active_lease_gen_at(now);
+        let _ = self.jog_gen_now_with_lease(lease);
+        #[cfg(any(test, feature = "testing"))]
+        self.assert_jog_key_synced_with_lease(lease);
         fenced_any
     }
 
@@ -723,19 +765,34 @@ impl SupervisorInner {
         self.sync_nonblocking_disconnect_fence(Instant::now());
     }
 
+    /// Single-sample lease view captured once per `publish_at` / snapshot synthesis so
+    /// `obs.jog_gen`, `obs.lease_holder`, `owner.lease_generation`, and `rt.lease_generation`
+    /// never read off-RT disconnect atomics twice within one publish.
+    pub(crate) fn sample_lease_at(&self, now: Instant) -> LeaseSample {
+        let fenced_gen = self.effective_fenced_lease_generation();
+        let active_conn_closed =
+            self.active_lease_conn_id != 0 && self.is_connection_closed(self.active_lease_conn_id);
+        let active_gen = if active_conn_closed {
+            0
+        } else {
+            self.active_lease
+                .as_ref()
+                .filter(|a| {
+                    a.generation > fenced_gen
+                        && now.saturating_duration_since(a.acquired_at) < self.lease_timeout
+                })
+                .map_or(0, |a| a.generation)
+        };
+        LeaseSample {
+            fenced_gen,
+            active_conn_closed,
+            active_gen,
+        }
+    }
+
     /// Current valid (unexpired at `now`, unfenced, open-connection) active lease generation, or `0`.
     pub(crate) fn active_lease_gen_at(&self, now: Instant) -> u64 {
-        let fenced = self.effective_fenced_lease_generation();
-        if self.active_lease_conn_id != 0 && self.is_connection_closed(self.active_lease_conn_id) {
-            return 0;
-        }
-        self.active_lease
-            .as_ref()
-            .filter(|a| {
-                a.generation > fenced
-                    && now.saturating_duration_since(a.acquired_at) < self.lease_timeout
-            })
-            .map_or(0, |a| a.generation)
+        self.sample_lease_at(now).active_gen
     }
 
     /// Current valid (unexpired, unfenced, open-connection) active lease generation, or `0` when no valid lease is held.
@@ -1077,6 +1134,11 @@ impl SupervisorInner {
         }
         if stop_active_motion {
             self.stop_motion();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.shadow_record_lease_loss_for(
+                crate::torque::shadow::ShadowLeaseLossCause::DisplacedLease,
+                displaced_gen,
+            );
         }
         self.abort_enable_transition_for_fenced_lease(displaced_gen);
     }

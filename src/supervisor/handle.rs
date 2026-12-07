@@ -85,10 +85,16 @@ pub struct ArmSupervisor {
     /// Off-RT sidecar store of `calib_hover` jobs when `OWNER_EXECUTOR` is active (never touched
     /// by `armd-control`; bounded to `calib_hover::KEEP_JOBS`).
     pub(super) executor_hover_jobs: std::sync::Mutex<Vec<crate::calib_hover::HoverJob>>,
+    /// Off-RT sidecar store of published multiview measurement records (`measurement_ref`) bound
+    /// to boot/lease/epoch/revisions/return-pose; never touched on `armd-control`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) multiview_evidence: Arc<crate::measure_multiview::MultiviewEvidenceStore>,
     /// Off-RT coordinator for executor-owned teach recording sessions (PR0B `SessionSlot::Recorder`
     /// + `rt_core/stream`; never locked on `armd-control`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) executor_recorder: Arc<crate::teach::ExecutorRecorder>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) servo_id_proposals: Arc<crate::servo_identification::ServoIdProposalStore>,
     /// Test-only override for legacy WS `/api/v1/torque` request deadline in ms (0 = default).
     pub(super) legacy_torque_deadline_override_ms: AtomicU64,
     /// Off-lock wakeup broadcast for legacy WS `/api/v1/torque` waiters, notified strictly AFTER

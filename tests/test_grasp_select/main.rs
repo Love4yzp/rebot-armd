@@ -136,11 +136,16 @@ async fn mounted_scene(r: f64, az_deg: f64, cam_z: f64) -> Scene {
 /// The selection itself (all rejections), from the same request.
 async fn selection(sc: &Scene, body: &Value) -> (armd::grasp_select::Snapshot, armd::grasp_select::Selection) {
     let inner = sc.sup.inner().read().await;
+    let action_snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        &inner,
+        inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    );
+    drop(inner);
     let mut legacy = body.clone();
     legacy.as_object_mut().unwrap().remove("strategy");
-    let pending = grasp::prepare(&inner, &legacy, inner.safety.epoch_id()).expect("request accepted");
-    let snap = armd::grasp_select::capture(&inner, &pending, body).expect("snapshot");
-    drop(inner);
+    let pending = grasp::prepare_from_snapshot(&action_snap, &legacy, action_snap.owner.authority.epoch).expect("request accepted");
+    let snap = armd::grasp_select::snapshot::capture_from_env(&action_snap.env, &pending, body).expect("snapshot");
     let sel = armd::grasp_select::select(&snap);
     (snap, sel)
 }
@@ -349,7 +354,13 @@ async fn selection_is_deterministic() {
     let sc = mounted_scene(0.40, 0.0, 0.26).await;
     let poly = banana([0.40, 0.0], 0.12, 30.0, 0.034, 90.0);
     let body = request(&sc, &poly, 0.035);
-    let strip = |mut v: Map<String, Value>| { v["search"]["elapsed_ms"] = Value::Null; v };
+    let strip = |mut v: Map<String, Value>| {
+        v["search"]["elapsed_ms"] = Value::Null;
+        if let Some(gs) = v.get_mut("grasp_selection").and_then(Value::as_object_mut) {
+            gs.insert("elapsed_ms".into(), Value::Null);
+        }
+        v
+    };
     let first = strip(dry(&sc, &body).await);
     for _ in 0..3 {
         assert_eq!(strip(dry(&sc, &body).await), first);
@@ -426,9 +437,14 @@ async fn legacy_semantics_and_strategy_gating() {
     assert_eq!((v["reachable"].clone(), v["code"].clone()), (json!(false), json!("INVALID_COMMAND")));
     // Phase B: live adaptive strategy is accepted on 6-DOF (gated by grasp_select_exec)
     let inner = sc.sup.inner().read().await;
+    let snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        &inner,
+        inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    );
     let mut exec = adaptive.clone();
     exec.as_object_mut().unwrap().remove("dry_run");
-    let pending = grasp::prepare(&inner, &exec, inner.safety.epoch_id()).expect("Phase B adaptive prepare accepted on 6-DOF");
+    let pending = grasp::prepare_from_snapshot(&snap, &exec, snap.owner.authority.epoch).expect("Phase B adaptive prepare accepted on 6-DOF");
     assert!(pending.adaptive.is_some());
     drop(inner);
     // capability: both grasp_select and grasp_select_exec are true on 6-DOF and false on 5-DOF
@@ -447,7 +463,12 @@ async fn legacy_semantics_and_strategy_gating() {
         armd::SupervisorInner::enable_torque(admitted).unwrap();
     }
     let so_inner = so_sup.inner().read().await;
-    let err = grasp::prepare(&so_inner, &exec, so_inner.safety.epoch_id()).err().expect("5-DOF refused");
+    let so_snap = armd::rt_core::requests::actions::ActionSnapshot::from_inner(
+        &so_inner,
+        so_inner.current_admission_stamp(),
+        std::time::Instant::now() + armd::rt_core::requests::actions::DEFAULT_ACTION_DEADLINE,
+    );
+    let err = grasp::prepare_from_snapshot(&so_snap, &exec, so_snap.owner.authority.epoch).err().expect("5-DOF refused");
     assert!(format!("{err:?}").contains("6-DOF"), "{err:?}");
 }
 

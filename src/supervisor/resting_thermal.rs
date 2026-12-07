@@ -507,8 +507,64 @@ impl SupervisorInner {
     }
 
     pub fn bump_motion_config_revision(&mut self) {
+        self.bump_motion_config_revision_only();
+        self.recompute_active_kin_hash();
+    }
+
+    /// The caller either kept kinematic content unchanged or will publish the final swap.
+    pub(crate) fn bump_motion_config_revision_only(&mut self) {
         self.invalidate_changed_motor_settings_targets();
         self.motion_config_revision = self.motion_config_revision.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn recompute_active_kin_hash(&mut self) {
+        self.active_kin_hash = if self.jog_rt.exhausted {
+            0
+        } else {
+            self.kin_content_hash()
+        };
+        if self.rt_executor_owned {
+            self.core.hub().kin_model().publish_active_kin_hash(self.active_kin_hash);
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn recompute_active_kin_hash_for_test(&mut self) {
+        self.recompute_active_kin_hash();
+    }
+
+    fn kin_content_hash(&self) -> u64 {
+        crate::jog::content_hash::kin_content_hash(
+            &self.config,
+            &self.keepout,
+            &self.joint_zero_offsets,
+            self.jog_served_period_bits,
+            self.core.hub().kin_model().boot(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_active_kin_hash(&self) {
+        if self.jog_rt.exhausted {
+            assert_eq!(self.active_kin_hash, 0);
+        } else {
+            assert_eq!(self.active_kin_hash, self.kin_content_hash());
+        }
+    }
+
+    /// The release's schedule has already passed the driver and tracking gates.
+    pub(crate) fn update_jog_served_period(&mut self, scheduled: bool) {
+        let period = if scheduled {
+            super::tick::reference::accepted_step::SERVED_INTERVAL
+        } else {
+            1.0 / f64::from(self.config.control_frequency_hz.max(1))
+        };
+        let bits = period.to_bits();
+        if bits != self.jog_served_period_bits {
+            self.jog_served_period_bits = bits;
+            self.core.hub().kin_model().set_live_served_period(period);
+            self.recompute_active_kin_hash();
+        }
     }
 
     pub fn park_continuation(&self) -> Option<ParkContinuation> { self.park_continuation }
@@ -695,6 +751,7 @@ impl SupervisorInner {
             } else {
                 self.estop_ack_overflow_gen = self.estop_ack_overflow_gen.max(req);
             }
+            let _ = self.jog_gen_now();
             true
         } else {
             false

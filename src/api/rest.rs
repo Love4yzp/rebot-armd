@@ -364,17 +364,9 @@ impl From<ArmError> for ApiError {
                     current_revision: None,
                     retry_after_s: None,
                 },
-                crate::safety::SafetyError::ClearFaultRejected(msg) => ApiError {
-                    status: StatusCode::CONFLICT,
-                    error: "ClearFaultRejected".to_string(),
-                    message: msg,
-                    code: Some("CLEAR_FAULT_REJECTED".to_string()),
-                    safety_state: Some("Fault".to_string()),
-                    details: None,
-                    workspace_violation: None,
-                    current_revision: None,
-                    retry_after_s: None,
-                },
+                crate::safety::SafetyError::ClearFaultRejected(msg) => {
+                    super::commissioning::map_clear_fault_rejected(msg)
+                }
                 crate::safety::SafetyError::EStopActive => ApiError {
                     status: StatusCode::CONFLICT,
                     error: "ESTOP_ACTIVE".to_string(),
@@ -503,11 +495,72 @@ impl From<ArmError> for ApiError {
 pub async fn get_observation(
     State(supervisor): State<Arc<ArmSupervisor>>,
 ) -> Result<Json<ArmObservation>, ApiError> {
-    Ok(Json(supervisor.observation().await?))
+    let mut obs = supervisor.observation().await?;
+    // a cached sample keeps its token only while it is still the exposed one
+    supervisor.hub().kin_model().filter_sampled(
+        &mut obs.model_rev,
+        supervisor.owner_mode() == crate::supervisor::OWNER_EXECUTOR,
+    );
+    Ok(Json(obs))
 }
 
 /// GET /api/v1/observation/schema
 /// `capabilities.vision` carries the provider's modes and current mode when it reports them.
+/// `GET /api/v1/kinematics/model`: the WASM jog's kinematic snapshot with its `model_rev`
+/// (wasm-jog-spec §2), `Cache-Control: no-store`. 503 `MODEL_UNAVAILABLE` without a model.
+/// Operator-only: it carries the calibrated geometry, the camera mount and the keep-out boxes.
+pub async fn get_kinematics_model(State(supervisor): State<Arc<ArmSupervisor>>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (model, cap) = supervisor.kin_model_and_capability();
+    let headers = [(axum::http::header::CACHE_CONTROL, "no-store")];
+    let Some(m) = model else {
+        let body = serde_json::json!({"code": "MODEL_UNAVAILABLE", "message": "no kinematic model is published", "wasm_jog": cap});
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, headers, Json(body)).into_response();
+    };
+    let snapshot: serde_json::Value = serde_json::from_str(&m.snapshot_json).unwrap_or_default();
+    let body = serde_json::json!({
+        "snapshot": snapshot,
+        "model_rev": m.model_rev,
+        "build_id": crate::wasm_api::jog::BUILD_ID,
+        "kin_abi": crate::jog::KIN_ABI,
+        "sha256": m.sha256,
+        "self_test": match &m.self_test { Ok(()) => serde_json::json!({"ok": true}), Err(f) => serde_json::json!({"ok": false, "check": f.check, "detail": f.detail}) },
+        "wasm_jog": cap,
+    });
+    (headers, Json(body)).into_response()
+}
+
+/// `GET /api/v1/kinematics/jog.wasm`: the embedded jog WASM module (404 when armd was built
+/// without `ARMD_JOG_WASM`). Serves pre-gzipped bytes when the client accepts gzip; the digest
+/// (`ARMD_JOG_WASM_SHA256`) always refers to the uncompressed module.
+pub async fn get_jog_wasm(headers: axum::http::HeaderMap) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use crate::rt_core::publish::kin_model::artifact;
+    match (
+        artifact::JOG_WASM,
+        artifact::JOG_WASM_GZ,
+        artifact::JOG_WASM_ETAG_PLAIN,
+        artifact::JOG_WASM_ETAG_GZIP,
+    ) {
+        (Some(plain), Some(gzip), Some(etag_plain), Some(etag_gzip)) => {
+            let asset = crate::api::assets::PrecompressedAsset {
+                content_type: "application/wasm",
+                cache_control: "no-store",
+                plain,
+                gzip,
+                etag_plain,
+                etag_gzip,
+            };
+            crate::api::assets::serve_precompressed(&headers, &asset)
+        }
+        _ => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"code": "NOT_FOUND", "message": "armd was built without the jog WASM module"})),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn get_observation_schema(
     State(supervisor): State<Arc<ArmSupervisor>>,
     axum::Extension(up): axum::Extension<crate::api::proxy::DetectorUpstream>,
@@ -677,8 +730,8 @@ pub async fn get_owner_status(
             })
         }),
         legacy_only_routes: LegacyOnlyRoutes {
-            rest: crate::api::routes::legacy_only_rest_routes(),
-            ws: crate::api::routes::legacy_only_ws_commands(),
+            rest: &[],
+            ws: &[],
         },
     })
 }
@@ -1150,6 +1203,10 @@ pub async fn get_grasp_setup(
         Some(s) => {
             let mut v = serde_json::json!({"supported": true, "setup": s, "path": path, "revision": revision,
                 "width_check": width_check});
+            let invalid_tasks = s.invalid_tasks();
+            if !invalid_tasks.is_empty() {
+                v["invalid_tasks"] = serde_json::json!(invalid_tasks);
+            }
             match camera_down {
                 Some(Ok(b)) => { v["camera_down"] = serde_json::json!(b); }
                 Some(Err(e)) => { v["camera_down"] = serde_json::Value::Null; v["camera_down_error"] = serde_json::json!(e); }

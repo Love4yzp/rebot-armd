@@ -37,7 +37,11 @@ struct GrayOnlyVision {
 
 impl GrayOnlyVision {
     async fn render_shot(&self, id: u64) -> GrayShot {
-        let pose = {
+        let pose = if self.sup.owner_mode() == armd::supervisor::OWNER_EXECUTOR {
+            let obs_q = self.sup.get_observation().await.positions;
+            let env = self.sup.hub().prep_env().expect("prep_env published");
+            env.config.arm_model.fk_f32(&obs_q).unwrap()
+        } else {
             let inner = self.sup.inner().read().await;
             inner.config.arm_model.fk_f32(&inner.measured_positions).unwrap()
         };
@@ -82,7 +86,7 @@ impl DetectionSource for GrayOnlyVision {
             Ok(Some(GrayTriggerResult {
                 frame: DetectionFrame {
                     frame_id: id, captured_at: Instant::now(), policy_captured_at: None,
-                    image_size_px: self.cam.size, detections, depth: None, model_generation: None,
+                    image_size_px: self.cam.size, detections, depth: None, model_generation: None, instance_id: None
                 },
                 markers: Vec::new(),
                 instance_id: Some("rv-bundle-1".into()),
@@ -114,12 +118,25 @@ impl DetectionSource for GrayOnlyVision {
 /// When `settle_min_s` is `None`, the request omits `settle_min_s` (exercising the default 1.0 s
 /// settle), and `idle_tick` sets the feedback cadence while settled (20 ms = real 50 Hz cadence).
 async fn run_one(debug: bool, settle_min_s: Option<f64>, idle_tick: Duration) -> (Value, u64) {
-    let config = ArmConfig::rebot_dm();
+    let mut config = ArmConfig::rebot_dm();
+    config.lease_timeout_ms = 120_000;
     let setup = SupervisorInner::new(config.clone()).grasp_setup().unwrap();
     let cam = CamModel::assumed(&config.arm_model, &setup, &config.camera_mount);
     let pose = config.arm_model.fk_f32(&START).unwrap();
     let look = cam.plane_point(&pose, [cam.cx, cam.cy], setup.table_z_m).unwrap();
     let sup = Arc::new(ArmSupervisor::new(config));
+    {
+        let mut inner = sup.inner().write().await;
+        inner.commanded_positions = START.to_vec();
+        inner.measured_positions = START.to_vec();
+        inner.target_positions = START.to_vec();
+    }
+    let exec = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            idle_tick.max(Duration::from_millis(5)),
+        ))
+        .await
+        .expect("start RT executor");
     let scene = Arc::new(Scene::new(0.0, vec![BoxObj { xy: [look[0], look[1]], yaw: 0.3, size: [0.05, 0.03, HEIGHT] }]));
     let vision = Arc::new(GrayOnlyVision {
         sup: sup.clone(), cam, scene, frame: AtomicU64::new(0), ring: Mutex::new(VecDeque::new()),
@@ -131,34 +148,12 @@ async fn run_one(debug: bool, settle_min_s: Option<f64>, idle_tick: Duration) ->
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    let ticker = sup.clone();
-    let ticker_task = tokio::spawn(async move {
-        loop {
-            let moving = ticker.inner().read().await.active_trajectory.is_some();
-            if moving {
-                for _ in 0..4 {
-                    ticker.tick(0.02).await;
-                    if ticker.inner().read().await.active_trajectory.is_none() { break; }
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            } else {
-                tokio::time::sleep(idle_tick).await;
-                ticker.tick(0.02).await;
-            }
-        }
-    });
+    let srv = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
     let (mut ws, generation) = common::controller(addr).await;
-    let epoch = sup.get_observation().await.epoch_id;
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    {
-        let mut inner = sup.inner().write().await;
-        inner.commanded_positions = START.to_vec();
-        inner.measured_positions = START.to_vec();
-        inner.target_positions = START.to_vec();
-    }
-    let epoch = sup.get_observation().await.epoch_id;
+    let epoch = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
     let mut body = json!({"label": "box", "speed_scale": 0.5, "debug": debug});
     if let Some(s) = settle_min_s {
         body["settle_min_s"] = json!(s);
@@ -180,8 +175,8 @@ async fn run_one(debug: bool, settle_min_s: Option<f64>, idle_tick: Duration) ->
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
-    ticker_task.abort();
     srv.abort();
+    exec.stop_and_join();
     res
 }
 

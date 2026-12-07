@@ -1037,6 +1037,12 @@ impl ControlState {
                 MaintenanceResult::ProbeReturned
             }
         };
+        let lease = core.active_lease_gen_at(ctx.now);
+        let _ = core.jog_gen_now_with_lease(lease);
+        #[cfg(any(test, feature = "testing"))]
+        core.assert_jog_key_synced_with_lease(lease);
+        #[cfg(test)]
+        core.assert_active_kin_hash();
         let returned_driver_config_error = core.retired_driver_config_error.take();
         self.pending_maint_reply = Some(MaintReply {
             id: req.id,

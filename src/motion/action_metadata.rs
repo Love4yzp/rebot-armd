@@ -126,6 +126,7 @@ crate::fieldwise_clone!(ActionStatus {
     stop_rad, offset_rad, pass, approach, approach_reason, approach_signs, approach_flipped,
     rt_pose_approach, rt_macro_metadata, phase_ms, motions, constraint_id, geometry_id,
     violation_phase, reason, durability_confirmed, durability_warning, policy_stats, measurement,
+    evidence_from, multiview_fallback_reason,
 });
 
 impl ActionStatus {
@@ -149,6 +150,7 @@ impl ActionStatus {
             phase_ms: std::collections::BTreeMap::new(), motions: Vec::new(),
             constraint_id: None, geometry_id: None, violation_phase: None, reason: None,
             durability_confirmed: None, durability_warning: None, policy_stats: None, measurement: None,
+            evidence_from: None, multiview_fallback_reason: None,
         }
     }
 }

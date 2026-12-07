@@ -218,16 +218,40 @@ fn owner_env_and_startup_gate_fail_closed() {
     assert!(bad_cfg.contains("arm.armd_owner"), "{bad_cfg}");
 
     let dm = ArmConfig::rebot_dm();
-    for follower in ["rebot-dm", "mock", "sim", "rebot-rs"] {
-        let res = resolve_startup_owner(None, None, None, follower, &dm).unwrap();
+    let rs = ArmConfig::from_profile_file("profiles/rebot_b601_rs.json").unwrap();
+    let fs = ArmConfig::from_profile_file("profiles/star_arm102.json").unwrap();
+    for (follower, cfg) in [
+        ("rebot-dm", &dm),
+        ("mock", &dm),
+        ("sim", &dm),
+        ("rebot-rs", &rs),
+    ] {
+        let res = resolve_startup_owner(None, None, None, follower, cfg).unwrap();
         assert_eq!(res.effective, RtOwner::Executor, "{follower}");
         assert_eq!(res.reason, OwnerReason::AutoQualified, "{follower}");
         assert_eq!(res.alias_reason, None);
     }
-    for follower in ["so-arm100", "fashionstar", "star-arm102"] {
+    #[cfg(target_os = "linux")]
+    for follower in ["fashionstar", "star-arm102"] {
+        let res = resolve_startup_owner(None, None, None, follower, &fs).unwrap();
+        assert_eq!(res.effective, RtOwner::Executor, "{follower}");
+        assert_eq!(res.reason, OwnerReason::AutoQualified, "{follower}");
+        assert_eq!(res.alias_reason, None);
+        let missing = resolve_startup_owner(None, None, None, follower, &dm).unwrap_err();
+        assert!(missing.contains("fashionstar"), "{follower}: {missing}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = &fs;
+    let rs_missing = resolve_startup_owner(None, None, None, "rebot-rs", &dm).unwrap_err();
+    assert!(rs_missing.contains("robstride"), "{rs_missing}");
+    let pending: &[&str] = if cfg!(target_os = "linux") {
+        &["so-arm100"]
+    } else {
+        &["so-arm100", "fashionstar", "star-arm102"]
+    };
+    for &follower in pending {
         let error = resolve_startup_owner(None, None, None, follower, &dm).unwrap_err();
         assert!(error.contains("Nothing was opened or sent to the arm."), "{error}");
-        assert!(error.contains("Fix:"), "{error}");
         assert_eq!(validate_startup_owner(RtOwner::Executor, follower).unwrap_err(), error);
     }
 

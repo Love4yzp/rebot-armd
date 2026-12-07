@@ -743,6 +743,15 @@ impl SupervisorInner {
             self.latch_watchdog_fault();
             crate::rt_core::scratch::copy_into(&mut self.target_positions, &hold[..n]);
             crate::rt_core::scratch::copy_into(&mut self.commanded_positions, &hold[..n]);
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let lease_gen = self.shadow_current_lease_gen();
+                self.shadow_record_user_stop_for(
+                    crate::torque::shadow::ShadowStopCause::TorqueGuard,
+                    lease_gen,
+                );
+            }
         }
     }
 

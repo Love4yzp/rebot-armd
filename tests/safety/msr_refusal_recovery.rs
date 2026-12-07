@@ -185,6 +185,7 @@ impl ExecRig {
         duplex: Option<DuplexStream>,
         unpowered_at_range_probe: bool,
     ) -> Self {
+        Box::pin(async move {
         let dir = tempfile::tempdir().unwrap();
         let calib_path = dir.path().join("calibration.json");
         let setup_path = dir.path().join("grasp_setup.json");
@@ -322,6 +323,8 @@ impl ExecRig {
             _dir: dir,
             calib_path,
         }
+        })
+        .await
     }
 
     async fn connect_ws(&self, headers: &[(&str, &str)]) -> WsStream {

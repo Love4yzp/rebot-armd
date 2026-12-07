@@ -371,6 +371,13 @@ pub fn build_safety_describe(pub_cfg: &crate::rt_core::requests::config::Publish
         };
         let hardware = json!({
             "feetech_qualification": pub_cfg.feetech_qualification,
+            "doc_based_unqualified": pub_cfg.doc_based_unqualified,
+            "bench_only_mode": {
+                "active": pub_cfg.doc_based_unqualified,
+                "max_speed_scale": crate::supervisor::bench_gate::BENCH_ONLY_MAX_SPEED_SCALE,
+                "max_step_rad": crate::supervisor::bench_gate::BENCH_ONLY_MAX_STEP_RAD,
+                "single_joint_only": true,
+            },
             "can_diagnostics": {
                 "observation": "can.suspected_tx_stall",
                 "recovery": "CAN transmission appears stalled. Check motor power and wiring. If it stays stalled with power on, restart the arm service in the reCamera console (rebot-teleop).",
@@ -395,6 +402,8 @@ pub fn build_safety_describe(pub_cfg: &crate::rt_core::requests::config::Publish
                     "min_frame_margin_px": crate::measure_multiview::MIN_FRAME_MARGIN_PX,
                     "min_settle_s": crate::measure_multiview::MIN_SETTLE_S,
                     "settle_min_s": crate::measure_multiview::SETTLE_MIN_S,
+                    "settle_dwell_s": crate::measure_multiview::SETTLE_DWELL_S,
+                    "max_height_m": crate::measure_multiview::MAX_HEIGHT_M,
                     // the longest settle wait a request can get (at the largest settle_min_s)
                     "max_settle_s": crate::measure_multiview::max_settle_s(crate::measure_multiview::SETTLE_MIN_S[1]),
                     "still": {"window": crate::measure_multiview::STILL_WINDOW, "median_vel_rad_s": crate::measure_multiview::STILL_VEL, "range_rad": crate::measure_multiview::STILL_RANGE_RAD},

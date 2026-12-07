@@ -56,62 +56,62 @@ struct NoopPublishedConfigHooks;
 impl PublishedConfigHooks for NoopPublishedConfigHooks {}
 
 #[cfg(any(test, feature = "testing"))]
-struct AfterCaptureOnlyHook<F> {
-    after_capture: F,
-}
+mod test_hooks {
+    use super::PublishedConfigHooks;
+    use std::future::Future;
 
-#[cfg(any(test, feature = "testing"))]
-impl<F, Fut> PublishedConfigHooks for AfterCaptureOnlyHook<F>
-where
-    F: FnMut(u64) -> Fut,
-    Fut: Future<Output = ()> + Send,
-{
-    fn after_capture(&mut self, gen: u64) -> impl Future<Output = ()> + Send {
-        (self.after_capture)(gen)
-    }
-}
-
-#[cfg(any(test, feature = "testing"))]
-struct DriverBusyClosureHooks<F1, F2> {
-    on_before_driver_borrow: F1,
-    on_driver_busy: F2,
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl<F1, F2> PublishedConfigHooks for DriverBusyClosureHooks<F1, F2>
-where
-    F1: FnMut(),
-    F2: FnMut(),
-{
-    fn on_before_driver_borrow(&mut self) {
-        (self.on_before_driver_borrow)();
+    pub(super) struct AfterCaptureOnlyHook<F> {
+        pub(super) after_capture: F,
     }
 
-    fn on_driver_busy(&mut self) {
-        (self.on_driver_busy)();
-    }
-}
-
-#[cfg(any(test, feature = "testing"))]
-struct CacheCheckClosureHooks<F1, F2> {
-    on_before_cache_check: F1,
-    on_after_cache_read: F2,
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl<F1, Fut1, F2, Fut2> PublishedConfigHooks for CacheCheckClosureHooks<F1, F2>
-where
-    F1: FnMut() -> Fut1,
-    Fut1: Future<Output = ()> + Send,
-    F2: FnMut() -> Fut2,
-    Fut2: Future<Output = ()> + Send,
-{
-    fn on_before_cache_check(&mut self) -> impl Future<Output = ()> + Send {
-        (self.on_before_cache_check)()
+    impl<F, Fut> PublishedConfigHooks for AfterCaptureOnlyHook<F>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: Future<Output = ()> + Send,
+    {
+        fn after_capture(&mut self, gen: u64) -> impl Future<Output = ()> + Send {
+            (self.after_capture)(gen)
+        }
     }
 
-    fn on_after_cache_read(&mut self) -> impl Future<Output = ()> + Send {
-        (self.on_after_cache_read)()
+    pub(super) struct DriverBusyClosureHooks<F1, F2> {
+        pub(super) on_before_driver_borrow: F1,
+        pub(super) on_driver_busy: F2,
+    }
+
+    impl<F1, F2> PublishedConfigHooks for DriverBusyClosureHooks<F1, F2>
+    where
+        F1: FnMut(),
+        F2: FnMut(),
+    {
+        fn on_before_driver_borrow(&mut self) {
+            (self.on_before_driver_borrow)();
+        }
+
+        fn on_driver_busy(&mut self) {
+            (self.on_driver_busy)();
+        }
+    }
+
+    pub(super) struct CacheCheckClosureHooks<F1, F2> {
+        pub(super) on_before_cache_check: F1,
+        pub(super) on_after_cache_read: F2,
+    }
+
+    impl<F1, Fut1, F2, Fut2> PublishedConfigHooks for CacheCheckClosureHooks<F1, F2>
+    where
+        F1: FnMut() -> Fut1,
+        Fut1: Future<Output = ()> + Send,
+        F2: FnMut() -> Fut2,
+        Fut2: Future<Output = ()> + Send,
+    {
+        fn on_before_cache_check(&mut self) -> impl Future<Output = ()> + Send {
+            (self.on_before_cache_check)()
+        }
+
+        fn on_after_cache_read(&mut self) -> impl Future<Output = ()> + Send {
+            (self.on_after_cache_read)()
+        }
     }
 }
 
@@ -124,6 +124,7 @@ enum CapturedDriverCaps {
     None,
     Poisoned,
     Live {
+        doc_based_unqualified: bool,
         supports_nonblocking_mode_switch: bool,
         torque_feedback: bool,
         temperature_feedback: bool,
@@ -139,6 +140,7 @@ enum CapturedDriverCaps {
 fn read_driver_caps(drv: &dyn crate::driver::ArmDriver) -> CapturedDriverCaps {
     let caps = drv.capabilities();
     CapturedDriverCaps::Live {
+        doc_based_unqualified: drv.is_doc_based_unqualified(),
         supports_nonblocking_mode_switch: drv.mode_switch().supports_nonblocking_mode_switch(),
         torque_feedback: caps.torque_feedback,
         temperature_feedback: caps.temperature_feedback,
@@ -341,6 +343,7 @@ impl PublishedConfigCapture {
             CapturedDriverCaps::None => true,
             CapturedDriverCaps::Poisoned => false,
             CapturedDriverCaps::Live {
+                doc_based_unqualified,
                 supports_mit_mode_switch,
                 velocity_feedback,
                 torque_feedback,
@@ -348,7 +351,8 @@ impl PublishedConfigCapture {
                 supports_nonblocking_mode_switch,
                 ..
             } => {
-                *supports_mit_mode_switch
+                !*doc_based_unqualified
+                    && *supports_mit_mode_switch
                     && *velocity_feedback
                     && *torque_feedback
                     && *enable_feedback
@@ -419,6 +423,13 @@ impl PublishedConfigCapture {
     fn finalize(self: Box<Self>) -> PublishedConfig {
         let this = *self;
         let has_driver = !matches!(this.driver_caps, CapturedDriverCaps::None);
+        let doc_based_unqualified = matches!(
+            this.driver_caps,
+            CapturedDriverCaps::Live {
+                doc_based_unqualified: true,
+                ..
+            }
+        );
         let gravity_comp_supported = this.compute_gravity_comp_supported(has_driver);
         let effective_planned_close_speed = this.compute_effective_planned_close_speed();
         let driver_supports_automatic_unload = this.compute_automatic_unload(has_driver);
@@ -488,6 +499,7 @@ impl PublishedConfigCapture {
             feetech_qualification: this.feetech_qualification,
             operator_auth_enforced: this.operator_auth_enforced,
             has_driver,
+            doc_based_unqualified,
             driver_supports_nonblocking_mode_switch,
             driver_torque_feedback,
             driver_temperature_feedback,
@@ -541,6 +553,25 @@ impl ArmSupervisor {
     pub fn published_config_hub(&self) -> &Arc<PublishedConfigHub> {
         &self.published_config
     }
+
+    /// The exposed jog kinematic model (read-only; the build worker installs and exposes it).
+    pub fn kin_model(&self) -> Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>> {
+        self.kin_model_and_capability().0
+    }
+
+    /// The exposed model and its `ui.wasm_jog`, from one read of the exposed token.
+    pub fn kin_model_and_capability(&self) -> (Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>>, crate::jog::WasmJogCapability) {
+        // Keep the existing routing commit fixed while sampling the RT-published hash.
+        let _owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        self.hub.kin_model().model_and_capability(|| self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
+    }
+
+    /// `ui.wasm_jog`: available only with an embedded artifact, an exposed model that passed
+    /// the self-test and the RT executor owning the arm.
+    pub fn wasm_jog_capability(&self) -> crate::jog::WasmJogCapability { self.kin_model_and_capability().1 }
+
+    /// Stops and joins the jog model build worker (also done on drop of the supervisor).
+    pub fn stop_kin_model_worker(&self) { self.hub.kin_model().stop_worker(); }
 
     /// Filters `PublishedConfig::sequences.pins` on `OWNER_EXECUTOR` against the live published
     /// `StateHub` action state so stale sequence pins are never exposed once the owning action has
@@ -597,7 +628,7 @@ impl ArmSupervisor {
         F: FnMut(u64) -> Fut,
         Fut: Future<Output = ()> + Send,
     {
-        self.published_config_with_hooks(AfterCaptureOnlyHook { after_capture })
+        self.published_config_with_hooks(test_hooks::AfterCaptureOnlyHook { after_capture })
             .await
     }
 
@@ -615,7 +646,7 @@ impl ArmSupervisor {
         F1: FnMut(),
         F2: FnMut(),
     {
-        self.published_config_with_hooks(DriverBusyClosureHooks {
+        self.published_config_with_hooks(test_hooks::DriverBusyClosureHooks {
             on_before_driver_borrow,
             on_driver_busy,
         })
@@ -637,7 +668,7 @@ impl ArmSupervisor {
         F2: FnMut() -> Fut2,
         Fut2: Future<Output = ()> + Send,
     {
-        self.published_config_with_hooks(CacheCheckClosureHooks {
+        self.published_config_with_hooks(test_hooks::CacheCheckClosureHooks {
             on_before_cache_check,
             on_after_cache_read,
         })

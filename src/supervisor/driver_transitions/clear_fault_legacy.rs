@@ -263,9 +263,11 @@ impl SupervisorInner {
                         }
                     })?;
                 commit_probed_limits(self);
+                self.shadow_record_fault_clear(None);
                 return Ok(state);
             }
             commit_probed_limits(self);
+            self.shadow_record_fault_clear(None);
             return Ok(self.safety.state().clone());
         }
 
@@ -857,6 +859,9 @@ impl SupervisorInner {
                     }
                     return Err(ClearFaultWithAuthError::Clear(ClearFaultError::EStopActive));
                 }
+                if refusal == ClearRefusal::DisablePending {
+                    self.shadow_record_fault_clear(Some(1));
+                }
                 return Err(ClearFaultWithAuthError::Clear(ClearFaultError::from(refusal)));
             }
             if self.estop_request_unapplied() {
@@ -900,6 +905,9 @@ impl SupervisorInner {
                     }
                     return Err(ClearFaultWithAuthError::Clear(ClearFaultError::EStopActive));
                 }
+                if refusal == ClearRefusal::DisablePending {
+                    self.shadow_record_fault_clear(Some(1));
+                }
                 return Err(ClearFaultWithAuthError::Clear(ClearFaultError::from(refusal)));
             }
             if self.consume_pending_estop() {
@@ -920,19 +928,7 @@ impl SupervisorInner {
 
         let clear_estop_gen = self.applied_estop_count;
         on_committed(self);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.torque_shadow
-                .enqueue(crate::torque::shadow::ShadowInputKind::FaultClear {
-                    live_refusal: None,
-                    live_intent: self.shadow_live_intent(),
-                    live_is_torqued: self.is_torqued,
-                    live_stopped: self.safety.state().is_stopped(),
-                });
-            if !self.rt_executor_owned {
-                self.flush_torque_shadow();
-            }
-        }
+        self.shadow_record_fault_clear(None);
         if let Some(ref cand) = commit.candidate_limits {
             self.commit_driver_limits_bounded(cand);
         } else if commit.reapply_legacy_limits {
