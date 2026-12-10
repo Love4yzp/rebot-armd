@@ -165,7 +165,10 @@ fn rollback_and_restore_keep_the_intrinsics_stamp() {
         "width": 640, "height": 360, "capture_rotation_deg": 180});
     assert_eq!(crate::calibration::validate_intrinsics(&v).unwrap()["capture_rotation_deg"], 180);
     v["capture_rotation_deg"] = serde_json::json!(0);
-    assert!(crate::calibration::validate_intrinsics(&v).unwrap().get("capture_rotation_deg").is_none());
+    assert_eq!(crate::calibration::validate_intrinsics(&v).unwrap()["capture_rotation_deg"], 0, "0 is a stamp too (G1)");
+    v.as_object_mut().unwrap().remove("capture_rotation_deg");
+    assert!(crate::calibration::validate_intrinsics(&v).unwrap().get("capture_rotation_deg").is_none(), "unstamped stays unstamped");
+    assert_eq!(stamp_capture(serde_json::Map::new(), 0)["capture_rotation_deg"], 0);
     v["capture_rotation_deg"] = serde_json::json!(90);
     assert!(crate::calibration::validate_intrinsics(&v).is_err());
 }

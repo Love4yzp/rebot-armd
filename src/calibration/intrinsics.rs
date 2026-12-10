@@ -28,8 +28,7 @@ pub fn validate_intrinsics(v: &Value) -> Result<Map<String, Value>, String> {
     match o.get(crate::camera_orientation::STAMP_KEY) {
         None | Some(Value::Null) => {}
         Some(v) => match v.as_u64() {
-            Some(0) => {}
-            Some(180) => { out.insert(crate::camera_orientation::STAMP_KEY.into(), json!(180)); }
+            Some(r @ (0 | 180)) => { out.insert(crate::camera_orientation::STAMP_KEY.into(), json!(r)); }
             _ => return Err("intrinsics.capture_rotation_deg must be 0 or 180".into()),
         },
     }

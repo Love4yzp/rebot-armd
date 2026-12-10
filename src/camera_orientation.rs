@@ -403,18 +403,15 @@ pub fn generation_required() -> crate::supervisor::ArmError {
     }
 }
 
-/// Stamp validated calibration intrinsics with the image rotation they were captured in:
-/// `capture_rotation_deg` is added only for 180 (0 is the legacy default, so files and
-/// rebot-vision requests at 0° are unchanged).
+/// Stamp validated calibration intrinsics with the image rotation they were captured in (0 or
+/// 180, always written: rebot-vision treats intrinsics without a stamp as retired / never
+/// calibrated and reports ArUco poses at any orientation).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stamp_capture(
     mut intrinsics: serde_json::Map<String, serde_json::Value>,
     rot: u16,
 ) -> serde_json::Map<String, serde_json::Value> {
-    intrinsics.remove(STAMP_KEY);
-    if rot != 0 {
-        intrinsics.insert(STAMP_KEY.into(), serde_json::json!(rot));
-    }
+    intrinsics.insert(STAMP_KEY.into(), serde_json::json!(rot));
     intrinsics
 }
 
