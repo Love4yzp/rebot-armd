@@ -31,7 +31,7 @@ struct Intrinsics {
 /**
  * A PUT /api/calibration/intrinsics body, parsed and validated.
  * Required: fx, fy, cx, cy, k1, k2, p1, p2, k3, width (640), height (360), expected_revision.
- * Optional: marker_size (absent: `current.marker_size`), capture_rotation_deg (0 | 180, absent: 0). Ignored (read-only fields of the GET
+ * Optional: marker_size (absent: `current.marker_size`), capture_rotation_deg (0 | 180, absent: no stamp, `kNoCaptureRotation`). Ignored (read-only fields of the GET
  * body): revision, overridden_by_cli, config_path, api_version. Any other key is an error.
  * Rules: finite numbers; fx, fy in [100, 5000]; 0 < cx < width; 0 < cy < height; |k1|, |k2|,
  * |k3| <= 10; |p1|, |p2| <= 1; marker_size in (0, 1]; expected_revision an unsigned integer.
