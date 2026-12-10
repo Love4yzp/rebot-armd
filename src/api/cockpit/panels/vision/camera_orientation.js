@@ -8,16 +8,20 @@
    Pure parts (camoReduce, camoView, camoGripMap, camoRec, ...) are exercised by tests/test_cockpit_camera_orientation.js.
    ================================================================= */
 const CAMO_PATH = '/api/v1/vision/orientation';
-const CAMO_TIMEOUT_MS = 30000;   // no image after this long = failure (placeholder until measured on the device)
-const CAMO_RACE_MS = 8000;       // a MOTION_BUSY refusal stays in the section this long
+const CAMO_GRACE_MS = 5000;      // after armd's deadline_ms before the page calls it failed (armd normally reports first)
+const CAMO_SAFETY_MS = 120000;   // no deadline_ms from armd: the page gives up after this long
+const CAMO_RACE_MS = 8000;       // a busy refusal stays in the section this long
 const CAMO = {
-  srv: null,       // last orientation view from armd (GET or observation)
+  srv: null,       // last orientation view from armd (GET or observation), newest by revision / generation
+  epoch: 0,        // telemetry socket generation: a new socket may restart the revision count (armd restarted)
   pending: null,   // 0 | 180 chosen, not applied yet
-  apply: null,     // { target, from, rev, posting, at, prePlaying, restart, sawRestart }
-  result: null,    // { kind: 'success' | 'failed' | 'write' | 'busy' | 'drop', ... }
+  apply: null,     // { target, from, rev, posting, at, prePlaying, restart, preInst, sawRestart, deadline }
+  result: null,    // { kind: 'success' | 'failed' | 'write' | 'busy' | 'drop' | 'durability', ... }
   note: null,      // { d, at }: changed elsewhere
   out: [],         // events for the page (toasts)
+  skew: 0,         // armd clock - page clock (ms), from the Date header of GET replies
   key: '', imgDeg: 0, prevState: '', videoDown: false, calibrated: null, pvTimer: null, pollAt: 0, getting: false, obsKey: '',
+  wsSeq: 0, sock: null, cwDropped: '',
 };
 
 /* ---- pure helpers ---- */
@@ -45,16 +49,36 @@ function camoRec(R, deg) {
   if (!R || ((((Number(deg) || 0) % 360) + 360) % 360) !== 180) return R;
   return R.map((row) => [-row[0], -row[1], row[2], ...row.slice(3)]);
 }
+// is snapshot s older than prev? revision first, then frame_seq within one vision instance; a new telemetry socket
+// (epoch) may start the revision count again
+function camoOlder(s, prev, epoch, prevEpoch) {
+  if (!prev || prev.revision == null || s.revision == null || epoch > prevEpoch) return false;
+  if (s.revision !== prev.revision) return s.revision < prev.revision;
+  const a = s.generation, b = prev.generation;
+  return !!(a && b && a.instance_id != null && a.instance_id === b.instance_id && a.frame_seq != null && b.frame_seq != null && a.frame_seq < b.frame_seq);
+}
+// armd reports the new camera generation ready: the right revision, ready, the orientation latched by a vision instance
+// that started after the request (instance_id changed, frame_seq advanced). An armd without `generation` (before
+// contract amendment 2): the restarting state must have been seen.
+function camoGenReady(s, a) {
+  if (!s || s.revision !== a.rev || s.state !== 'ready' || camoDeg(s.applied) !== a.target) return false;
+  if (!('generation' in s)) return !a.restart || a.sawRestart;
+  const g = s.generation;
+  return !!(g && g.instance_id != null && g.frame_seq != null && g.instance_id !== a.preInst);
+}
 
 /* ---- state machine: camoReduce(model, event) -> model; the page shows camoView(model, ctx) ---- */
 function camoReduce(m, ev) {
   const now = ev.now || 0;
   switch (ev.type) {
     case 'snap': {
-      const s = ev.snap || {}, prev = m.srv;
+      const s = ev.snap || {}, prev = m.srv, epoch = ev.epoch || 0;
+      if (camoOlder(s, prev, epoch, m.epoch || 0)) return m; // out of order: a newer view is shown already
+      m.epoch = Math.max(m.epoch || 0, epoch);
       m.srv = Object.assign({}, prev || {}, s);
-      if (!prev || prev.revision == null) return m; // first view: the baseline
       const a = m.apply;
+      if (a && s.deadline_ms != null && s.revision === a.rev) a.deadline = s.deadline_ms;
+      if (!prev || prev.revision == null) return m; // first view: the baseline
       if (a && s.revision === a.rev && (s.state === 'restarting' || s.applied == null)) a.sawRestart = true;
       if (s.revision === prev.revision) return m;
       if (a && a.posting) return m; // our POST is in flight: its reply says which revision is ours
@@ -75,28 +99,37 @@ function camoReduce(m, ev) {
       return m;
     }
     case 'cancel': m.pending = null; return m;
-    case 'post':
-      m.apply = { target: ev.target, from: m.srv ? camoDeg(m.srv.effective) : null, rev: null, posting: true, at: now, prePlaying: !!ev.playing, restart: !!ev.restart, sawRestart: false };
+    case 'post': {
+      const g = m.srv && m.srv.generation;
+      m.apply = { target: ev.target, from: m.srv ? camoDeg(m.srv.effective) : null, rev: null, posting: true, at: now, prePlaying: !!ev.playing,
+        restart: !!ev.restart, preInst: g ? g.instance_id : null, sawRestart: false, deadline: null, failCode: ev.failCode || null };
       m.pending = null; m.result = null; m.note = null;
       return m;
+    }
     case 'postOk': {
       const a = m.apply;
       if (!a) return m;
       a.posting = false;
-      if (a.restart) { a.rev = m.srv ? m.srv.revision : null; a.at = now; return m; }
-      a.rev = ev.revision;
-      if (ev.state === 'ready') { m.apply = null; return m; } // already set: nothing restarts
-      if (m.srv && m.srv.revision != null && ev.revision != null && m.srv.revision > ev.revision) { m.result = { kind: 'drop', d: a.target, at: now }; m.apply = null; m.out.push({ toast: 'drop', d: a.target }); }
+      a.rev = ev.revision != null ? ev.revision : a.restart && m.srv ? m.srv.revision : null; // the restart reply names its revision
+      if (ev.deadline_ms != null) a.deadline = ev.deadline_ms;
+      if (!a.restart && ev.state === 'ready') { m.apply = null; return m; } // already set: nothing restarts
+      if (m.srv && m.srv.revision != null && a.rev != null && m.srv.revision > a.rev) { m.result = { kind: 'drop', d: a.target, at: now }; m.apply = null; m.out.push({ toast: 'drop', d: a.target }); }
       return m;
     }
     case 'postErr': {
       const a = m.apply;
       m.apply = null;
-      const target = a ? a.target : ev.target;
-      if (ev.code === 'OPERATOR_REQUIRED') { if (!(a && a.restart)) m.pending = target; return m; }
+      const target = a ? a.target : ev.target, restart = !!(a && a.restart);
+      if (ev.code === 'OPERATOR_REQUIRED') { if (restart) m.result = { kind: 'failed', code: a.failCode, d: target, from: null }; else m.pending = target; return m; }
       if (ev.code === 'MOTION_BUSY') { m.result = { kind: 'busy', a: ev.kind || 'motion', at: now }; m.out.push({ toast: 'busy', a: ev.kind || 'motion' }); return m; }
-      if (ev.code === 'CAMERA_ORIENTATION_BUSY') { m.result = { kind: 'busy', other: true, at: now }; m.out.push({ toast: 'busyOther' }); return m; }
-      m.result = { kind: 'write', e: ev.code || String(ev.status || 'error'), d: target, restart: !!(a && a.restart), at: now };
+      if (ev.code === 'CAMERA_ORIENTATION_BUSY' || ev.code === 'VISION_BUSY') {
+        const why = ev.code === 'VISION_BUSY' ? 'vision' : 'other';
+        m.result = { kind: 'busy', why, at: now }; m.out.push({ toast: 'busy', why }); return m;
+      }
+      if (ev.code === 'CAMERA_CONFIG_DURABILITY_UNKNOWN') { m.result = { kind: 'durability', d: target, at: now }; return m; }
+      // Restart camera refused: the setting stays saved, the failure box stays with the reason
+      if (restart) { m.result = { kind: 'failed', code: a.failCode, d: target, from: null, restartErr: ev.code || String(ev.status || 'error') }; return m; }
+      m.result = { kind: 'write', e: ev.code || String(ev.status || 'error'), d: target, at: now };
       return m;
     }
     case 'tick': {
@@ -104,11 +137,12 @@ function camoReduce(m, ev) {
       if (m.result && (m.result.kind === 'busy') && now - m.result.at > CAMO_RACE_MS) m.result = null;
       if (m.result && m.result.kind === 'failed' && s && s.state === 'ready' && camoDeg(s.applied) === m.result.d && ev.playing) m.result = null;
       if (!a) return m;
-      if (now - a.at > CAMO_TIMEOUT_MS) { m.result = { kind: 'failed', code: 'VISION_RESTART_TIMEOUT', d: a.target, from: a.from }; m.apply = null; return m; }
+      // armd's deadline (its clock: skew = armd - page) plus a grace; without one, a long safety limit
+      const end = a.deadline != null ? a.deadline - (ev.skew || 0) + CAMO_GRACE_MS : a.at + CAMO_SAFETY_MS;
+      if (now > end) { m.result = { kind: 'failed', code: 'VISION_RESTART_TIMEOUT', d: a.target, from: a.from }; m.apply = null; return m; }
       if (a.posting || !s || s.revision !== a.rev) return m;
       if (s.state === 'failed') { m.result = { kind: 'failed', code: s.code || 'VISION_RESTART_TIMEOUT', d: a.target, from: a.from }; m.apply = null; return m; }
-      const settled = s.state === 'ready' && camoDeg(s.applied) === a.target && (!a.restart || a.sawRestart);
-      if (settled && (ev.playing || !a.prePlaying)) {
+      if (camoGenReady(s, a) && (ev.playing || !a.prePlaying)) {
         m.result = a.restart ? null : { kind: 'success', d: a.target, from: a.from };
         m.apply = null;
         m.out.push({ checked: !a.restart });
@@ -126,41 +160,45 @@ function camoView(m, ctx) {
   const base = { cur, eff: s.effective, mixed };
   const a = m.apply, r = m.result;
   if (a) {
-    const settled = !a.posting && s.revision === a.rev && s.state === 'ready' && camoDeg(s.applied) === a.target && (!a.restart || a.sawRestart);
-    const phase = a.posting && !a.restart ? 'save' : settled ? 'frame' : 'restart';
+    const phase = a.posting && !a.restart ? 'save' : camoGenReady(s, a) ? 'frame' : 'restart';
     return { ...base, state: 'applying', target: a.target, phase, secs: Math.max(0, Math.floor((ctx.now - a.at) / 1000)), restart: !!a.restart };
   }
-  if (r && r.kind === 'failed') return { ...base, state: 'failed', code: r.code, target: r.d, from: r.from };
+  if (r && r.kind === 'failed') return { ...base, state: 'failed', code: r.code, target: r.d, from: r.from, restartErr: r.restartErr || null };
   if (s.state === 'failed') return { ...base, state: 'failed', code: s.code || 'VISION_UNAVAILABLE', target: cur, from: null };
   if (s.state === 'restarting') return { ...base, state: 'applying', target: cur, phase: 'restart', secs: null, external: true };
   if (r && r.kind === 'write') return { ...base, state: 'writeFailed', e: r.e, target: r.d };
+  if (r && r.kind === 'durability') return { ...base, state: 'durability', target: r.d };
   if (r && r.kind === 'success') return { ...base, state: 'success', target: r.d, from: r.from };
   const live = camoActionKind(ctx.action);
   if (live) return { ...base, state: 'busy', a: live, live: true };
-  if (r && r.kind === 'busy') return { ...base, state: 'busy', a: r.a, other: !!r.other, live: false };
+  if (r && r.kind === 'busy') return { ...base, state: 'busy', a: r.a, why: r.why || null, live: false };
   if (m.pending != null) return { ...base, state: 'pending', target: m.pending };
   if (mixed) return { ...base, state: 'mixed' };
   if (r && r.kind === 'drop') return { ...base, state: 'ext', dropped: r.d };
   if (m.note) return { ...base, state: 'ext', at: m.note.at };
-  return { ...base, state: 'idle' };
+  return { ...base, state: 'idle', tooOld: s.code === 'VISION_TOO_OLD' };
 }
 
 /* ---- armd I/O ---- */
 const camoAvail = () => !!(S.caps && S.caps.camera_orientation);
 const camoNow = () => Date.now();
 const camoDegText = (d) => (d == null ? '--' : d + '°');
-function camoEffText(eff) { const d = camoDeg(eff); return d != null ? camoDegText(d) : eff ? t('camo.state.' + eff) : '--'; }
+function camoEffText(eff) { const d = camoDeg(eff); return d != null ? camoDegText(d) : camoMixedOf(eff) ? t('camo.state.' + eff) : '--'; }
 function camoDispatch(ev) {
-  camoReduce(CAMO, Object.assign({ now: camoNow() }, ev));
+  camoReduce(CAMO, Object.assign({ now: camoNow(), skew: CAMO.skew }, ev));
   camoFlush();
 }
+// GET: dropped when an observation arrived while it was in flight (the observation is newer)
 async function camoGet() {
   if (CAMO.getting) return;
   CAMO.getting = true; CAMO.pollAt = camoNow();
+  const seq = CAMO.wsSeq, epoch = CAMO.epoch;
   try {
     const res = await fetch(CAMO_PATH, { cache: 'no-store' });
     const d = await res.json().catch(() => null);
-    if (res.ok && d && d.effective) camoDispatch({ type: 'snap', snap: d });
+    const date = Date.parse(res.headers.get('date') || '');
+    if (Number.isFinite(date)) CAMO.skew = date - camoNow();
+    if (res.ok && d && d.effective && seq === CAMO.wsSeq) camoDispatch({ type: 'snap', snap: d, epoch });
   } catch (_) {} finally { CAMO.getting = false; }
 }
 // POST {rotation} (or the restart); OPERATOR_REQUIRED opens the operator dialog and sends it again after the unlock.
@@ -175,10 +213,10 @@ async function camoPost(path, body) {
 }
 async function camoApply(deg, opts = {}) {
   const restart = !!opts.restart, path = restart ? CAMO_PATH + '/restart' : CAMO_PATH, body = restart ? {} : { rotation: deg };
-  camoDispatch({ type: 'post', target: deg, restart, playing: camoPlaying() });
+  camoDispatch({ type: 'post', target: deg, restart, playing: camoPlaying(), failCode: opts.failCode });
   const r = await camoPost(path, body);
   if (r.ok) {
-    camoDispatch({ type: 'postOk', revision: r.data.revision, state: r.data.state });
+    camoDispatch({ type: 'postOk', revision: r.data.revision, state: r.data.state, deadline_ms: r.data.deadline_ms });
     if (r.data.state !== 'ready') camoVideoDown();
     camoGet();
     return r;
@@ -186,7 +224,7 @@ async function camoApply(deg, opts = {}) {
   camoDispatch({ type: 'postErr', code: r.code, status: r.status, kind: r.kind, target: deg });
   if (r.code === 'OPERATOR_REQUIRED' && !opts.retried) {
     const ok = await opRequire(path, body, { retry: true });
-    if (ok) return camoApply(deg, { restart, retried: true });
+    if (ok) return camoApply(deg, { restart, retried: true, failCode: opts.failCode });
   }
   return r;
 }
@@ -203,8 +241,13 @@ function camoGateWhy() {
   if (!camoAvail() || !CAMO.srv) return null;
   if (camoMixed()) return t(CAMO.srv.effective === 'flipped' ? 'camo.grasp.off.f' : 'camo.grasp.off');
   if (camoApplying() || camoFailed()) return t('camo.gate.restart');
+  if (CAMO.srv.code === 'VISION_TOO_OLD' && CAMO.srv.effective !== 'deg0') return t('camo.e.VISION_TOO_OLD');
   return null;
 }
+// armd's CAMERA_ORIENTATION_UNSUPPORTED explained for the image as it is now (mirrored or flipped)
+function camoUnsupportedWhy() { return t(CAMO.srv && CAMO.srv.effective === 'flipped' ? 'camo.grasp.off.f' : 'camo.grasp.off'); }
+// an error code of a refused write, in words (unknown codes are shown as they are)
+function camoErrText(code) { const k = 'camo.e.' + code; return I18N.zh[k] !== undefined ? t(k) : code; }
 function camoRefuse() {
   const why = camoGateWhy();
   if (why) toast(why, 'warn', '', { act: { label: t('camo.open'), fn: () => camoOpen() } });
@@ -230,6 +273,10 @@ function camoHint() {
     return ['err', t(un ? 'camo.err.unavail.t' : 'camo.err.t'), t(un ? 'camo.err.unavail' : 'camo.err.timeout', { d: camoDegText(v.target) })];
   }
   return null;
+}
+// the progress in words for screen readers (one announcement per phase, not per second)
+function camoProgressText(v) {
+  return t('camo.applying', { d: camoDegText(v.target) }) + ' ' + t('camo.p.' + v.phase);
 }
 function camoChip() {
   const h = camoHint();
@@ -271,10 +318,11 @@ function camoRenderSet(v) {
     b.disabled = segOff;
   }
   const ex = $('camo-extra'), st = $('camo-status');
-  ex.textContent = ''; st.className = 'calib-live'; st.hidden = false; st.textContent = '';
+  ex.textContent = ''; st.className = 'calib-live'; st.hidden = false;
+  let txt = ''; // set once at the end: an unchanged text is not announced again
   const acts = (...bs) => { const d = camoEl('div', 'camo-acts'); d.append(...bs); ex.appendChild(d); return d; };
   const d = camoDegText(v.target), other = (x) => (x === 180 ? 0 : 180);
-  if (v.state === 'idle' || v.state === 'loading') st.textContent = v.state === 'loading' ? '--' : t('camo.idle', { d: camoDegText(v.cur) });
+  if (v.state === 'idle' || v.state === 'loading') txt = v.state === 'loading' ? '--' : t('camo.idle', { d: camoDegText(v.cur) }) + (v.tooOld ? ' ' + t('camo.e.VISION_TOO_OLD') : '');
   else if (v.state === 'pending') {
     st.hidden = true;
     const box = camoEl('div', 'camo-confirm'); box.setAttribute('role', 'group'); box.setAttribute('aria-labelledby', 'camo-cf-t');
@@ -285,7 +333,7 @@ function camoRenderSet(v) {
     const row = camoEl('div', 'camo-acts'); row.append(ap, camoBtn(t('camo.cancel'), () => camoDispatch({ type: 'cancel' }), 'btn', 'camo-cancel'));
     box.appendChild(row); ex.appendChild(box);
   } else if (v.state === 'applying') {
-    st.hidden = true;
+    st.className = 'calib-live vh'; txt = camoProgressText(v); // live region stays for the phases
     const pr = camoEl('div', 'camo-prog'), row = camoEl('div', 'row');
     row.append(camoEl('b', '', t('camo.applying', { d })), camoEl('span', 'mono', v.secs == null ? '' : v.secs + ' s'));
     const bar = camoEl('div', 'calib-bar'); bar.appendChild(camoEl('i'));
@@ -303,15 +351,18 @@ function camoRenderSet(v) {
     const un = v.code === 'VISION_UNAVAILABLE';
     const w = camoEl('div', 'tools-warn err'); w.setAttribute('role', 'alert');
     w.append(camoEl('b', '', t(un ? 'camo.err.unavail.t' : 'camo.err.t')), t(un ? 'camo.err.unavail' : 'camo.err.timeout', { d }));
+    if (v.restartErr) w.append(camoEl('span', 'camo-rs-err', ' ' + t('camo.err.restart', { e: camoErrText(v.restartErr), d })));
     ex.appendChild(w);
-    const rs = camoBtn(t('camo.restart'), () => camoApply(v.target, { restart: true }), 'btn btn-primary', 'camo-restart');
+    const rs = camoBtn(t('camo.restart'), () => camoApply(v.target, { restart: true, failCode: v.code }), 'btn btn-primary', 'camo-restart');
     rs.dataset.op = CAMO_PATH + '/restart';
     const back = v.from != null && v.from !== v.target ? camoBtn(t('camo.undo', { d: camoDegText(v.from) }), () => camoApply(v.from), 'btn', 'camo-back') : null;
     const a = acts(rs); if (back) a.appendChild(back); else a.classList.add('one');
   } else if (v.state === 'writeFailed') {
-    st.className = 'calib-live err'; st.textContent = t('camo.err.write', { e: v.e });
+    st.className = 'calib-live err'; txt = t('camo.err.write', { e: camoErrText(v.e) });
+  } else if (v.state === 'durability') {
+    st.className = 'calib-live err'; txt = t('camo.e.CAMERA_CONFIG_DURABILITY_UNKNOWN');
   } else if (v.state === 'busy') {
-    st.className = 'calib-live warn'; st.textContent = v.other ? t('camo.busy.other') : t('camo.busy', { a: t('camo.busy.' + v.a) });
+    st.className = 'calib-live warn'; txt = camoBusyText(v);
   } else if (v.state === 'mixed') {
     st.hidden = true;
     const w = camoEl('div', 'tools-warn'); w.setAttribute('role', 'alert');
@@ -323,11 +374,22 @@ function camoRenderSet(v) {
   } else if (v.state === 'ext') {
     st.className = 'calib-live warn';
     const when = CAMO.note && CAMO.note.at ? ' (' + new Date(CAMO.note.at).toLocaleTimeString(LANG === 'zh' ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit' }) + ')' : '';
-    st.textContent = v.dropped != null ? t('camo.ext.drop', { d: camoDegText(v.dropped) }) : t('camo.ext', { d: camoEffText(v.eff) }) + when;
+    txt = v.dropped != null ? t('camo.ext.drop', { d: camoDegText(v.dropped) }) : camoExtText(v.eff) + when;
   }
-  if (v.state === 'writeFailed') { st.setAttribute('role', 'alert'); st.removeAttribute('aria-live'); }
+  if (v.state === 'writeFailed' || v.state === 'durability') { st.setAttribute('role', 'alert'); st.removeAttribute('aria-live'); }
   else { st.setAttribute('role', 'status'); st.setAttribute('aria-live', 'polite'); }
+  setText(st, txt);
   ex.hidden = !ex.childElementCount;
+}
+function camoBusyText(v) {
+  if (v.why === 'vision') return t('camo.busy.vision');
+  if (v.why === 'other') return t('camo.busy.other');
+  return t('camo.busy', { a: t('camo.busy.' + v.a) });
+}
+// changed elsewhere: the value in words (a mirrored / flipped image has its own sentence, no enum tokens)
+function camoExtText(eff) {
+  if (camoMixedOf(eff)) return t('camo.ext.mixed', { m: t(eff === 'flipped' ? 'camo.mixed.f' : 'camo.mixed.m') });
+  return t('camo.ext', { d: camoEffText(eff) });
 }
 function camoSelect(deg, focusConfirm) {
   if ($('camo-seg').classList.contains('off')) return;
@@ -381,6 +443,82 @@ function camoWizardCue(body) {
   body.appendChild(box);
 }
 
+/* ---- camera generation (contract amendment 2): geometry is valid only for the vision instance and orientation
+   that produced the frame. Box submissions and calibration samples carry it; armd refuses a stale one. ---- */
+// the generation of a detection frame or trigger reply (frame fields), else the one armd reports now
+function camoFrameGen(raw, headers) {
+  const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+  const h = (k) => (headers && typeof headers.get === 'function' ? headers.get(k) : null);
+  const inst = (r && (r.instance_id ?? (r.result && r.result.instance_id))) ?? h('x-vision-instance-id');
+  const seq = (r && (r.frame_seq ?? r.frame_id)) ?? h('x-vision-frame-seq');
+  const g = CAMO.srv && CAMO.srv.generation;
+  return {
+    instance_id: inst != null ? String(inst) : g ? g.instance_id : null,
+    frame_seq: seq != null && Number.isFinite(Number(seq)) ? Number(seq) : inst == null && g ? g.frame_seq : null,
+    rotation_deg: camoImageDeg(), revision: CAMO.srv ? CAMO.srv.revision : null,
+  };
+}
+// stamp a parsed detection list with its frame's generation (the selection keeps it)
+function camoStampGen(list, raw) { if (Array.isArray(list) && camoAvail()) list.gen = camoFrameGen(raw); return list; }
+// body field of a grasp / measure submission: the generation of the frame the box was picked in
+function camoGenBody(gen) {
+  if (!camoAvail()) return {};
+  const g = gen || camoFrameGen(null);
+  return { generation: { instance_id: g.instance_id, frame_seq: g.frame_seq } };
+}
+// armd refused a box because the camera restarted since that frame: drop the selection, the user detects again
+function camoGenChanged() {
+  GR.sel = null;
+  if (MS.state && MS.state !== 'running') msClose();
+  renderGrasp();
+}
+// calibration samples: every hand-eye view and fingertip snapshot carries its generation. A sample of another generation
+// (orientation changed, camera restarted) drops the captured views; a loaded device session is checked by orientation
+// (its instance is gone anyway, armd checks the stored stamps at apply).
+function camoSampleStale(g, cur, loaded) {
+  if (!g) return false;
+  if ((Number(g.rotation_deg) || 0) !== cur.rotation_deg) return true;
+  if (loaded) return false;
+  return cur.state !== 'ready' || (g.revision != null && cur.revision != null && g.revision !== cur.revision)
+    || (g.instance_id != null && cur.instance_id != null && g.instance_id !== cur.instance_id);
+}
+function camoCalibSamples() {
+  if (typeof CWZ === 'undefined') return [];
+  const out = CWZ.views.map((v) => [v.generation, !!v.loaded]);
+  if (typeof CWV !== 'undefined' && CWV.generation && CWV.tip) out.push([CWV.generation, false]);
+  return out;
+}
+function camoCalibGuard() {
+  const samples = camoCalibSamples();
+  if (!samples.length || !CAMO.srv) return;
+  const g = CAMO.srv.generation || {};
+  const cur = { rotation_deg: camoImageDeg(), state: CAMO.srv.state, revision: CAMO.srv.revision, instance_id: g.instance_id ?? null };
+  if (!samples.some(([sg, loaded]) => camoSampleStale(sg, cur, loaded))) return;
+  if (CWZ.running && typeof cwStop === 'function') cwStop();
+  Object.assign(CWZ, { views: [], plan: [], idx: 0, est: null, refined: false, solve: null, dry: null, applied: null, ownAction: null, place: 0, saved: [],
+    sessionId: null, sessionAt: null, sessionWarn: '', loaded: null, verify: null, X0: null });
+  cwvReset(); CWV.generation = null;
+  if (!['board', 'place'].includes(CWZ.step)) CWZ.step = 'place';
+  cwSetStatus(t('camo.cw.dropped'), 'warn');
+  toast(t('camo.cw.dropped'), 'warn');
+  if (CWZ.open) cwRender();
+}
+// a session from the device captured in another orientation (no stamp = 0°): not loaded
+function camoSessionStale(s) {
+  if (!camoAvail() || !s || !Array.isArray(s.views)) return false;
+  for (const v of s.views) v.loaded = true;
+  const rot = (v) => Number(v.generation ? v.generation.rotation_deg : s.capture_rotation_deg) || 0;
+  return s.views.some((v) => rot(v) !== camoImageDeg());
+}
+// calibration apply: the samples' orientation (never the page's current one) and their generations
+function camoCaptureBody(body) {
+  if (!camoAvail() || !body || typeof CWZ === 'undefined') return body;
+  const gens = camoCalibSamples().map(([g]) => g).filter(Boolean);
+  if (!gens.length) return body;
+  const uniq = [...new Map(gens.map((g) => [g.instance_id + ':' + g.frame_seq, { instance_id: g.instance_id, frame_seq: g.frame_seq }])).values()];
+  return { ...body, capture: { rotation_deg: Number(gens[0].rotation_deg) || 0, generations: uniq } };
+}
+
 /* ---- everything outside the section: banner, chip, grasp row, Settings dot, video, jog frame, toasts ---- */
 function camoRenderOutside(v) {
   const av = camoAvail();
@@ -400,10 +538,9 @@ function camoFlush(force) {
   const v = camoCur();
   for (const e of CAMO.out.splice(0)) {
     if (e.checked) camoMarkChecked();
-    if (e.toast === 'ext') toast(t('camo.ext', { d: camoEffText(e.eff) }), 'warn');
+    if (e.toast === 'ext') toast(camoExtText(e.eff), 'warn');
     else if (e.toast === 'drop') toast(t('camo.ext.drop', { d: camoDegText(e.d) }), 'warn');
-    else if (e.toast === 'busy') toast(t('camo.busy', { a: t('camo.busy.' + e.a) }), 'warn', 'MOTION_BUSY');
-    else if (e.toast === 'busyOther') toast(t('camo.busy.other'), 'warn', 'CAMERA_ORIENTATION_BUSY');
+    else if (e.toast === 'busy') toast(camoBusyText(e), 'warn', e.why === 'vision' ? '' : e.why === 'other' ? 'CAMERA_ORIENTATION_BUSY' : 'MOTION_BUSY'); // VISION_BUSY: its generic hint is about grasps
   }
   const key = JSON.stringify(v) + LANG + (CAMO.note && CAMO.note.at) + $('cal-stale').hidden + camoChecked() + CAMO.calibrated + !!CFG.view.qEndCam + camoPlaying();
   if (!force && key === CAMO.key) return;
@@ -423,19 +560,21 @@ function camoFlush(force) {
 // frame loop (~16 Hz): observation field, apply progress, GET fallback when the observation lacks the field
 function renderCamo() {
   if (!camoAvail()) return;
+  if (S.ws !== CAMO.sock) { CAMO.sock = S.ws; CAMO.epoch++; } // a new telemetry socket: armd may have restarted
   const o = S.obs && S.obs.camera_orientation;
   if (o && o.effective) {
     const k = JSON.stringify(o);
     if (k !== CAMO.obsKey) {
       const rev = CAMO.srv && CAMO.srv.revision;
-      CAMO.obsKey = k; camoReduce(CAMO, { type: 'snap', snap: o, now: camoNow() });
+      CAMO.obsKey = k; CAMO.wsSeq++; camoReduce(CAMO, { type: 'snap', snap: o, now: camoNow(), epoch: CAMO.epoch });
       if (rev != null && o.revision !== rev) camoGet(); // changed_at_ms / source / configured come with GET
     }
   } else if ((CAMO.apply || (CAMO.srv && CAMO.srv.state === 'restarting')) && camoNow() - CAMO.pollAt > 1500) camoGet();
   // the stream of the old camera process is stale: drop it while vision restarts (also a restart started elsewhere)
   if (!CAMO.videoDown && CAMO.srv && CAMO.srv.state === 'restarting') camoVideoDown();
   if (CAMO.videoDown && CAMO.srv && CAMO.srv.state === 'ready' && CAMO.srv.applied) camoVideoUp();
-  camoReduce(CAMO, { type: 'tick', now: camoNow(), playing: camoPlaying() });
+  camoReduce(CAMO, { type: 'tick', now: camoNow(), playing: camoPlaying(), skew: CAMO.skew });
+  camoCalibGuard();
   camoFlush();
 }
 function camoOnCaps() {
@@ -472,5 +611,5 @@ document.addEventListener('keydown', (e) => {
 $('gset-camo-btn').addEventListener('click', () => { gsetOpen(false); camoOpen(); });
 $('camo-chip').addEventListener('click', () => camoOpen());
 $('camo-banner-open').addEventListener('click', () => camoOpen());
-$('vhint-camo').addEventListener('click', () => { const v = camoCur(); if (v.state === 'failed') camoApply(v.target, { restart: true }); });
+$('vhint-camo').addEventListener('click', () => { const v = camoCur(); if (v.state === 'failed') camoApply(v.target, { restart: true, failCode: v.code }); });
 i18nHooks.push(() => camoFlush(true));
