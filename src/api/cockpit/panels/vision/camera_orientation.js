@@ -509,11 +509,12 @@ function camoFrameGen(raw, headers) {
     rotation_deg: camoImageDeg(), revision: CAMO.srv ? CAMO.srv.revision : null,
   };
 }
-// fingertip snapshots of one calibration: each must come from the same vision instance (a mixed set is dropped)
-function camoTipGen(prev, g) {
-  if (!g || g.instance_id == null) return { ...(g || {}), mixed: true };
-  if (prev && !prev.mixed && prev.instance_id != null && prev.instance_id !== g.instance_id) return { ...g, mixed: true };
-  return prev && prev.mixed ? prev : g;
+// fingertip frames of one measurement (every contributing frame, CO-D4 R6): producer provenance on each, one vision
+// instance, the orientation the image has now; else the measurement is not used
+function camoTipFramesOk(gens) {
+  if (!camoAvail()) return true;
+  if (!gens.length || gens.some((g) => !g || g.instance_id == null)) return false;
+  return gens.every((g) => g.instance_id === gens[0].instance_id && g.rotation_deg === camoImageDeg());
 }
 // stamp a parsed detection list with its frame's generation (the selection keeps it)
 function camoStampGen(list, raw) { if (Array.isArray(list) && camoAvail()) list.gen = camoFrameGen(raw); return list; }
@@ -542,7 +543,7 @@ function camoSampleStale(g, cur, loaded) {
 function camoCalibSamples() {
   if (typeof CWZ === 'undefined') return [];
   const out = CWZ.views.map((v) => [v.generation, !!v.loaded]);
-  if (typeof CWV !== 'undefined' && CWV.generation && CWV.tip) out.push([CWV.generation, false]);
+  if (typeof CWV !== 'undefined' && CWV.tip && Array.isArray(CWV.tipGens)) for (const g of CWV.tipGens) out.push([g, false]);
   return out;
 }
 function camoCalibGuard() {
@@ -554,7 +555,7 @@ function camoCalibGuard() {
   if (CWZ.running && typeof cwStop === 'function') cwStop();
   Object.assign(CWZ, { views: [], plan: [], idx: 0, est: null, refined: false, solve: null, dry: null, applied: null, ownAction: null, place: 0, saved: [],
     sessionId: null, sessionAt: null, sessionWarn: '', loaded: null, verify: null, X0: null });
-  cwvReset(); CWV.generation = null;
+  cwvReset(); CWV.tipGens = null;
   if (!['board', 'place'].includes(CWZ.step)) CWZ.step = 'place';
   cwSetStatus(t('camo.cw.dropped'), 'warn');
   toast(t('camo.cw.dropped'), 'warn');
@@ -564,18 +565,18 @@ function camoCalibGuard() {
 function camoSessionStale(s) {
   if (!camoAvail() || !s || !Array.isArray(s.views)) return false;
   for (const v of s.views) v.loaded = true;
-  const rot = (v) => Number(v.generation ? v.generation.rotation_deg : s.capture_rotation_deg) || 0;
+  // the orientation armd persisted in the session file (CO-D4 R6); a session from before it: 0 (legacy rule R2)
+  const rot = () => (s.orientation === 180 ? 180 : 0);
   return s.views.some((v) => rot(v) !== camoImageDeg());
 }
-// calibration apply: the generations of every sample (views, loaded views, fingertip snapshot). armd derives the stamp
-// from its own instance -> orientation record (CO-D2); mixed instances at one orientation are valid. rotation_deg is
-// informative only.
+// calibration apply: capture {orientation, generations} of every contributing sample (views, loaded views, fingertip
+// frames), all at one orientation (CO-D4 R6). Samples without provenance are listed as such: armd refuses them.
 function camoCaptureBody(body) {
   if (!camoAvail() || !body || typeof CWZ === 'undefined') return body;
-  const gens = camoCalibSamples().map(([g]) => g).filter((g) => g && g.instance_id != null);
+  const gens = camoCalibSamples().map(([g]) => g).filter(Boolean);
   if (!gens.length) return body;
   const uniq = [...new Map(gens.map((g) => [g.instance_id + ':' + g.frame_seq, { instance_id: g.instance_id, frame_seq: g.frame_seq }])).values()];
-  return { ...body, capture: { rotation_deg: Number(gens[0].rotation_deg) || 0, generations: uniq } };
+  return { ...body, capture: { orientation: Number(gens[0].rotation_deg) || 0, generations: uniq } };
 }
 
 /* ---- everything outside the section: banner, chip, grasp row, Settings dot, video, jog frame, toasts ---- */

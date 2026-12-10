@@ -58,14 +58,14 @@ async function cwvSnapshot() {
   const r = await fetch('/api/v1/camera/snapshot', { cache: 'no-store' });
   if (!r.ok) throw Object.assign(new Error('snapshot ' + r.status), { code: 'SNAPSHOT' });
   const buf = await r.arrayBuffer();
-  if (typeof camoFrameGen === 'function' && camoAvail()) CWV.generation = camoTipGen(CWV.tip ? CWV.generation : null, camoFrameGen(null, r.headers)); // one instance per fingertip set
+  const gen = typeof camoFrameGen === 'function' && camoAvail() ? camoFrameGen(null, r.headers) : null; // producer provenance of this JPEG
   const bmp = await createImageBitmap(new Blob([buf], { type: 'image/jpeg' }));
   const c = (CWV.canvas ||= document.createElement('canvas'));
   c.width = bmp.width; c.height = bmp.height;
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(bmp, 0, 0);
   const img = ctx.getImageData(0, 0, c.width, c.height);
-  return { key: cwvKey(buf), gray: CWZ.CW.grayContent(img.data, c.width, c.height), w: c.width, h: c.height };
+  return { key: cwvKey(buf), gray: CWZ.CW.grayContent(img.data, c.width, c.height), w: c.width, h: c.height, gen };
 }
 // ROI crop of the last frame (sticker-not-found guidance): data URL with the blobs found
 function cwvRoiImage(gray, det) {
@@ -87,7 +87,7 @@ async function cwvTipMeasure() {
     const g0 = cwvGrip();
     if (g0 != null && g0 > CWV_GRIP_CLOSED) { cwSetStatus(t('cw.tip.open', { f: g0.toFixed(2) }), 'warn'); cwRender(); return; }
   }
-  CWV.tipBusy = true; CWV.tip = null; CWV.roi = null; CWV.frames = 0; cwSetStatus(t('cw.tip.busy'));
+  CWV.tipBusy = true; CWV.tip = null; CWV.roi = null; CWV.frames = 0; CWV.tipGens = null; cwSetStatus(t('cw.tip.busy'));
   const want = 16, frames = [];
   let last = null, lastDet = null, tries = 0;
   let capToolId = null, capToolDigest = null;
@@ -153,7 +153,7 @@ async function cwvTipMeasure() {
       const d = CW.detectStickerDots(f.gray);
       lastDet = d;
       if (!d.ok) break;
-      frames.push({ key: f.key, points: d.points });
+      frames.push({ key: f.key, points: d.points, gen: f.gen });
       CWV.frames = frames.length; cwRender();
     }
     if (frames.length < 8) {
@@ -162,6 +162,9 @@ async function cwvTipMeasure() {
       cwSetStatus(t(CWV.tip.why === 'dots' ? 'cw.tip.notfound' : 'cw.tip.few', { n: frames.length, b: CWV.tip.blobs }), 'warn');
       return;
     }
+    // every contributing frame from one camera generation at the current orientation (CO-D4 R6), else no measurement
+    if (typeof camoTipFramesOk === 'function' && !camoTipFramesOk(frames.map((f) => f.gen))) { CWV.tip = { ok: false, why: 'gen' }; cwSetStatus(t('camo.cw.tipgen'), 'warn'); return; }
+    CWV.tipGens = frames.map((f) => f.gen);
     const { K } = cwvCand();
     const res = CW.measureTip(frames.map((f) => f.points), K, { gates: { ...CW.STICKER_GATES, minFrames: 8 } });
     res.opening = o.gripper && Number.isFinite(o.gripper.fraction) ? +o.gripper.fraction.toFixed(3) : null;
