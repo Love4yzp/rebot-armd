@@ -1,0 +1,63 @@
+/* Camera image orientation (panels/vision/camera_orientation.js; ux-spec E1-E7). */
+.camo-set[hidden], .camo-extra[hidden] { display: none; }
+.camo-seg { width: 100%; }
+.camo-seg button { flex: 1 1 0; min-height: 44px; font-size: 14px; }
+.camo-seg button.pending { outline: 2px dashed var(--sc-color-primary-dark); outline-offset: -2px; color: var(--sc-color-text); font-weight: 600; }
+.camo-seg button.pending::after { content: attr(data-pl); font-size: 11px; font-weight: 500; color: var(--sc-color-primary-dark); }
+.camo-pv { position: relative; aspect-ratio: 16 / 9; border-radius: var(--sc-radius-md); overflow: hidden; background: #1f2937; border: 1px solid var(--sc-color-border); }
+.camo-pv canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.camo-pv-ph { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 10px; background: #eef4e4; color: var(--sc-color-text-secondary); font-size: 12px; }
+.camo-pv-ph[hidden], .camo-guide[hidden] { display: none; }
+.camo-guide { position: absolute; inset: 0; pointer-events: none; }
+.camo-guide .g-jaws { position: absolute; left: 30%; right: 30%; bottom: 3%; height: 26%; border: 2px dashed rgba(255,255,255,0.95); border-radius: 8px; box-shadow: 0 0 0 1px rgba(0,0,0,0.35); }
+.camo-guide .g-far { position: absolute; left: 0; right: 0; top: 4%; text-align: center; }
+.camo-guide span { display: inline-block; font-size: 11px; font-weight: 600; color: #fff; background: rgba(17,24,39,0.72); padding: 2px 7px; border-radius: 10px; }
+.camo-guide .g-jaws span { position: absolute; left: 50%; top: -22px; transform: translateX(-50%); white-space: nowrap; }
+.camo-cue { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; line-height: 1.5; color: var(--sc-color-text-secondary); }
+.camo-cue i { flex: none; width: 14px; height: 14px; margin-top: 2px; border: 2px dashed var(--sc-color-text-secondary); border-radius: 3px; }
+.camo-extra { display: grid; gap: 10px; }
+.camo-confirm { display: grid; gap: 10px; padding: 12px; border-radius: var(--sc-radius-md); background: var(--sc-color-primary-soft); border: 1px solid var(--sc-color-primary); font-size: 13px; }
+.camo-confirm p { margin: 0; line-height: 1.55; }
+.camo-confirm small, .camo-extra > small { color: var(--sc-color-text-secondary); font-size: 12px; line-height: 1.5; }
+.camo-acts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.camo-acts .btn { min-height: 48px; margin: 0; font-size: 14px; }
+.camo-acts.one { grid-template-columns: 1fr; }
+.camo-prog { display: grid; gap: 6px; font-size: 13px; }
+.camo-prog .row { display: flex; justify-content: space-between; gap: 8px; }
+.camo-prog ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; font-size: 12px; color: var(--sc-color-text-secondary); }
+.camo-prog ol li::before { content: "○ "; }
+.camo-prog ol li.done { color: var(--sc-status-normal-fg); }
+.camo-prog ol li.done::before { content: "✓ "; }
+.camo-prog ol li.on { color: var(--sc-color-text); font-weight: 600; }
+.camo-prog ol li.on::before { content: "● "; }
+.camo-prog .calib-bar i { width: 35%; animation: camo-ind 1.2s ease-in-out infinite; }
+@keyframes camo-ind { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+.camo-extra .tools-warn b { display: block; font-size: 13px; margin-bottom: 2px; }
+.tools-warn.err { background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); border-color: #ffccc7; }
+.calib-live.warn { background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); }
+.calib-live.err { background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); }
+/* E2: attention dot on the Settings button (mixed state, first-run check open) */
+.hd-btn.attn { position: relative; }
+.hd-btn.attn::after { content: ""; position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%; background: #faad14; box-shadow: 0 0 0 2px #fff; }
+/* E5: first-run chip */
+.det-btn.camo-chk { pointer-events: auto; color: var(--sc-status-warning-fg); background: rgba(255,247,230,0.95); border: 1px solid #ffd591; }
+.det-btn.camo-chk::before { background: #faad14; }
+.det-btn.camo-chk[hidden] { display: none; }
+/* E6: below #cal-stale when both show */
+.camo-banner.low { top: calc(var(--head-h) + 62px); }
+/* E7: placeholder states */
+.vhint.err .vhint-icon { color: var(--sc-status-danger-fg); }
+.vhint.camo .vhint-sub { font-family: inherit; font-size: 13px; max-width: min(440px, 100%); }
+.vhint-btn[hidden] { display: none; }
+/* E4: wizard cue */
+.camo-cw { display: grid; gap: 4px; }
+.camo-cw .btn { justify-self: start; min-height: 40px; font-size: 13px; }
+@media (max-width: 639px) {
+  .camo-pv { aspect-ratio: 16 / 8; }
+  .camo-acts.stack { grid-template-columns: 1fr; }
+  .camo-banner.low { top: calc(var(--head-h) + 58px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .camo-prog .calib-bar i { animation: none; width: 40%; }
+  .vhint.camo .vhint-icon { animation: none; }
+}
