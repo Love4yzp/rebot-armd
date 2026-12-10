@@ -523,6 +523,61 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   await front.close();
 }
 
+/* CAMO_REAL=1, calibrated arm (CO-D3): calibration.json with a calibrated camera mount made at 0° (no stamp). Turning
+   the image to 180° through the cockpit shows the mismatch; armd refuses geometry with CALIBRATION_ORIENTATION_MISMATCH;
+   "Turn image back to 0°" (real API) ends it. */
+async function realMismatchScenario(browser, imgs, width, lang) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-camo-cal-'));
+  const confPath = path.join(dir, 'camera.conf'), calPath = path.join(dir, 'calibration.json');
+  fs.writeFileSync(confPath, 'CAM_MIRROR=0\nCAM_FLIP=0\nCAM_ROTATION=0\n');
+  fs.writeFileSync(calPath, JSON.stringify({ camera_mount: { offset_m: [-0.0728, 0.0012, 0.0655], q_end_cam: [0.5, 0.5, -0.5, 0.5] }, solved_at: '2026-12-01T00:00:00Z' }));
+  const vision = await startVision(confPath);
+  const cmd = path.join(dir, 'restart-vision.sh');
+  fs.writeFileSync(cmd, `#!/bin/sh\nexec curl -s -X POST http://127.0.0.1:${vision.port}/restart\n`, { mode: 0o755 });
+  const port = await freePort();
+  const armd = await startArmd(port, { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_CALIBRATION: calPath, ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_VISION_RESTART_TIMEOUT_S: '4' });
+  const fake = makeReal(port, vision, confPath);
+  const front = await startFront(port, fake, imgs);
+  const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
+  try {
+    await fake.reset();
+    const g0 = await fake.get();
+    assert.equal(g0.calibration_rotation, 0, 'calibration.json mount without stamp = made at 0°: ' + JSON.stringify(g0));
+    const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
+    await page.evaluate(() => camoOpen());
+    await waitFor(page, () => CAMO.srv && CAMO.srv.calibration_rotation === 0 && document.getElementById('camo-status').textContent.length > 0);
+    assert.equal(await page.evaluate(() => camoCur().state), 'idle', 'at 0°: no mismatch');
+    assert.match(await page.evaluate(() => { camoSelect(180, true); return document.querySelector('.camo-confirm').textContent; }), zh ? /重新标定相机/ : /must be redone/);
+    await page.click('#camo-apply');
+    await waitFor(page, () => document.getElementById('camo-looks') || document.getElementById('camo-mm-back'), null, 20000);
+    if (await page.$('#camo-looks')) await page.click('#camo-looks');
+    await waitFor(page, () => document.getElementById('camo-mm-back'), null, 10000);
+    const o = await page.evaluate(() => S.obs.camera_orientation);
+    assert.equal(o.calibration_rotation, 0, 'observation carries calibration_rotation: ' + JSON.stringify(o));
+    assert.equal(await text(page, '#camo-banner-open'), want('mmBanner'));
+    assert.equal(await page.evaluate(() => camoGateWhy()), want('mmGate'));
+    assert.deepEqual(await page.evaluate(() => [camoViewReady(), CFG.view.Rec, camoJogWhy()]), [false, null, 'camo.mm.jog']);
+    // armd refuses camera geometry with the mismatch code and both orientations
+    const r = await page.evaluate(async () => { const x = await fetch('/api/v1/grasp/measure', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ label: 'cup' }) }); return { status: x.status, body: await x.json().catch(() => null) }; });
+    assert.equal(r.status, 409, JSON.stringify(r));
+    assert.equal(r.body.code, 'CALIBRATION_ORIENTATION_MISMATCH', JSON.stringify(r));
+    const det = r.body.details || {};
+    assert.deepEqual([det.calibration_rotation, det.image_rotation], [0, 180], 'details {calibration_rotation, image_rotation}: ' + JSON.stringify(r.body));
+    await page.evaluate((b) => toast(b.message, 'err', b.code), r.body);
+    await waitFor(page, () => [...document.querySelectorAll('#toasts .toast')].some((x) => x.querySelector('.toast-act')));
+    shots.push(await shot(page, 'real-mismatch', width, lang));
+    // Turn image back to 0° through the real API
+    await page.click('#camo-mm-back');
+    await waitFor(page, () => CAMO.srv.state === 'ready' && CAMO.srv.applied === 'deg0' && !document.getElementById('camo-mm-back'), null, 20000);
+    assert.equal(await page.evaluate(() => camoMismatch()), false);
+    await waitFor(page, () => camoViewReady() && Array.isArray(CFG.view.Rec), null, 10000);
+    assert.deepEqual(errors, [], 'page errors');
+    await context.close();
+  } finally {
+    await front.close(); await armd.stop(); await vision.close();
+  }
+}
+
 const EN = {
   chip: 'Check image orientation', idle0: 'Current: 0°', idle180: 'Current: 180°', vrestart: 'Camera restarting',
   busy: 'A grasp is running. Change the orientation when it has finished or after Stop.',
@@ -571,7 +626,13 @@ const REAL = process.env.CAMO_REAL === '1';
       await scenario(browser, port, imgs, w, l, mk);
       pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, mismatch, VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
     }
-    if (REAL) return;
+    if (REAL) {
+      for (const [w, l] of [[1280, 'en'], [400, 'zh']]) {
+        await realMismatchScenario(browser, imgs, w, l);
+        pass(`real armd, calibrated at 0°, image turned to 180° (${w} px ${l}): calibration_rotation in GET/WS, mismatch state, gate, jog fence, 409 CALIBRATION_ORIENTATION_MISMATCH {0, 180}, turn back clears it`);
+      }
+      return;
+    }
     // older armd: no capability -> nothing of the feature shows
     const fake = makeFake();
     const front = await startFront(port, fake, imgs);
