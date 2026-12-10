@@ -453,14 +453,13 @@ pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Va
     let gens = cap.get("generations").and_then(serde_json::Value::as_array).filter(|a| !a.is_empty())
         .ok_or_else(|| stale("capture.generations must list {instance_id, frame_seq} for every sample", "capture.generations 格式不对"))?;
     for g in gens {
-        let inst = g.get("instance_id").and_then(serde_json::Value::as_str);
-        let ok = match inst {
-            Some(i) if v.instance_id.as_deref() == Some(i) || v.instance_id.is_none() => true,
+        // every sample names its frame: instance and an integer frame_seq (fix7 2)
+        let ok = match (g.get("instance_id").and_then(serde_json::Value::as_str), g.get("frame_seq").and_then(serde_json::Value::as_u64)) {
+            (Some(i), Some(_)) if v.instance_id.as_deref() == Some(i) || v.instance_id.is_none() => true,
             // a sample of an earlier camera start: that exact sample (instance and frame_seq) must be
             // in a stored session whose armd record is this orientation
-            Some(i) => g.get("frame_seq").and_then(serde_json::Value::as_u64).is_some_and(|seq|
-                crate::calibration_sessions::orientation_of_sample(&crate::calibration_sessions::default_dir(), i, seq) == Some(v.rotation_deg)),
-            None => false,
+            (Some(i), Some(seq)) => crate::calibration_sessions::orientation_of_sample(&crate::calibration_sessions::default_dir(), i, seq) == Some(v.rotation_deg),
+            _ => false,
         };
         if !ok {
             return Err(stale("A sample comes from a camera start without a known image orientation. Capture the views again.",

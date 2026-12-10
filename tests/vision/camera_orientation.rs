@@ -540,6 +540,10 @@ async fn calibration_samples_must_be_of_the_ready_camera_or_a_session_stored_in_
     let cap = |c: Value| co::capture_rotation_of_samples(json!({"capture": c}).as_object().unwrap(), &co::view().unwrap());
     let g = |i: &str| json!({"instance_id": i, "frame_seq": 4});
     assert_eq!(cap(json!({"orientation": 0, "generations": [g("i1")]})).unwrap(), 0);
+    // a sample of the ready instance names its frame too (fix7 2)
+    for bad in [json!({"instance_id": "i1"}), json!({"instance_id": "i1", "frame_seq": null}), json!({"instance_id": "i1", "frame_seq": "4"}), json!({"instance_id": "i1", "frame_seq": -1})] {
+        assert_eq!(code(cap(json!({"orientation": 0, "generations": [bad.clone()]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE", "{bad}");
+    }
     assert_eq!(code(cap(json!({"orientation": 180, "generations": [g("i1")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(code(cap(json!({"orientation": 0, "generations": [g("i7")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
     let store = |views: Value| {
@@ -550,7 +554,14 @@ async fn calibration_samples_must_be_of_the_ready_camera_or_a_session_stored_in_
     assert_eq!(store(json!([{"generation": g("i1")}, {"generation": g("i1")}]))["orientation"], 0, "armd writes the orientation, not the client");
     // views of another camera start saved now (fix5 B): no stamp, the record is unknown
     assert!(store(json!([{"generation": g("i7")}]))["orientation"].is_null());
-    assert!(store(json!([{"generation": g("i1")}, {"no_generation": true}]))["orientation"].is_null());
+    // a stored view names its frame (fix7 2): no generation, or no integer frame_seq, is refused
+    let raw = |views: Value| armd::calibration_sessions::store(dir.path(), json!({"kind": "camera", "views": views}).as_object().unwrap().clone(), 10);
+    for views in [json!([{"generation": g("i1")}, {"no_generation": true}]), json!([{"generation": {"instance_id": "i1"}}]),
+        json!([{"generation": {"instance_id": "i1", "frame_seq": null}}]), json!([{"generation": {"instance_id": "i1", "frame_seq": "4"}}]),
+        json!([{"generation": {"instance_id": "i1", "frame_seq": 4.5}}])] {
+        let e = raw(views.clone()).unwrap_err();
+        assert_eq!((e.0.as_u16(), e.1), (409, "CALIBRATION_CAPTURE_STALE"), "{views}");
+    }
     // a session stored before the record, views with a generation: unknown, not 0
     std::fs::write(dir.path().join("legacy.json"), json!({"id": "legacy", "kind": "camera", "views": [{"generation": g("i5")}]}).to_string()).unwrap();
     std::fs::write(dir.path().join("legacy.meta.json"), json!({"id": "legacy", "kind": "camera", "stored_seq": 1}).to_string()).unwrap();

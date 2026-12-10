@@ -66,6 +66,7 @@ pub fn store(dir: &Path, mut body: Map<String, Value>, size: usize) -> Result<Va
     let kind = body.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
     if !KINDS.contains(&kind.as_str()) { return Err(bad(format!("kind must be one of {KINDS:?}"))); }
     let views = body.get("views").and_then(Value::as_array).map(Vec::len).ok_or_else(|| bad("views must be an array".into()))?;
+    check_view_generations(&kind, &body)?;
     let id = match body.get("id") {
         None | Some(Value::Null) => crate::recording::new_ulid(),
         Some(Value::String(s)) if valid_id(s) => s.clone(),
@@ -113,6 +114,22 @@ pub fn default_dir() -> PathBuf {
         || crate::calibration::path_from_env().parent().unwrap_or(Path::new(".")).join("calibration-sessions"),
         PathBuf::from,
     )
+}
+
+/// With the orientation feature, a stored view names its frame: a view with `generation` (every
+/// view of a camera session) needs `instance_id` and an integer `frame_seq`; else 409
+/// `CALIBRATION_CAPTURE_STALE` (fix7 2).
+fn check_view_generations(kind: &str, body: &Map<String, Value>) -> Result<(), (StatusCode, &'static str, String)> {
+    if !crate::camera_orientation::gate_active() { return Ok(()); }
+    let views = body.get("views").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let bad = views.iter().position(|w| match w.get("generation").filter(|g| !g.is_null()) {
+        Some(g) => g.get("instance_id").and_then(Value::as_str).is_none() || g.get("frame_seq").and_then(Value::as_u64).is_none(),
+        None => kind == "camera",
+    });
+    match bad {
+        Some(i) => Err((StatusCode::CONFLICT, "CALIBRATION_CAPTURE_STALE", format!("views[{i}].generation must be {{instance_id, frame_seq (integer)}}: capture the view again"))),
+        None => Ok(()),
+    }
 }
 
 /// The orientation the views of a session body were captured in: the ready view's when every view
