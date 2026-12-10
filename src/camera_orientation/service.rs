@@ -1,5 +1,10 @@
-//! The orientation service: camera.conf state (configured / effective / revision), the
-//! orientation the running rebot-vision latched (`applied`), the restart job and the watcher.
+//! The orientation service: camera.conf state (configured / effective / revision), the camera
+//! generation rebot-vision reports (`applied`), the restart job and the watcher.
+//!
+//! Geometry is valid only for a camera generation: one rebot-vision process (`instance_id`) that
+//! reports the orientation the VI consumed and whose `frame_seq` advanced after armd first saw it.
+//! Any camera.conf content change or instance change closes the gate until such a generation is
+//! ready; file content alone never opens it.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -10,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::conf::{self, Bits};
-use super::{publish_gate, CameraOrientationObs, FailCode, Orientation, Phase};
+use super::{bump_generation, publish_gate, CameraOrientationObs, FailCode, Generation, Orientation, Phase};
 use crate::supervisor::ArmError;
 
 /// `capabilities.camera_orientation.version`.
@@ -19,9 +24,11 @@ pub const CAPABILITY_VERSION: u32 = 1;
 pub const DEFAULT_CONF_PATH: &str = "/userdata/local/camera.conf";
 /// Command that restarts rebot-vision (`ARMD_VISION_RESTART_CMD`, split at spaces).
 pub const DEFAULT_RESTART_CMD: &str = "/etc/init.d/K92rebot-teleop restart-vision";
-/// Time for one restart until a fresh frame of the new process (placeholder until measured on
+/// One budget for both restart attempts until a ready generation (placeholder until measured on
 /// the device; `ARMD_VISION_RESTART_TIMEOUT_S`).
 pub const DEFAULT_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
+/// PATH of the restart command (its environment is otherwise empty: no operator PIN or token).
+pub const RESTART_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -29,18 +36,19 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait VisionPort: Send + Sync {
     /// `GET /api/status` body; Err when unreachable.
     fn status(&self) -> BoxFut<'_, Result<Value, String>>;
-    /// Restart rebot-vision (the old camera holder exits before the new one starts).
-    fn restart(&self) -> BoxFut<'_, Result<(), String>>;
+    /// Restart rebot-vision within `budget` (the old camera holder exits before the new one starts).
+    fn restart(&self, budget: Duration) -> BoxFut<'_, Result<(), String>>;
 }
 
 /// What a status body says about the running vision process.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisionReport {
     pub instance_id: Option<String>,
-    /// `camera_orientation.effective` latched at camera start; None from an older rebot-vision.
+    /// `camera_orientation.effective`: what the VI consumed at this process's camera start;
+    /// None from an older rebot-vision.
     pub latched: Option<Orientation>,
-    /// Frames are arriving (`measured.input_fps` > 0).
-    pub frames: bool,
+    /// `camera_orientation.frame_seq`: delivered frames of this process.
+    pub frame_seq: Option<u64>,
 }
 
 impl VisionReport {
@@ -48,7 +56,7 @@ impl VisionReport {
         Self {
             instance_id: v.get("instance_id").and_then(Value::as_str).map(str::to_string),
             latched: v.pointer("/camera_orientation/effective").and_then(Value::as_str).and_then(Orientation::parse),
-            frames: v.pointer("/measured/input_fps").and_then(Value::as_f64).is_some_and(|f| f > 0.0),
+            frame_seq: v.pointer("/camera_orientation/frame_seq").and_then(Value::as_u64),
         }
     }
 }
@@ -57,12 +65,14 @@ impl VisionReport {
 pub struct Settings {
     pub conf_path: PathBuf,
     pub restart_timeout: Duration,
-    /// Status poll period while waiting for the new process.
+    /// Status poll period while waiting for a new generation.
     pub poll: Duration,
     /// Watcher rescan period (inotify wakes it earlier on Linux).
     pub watch_poll: Duration,
-    /// Period of the background `applied` check while ready.
+    /// Status poll period while ready.
     pub monitor_poll: Duration,
+    /// Directory fsync of the camera.conf commit (tests inject failures and delays).
+    pub dir_sync: conf::DirSync,
 }
 
 impl Default for Settings {
@@ -73,6 +83,7 @@ impl Default for Settings {
             poll: Duration::from_millis(250),
             watch_poll: Duration::from_secs(2),
             monitor_poll: Duration::from_secs(5),
+            dir_sync: conf::sync_dir,
         }
     }
 }
@@ -92,17 +103,21 @@ impl Settings {
 pub struct HttpVision {
     pub upstream: crate::api::proxy::DetectorUpstream,
     pub restart_cmd: Vec<String>,
-    pub restart_cmd_timeout: Duration,
 }
 
 impl HttpVision {
     pub fn from_env() -> Self {
         let cmd = std::env::var("ARMD_VISION_RESTART_CMD").unwrap_or_else(|_| DEFAULT_RESTART_CMD.to_string());
-        Self {
-            upstream: crate::api::proxy::DetectorUpstream::from_env(),
-            restart_cmd: cmd.split_whitespace().map(str::to_string).collect(),
-            restart_cmd_timeout: Duration::from_secs(60),
-        }
+        Self { upstream: crate::api::proxy::DetectorUpstream::from_env(), restart_cmd: cmd.split_whitespace().map(str::to_string).collect() }
+    }
+
+    /// The restart command with a scrubbed environment: only `PATH` (no operator PIN or token
+    /// reaches the init script or rebot-vision).
+    pub fn command(&self) -> Result<tokio::process::Command, String> {
+        let (prog, args) = self.restart_cmd.split_first().ok_or("no vision restart command")?;
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(args).env_clear().env("PATH", RESTART_PATH_ENV).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        Ok(cmd)
     }
 }
 
@@ -112,22 +127,19 @@ impl VisionPort for HttpVision {
             crate::api::proxy::request_json(&self.upstream, "GET", "/api/status", None, Duration::from_secs(2)).await
         })
     }
-    fn restart(&self) -> BoxFut<'_, Result<(), String>> {
+    fn restart(&self, budget: Duration) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move {
-            let (prog, args) = self.restart_cmd.split_first().ok_or("no vision restart command")?;
-            let mut cmd = tokio::process::Command::new(prog);
-            cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
-            let out = tokio::time::timeout(self.restart_cmd_timeout, cmd.output())
+            let mut cmd = self.command()?;
+            let out = tokio::time::timeout(budget, cmd.output())
                 .await
-                .map_err(|_| format!("{prog} did not finish"))?
-                .map_err(|e| format!("{prog}: {e}"))?;
-            let tail = String::from_utf8_lossy(&out.stdout);
-            let tail = tail.lines().last().unwrap_or("").to_string();
+                .map_err(|_| "the restart command did not finish within the budget".to_string())?
+                .map_err(|e| format!("{}: {e}", self.restart_cmd[0]))?;
+            let tail = String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("").to_string();
             if out.status.success() {
-                tracing::info!("camera orientation: vision restart ({}): {tail}", self.restart_cmd.join(" "));
+                tracing::info!("camera orientation: vision restart: {tail}");
                 Ok(())
             } else {
-                Err(format!("{prog} exited with {}: {tail}", out.status))
+                Err(format!("exit {}: {tail}", out.status))
             }
         })
     }
@@ -145,19 +157,39 @@ struct State {
     /// Last file content seen (None = no file).
     raw: Option<Vec<u8>>,
     revision: u64,
-    applied: Option<Orientation>,
-    phase: Phase,
-    code: Option<FailCode>,
     changed_at_ms: u64,
     source: Source,
-    /// Sequence of the restart job that owns `Restarting` (a newer job supersedes it).
+    phase: Phase,
+    code: Option<FailCode>,
+    applied: Option<Orientation>,
+    /// The ready generation: instance and latest frame_seq.
+    ready: Option<(String, u64)>,
+    /// The instance last reported and its frame_seq when armd first saw it.
+    seen: Option<(String, Option<u64>)>,
+    /// An instance that cannot become ready (it was running at the last change).
+    blocked: Option<String>,
+    /// Since when the gate is closed without a restart job.
+    closed_since: Instant,
     job: u64,
+    job_active: bool,
+    deadline_ms: Option<u64>,
+}
+
+/// What a status report did to the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Ready,
+    /// A new generation latched another orientation than the file holds now.
+    Mismatch,
+    Waiting,
 }
 
 pub struct Service {
     settings: Settings,
     vision: Arc<dyn VisionPort>,
     state: Mutex<State>,
+    /// camera.conf reads and commits, serialized (never held with `state` across I/O waits).
+    io: Mutex<()>,
 }
 
 fn unix_ms() -> u64 {
@@ -212,14 +244,82 @@ fn orientation_busy() -> ArmError {
         "相机正在为画面方向重启，请等它完成。", json!({}))
 }
 
-fn vision_unavailable(why: &str) -> ArmError {
-    detailed(503, "VISION_UNAVAILABLE",
-        format!("The camera app (rebot-vision) does not answer ({why}). Nothing was changed. Check that rebot-teleop is running, then try again."),
-        "相机程序（rebot-vision）没有响应，设置未改变。请确认 rebot-teleop 正在运行后重试。", json!({}))
+impl State {
+    /// Close the geometry gate: no applied orientation until a generation other than the one
+    /// running now is ready.
+    fn close(&mut self, phase: Phase) {
+        self.applied = None;
+        self.ready = None;
+        self.blocked = self.seen.as_ref().map(|s| s.0.clone());
+        self.phase = phase;
+        self.code = None;
+        self.closed_since = Instant::now();
+        bump_generation();
+    }
+
+    /// A content change of camera.conf (armd's own commit or an external edit).
+    fn changed(&mut self, raw: Option<Vec<u8>>, source: Source) {
+        self.configured = raw.as_deref().map(conf::parse).unwrap_or_default();
+        self.raw = raw;
+        self.revision += 1;
+        self.source = source;
+        self.changed_at_ms = unix_ms();
+        self.close(Phase::Restarting);
+    }
+
+    fn observe(&mut self, r: &VisionReport) -> Seen {
+        let Some(inst) = r.instance_id.clone() else { return Seen::Waiting };
+        if self.seen.as_ref().map(|s| &s.0) != Some(&inst) {
+            if self.ready.as_ref().is_some_and(|g| g.0 != inst) {
+                tracing::info!("camera orientation: rebot-vision instance changed; camera geometry closed");
+                self.close(Phase::Restarting);
+            }
+            self.seen = Some((inst.clone(), r.frame_seq));
+        }
+        if self.blocked.as_deref() == Some(inst.as_str()) { return Seen::Waiting; }
+        let eff = self.configured.effective();
+        match (r.latched, r.frame_seq) {
+            (Some(latched), Some(seq)) => {
+                if let Some(g) = self.ready.as_mut().filter(|g| g.0 == inst) {
+                    g.1 = seq;
+                    return Seen::Ready;
+                }
+                let first = self.seen.as_ref().and_then(|s| s.1).unwrap_or(seq);
+                if seq <= first { return Seen::Waiting; }
+                if latched != eff { return Seen::Mismatch; }
+                self.make_ready(latched, inst, seq, None);
+                Seen::Ready
+            }
+            _ => {
+                // an older rebot-vision does not say what the VI consumed: only 0° is safe
+                if self.ready.as_ref().is_some_and(|g| g.0 == inst) { return Seen::Ready; }
+                if eff == Orientation::Deg0 {
+                    self.make_ready(Orientation::Deg0, inst, 0, Some(FailCode::VisionTooOld));
+                    Seen::Ready
+                } else {
+                    tracing::warn!("camera orientation: rebot-vision does not report its orientation; {} is not usable", eff.name());
+                    self.phase = Phase::Failed;
+                    self.code = Some(FailCode::VisionTooOld);
+                    Seen::Waiting
+                }
+            }
+        }
+    }
+
+    fn make_ready(&mut self, latched: Orientation, inst: String, seq: u64, code: Option<FailCode>) {
+        tracing::info!("camera orientation: generation {inst} ready with {} (revision {})", latched.name(), self.revision);
+        self.applied = Some(latched);
+        self.ready = Some((inst, seq));
+        self.phase = Phase::Ready;
+        self.code = code;
+        self.deadline_ms = None;
+        bump_generation();
+    }
 }
 
 impl Service {
     /// A service reading `settings.conf_path` now (no watcher, no monitor; see [`Self::start`]).
+    /// The gate stays closed until rebot-vision reports a ready generation.
     pub fn new(settings: Settings, vision: Arc<dyn VisionPort>) -> Arc<Self> {
         let (configured, raw) = match conf::load(&settings.conf_path) {
             Ok(v) => v,
@@ -231,17 +331,11 @@ impl Service {
         Arc::new(Self {
             settings,
             vision,
+            io: Mutex::new(()),
             state: Mutex::new(State {
-                configured,
-                raw,
-                revision: 1,
-                // rebot-vision read the same file at its start; corrected by the first status probe
-                applied: Some(configured.effective()),
-                phase: Phase::Ready,
-                code: None,
-                changed_at_ms: unix_ms(),
-                source: Source::External,
-                job: 0,
+                configured, raw, revision: 1, changed_at_ms: unix_ms(), source: Source::External,
+                phase: Phase::Restarting, code: None, applied: None, ready: None, seen: None, blocked: None,
+                closed_since: Instant::now(), job: 0, job_active: false, deadline_ms: None,
             }),
         })
     }
@@ -257,33 +351,39 @@ impl Service {
         if !installed().is_some_and(|s| std::ptr::eq(Arc::as_ptr(&s), self)) { return; }
         let eff = st.configured.effective();
         let unsupported = [st.applied, Some(eff)].into_iter().flatten().find(|o| o.rotation_deg().is_none());
-        let rotation = st.applied.or(Some(eff)).filter(|o| o.rotation_deg().is_some());
-        publish_gate(rotation, unsupported, st.phase == Phase::Ready);
+        let ready = st.phase == Phase::Ready && st.applied.is_some();
+        publish_gate(st.applied.filter(|_| ready), unsupported, ready);
     }
 
     pub fn observation(&self) -> CameraOrientationObs {
         let st = self.lock();
-        CameraOrientationObs { effective: st.configured.effective(), applied: st.applied, revision: st.revision, state: st.phase, code: st.code }
+        let (instance_id, frame_seq) = match (&st.ready, &st.seen) {
+            (Some(g), _) => (Some(g.0.clone()), Some(g.1)),
+            _ => (None, None),
+        };
+        CameraOrientationObs {
+            effective: st.configured.effective(), applied: st.applied, revision: st.revision, state: st.phase, code: st.code,
+            generation: Generation { instance_id, frame_seq }, deadline_ms: st.deadline_ms,
+        }
     }
 
     /// `GET /api/v1/vision/orientation`.
     pub fn status_json(&self) -> Value {
+        let o = self.observation();
         let st = self.lock();
         json!({
             "configured": {"mirror": u8::from(st.configured.mirror), "flip": u8::from(st.configured.flip), "rotation": st.configured.rotation},
-            "effective": st.configured.effective(),
-            "applied": st.applied,
-            "revision": st.revision,
-            "state": st.phase,
-            "code": st.code,
+            "effective": o.effective, "applied": o.applied, "revision": o.revision, "state": o.state, "code": o.code,
+            "generation": o.generation, "deadline_ms": o.deadline_ms,
             "changed_at_ms": st.changed_at_ms,
             "source": match st.source { Source::Armd => "armd", Source::External => "external" },
         })
     }
 
-    /// Re-read camera.conf; an external change bumps the revision (`source: external`).
-    /// Returns true when the file changed.
+    /// Re-read camera.conf under the I/O lock; any content change bumps the revision
+    /// (`source: external`) and closes the gate. Returns true when the file changed. Blocking.
     pub fn rescan(&self) -> bool {
+        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         let raw = match std::fs::read(&self.settings.conf_path) {
             Ok(r) => Some(r),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -291,26 +391,20 @@ impl Service {
         };
         let mut st = self.lock();
         if st.raw == raw { return false; }
-        let bits = raw.as_deref().map(conf::parse).unwrap_or_default();
-        st.raw = raw;
-        if bits != st.configured {
-            st.configured = bits;
-            st.revision += 1;
-            st.source = Source::External;
-            st.changed_at_ms = unix_ms();
-            tracing::info!("camera orientation: camera.conf changed elsewhere: effective {}", bits.effective().name());
-        }
+        st.changed(raw, Source::External);
+        tracing::info!("camera orientation: camera.conf changed elsewhere: effective {}", st.configured.effective().name());
         self.publish(&st);
         true
     }
 
-    /// Admission of an apply / restart: the vision reservation, then no action running or
-    /// starting and no torque transition. Stop and E-stop never pass here.
+    /// Admission of an apply / restart: the vision reservation (excludes grasps, measurements,
+    /// model switches), then no action running or starting and no torque transition. Stop and
+    /// E-stop never pass here.
     async fn admit(
         &self,
         supervisor: &Arc<crate::supervisor::ArmSupervisor>,
     ) -> Result<crate::vision_detector::CameraRestartGuard, ArmError> {
-        if self.lock().phase == Phase::Restarting {
+        if self.lock().job_active {
             return Err(orientation_busy());
         }
         let guard = crate::vision_detector::try_begin_camera_restart().map_err(|why| match why {
@@ -334,6 +428,37 @@ impl Service {
         Ok(guard)
     }
 
+    /// Commit the canonical rotation under the I/O lock: read the disk (an external edit seen
+    /// first is recorded as such), render, write. Ok(None) = committed durably,
+    /// Ok(Some(e)) = committed, durability unknown. Blocking.
+    fn commit(&self, rotation: u16) -> Result<Option<String>, String> {
+        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        let disk = match std::fs::read(&self.settings.conf_path) {
+            Ok(r) => Some(r),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        {
+            let mut st = self.lock();
+            if st.raw != disk {
+                st.changed(disk.clone(), Source::External);
+                self.publish(&st);
+            }
+        }
+        let text = conf::render(disk.as_deref(), Bits::canonical(rotation));
+        let unknown = match conf::write_atomic_with(&self.settings.conf_path, &text, self.settings.dir_sync) {
+            Ok(()) => None,
+            Err(conf::WriteError::NotCommitted(e)) => return Err(e.to_string()),
+            Err(conf::WriteError::DurabilityUnknown(e)) => Some(e.to_string()),
+        };
+        let mut st = self.lock();
+        if st.raw.as_deref() != Some(text.as_slice()) {
+            st.changed(Some(text), Source::Armd);
+        }
+        self.publish(&st);
+        Ok(unknown)
+    }
+
     /// `POST /api/v1/vision/orientation {"rotation": 0|180}`.
     pub async fn apply(
         self: &Arc<Self>,
@@ -349,145 +474,143 @@ impl Service {
             }
         }
         let guard = self.admit(supervisor).await?;
-        let before = self.vision.status().await.map_err(|e| vision_unavailable(&e))?;
-        let old_instance = VisionReport::parse(&before).instance_id;
-        let revision = {
-            let mut st = self.lock();
-            if st.phase == Phase::Restarting { return Err(orientation_busy()); }
-            let text = conf::render(st.raw.as_deref(), Bits::canonical(rotation));
-            if let Err(e) = conf::write_atomic(&self.settings.conf_path, &text) {
+        let this = Arc::clone(self);
+        let committed = tokio::task::spawn_blocking(move || this.commit(rotation))
+            .await
+            .map_err(|e| ArmError::Internal(format!("camera.conf writer failed: {e}")))?;
+        match committed {
+            Err(e) => {
                 tracing::warn!("camera orientation: writing {} failed: {e}", self.settings.conf_path.display());
-                return Err(detailed(500, "CAMERA_CONFIG_WRITE_FAILED",
+                Err(detailed(500, "CAMERA_CONFIG_WRITE_FAILED",
                     format!("The setting was not saved ({e}). The image is unchanged. Try again."),
-                    format!("设置没有保存（{e}），画面未改变。请重试。"), json!({})));
+                    format!("设置没有保存（{e}），画面未改变。请重试。"), json!({})))
             }
-            st.raw = Some(text);
-            st.configured = Bits::canonical(rotation);
-            st.revision += 1;
-            st.source = Source::Armd;
-            st.changed_at_ms = unix_ms();
-            st.revision
-        };
-        self.spawn_restart(guard, old_instance);
-        Ok(Accepted::Restarting(revision))
+            Ok(unknown) => {
+                let revision = self.spawn_restart(guard);
+                match unknown {
+                    None => Ok(Accepted::Restarting(revision)),
+                    Some(e) => Err(detailed(500, "CAMERA_CONFIG_DURABILITY_UNKNOWN",
+                        format!("The setting {}° was saved but may not survive a power cut ({e}); the camera restarts with it.", rotation),
+                        format!("设置 {rotation}° 已保存，但断电后可能丢失（{e}）；相机正按此设置重启。"),
+                        json!({"revision": revision, "state": "restarting"}))),
+                }
+            }
+        }
     }
 
     /// `POST /api/v1/vision/orientation/restart`: restart rebot-vision for the saved setting.
     pub async fn restart(self: &Arc<Self>, supervisor: &Arc<crate::supervisor::ArmSupervisor>) -> Result<u64, ArmError> {
         let guard = self.admit(supervisor).await?;
-        // an unreachable vision is what this button is for: restart it anyway
-        let old_instance = self.vision.status().await.ok().and_then(|v| VisionReport::parse(&v).instance_id);
-        let revision = self.lock().revision;
-        self.spawn_restart(guard, old_instance);
-        Ok(revision)
+        {
+            let mut st = self.lock();
+            st.close(Phase::Restarting);
+            self.publish(&st);
+        }
+        Ok(self.spawn_restart(guard))
     }
 
-    fn spawn_restart(self: &Arc<Self>, guard: crate::vision_detector::CameraRestartGuard, old_instance: Option<String>) {
-        let job = {
+    fn spawn_restart(self: &Arc<Self>, guard: crate::vision_detector::CameraRestartGuard) -> u64 {
+        let (job, revision) = {
             let mut st = self.lock();
             st.job += 1;
+            st.job_active = true;
             st.phase = Phase::Restarting;
-            st.applied = None;
             st.code = None;
+            st.deadline_ms = Some(unix_ms() + self.settings.restart_timeout.as_millis() as u64);
             self.publish(&st);
-            st.job
+            (st.job, st.revision)
         };
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let _guard = guard;
-            this.run_restart(job, old_instance).await;
+            this.run_restart(job).await;
         });
+        revision
     }
 
-    /// Restart and wait for the new process; one bounded retry.
-    async fn run_restart(&self, job: u64, mut old_instance: Option<String>) {
-        for attempt in 1..=2 {
-            let deadline = Instant::now() + self.settings.restart_timeout;
-            if let Err(e) = self.vision.restart().await {
+    async fn poll_status(&self) -> Seen {
+        match self.vision.status().await {
+            Ok(v) => {
+                let r = VisionReport::parse(&v);
+                let mut st = self.lock();
+                let seen = st.observe(&r);
+                self.publish(&st);
+                seen
+            }
+            Err(_) => Seen::Waiting,
+        }
+    }
+
+    /// Restart and wait for a new ready generation within one budget for both attempts. A newer
+    /// camera.conf revision during an attempt restarts once more (within the budget).
+    async fn run_restart(&self, job: u64) {
+        let deadline = Instant::now() + self.settings.restart_timeout;
+        let mut ready = false;
+        'attempts: for attempt in 1..=2 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            let rev = self.lock().revision;
+            if let Err(e) = self.vision.restart(remaining).await {
                 tracing::warn!("camera orientation: vision restart attempt {attempt} failed: {e}");
             }
             loop {
-                if self.lock().job != job { return; }
-                if let Ok(v) = self.vision.status().await {
-                    let r = VisionReport::parse(&v);
-                    let new_process = r.instance_id.is_some() && r.instance_id != old_instance;
-                    if new_process && r.frames {
-                        let mut st = self.lock();
-                        if st.job != job { return; }
-                        let eff = st.configured.effective();
-                        // an older rebot-vision does not report what it latched: it read the same file
-                        let latched = r.latched.unwrap_or(eff);
-                        if latched == eff {
-                            st.applied = Some(latched);
-                            st.phase = Phase::Ready;
-                            st.code = None;
-                            self.publish(&st);
-                            tracing::info!("camera orientation: rebot-vision ready with {} (revision {})", latched.name(), st.revision);
-                            return;
-                        }
-                        // the file changed again while the camera restarted (newer revision): restart
-                        // once more for it
-                        tracing::info!("camera orientation: vision latched {} but camera.conf is now {}; restarting again", latched.name(), eff.name());
-                        old_instance = r.instance_id;
-                        break;
-                    }
+                let seen = self.poll_status().await;
+                if seen == Seen::Ready { ready = true; break 'attempts; }
+                let (blocked_new_rev, superseded) = {
+                    let st = self.lock();
+                    (st.revision != rev && st.blocked.is_some() && st.blocked == st.seen.as_ref().map(|s| s.0.clone()), st.job != job)
+                };
+                if superseded { return; }
+                if seen == Seen::Mismatch || blocked_new_rev {
+                    tracing::info!("camera orientation: camera.conf changed during the restart; restarting again");
+                    let mut st = self.lock();
+                    st.close(Phase::Restarting);
+                    self.publish(&st);
+                    continue 'attempts;
                 }
-                if Instant::now() >= deadline {
-                    if let Some(id) = self.vision.status().await.ok().and_then(|v| VisionReport::parse(&v).instance_id) {
-                        old_instance = Some(id);
-                    }
-                    break;
-                }
+                if Instant::now() >= deadline { break 'attempts; }
                 tokio::time::sleep(self.settings.poll).await;
             }
         }
         let mut st = self.lock();
         if st.job != job { return; }
-        st.phase = Phase::Failed;
-        st.code = Some(FailCode::VisionRestartTimeout);
-        st.applied = None;
-        self.publish(&st);
-        tracing::warn!("camera orientation: no fresh frame from a new rebot-vision after 2 attempts ({:?} each)", self.settings.restart_timeout);
-    }
-
-    /// One background check while ready: take `applied` from what rebot-vision reports (a vision
-    /// restarted by the console or its respawn loop latches the file as it is then).
-    /// A failed restart turns ready when rebot-vision comes back on its own with the setting.
-    pub async fn monitor_once(&self) {
-        if self.lock().phase == Phase::Restarting { return; }
-        let Ok(v) = self.vision.status().await else { return };
-        let r = VisionReport::parse(&v);
-        let Some(latched) = r.latched else { return };
-        let mut st = self.lock();
-        match st.phase {
-            Phase::Ready if st.applied != Some(latched) => {
-                tracing::info!("camera orientation: rebot-vision reports {}", latched.name());
-                st.applied = Some(latched);
-            }
-            Phase::Failed if r.frames && latched == st.configured.effective() => {
-                tracing::info!("camera orientation: rebot-vision is back with {}", latched.name());
-                st.applied = Some(latched);
-                st.phase = Phase::Ready;
-                st.code = None;
-            }
-            _ => return,
+        st.job_active = false;
+        st.deadline_ms = None;
+        if !ready {
+            st.phase = Phase::Failed;
+            st.code = Some(FailCode::VisionRestartTimeout);
+            st.applied = None;
+            tracing::warn!("camera orientation: no ready generation within {:?}", self.settings.restart_timeout);
         }
         self.publish(&st);
+    }
+
+    /// One background check (no restart job): track the vision generation; a closed gate with no
+    /// job turns `failed` (VISION_UNAVAILABLE) after the restart budget.
+    pub async fn monitor_once(&self) {
+        if self.lock().job_active { return; }
+        let seen = self.poll_status().await;
+        let mut st = self.lock();
+        if seen != Seen::Ready && !st.job_active && st.phase == Phase::Restarting && st.closed_since.elapsed() >= self.settings.restart_timeout {
+            st.phase = Phase::Failed;
+            st.code = Some(FailCode::VisionUnavailable);
+            self.publish(&st);
+        }
     }
 
     /// Install as the process service, publish the gate, and start the watcher and the monitor.
     pub fn start(self: &Arc<Self>) {
         install(Arc::clone(self));
-        self.publish(&self.lock());
         spawn_watcher(Arc::downgrade(self), self.settings.conf_path.clone(), self.settings.watch_poll);
         let weak = Arc::downgrade(self);
-        let period = self.settings.monitor_poll;
+        let (ready_period, poll) = (self.settings.monitor_poll, self.settings.poll.max(Duration::from_millis(500)));
         tokio::spawn(async move {
             loop {
                 let Some(s) = weak.upgrade() else { return };
                 s.monitor_once().await;
+                let ready = s.lock().phase == Phase::Ready;
                 drop(s);
-                tokio::time::sleep(period).await;
+                tokio::time::sleep(if ready { ready_period } else { poll }).await;
             }
         });
     }
@@ -501,6 +624,7 @@ static SERVICE: RwLock<Option<Arc<Service>>> = RwLock::new(None);
 pub fn install(s: Arc<Service>) {
     *SERVICE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&s));
     s.publish(&s.lock());
+    bump_generation();
 }
 
 pub(super) fn installed() -> Option<Arc<Service>> {
@@ -508,7 +632,7 @@ pub(super) fn installed() -> Option<Arc<Service>> {
 }
 
 /// The process service; without an installed one, a service from the environment is installed
-/// (read once, no watcher).
+/// (read once, no watcher, gate closed until a status probe sees a ready generation).
 pub fn service() -> Arc<Service> {
     if let Some(s) = installed() { return s; }
     let s = Service::new(Settings::from_env(), Arc::new(HttpVision::from_env()));

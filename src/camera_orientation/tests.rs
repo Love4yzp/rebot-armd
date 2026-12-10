@@ -67,7 +67,7 @@ fn render_is_canonical_and_keeps_other_lines() {
     let out = conf::render(Some(existing), Bits::canonical(180));
     assert_eq!(
         String::from_utf8(out.clone()).unwrap(),
-        "# set by the console\nCAM_MIRROR=0\nFOO=bar\nCAM_FLIP=0\n# end\nCAM_ROTATION=180\n"
+        "# set by the console\nFOO=bar\n# end\nCAM_MIRROR=0\nCAM_FLIP=0\nCAM_ROTATION=180\n"
     );
     assert_eq!(conf::parse(&out), Bits::canonical(180));
     let fresh = conf::render(None, Bits::canonical(0));
@@ -76,7 +76,10 @@ fn render_is_canonical_and_keeps_other_lines() {
     let tricky = format!("{}CAM_MIRROR=1\nX=1\n", "#".repeat(127));
     let out = conf::render(Some(tricky.as_bytes()), Bits::canonical(0));
     assert_eq!(conf::parse(&out), Bits::canonical(0));
-    assert!(String::from_utf8(out).unwrap().contains("X=1\n"));
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("X=1\n"));
+    // the long unknown line is kept whole (the canonical lines after it win)
+    assert!(out.starts_with(&format!("{}CAM_MIRROR=1\n", "#".repeat(127))), "{out}");
 }
 
 #[test]
@@ -122,4 +125,50 @@ fn capture_rotation_of_intrinsics() {
     assert_eq!(capture_rotation(Some(&serde_json::json!({"fx": 1.0}))), 0);
     assert_eq!(capture_rotation(Some(&serde_json::json!({"capture_rotation_deg": 180}))), 180);
     assert_eq!(capture_rotation(Some(&serde_json::json!({"capture_rotation_deg": 90}))), 0);
+}
+
+#[test]
+fn a_failed_directory_sync_after_the_rename_is_not_reported_as_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("camera.conf");
+    std::fs::write(&path, "CAM_ROTATION=0\n").unwrap();
+    let r = conf::write_atomic_with(&path, b"CAM_ROTATION=180\n", |_| Err(std::io::Error::other("EIO")));
+    assert!(matches!(r, Err(conf::WriteError::DurabilityUnknown(_))), "{r:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "CAM_ROTATION=180\n", "renamed into place");
+}
+
+fn apply_body(capture: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({ "capture": capture }).as_object().unwrap().clone()
+}
+
+#[test]
+fn calibration_capture_stamp_comes_from_the_samples_and_mixed_generations_are_refused() {
+    let g = |i: &str| serde_json::json!({"instance_id": i, "frame_seq": 3});
+    // stamped with the samples' rotation even while the gate says 0
+    assert_eq!(capture_rotation_of_samples(&apply_body(serde_json::json!({"rotation_deg": 180, "generations": [g("a"), g("a")]}))).unwrap(), 180);
+    assert_eq!(capture_rotation_of_samples(&apply_body(serde_json::json!({"rotation_deg": 0, "generations": [g("b")]}))).unwrap(), 0);
+    let refused = |c: serde_json::Value| match capture_rotation_of_samples(&apply_body(c)) {
+        Err(crate::supervisor::ArmError::Detailed { code, .. }) => code,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refused(serde_json::json!({"rotation_deg": 180, "generations": [g("a"), g("b")]})), "CALIBRATION_CAPTURE_STALE");
+    assert_eq!(refused(serde_json::json!({"rotation_deg": 90, "generations": [g("a")]})), "CALIBRATION_CAPTURE_STALE");
+    assert_eq!(refused(serde_json::json!({"rotation_deg": 0, "generations": []})), "CALIBRATION_CAPTURE_STALE");
+    assert_eq!(refused(serde_json::json!({"rotation_deg": 0, "generations": [{"frame_seq": 1}]})), "CALIBRATION_CAPTURE_STALE");
+    // an older client without `capture`: accepted only while the camera is at 0°
+    assert_eq!(capture_rotation_of_samples(&serde_json::Map::new()).unwrap(), 0);
+    publish_gate(Some(Orientation::Deg180), None, true);
+    assert!(capture_rotation_of_samples(&serde_json::Map::new()).is_err());
+    publish_gate(Some(Orientation::Deg0), None, true);
+}
+
+#[test]
+fn rollback_and_restore_keep_the_intrinsics_stamp() {
+    let mut v = serde_json::json!({"fx": 820.0, "fy": 818.0, "cx": 331.0, "cy": 170.5, "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0, "k3": 0.0,
+        "width": 640, "height": 360, "capture_rotation_deg": 180});
+    assert_eq!(crate::calibration::validate_intrinsics(&v).unwrap()["capture_rotation_deg"], 180);
+    v["capture_rotation_deg"] = serde_json::json!(0);
+    assert!(crate::calibration::validate_intrinsics(&v).unwrap().get("capture_rotation_deg").is_none());
+    v["capture_rotation_deg"] = serde_json::json!(90);
+    assert!(crate::calibration::validate_intrinsics(&v).is_err());
 }

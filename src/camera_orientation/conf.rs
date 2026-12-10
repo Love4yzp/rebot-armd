@@ -103,49 +103,60 @@ fn value_of(bits: Bits, key: &str) -> String {
     }
 }
 
-/// `existing` with the three keys set to `bits`: the first line of each key is replaced in
-/// place, later lines of that key are dropped, missing keys are appended; every other line
-/// (comments, unknown keys) is kept byte for byte. [`parse`] of the result is `bits`.
+/// `existing` with the three keys set to `bits`: whole-line key lines are dropped and the three
+/// canonical lines appended at the end, every other line (comments, unknown keys, long lines) is
+/// kept byte for byte. The VI loader takes the last valid line, so [`parse`] of the result is
+/// `bits` whatever the kept lines hold.
 pub fn render(existing: Option<&[u8]>, bits: Bits) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    let mut seen = [false; 3];
-    if let Some(text) = existing {
-        for line in text.split_inclusive(|&b| b == b'\n') {
-            let idx = key_value(line).and_then(|(k, _)| KEYS.iter().position(|key| key.as_bytes() == k));
-            // a key line longer than one fgets chunk is replaced too: its tail chunk could hold a key
-            let long_key_line = line.len() > 127 && fgets_chunks(line).any(|c| {
-                key_value(c).is_some_and(|(k, _)| KEYS.iter().any(|key| key.as_bytes() == k))
-            });
-            match idx {
-                Some(i) if !seen[i] => {
-                    seen[i] = true;
-                    out.extend_from_slice(format!("{}={}\n", KEYS[i], value_of(bits, KEYS[i])).as_bytes());
-                }
-                Some(_) => {}
-                None if long_key_line => {}
-                None => {
-                    out.extend_from_slice(line);
-                    if !line.ends_with(b"\n") { out.push(b'\n'); }
-                }
+    match existing {
+        Some(text) => {
+            for line in text.split_inclusive(|&b| b == b'\n') {
+                let is_key = line.len() <= 127
+                    && key_value(line).is_some_and(|(k, _)| KEYS.iter().any(|key| key.as_bytes() == k));
+                if is_key { continue; }
+                out.extend_from_slice(line);
+                if !line.ends_with(b"\n") { out.push(b'\n'); }
             }
         }
-    } else {
-        out.extend_from_slice(b"# Camera picture orientation (written by armd; same file as the reCamera console)\n");
+        None => out.extend_from_slice(b"# Camera picture orientation (written by armd; same file as the reCamera console)\n"),
     }
-    for (i, key) in KEYS.iter().enumerate() {
-        if !seen[i] {
-            out.extend_from_slice(format!("{key}={}\n", value_of(bits, key)).as_bytes());
-        }
+    for key in KEYS {
+        out.extend_from_slice(format!("{key}={}\n", value_of(bits, key)).as_bytes());
     }
     out
 }
 
+/// Why [`write_atomic`] failed.
+#[derive(Debug)]
+pub enum WriteError {
+    /// Nothing was renamed: the old file is unchanged.
+    NotCommitted(std::io::Error),
+    /// The new file was renamed into place but the directory sync failed: on disk now, durability
+    /// across a power cut unknown.
+    DurabilityUnknown(std::io::Error),
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCommitted(e) => write!(f, "{e}"),
+            Self::DurabilityUnknown(e) => write!(f, "renamed, directory sync failed: {e}"),
+        }
+    }
+}
+
+/// Directory fsync (the last step of [`write_atomic`]); replaceable in tests.
+pub type DirSync = fn(&Path) -> std::io::Result<()>;
+
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> { std::fs::File::open(dir)?.sync_all() }
+
 /// Write `text` to `path` atomically: `<path>.tmp.<pid>` in the same directory (mode 0644),
-/// fsync, rename over `path`, fsync the directory. On any failure the old file is unchanged
-/// and the temporary file is removed.
-pub fn write_atomic(path: &Path, text: &[u8]) -> std::io::Result<()> {
+/// fsync, rename over `path`, then `dir_sync` of the directory. Before the rename a failure
+/// leaves the old file and removes the temporary one.
+pub fn write_atomic_with(path: &Path, text: &[u8], dir_sync: DirSync) -> Result<(), WriteError> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = path.file_name().ok_or_else(|| std::io::Error::other("camera.conf path has no file name"))?;
+    let name = path.file_name().ok_or_else(|| WriteError::NotCommitted(std::io::Error::other("camera.conf path has no file name")))?;
     let tmp = dir.join(format!("{}.tmp.{}", name.to_string_lossy(), std::process::id()));
     let res = (|| {
         let mut opts = std::fs::OpenOptions::new();
@@ -156,14 +167,17 @@ pub fn write_atomic(path: &Path, text: &[u8]) -> std::io::Result<()> {
         f.write_all(text)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)?;
-        std::fs::File::open(dir)?.sync_all()
+        std::fs::rename(&tmp, path)
     })();
-    if res.is_err() {
+    if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
+        return Err(WriteError::NotCommitted(e));
     }
-    res
+    dir_sync(dir).map_err(WriteError::DurabilityUnknown)
 }
+
+/// [`write_atomic_with`] with the real directory fsync.
+pub fn write_atomic(path: &Path, text: &[u8]) -> Result<(), WriteError> { write_atomic_with(path, text, sync_dir) }
 
 /// Set the rotation canonically (mirror 0, flip 0) in `path`, keeping other lines. Returns the
 /// written bytes. Used by armd's API and by `armd camera-conf set-rotation` (console settings).
@@ -177,7 +191,9 @@ pub fn set_rotation(path: &Path, rotation: u16) -> std::io::Result<Vec<u8>> {
         Err(e) => return Err(e),
     };
     let text = render(existing.as_deref(), Bits::canonical(rotation));
-    write_atomic(path, &text)?;
+    write_atomic(path, &text).map_err(|e| match e {
+        WriteError::NotCommitted(e) | WriteError::DurabilityUnknown(e) => e,
+    })?;
     Ok(text)
 }
 

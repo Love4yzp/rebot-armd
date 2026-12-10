@@ -560,8 +560,20 @@ pub const DEFAULT_SNAPSHOT_PORT: u16 = 8001;
 /// GET /api/v1/camera/snapshot -> rebot-vision `GET /snapshot.jpg` on the detector's host,
 /// port [`DEFAULT_SNAPSHOT_PORT`]: the current camera JPEG from armd's origin, so the cockpit can
 /// read its pixels (the fingertip sticker measurement of the calibration wizard).
+/// The JPEG carries the camera generation it was taken in (`X-Vision-Instance-Id`,
+/// `X-Vision-Frame-Seq`): the ready generation before and after the fetch; omitted when it changed
+/// or none is ready (the client must not use the image for calibration then).
 pub async fn get_camera_snapshot(Extension(up): Extension<DetectorUpstream>) -> Response {
-    forward(&snapshot_upstream(&up), Method::GET, "/snapshot.jpg".into(), None, Duration::from_secs(3)).await
+    let before = crate::camera_orientation::observation().map(|o| o.generation);
+    let mut resp = forward(&snapshot_upstream(&up), Method::GET, "/snapshot.jpg".into(), None, Duration::from_secs(3)).await;
+    let after = crate::camera_orientation::observation().map(|o| o.generation);
+    if let (Some(b), Some(a)) = (before, after) {
+        if let (Some(inst), Some(seq), true) = (a.instance_id.as_deref(), a.frame_seq, b.instance_id == a.instance_id) {
+            if let Ok(v) = HeaderValue::from_str(inst) { resp.headers_mut().insert("x-vision-instance-id", v); }
+            resp.headers_mut().insert("x-vision-frame-seq", HeaderValue::from(seq));
+        }
+    }
+    resp
 }
 
 /// rebot-vision's video server: the detector's host, port [`DEFAULT_SNAPSHOT_PORT`] or `ARMD_SNAPSHOT_PORT`.

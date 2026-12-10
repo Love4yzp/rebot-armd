@@ -84,6 +84,10 @@ pub fn store(dir: &Path, mut body: Map<String, Value>, size: usize) -> Result<Va
     body.insert("id".into(), json!(id));
     body.insert("created_at".into(), json!(created_at));
     body.insert("stored_at".into(), json!(stored_at));
+    // the camera generation in effect when stored (samples carry their own capture_generations)
+    if let Some(o) = crate::camera_orientation::observation() {
+        body.insert("camera_generation".into(), json!({"instance_id": o.generation.instance_id, "orientation": o.applied}));
+    }
     let text = serde_json::to_string(&Value::Object(body.clone())).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string()))?;
     let summary = body.get("summary").cloned().unwrap_or(Value::Null);
     let meta = json!({"id": id, "kind": kind, "created_at": created_at, "stored_at": stored_at, "stored_seq": seq,

@@ -34,11 +34,23 @@ pub fn parse_body(body: &[u8]) -> Result<u16, ApiError> {
     }
 }
 
+/// 202 `{revision, state: "restarting", deadline_ms}`.
+fn accepted(s: &super::Service, revision: u64) -> Response {
+    let deadline_ms = s.observation().deadline_ms;
+    (StatusCode::ACCEPTED, Json(json!({"revision": revision, "state": "restarting", "deadline_ms": deadline_ms}))).into_response()
+}
+
 /// `GET /api/v1/vision/orientation` (no operator session).
 pub async fn get_orientation() -> Json<Value> {
     let s = service();
-    s.rescan();
+    rescan(&s).await;
     Json(s.status_json())
+}
+
+/// [`super::Service::rescan`] off the async runtime (it may wait for a camera.conf commit).
+async fn rescan(s: &std::sync::Arc<super::Service>) {
+    let s = std::sync::Arc::clone(s);
+    let _ = tokio::task::spawn_blocking(move || s.rescan()).await;
 }
 
 /// `POST /api/v1/vision/orientation` (operator): write camera.conf canonically and restart
@@ -46,9 +58,9 @@ pub async fn get_orientation() -> Json<Value> {
 pub async fn post_orientation(State(supervisor): State<Arc<ArmSupervisor>>, body: axum::body::Bytes) -> Result<Response, ApiError> {
     let rotation = parse_body(&body)?;
     let s = service();
-    s.rescan();
+    rescan(&s).await;
     Ok(match s.apply(&supervisor, rotation).await? {
-        Accepted::Restarting(revision) => (StatusCode::ACCEPTED, Json(json!({"revision": revision, "state": "restarting"}))).into_response(),
+        Accepted::Restarting(revision) => accepted(&s, revision),
         Accepted::Already(revision) => Json(json!({"revision": revision, "state": "ready"})).into_response(),
     })
 }
@@ -56,7 +68,7 @@ pub async fn post_orientation(State(supervisor): State<Arc<ArmSupervisor>>, body
 /// `POST /api/v1/vision/orientation/restart` (operator): restart rebot-vision for the saved setting.
 pub async fn post_restart(State(supervisor): State<Arc<ArmSupervisor>>) -> Result<Response, ApiError> {
     let s = service();
-    s.rescan();
+    rescan(&s).await;
     let revision = s.restart(&supervisor).await?;
-    Ok((StatusCode::ACCEPTED, Json(json!({"revision": revision, "state": "restarting"}))).into_response())
+    Ok(accepted(&s, revision))
 }
