@@ -163,7 +163,7 @@ async function startVision(confPath) {
 function makeReal(armdPort, vision, confPath) {
   const http = require('node:http');
   const get = () => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: armdPort, path: '/api/v1/vision/orientation' }, (r) => { const b = []; r.on('data', (c) => b.push(c)); r.on('end', () => { try { resolve(JSON.parse(String(Buffer.concat(b)))); } catch (e) { reject(e); } }); }).on('error', reject));
-  const f = { real: true, posts: [], forced: [], action: null, getDelay: 0, applied: null };
+  const f = { real: true, posts: [], replies: [], forced: [], action: null, getDelay: 0, applied: null };
   Object.defineProperty(f, 'hold', { get: () => vision.hold, set: (x) => { vision.hold = x; } });
   Object.defineProperty(f, 'failNext', { get: () => vision.failNext, set: (x) => { vision.failNext = x; } });
   f.release = () => vision.release();
@@ -211,7 +211,11 @@ async function startFront(armdPort, fake, imgs) {
         const delay = req.method === 'GET' ? fake.getDelay : 0;
         const up = http.request({ host: '127.0.0.1', port: armdPort, method: req.method, path: req.url, headers: req.headers }, (ur) => {
           const b = []; ur.on('data', (c) => b.push(c));
-          ur.on('end', () => { const send = () => { res.writeHead(ur.statusCode, ur.headers); res.end(Buffer.concat(b)); }; if (delay) setTimeout(send, delay); else send(); });
+          ur.on('end', () => {
+            let j = null; try { j = JSON.parse(String(Buffer.concat(b))); } catch (_) {}
+            fake.replies.push({ method: req.method, path: u.pathname, status: ur.statusCode, body: j, date: ur.headers.date || null });
+            const send = () => { res.writeHead(ur.statusCode, ur.headers); res.end(Buffer.concat(b)); }; if (delay) setTimeout(send, delay); else send();
+          });
         });
         up.on('error', () => { try { res.writeHead(502); res.end(); } catch (_) {} });
         up.end(body); return;
@@ -350,6 +354,17 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'camo-looks');
   await waitFor(page, () => !document.getElementById('camo-guide').hidden);
   await snap('success');
+  if (fake.real) {
+    const post = fake.replies.find((r) => r.method === 'POST' && r.path === '/api/v1/vision/orientation');
+    assert.equal(post.status, 202, JSON.stringify(post));
+    assert.ok(Number.isSafeInteger(post.body.revision) && post.body.state === 'restarting' && Number.isFinite(post.body.deadline_ms), '202 {revision, state, deadline_ms}: ' + JSON.stringify(post.body));
+    const get = fake.replies.find((r) => r.method === 'GET');
+    assert.ok(get && get.date && Number.isFinite(Date.parse(get.date)), 'GET has a Date header');
+    for (const k of ['configured', 'effective', 'applied', 'revision', 'state', 'code', 'changed_at_ms', 'source', 'generation', 'deadline_ms']) assert.ok(k in get.body, 'GET field ' + k);
+    const o = await page.evaluate(() => S.obs.camera_orientation);
+    for (const k of ['effective', 'applied', 'revision', 'state', 'code', 'generation', 'deadline_ms']) assert.ok(o && k in o, 'observation field ' + k + ': ' + JSON.stringify(o));
+    assert.ok(o.generation.instance_id && Number.isSafeInteger(o.generation.frame_seq) && o.applied === 'deg180', 'new generation reported: ' + JSON.stringify(o));
+  }
   await page.click('#camo-looks');
   await waitFor(page, () => !document.getElementById('camo-looks'));
   assert.equal(await text(page, '#camo-status'), want('idle180'));
@@ -360,11 +375,13 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   await page.click('#camo-apply');
   await waitFor(page, () => document.getElementById('camo-restart'), null, 20000);
   assert.equal(await page.$eval('#camo-extra .tools-warn', (e) => e.getAttribute('role')), 'alert');
+  if (fake.real) assert.deepEqual(await page.evaluate(() => [CAMO.srv.state, CAMO.srv.code]), ['failed', 'VISION_RESTART_TIMEOUT'], 'armd reports the timeout itself');
   assert.ok(await visible(page, '#vhint-camo'));
   await snap('failure');
   await page.click('#camo-restart');
   await waitFor(page, () => !document.getElementById('camo-restart') && /0°/.test(document.getElementById('camo-status').textContent));
   assert.equal(fake.posts.at(-1)[0], '/api/v1/vision/orientation/restart');
+  if (fake.real) { const r = fake.replies.filter((x) => x.path.endsWith('/restart')).at(-1); assert.ok(r.status === 202 && Number.isSafeInteger(r.body.revision) && Number.isFinite(r.body.deadline_ms), 'restart 202 {revision, state, deadline_ms}: ' + JSON.stringify(r)); }
   await waitFor(page, () => V.playing);
   // busy: a grasp is running -> segment off, names the action
   fake.action = { id: 'a1', kind: 'grasp', state: 'running', phase: 'descend', progress: 0.5 };
