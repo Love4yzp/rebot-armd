@@ -1361,7 +1361,7 @@ pub fn parse_move_relative(body: &Value) -> Result<(GoalSpec, Speed, Option<Stri
     let frame = match body.get("frame").and_then(Value::as_str) {
         Some("base") => RelFrame::Base,
         Some("tool") => RelFrame::Tool,
-        // the image frame needs a ready camera generation (closed, mirrored or unconfirmed: refused)
+        // the image frame needs a ready camera generation (closed, mirrored or flipped: refused)
         Some("camera") => { crate::camera_orientation::current_view().map_err(MotionError::CameraView)?; RelFrame::Camera }
         _ => return Err(MotionError::InvalidCommand("frame must be \"base\", \"tool\" or \"camera\"".into())),
     };

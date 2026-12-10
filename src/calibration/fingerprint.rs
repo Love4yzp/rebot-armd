@@ -14,8 +14,7 @@ fn fnv64(s: &str) -> String {
 }
 
 /// Fingerprint of a camera calibration: the intrinsics (fx..k3) and X = T_end_cam
-/// (`q_end_cam`, `offset_m`, and the image rotation they were captured in when not 0). A
-/// fingertip measurement is bound to it.
+/// (`q_end_cam`, `offset_m`). A fingertip measurement is bound to it.
 pub fn x_fingerprint(intrinsics: Option<&Value>, mount: &CameraMount) -> String {
     let intr: Vec<Value> = INTRINSIC_KEYS.iter().map(|k| intrinsics.and_then(|i| i.get(*k)).and_then(Value::as_f64).map_or(Value::Null, |v| json!(v))).collect();
     let x = format!("x1|{}|{}|{}", Value::Array(intr), json!(mount.q_end_cam), json!(mount.offset_m));
