@@ -976,11 +976,10 @@ static HttpReply put_intrinsics(VisionControl& ctl, const std::string& body, Req
     Intrinsics in;
     uint64_t expected = 0;
     std::string field, message;
-    if (!parse_intrinsics_put(body, ctl.intrinsics().in, in, expected, field, message)) {
-        nlohmann::json e = {{"api_version", kApiVersion}, {"error", "INVALID_FIELD"}, {"message", message}};
-        e["field"] = field.empty() ? nlohmann::json(nullptr) : nlohmann::json(field);
-        return {400, e.dump()};
-    }
+    if (!parse_intrinsics_put(body, ctl.intrinsics().in, in, expected, field, message))
+        return {400, nlohmann::json{{"api_version", kApiVersion}, {"error", "INVALID_FIELD"}, {"message", message}, {"field", field.empty() ? nlohmann::json(nullptr) : nlohmann::json(field)}}.dump()};
+    if (!in.expected_instance.empty() && in.expected_instance != ctl.instance_id())  // a write meant for another process
+        return {409, nlohmann::json{{"api_version", kApiVersion}, {"error", "INSTANCE_CHANGED"}, {"instance_id", ctl.instance_id()}}.dump()};
     uint64_t revision = 0;
     std::string error;
     switch (ctl.put_intrinsics(in, expected, revision, error)) {

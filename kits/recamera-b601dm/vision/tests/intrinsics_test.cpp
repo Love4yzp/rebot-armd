@@ -119,6 +119,9 @@ static void test_validation_table() {
         {"rev negative", with("expected_revision", -1), "", "expected_revision"},
         {"rev float", with("expected_revision", 1.5), "", "expected_revision"},
         {"unknown key", with("fxx", 1), "", "fxx"},
+        {"expected_instance ok", with("expected_instance", "rv-a"), "", nullptr},
+        {"expected_instance empty", with("expected_instance", ""), "", "expected_instance"},
+        {"expected_instance number", with("expected_instance", 3), "", "expected_instance"},
         {"read-only keys ignored", with("revision", 7), "", nullptr},
         {"config_path ignored", with("config_path", "/x"), "", nullptr},
     };

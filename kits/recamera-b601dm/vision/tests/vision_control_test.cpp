@@ -760,6 +760,15 @@ static void test_owned_delete() {
     json k = req(c, "POST", "/api/subscribe", R"({"client":"armd-mview-9","pipelines":[],"ttl_ms":5000})", &st);
     json ka = req(c, "POST", "/api/subscribe/" + k["id"].get<std::string>() + "/keepalive", "{}", &st);
     CHECK(st == 200 && ka["instance_id"] == "rv-a");
+    // PUT intrinsics meant for another rebot-vision process is refused (fix7 3); this one's passes parse
+    const std::string put = R"({"fx":820,"fy":818,"cx":331,"cy":170.5,"k1":0,"k2":0,"p1":0,"p2":0,"k3":0,"width":640,"height":360,"expected_revision":0)";
+    RequestPeer local;
+    local.loopback = true;
+    HttpReply pr = handle_control_request(c, "PUT", "/api/calibration/intrinsics", put + R"(,"expected_instance":"rv-b"})", 1000100, nullptr, local);
+    json pi = json::parse(pr.body);
+    CHECK(pr.status == 409 && pi["error"] == "INSTANCE_CHANGED" && pi["instance_id"] == "rv-a");
+    pr = handle_control_request(c, "PUT", "/api/calibration/intrinsics", put + R"(,"expected_instance":"rv-a"})", 1000100, nullptr, local);
+    CHECK(json::parse(pr.body)["error"] != "INSTANCE_CHANGED");  // its own instance: past the check
 }
 
 static void test_trigger_pipelines() {

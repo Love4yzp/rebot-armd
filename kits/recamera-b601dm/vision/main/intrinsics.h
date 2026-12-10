@@ -26,6 +26,8 @@ struct Intrinsics {
      *  calibration transaction; ArUco poses are reported only while it equals the image.
      *  kNoCaptureRotation: no stamp (never calibrated, or retired): poses at any orientation. */
     int capture_rotation_deg = -1;
+    /** PUT only, not stored: the rebot-vision instance the writer read (armd, fix7 3); "" = any. */
+    std::string expected_instance;
 };
 
 /**

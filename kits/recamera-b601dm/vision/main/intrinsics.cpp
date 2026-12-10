@@ -46,7 +46,7 @@ bool parse_intrinsics_put(const std::string& body, const Intrinsics& current, In
     if (j.is_discarded() || !j.is_object()) return fail(field, message, "", "body must be a JSON object");
 
     static const char* kKnown[] = {"fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3", "width", "height",
-                                   "marker_size", "expected_revision", "capture_rotation_deg",
+                                   "marker_size", "expected_revision", "capture_rotation_deg", "expected_instance",
                                    // read-only fields of the GET body, ignored
                                    "revision", "overridden_by_cli", "config_path", "api_version"};
     for (auto it = j.begin(); it != j.end(); ++it) {
@@ -100,6 +100,12 @@ bool parse_intrinsics_put(const std::string& body, const Intrinsics& current, In
         if (!ir->is_number_integer() || (ir->get<int64_t>() != 0 && ir->get<int64_t>() != 180))
             return fail(field, message, "capture_rotation_deg", "\"capture_rotation_deg\" must be 0 or 180");
         r.capture_rotation_deg = static_cast<int>(ir->get<int64_t>());
+    }
+
+    if (const auto ei = j.find("expected_instance"); ei != j.end()) {
+        if (!ei->is_string() || ei->get<std::string>().empty())
+            return fail(field, message, "expected_instance", "\"expected_instance\" must be a non-empty string");
+        r.expected_instance = ei->get<std::string>();
     }
 
     const auto er = j.find("expected_revision");
