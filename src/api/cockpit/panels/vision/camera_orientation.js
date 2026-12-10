@@ -535,19 +535,21 @@ function camoFrameGen(raw, headers) {
   const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
   const h = (k) => (headers && typeof headers.get === 'function' ? headers.get(k) : null);
   const inst = headers ? h('x-vision-instance-id') : r && (r.instance_id ?? (r.result && r.result.instance_id));
+  const epoch = headers ? h('x-camera-epoch') : null; // armd sets it only when the camera epoch held across the fetch
   const seq = headers ? h('x-vision-frame-seq') : r && (r.frame_seq ?? r.frame_id);
   return {
     instance_id: inst != null && inst !== '' ? String(inst) : null,
     frame_seq: inst != null && seq != null && Number.isFinite(Number(seq)) ? Number(seq) : null,
     rotation_deg: camoImageDeg(), revision: CAMO.srv ? CAMO.srv.revision : null,
+    ...(headers ? { epoch: epoch != null && epoch !== '' ? String(epoch) : null } : {}),
   };
 }
-// fingertip frames of one measurement (every contributing frame, CO-D4 R6): producer provenance on each, one vision
-// instance, the orientation the image has now; else the measurement is not used
+// fingertip frames of one measurement (every contributing frame, amendment 9): each carries armd's X-Camera-Epoch and
+// all carry the same one (frames without it have no provenance); else the measurement is not used
 function camoTipFramesOk(gens) {
   if (!camoAvail()) return true;
-  if (!gens.length || gens.some((g) => !g || g.instance_id == null)) return false;
-  return gens.every((g) => g.instance_id === gens[0].instance_id && g.rotation_deg === camoImageDeg());
+  if (!gens.length || gens.some((g) => !g || g.epoch == null)) return false;
+  return gens.every((g) => g.epoch === gens[0].epoch && g.rotation_deg === camoImageDeg());
 }
 // stamp a parsed detection list with its frame's generation (the selection keeps it)
 function camoStampGen(list, raw) { if (Array.isArray(list) && camoAvail()) list.gen = camoFrameGen(raw); return list; }
