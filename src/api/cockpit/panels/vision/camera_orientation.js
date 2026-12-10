@@ -568,7 +568,7 @@ function camoFrameGen(raw, headers) {
   const h = (k) => (headers && typeof headers.get === 'function' ? headers.get(k) : null);
   const inst = headers ? h('x-camera-instance-id') ?? h('x-vision-instance-id') : r && (r.instance_id ?? (r.result && r.result.instance_id)); // armd snapshot headers
   const epoch = headers ? h('x-camera-epoch') : null; // armd sets it only when the camera epoch held across the fetch
-  const seq = headers ? h('x-vision-frame-seq') : r && (r.frame_seq ?? r.frame_id);
+  const seq = headers ? h('x-vision-frame-seq') : r && r.frame_seq; // never frame_id (fix 7: 10)
   return {
     instance_id: inst != null && inst !== '' ? String(inst) : null,
     frame_seq: inst != null && seq != null && Number.isFinite(Number(seq)) ? Number(seq) : null,
