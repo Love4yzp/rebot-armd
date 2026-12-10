@@ -560,7 +560,6 @@ function cartTick() {
 // zero_reference), all 0 before the schema arrives (B601-DM official convention)
 function restJoints() { return Array.isArray(S.home) && S.home.length >= 6 ? S.home : [0, 0, 0, 0, 0, 0, 0]; }
 // camera mount at the rest pose, recomputed when the schema brings the joint map and home
-// + the camera image's 180° turn (camera_orientation.js): without it camera-view jog directions invert
 // null while the camera geometry is not usable (camera_orientation.js camoViewReady: restarting, mirrored, or the
 // calibration made at the other image orientation): camera-view jog refuses then. No 0/180 conversion (CO-D3).
 const camMountNow = () => { const R = VIK.camMount(CFG.view.camFlip, CFG.view.camRotDeg, toModel6(restJoints()), CFG.view.qEndCam); CFG.view.Rec = typeof camoViewReady !== 'function' || camoViewReady() ? R : null; };
