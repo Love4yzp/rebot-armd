@@ -412,12 +412,13 @@ impl Service {
     /// A frame of `instance` reached a camera model of `view`. The gate closes only while `view`
     /// (instance and epoch) is still the ready view: delayed evidence from an older view never
     /// blocks the instance that replaced it, nor the same instance re-issued after a calibration
-    /// change (fix6 7). Checked under the service lock that serializes every service publish.
+    /// change (fix6 7). Compared and closed in one step under the gate lock (fix7 6); the publish
+    /// after it keeps the closed gate.
     pub fn foreign(&self, view: &super::CamView, instance: Option<&str>) {
         let mut st = self.lock();
         if st.ready.as_ref().map(|g| g.0.as_str()) == instance && instance.is_some() { return; }
         let ready = st.ready.as_ref().map(|g| g.0.as_str());
-        if ready.is_none() || ready != view.instance_id.as_deref() || !super::is_current_view(view) { return; }
+        if ready.is_none() || ready != view.instance_id.as_deref() || !super::close_if_current(view) { return; }
         tracing::warn!("camera orientation: frame of instance {instance:?} outside the ready generation; camera geometry closed");
         let was_ready = st.ready.as_ref().map(|g| g.0.clone());
         st.close(Phase::Restarting);

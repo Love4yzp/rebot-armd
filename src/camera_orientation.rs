@@ -207,8 +207,15 @@ pub fn current_view() -> Result<CamView, Refusal> {
     }
 }
 
-/// `v` is the ready view now (same instance and epoch).
-pub fn is_current_view(v: &CamView) -> bool { matches!(gate(), Gate::Ready(cur) if cur == *v) }
+/// Close the gate (`VISION_UNAVAILABLE`, epoch moves) only if `v` is exactly the ready view, in one
+/// step under the gate lock (a calibration re-issue holds the same lock, fix7 6). True if closed.
+pub(crate) fn close_if_current(v: &CamView) -> bool {
+    let mut g = GATE.write().unwrap_or_else(|e| e.into_inner());
+    if !matches!(&*g, Gate::Ready(cur) if cur == v) { return false; }
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+    *g = Gate::Closed(REFUSE_UNAVAILABLE);
+    true
+}
 
 /// The orientation service drives the gate (feature on); false for the static view.
 pub fn gate_active() -> bool { !matches!(gate(), Gate::Disabled) }
