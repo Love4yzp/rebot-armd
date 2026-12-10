@@ -315,6 +315,7 @@ async function opFlow(unlock) {
   // the grasp and measure submissions use it (source check: the call sites)
   assert.match(html, /box_norm: b, ts_ms: Date\.now\(\), tag: 'cockpit', [^\n]*camoGenBody\(s\.gen\)/);
   assert.match(html, /target: \{ box_norm: b \}, [^\n]*camoGenBody\(MS\.sel\.gen\)/);
+  assert.match(html, /api\('\/api\/v1\/grasp\/measure', \{ label: MS\.sel\.label, [^\n]*camoGenBody\(MS\.sel\.gen\)/, 'quick estimate (single-view measure) carries the generation too');
   assert.match(html, /gen: \(S\.detections && S\.detections\.gen\) \|\| null/);
   assert.match(html, /if \(code === 'CAMERA_GENERATION_CHANGED' && typeof camoGenChanged === 'function'\) camoGenChanged\(\)/);
   pass('box submissions carry the frame generation; CAMERA_GENERATION_CHANGED drops the selection');

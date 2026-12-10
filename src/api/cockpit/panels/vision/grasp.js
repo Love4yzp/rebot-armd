@@ -403,7 +403,7 @@ async function msStart() {
 async function msQuick() {
   if (!MS.sel) return;
   try {
-    const d = await api('/api/v1/grasp/measure', { label: MS.sel.label }, { quiet: true });
+    const d = await api('/api/v1/grasp/measure', { label: MS.sel.label, ...(typeof camoGenBody === 'function' ? camoGenBody(MS.sel.gen) : {}) }, { quiet: true });
     const dets = (d && d.detections) || [];
     const iou = (a, b) => { const x = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])), y = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1])), i = x * y;
       return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i || 1); };
