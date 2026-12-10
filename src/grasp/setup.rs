@@ -44,6 +44,10 @@ pub struct GraspSetup {
     pub cx_px: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cy_px: Option<f64>,
+    /// Image rotation (0 / 180, `crate::camera_orientation`) `cx_px`, `cy_px` and
+    /// `grip_pixel_norm` were captured in; 0 when absent.
+    #[serde(skip_serializing_if = "crate::camera_orientation::is_zero_deg")]
+    pub capture_rotation_deg: u16,
     /// Centring is done when the box centre is within this many pixels of the grip pixel ...
     pub centre_tol_px: f64,
     /// ... for this many consecutive frames.
@@ -243,6 +247,7 @@ impl Default for GraspSetup {
             fy_px: 600.0,
             cx_px: None,
             cy_px: None,
+            capture_rotation_deg: 0,
             centre_tol_px: 10.0,
             stable_frames: 3,
             median_frames: 3,
@@ -324,6 +329,7 @@ impl GraspSetup {
             "lift_height_m must be at least grasp_height_m + 0.02 and at most 0.4 m")?;
         check(self.grip_pixel_norm.iter().all(|v| (0.0..=1.0).contains(v)), "grip_pixel_norm must be in [0, 1]")?;
         check(self.camera_tilt_deg.abs() <= 60.0, "camera_tilt_deg must be in [-60, 60]")?;
+        crate::camera_orientation::validate_stamp("capture_rotation_deg", self.capture_rotation_deg)?;
         check(self.image_size_px.iter().all(|v| *v >= 16.0 && *v <= 8192.0), "image_size_px must be in [16, 8192]")?;
         check(self.fx_px > 10.0 && self.fy_px > 10.0 && self.fx_px < 1e5 && self.fy_px < 1e5, "fx_px / fy_px must be in (10, 1e5)")?;
         check(self.cx_px.is_none_or(|c| c.is_finite() && c > 0.0 && c < self.image_size_px[0])
@@ -414,8 +420,26 @@ impl GraspSetup {
     /// (`{}` deletes all tasks).
     pub fn patched(&self, patch: &Value) -> Result<Self, String> {
         let Some(obj) = patch.as_object() else { return Err("grasp setup must be a JSON object".into()); };
-        let out = self.apply_fields(obj)?;
+        let out = self.in_patch_basis(obj)?.apply_fields(obj)?;
         out.validate()?;
+        Ok(out)
+    }
+
+    /// This setup with its image-space fields (`cx_px`, `cy_px`, `grip_pixel_norm`) expressed in
+    /// the patch's `capture_rotation_deg` (the image the client's values are in; absent = the
+    /// stored one): turning by 180° is exact (cx' = W - cx, grip' = 1 - grip), so the patch's own
+    /// image fields and the kept ones share one stamp.
+    fn in_patch_basis(&self, patch: &serde_json::Map<String, Value>) -> Result<Self, String> {
+        let Some(v) = patch.get("capture_rotation_deg") else { return Ok(self.clone()) };
+        let deg = v.as_u64().filter(|d| *d == 0 || *d == 180).ok_or("capture_rotation_deg must be 0 or 180")? as u16;
+        let mut out = self.clone();
+        if crate::camera_orientation::turned(self.capture_rotation_deg, deg) {
+            let [w, h] = out.image_size_px;
+            out.cx_px = out.cx_px.map(|c| w - c);
+            out.cy_px = out.cy_px.map(|c| h - c);
+            out.grip_pixel_norm = out.grip_pixel_norm.map(|g| 1.0 - g);
+        }
+        out.capture_rotation_deg = deg;
         Ok(out)
     }
 
@@ -440,7 +464,7 @@ impl GraspSetup {
         let Some(obj) = patch.as_object() else {
             return Err(MotionError::InvalidCommand("grasp setup must be a JSON object".into()).into());
         };
-        let out = self.apply_fields(obj).map_err(MotionError::InvalidCommand)?;
+        let out = self.in_patch_basis(obj).and_then(|b| b.apply_fields(obj)).map_err(MotionError::InvalidCommand)?;
         out.validate().map_err(MotionError::InvalidCommand)?;
         if obj.contains_key("tasks") {
             for (name, task) in &out.tasks {

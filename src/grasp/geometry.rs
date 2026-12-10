@@ -18,22 +18,46 @@ pub struct CamModel {
     pub cx: f64,
     pub cy: f64,
     pub size: [f64; 2],
+    /// Image rotation (0 / 180) the model is expressed in: the camera's current image.
+    pub rotation_deg: u16,
 }
 
 impl CamModel {
-    /// The controller's model: mount flip / rot from the config and tilt from the setup, or the
-    /// calibrated `q_end_cam`; intrinsics (fx, fy, principal point, default the image centre)
-    /// from the setup; optical centre at `camera_mount.offset_m` (end_link origin when unset).
-    /// Lens distortion is not modelled.
+    /// The controller's model in the camera's current image orientation
+    /// ([`crate::camera_orientation::geometry_rotation_deg`]): [`Self::resolved`].
     pub fn assumed(arm: &crate::chain::ArmModel, setup: &GraspSetup, mount: &CameraMount) -> Self {
-        Self {
-            rec: arm.r_end_cam(mount, setup.camera_tilt_deg),
-            offset: mount.offset_m.map(|o| o.map(f64::from)).unwrap_or([0.0; 3]),
-            fx: setup.fx_px, fy: setup.fy_px,
-            cx: setup.cx_px.unwrap_or(setup.image_size_px[0] / 2.0),
-            cy: setup.cy_px.unwrap_or(setup.image_size_px[1] / 2.0),
-            size: setup.image_size_px,
+        Self::resolved(arm, setup, mount, crate::camera_orientation::geometry_rotation_deg())
+    }
+
+    /// Mount flip / rot from the config and tilt from the setup, or the calibrated `q_end_cam`;
+    /// intrinsics (fx, fy, principal point, default the image centre) from the setup; optical
+    /// centre at `camera_mount.offset_m` (end_link origin when unset). Lens distortion is not
+    /// modelled. Values captured in another image rotation than `rotation_deg` (the mount's and
+    /// the setup's `capture_rotation_deg`; a preset mount is the sensor's 0) are turned once:
+    /// R_end_cam * diag(-1, -1, 1), cx' = W - cx, cy' = H - cy.
+    pub fn resolved(arm: &crate::chain::ArmModel, setup: &GraspSetup, mount: &CameraMount, rotation_deg: u16) -> Self {
+        use crate::camera_orientation::turned;
+        let mut rec = arm.r_end_cam(mount, setup.camera_tilt_deg);
+        let mount_basis = if mount.q_end_cam.is_some() { mount.capture_rotation_deg } else { 0 };
+        if turned(mount_basis, rotation_deg) {
+            for row in &mut rec { row[0] = -row[0]; row[1] = -row[1]; }
         }
+        let [w, h] = setup.image_size_px;
+        let (mut cx, mut cy) = (setup.cx_px.unwrap_or(w / 2.0), setup.cy_px.unwrap_or(h / 2.0));
+        if turned(setup.capture_rotation_deg, rotation_deg) { (cx, cy) = (w - cx, h - cy); }
+        Self {
+            rec,
+            offset: mount.offset_m.map(|o| o.map(f64::from)).unwrap_or([0.0; 3]),
+            fx: setup.fx_px, fy: setup.fy_px, cx, cy,
+            size: setup.image_size_px,
+            rotation_deg,
+        }
+    }
+
+    /// `setup.grip_pixel_norm` (stored in the setup's `capture_rotation_deg`) in this model's image.
+    pub fn grip_norm(&self, setup: &GraspSetup) -> [f64; 2] {
+        let g = setup.grip_pixel_norm;
+        if crate::camera_orientation::turned(setup.capture_rotation_deg, self.rotation_deg) { [1.0 - g[0], 1.0 - g[1]] } else { g }
     }
 
     pub fn origin(&self, pose: &Pose) -> Vec3 { pose.transform_point(&self.offset) }
@@ -340,3 +364,7 @@ mod tests {
         assert!(est >= rot - 1e-9 && est < rot + 3.0, "{est} vs {rot}");
     }
 }
+
+#[cfg(test)]
+#[path = "geometry_orientation_tests.rs"]
+mod orientation_tests;

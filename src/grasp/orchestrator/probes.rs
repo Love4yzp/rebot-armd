@@ -621,7 +621,7 @@ impl Orchestrator {
         let pose_tcp = self.tcp_pose().await;
         let z = s.table_z_m + s.recentre_height_m;
         if s.recentre_height_m <= close_h + 0.02 || z >= pose_tcp.p[2] - 1e-3 { return skip("height"); }
-        let grip_px = self.cam.to_px(s.grip_pixel_norm);
+        let grip_px = self.cam.to_px(self.cam.grip_norm(s));
         let tcp_c = motion::end_to_tcp(&c.pose, &self.tcp_offset);
         let Some(m0) = self.cam.project(&c.pose, &[tcp_c.p[0], tcp_c.p[1], plane]) else { return skip("projection"); };
         let Some(t3) = self.cam.plane_point(&c.pose, self.cam.to_px(box_centre(&c.last.box_norm)), plane) else { return skip("projection"); };

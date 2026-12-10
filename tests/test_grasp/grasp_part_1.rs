@@ -400,7 +400,7 @@ impl Truth {
             rec: kinematics::cam_mount(false, self.rot_deg, setup.camera_tilt_deg + self.tilt_deg),
             offset: self.offset, fx: self.fx, fy: self.fy,
             cx: setup.image_size_px[0] / 2.0 + self.cx_off, cy: setup.image_size_px[1] / 2.0 + self.cy_off,
-            size: setup.image_size_px,
+            size: setup.image_size_px, rotation_deg: 0,
         }
     }
 }

@@ -464,7 +464,7 @@ impl Orchestrator {
         // closed-loop centring onto the grip pixel, or (camera-down) the image centre
         self.phase("centring", 0.3).await?;
         self.set_mask_focus(Some(planned.request.label.clone()), planned.request.box_norm, 2000).await;
-        let grip_px = self.cam.to_px(s.grip_pixel_norm);
+        let grip_px = self.cam.to_px(self.cam.grip_norm(s));
         let (aim_px, aim_name) = if camera_down { ([self.cam.cx, self.cam.cy], "the image centre") } else { (grip_px, "the grip point") };
         let plane = match planned.multiview.as_ref() {
             Some(mv) => s.table_z_m + s.grasp_height_m.max(mv.height_above_table_m()),
@@ -476,7 +476,7 @@ impl Orchestrator {
         } else {
             target
         };
-        let predicted = self.cam.project(&pose, &predicted_pt).map(|p| self.cam.to_norm(p)).unwrap_or(s.grip_pixel_norm);
+        let predicted = self.cam.project(&pose, &predicted_pt).map(|p| self.cam.to_norm(p)).unwrap_or(self.cam.grip_norm(s));
         let mut tracker = Tracker { label: planned.request.label.clone(), predicted: planned.request.box_norm, gate_px: s.acquire_dist_px };
         // the request box was seen from `pose0`: its size scales with the target's optical depth
         let depth_at = |p: &kinematics::Pose| kinematics::dot(&kinematics::column(&self.cam.rotation(p), 2), &kinematics::sub(&target, &self.cam.origin(p)));

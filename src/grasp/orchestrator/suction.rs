@@ -497,7 +497,7 @@ impl Orchestrator {
             2000,
         )
         .await;
-        let grip_px = self.cam.to_px(s.grip_pixel_norm);
+        let grip_px = self.cam.to_px(self.cam.grip_norm(s));
         let (aim_px, aim_name) = if camera_down {
             ([self.cam.cx, self.cam.cy], "the image centre")
         } else {
@@ -509,7 +509,7 @@ impl Orchestrator {
             .cam
             .project(&pose, &target)
             .map(|p| self.cam.to_norm(p))
-            .unwrap_or(s.grip_pixel_norm);
+            .unwrap_or(self.cam.grip_norm(s));
         let mut tracker = Tracker {
             label: planned.request.label.clone(),
             predicted: planned.request.box_norm,

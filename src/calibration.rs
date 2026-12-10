@@ -42,6 +42,9 @@ use crate::kinematics::Correction;
 use crate::model::CameraMount;
 use crate::supervisor::{ArmSupervisor, SupervisorInner};
 
+mod fingerprint;
+pub use fingerprint::{fingerprint, legacy_fingerprint, x_fingerprint};
+
 pub const DEFAULT_PATH: &str = "/userdata/rebot-teleop/calibration.json";
 /// rebot-vision intrinsics route (GET and PUT).
 pub const VISION_INTRINSICS_PATH: &str = "/api/calibration/intrinsics";
@@ -161,50 +164,6 @@ const MAX_ACCEPTANCE_BYTES: usize = 64 * 1024;
 pub const FLOOR_BELOW_TABLE_M: f64 = 0.003;
 
 // ---- fingerprints ----
-
-/// FNV-1a 64 of `s`, 16 hex digits (change detection, not security).
-fn fnv64(s: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.bytes() { h ^= u64::from(b); h = h.wrapping_mul(0x0000_0100_0000_01b3); }
-    format!("{h:016x}")
-}
-
-/// Fingerprint of a camera calibration: the intrinsics (fx..k3) and X = T_end_cam
-/// (`q_end_cam`, `offset_m`). A fingertip measurement is bound to it.
-pub fn x_fingerprint(intrinsics: Option<&Value>, mount: &CameraMount) -> String {
-    let intr: Vec<Value> = INTRINSIC_KEYS.iter().map(|k| intrinsics.and_then(|i| i.get(*k)).and_then(Value::as_f64).map_or(Value::Null, |v| json!(v))).collect();
-    fnv64(&format!("x1|{}|{}|{}", Value::Array(intr), json!(mount.q_end_cam), json!(mount.offset_m)))
-}
-
-/// Fingerprint of everything an acceptance depends on: [`x_fingerprint`], the kinematic
-/// correction, the joint zero (offsets, method, time), the measured tool record, and the active
-/// tool configuration digest.
-pub fn fingerprint(
-    x_fp: &str,
-    kin: Option<&Correction>,
-    offsets: &[f32],
-    zero: Option<&crate::joint_zero::JointZero>,
-    tool: Option<&ToolCalibration>,
-    active_tool_digest: Option<&str>,
-) -> String {
-    let z = zero.map(|z| json!([z.method, z.set_at]));
-    let t = tool.map(|t| json!([t.tool_id, t.tip_cam_m, t.gripper_opening, t.edge_to_low_m, t.tool_config_digest]));
-    fnv64(&format!("f1|{x_fp}|{}|{}|{}|{}|{}", json!(kin), json!(offsets), json!(z), json!(t), json!(active_tool_digest)))
-}
-
-/// Legacy pre-tool-pack fingerprint (omitting `tool_config_digest` and `active_tool_digest`),
-/// accepted only for legacy unkeyed stock `AcceptanceRecord` entries.
-pub fn legacy_fingerprint(
-    x_fp: &str,
-    kin: Option<&Correction>,
-    offsets: &[f32],
-    zero: Option<&crate::joint_zero::JointZero>,
-    tool: Option<&ToolCalibration>,
-) -> String {
-    let z = zero.map(|z| json!([z.method, z.set_at]));
-    let t = tool.map(|t| json!([t.tool_id, t.tip_cam_m, t.gripper_opening, t.edge_to_low_m]));
-    fnv64(&format!("f1|{x_fp}|{}|{}|{}|{}", json!(kin), json!(offsets), json!(z), json!(t)))
-}
 
 /// (x_fingerprint, fingerprint) of a calibration file with the camera mount `mount`, the live
 /// joint zero offsets, and the active tool digest.
@@ -500,8 +459,8 @@ impl CalibrationDeps {
 
 /// The live camera mount for a calibration: the profile mount's flip / rot_deg / body size with
 /// the calibrated offset and quaternion, tilt_deg derived from the quaternion.
-fn calibrated_mount(inner: &SupervisorInner, offset: [f32; 3], q: [f64; 4]) -> CameraMount {
-    let mut m = CameraMount { offset_m: Some(offset), q_end_cam: Some(q), ..inner.profile_camera_mount.clone() };
+fn calibrated_mount(inner: &SupervisorInner, offset: [f32; 3], q: [f64; 4], capture_rotation_deg: u16) -> CameraMount {
+    let mut m = CameraMount { offset_m: Some(offset), q_end_cam: Some(q), capture_rotation_deg, ..inner.profile_camera_mount.clone() };
     m.tilt_deg = inner.config.arm_model.mount_tilt_deg(&m) as f32;
     m
 }
@@ -673,7 +632,7 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
                 return Ok(());
             }
             let q = crate::model::unit_quaternion(&file.camera_mount.q_end_cam.unwrap_or([1.0, 0.0, 0.0, 0.0])).unwrap_or([1.0, 0.0, 0.0, 0.0]);
-            let mount = calibrated_mount(&inner, file.camera_mount.offset_m.unwrap_or([0.0; 3]), q);
+            let mount = calibrated_mount(&inner, file.camera_mount.offset_m.unwrap_or([0.0; 3]), q, file.camera_mount.capture_rotation_deg);
             file.camera_mount = mount.clone();
 
             // Pre-validate candidate kinematics and synced grasp_setup BEFORE committing any live state.
@@ -800,7 +759,7 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
 fn compute_reset_camera_model(inner: &SupervisorInner) -> Option<GraspSetup> {
     let (cur, prof) = (inner.grasp_setup()?, inner.profile_grasp.clone()?);
     let setup = GraspSetup { fx_px: prof.fx_px, fy_px: prof.fy_px, cx_px: prof.cx_px, cy_px: prof.cy_px, image_size_px: prof.image_size_px,
-        grip_pixel_norm: prof.grip_pixel_norm, camera_tilt_deg: f64::from(inner.profile_camera_mount.tilt_deg), ..cur.clone() };
+        grip_pixel_norm: prof.grip_pixel_norm, camera_tilt_deg: f64::from(inner.profile_camera_mount.tilt_deg), capture_rotation_deg: prof.capture_rotation_deg, ..cur.clone() };
     if setup == cur { return None; }
     Some(setup)
 }
@@ -955,7 +914,7 @@ pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
             return Err(CalibError::invalid(format!("unknown field: {k}")));
         }
     }
-    let intrinsics = validate_intrinsics(o.get("intrinsics").unwrap_or(&Value::Null)).map_err(CalibError::invalid)?;
+    let intrinsics = crate::camera_orientation::stamp_capture(validate_intrinsics(o.get("intrinsics").unwrap_or(&Value::Null)).map_err(CalibError::invalid)?).map_err(CalibError::from)?;
     let cm = o.get("camera_mount").and_then(Value::as_object).ok_or_else(|| CalibError::invalid("camera_mount must be {offset_m, q_end_cam}"))?;
     let arr = |k: &str, n: usize| -> Result<Vec<f64>, CalibError> {
         let a = cm.get(k).and_then(Value::as_array).filter(|a| a.len() == n)
@@ -1070,12 +1029,13 @@ fn refresh_grasp_setup_camera_fields(
             setup.cy_px = Some(cy);
         }
         setup.image_size_px = IMAGE_SIZE_PX;
+        setup.capture_rotation_deg = crate::camera_orientation::capture_rotation(Some(intr));
     }
     setup.camera_tilt_deg = f64::from(mount.tilt_deg);
     if let Some(z) = table_z_m.filter(|z| z.is_finite()) {
         setup.table_z_m = z;
     }
-    let cam = CamModel::assumed(arm_model, setup, mount);
+    let cam = CamModel::resolved(arm_model, setup, mount, setup.capture_rotation_deg);
     if let Some(p) = grip_pixel_norm_for_tcp(&cam, setup, tcp_offset)
         .filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v)))
     {
@@ -1407,10 +1367,12 @@ fn calibrated_mount_from_published(
     pub_cfg: &crate::rt_core::requests::config::PublishedConfig,
     offset: [f32; 3],
     q: [f64; 4],
+    capture_rotation_deg: u16,
 ) -> CameraMount {
     let mut m = CameraMount {
         offset_m: Some(offset),
         q_end_cam: Some(q),
+        capture_rotation_deg,
         ..pub_cfg.profile_camera_mount.clone()
     };
     m.tilt_deg = pub_cfg.config.arm_model.mount_tilt_deg(&m) as f32;
@@ -1448,7 +1410,7 @@ fn after_state_from_published(
             .with_correction(Some(&k.joints))
             .map_err(|e| CalibError::new(400, "UNSUPPORTED", e))?;
     }
-    let mount = calibrated_mount_from_published(pub_cfg, req.offset_m, req.q_end_cam);
+    let mount = calibrated_mount_from_published(pub_cfg, req.offset_m, req.q_end_cam, u16::from(req.intrinsics.get(crate::camera_orientation::STAMP_KEY).and_then(Value::as_u64) == Some(180)) * 180);
     let g = |k: &str| req.intrinsics[k].as_f64().unwrap_or(f64::NAN);
     let mut setup = GraspSetup {
         fx_px: g("fx"),
@@ -1458,9 +1420,10 @@ fn after_state_from_published(
         image_size_px: IMAGE_SIZE_PX,
         table_z_m: req.table_z_m,
         camera_tilt_deg: f64::from(mount.tilt_deg),
+        capture_rotation_deg: mount.capture_rotation_deg,
         ..base
     };
-    let cam = CamModel::assumed(&pub_cfg.config.arm_model, &setup, &mount);
+    let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, setup.capture_rotation_deg);
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
     if let Some(p) = grip_pixel_model.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))) {
         setup.grip_pixel_norm = p;
