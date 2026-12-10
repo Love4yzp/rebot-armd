@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <csignal>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -753,6 +755,7 @@ int main(int argc, char** argv) {
             const auto t_frame = std::chrono::steady_clock::now();
             rv::VisionResult vr;
             vr.frame_id = ctl.next_frame_id(vr.instance_id);
+            vr.frame_seq = rv::delivered_frames();
             vr.frame_ms = frame_ms;
             vr.wait_ms = before_grab_ms;
             vr.grab_ms = grab_ms;
@@ -963,7 +966,13 @@ int main(int argc, char** argv) {
         }, [&](const char* what) { MA_LOGE(TAG, "Frame dropped: %s", what); });
         if (!frame_ok) r.publish = false;
     };
+    static std::atomic<bool> conf_changed_at_start{false};
     app.on_frame([&](const af::VideoFrame& frame, af::Result& r) {
+        // frame_seq; the first frame re-reads camera.conf: a change around the camera start exits 3
+        if (!rv::note_delivered_frame() && !conf_changed_at_start.exchange(true)) {
+            MA_LOGE(TAG, "camera.conf changed while the camera started; exiting so the runner starts again");
+            std::raise(SIGTERM);
+        }
         // Contain anything process_frame lets through (frame plan, intrinsics, ...): no publication.
         if (!rv::contain_frame([&] { process_frame(frame, r); },
                                [&](const char* what) { MA_LOGE(TAG, "Frame callback failed: %s", what); })) {
@@ -974,5 +983,5 @@ int main(int argc, char** argv) {
     const int rc = app.run();
     http.stop();
     MA_LOGI(TAG, "rebot-vision terminated");
-    return rc;
+    return conf_changed_at_start ? 3 : rc;
 }

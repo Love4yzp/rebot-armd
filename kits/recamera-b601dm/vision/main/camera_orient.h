@@ -6,6 +6,7 @@
 #ifndef REBOT_VISION_CAMERA_ORIENT_H_
 #define REBOT_VISION_CAMERA_ORIENT_H_
 
+#include <cstdint>
 #include <string>
 
 #include "camera_model.h"
@@ -33,13 +34,24 @@ const char* effective_orientation(const CameraOrientation& c);
 /** 0 or 180 for a rotation, -1 for a mirrored or flipped image. */
 int effective_rotation(const CameraOrientation& c);
 
-/** Read camera.conf once, before the camera starts (the VI layer reads it at the same point). */
+/** Read camera.conf before the camera starts (the VI layer reads it at its start). */
 void latch_camera_orientation(const std::string& path = kCameraConfPath);
+
+/**
+ * Count one delivered camera frame (frame_seq in /api/status). On the first frame camera.conf is
+ * read again: the VI consumed it between the two reads, so equal reads are what the VI applied.
+ * Returns false (once) when the second read differs: the reported orientation may be wrong and
+ * the process must exit nonzero so it is started again.
+ */
+bool note_delivered_frame();
+
+/** Frames counted by note_delivered_frame. */
+uint64_t delivered_frames();
 
 /** What latch_camera_orientation read (defaults before it ran). */
 CameraOrientation latched_camera_orientation();
 
-/** /api/status "camera_orientation": {mirror, flip, rotation, effective} of the latched value. */
+/** /api/status "camera_orientation": {mirror, flip, rotation, effective, frame_seq} of the latched value. */
 void put_camera_orientation(nlohmann::json& j);
 
 /**

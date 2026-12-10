@@ -65,6 +65,16 @@ int main() {
     put_camera_orientation(j);
     CHECK(j["camera_orientation"]["effective"] == "deg180");
     CHECK(j["camera_orientation"]["rotation"] == 180);
+    // frame_seq counts delivered frames; the first frame re-reads the file
+    CHECK(note_delivered_frame() && note_delivered_frame() && delivered_frames() == 2);
+    j = nlohmann::json();
+    put_camera_orientation(j);
+    CHECK(j["camera_orientation"]["frame_seq"] == 2);
+    latch_camera_orientation(path);
+    {
+        std::ofstream(path) << "CAM_ROTATION=0\n";
+    }
+    CHECK(!note_delivered_frame());  // changed between the camera start and its first frame
     unlink(path);
     latch_camera_orientation(path);
     CHECK(same(latched_camera_orientation(), false, false, 0));

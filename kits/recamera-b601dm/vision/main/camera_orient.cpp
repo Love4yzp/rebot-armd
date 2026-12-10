@@ -1,5 +1,6 @@
 #include "camera_orient.h"
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -17,6 +18,8 @@ namespace {
 
 std::mutex g_mu;
 CameraOrientation g_latched;
+std::string g_path = kCameraConfPath;
+std::atomic<uint64_t> g_frames{0};
 
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
@@ -96,7 +99,24 @@ void latch_camera_orientation(const std::string& path) {
     const CameraOrientation c = load_camera_conf(path);
     std::lock_guard<std::mutex> lock(g_mu);
     g_latched = c;
+    g_path = path;
+    g_frames = 0;
 }
+
+bool note_delivered_frame() {
+    if (g_frames.fetch_add(1) != 0) return true;
+    std::string path;
+    CameraOrientation before;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        path = g_path;
+        before = g_latched;
+    }
+    const CameraOrientation after = load_camera_conf(path);
+    return after.mirror == before.mirror && after.flip == before.flip && after.rotation == before.rotation;
+}
+
+uint64_t delivered_frames() { return g_frames.load(); }
 
 CameraOrientation latched_camera_orientation() {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -108,7 +128,8 @@ void put_camera_orientation(nlohmann::json& j) {
     j["camera_orientation"] = {{"mirror", c.mirror ? 1 : 0},
                                {"flip", c.flip ? 1 : 0},
                                {"rotation", c.rotation},
-                               {"effective", effective_orientation(c)}};
+                               {"effective", effective_orientation(c)},
+                               {"frame_seq", delivered_frames()}};
 }
 
 aruco::CameraModel cam_for_image(const aruco::CameraModel& cam, int captured, int image, int width, int height) {

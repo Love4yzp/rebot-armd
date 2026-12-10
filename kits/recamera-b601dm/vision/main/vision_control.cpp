@@ -1102,7 +1102,7 @@ static void put_result(std::ostringstream& s, const VisionResult& r, const std::
     const uint64_t now = now_ms == 0 ? get_unix_ms() : now_ms;
     const long long age = static_cast<long long>(now) - static_cast<long long>(r.ts_ms);
     s << std::fixed << ",\"instance_id\":" << nlohmann::json(r.instance_id).dump()
-      << ",\"mode\":\"" << mode_name(r.mode) << "\",\"frame_id\":" << r.frame_id
+      << ",\"mode\":\"" << mode_name(r.mode) << "\",\"frame_id\":" << r.frame_id << ",\"frame_seq\":" << r.frame_seq
       << ",\"ts_ms\":" << r.ts_ms << ",\"age_ms\":" << (age < 0 ? 0 : age) << ",\"inference_time_ms\":"
       << std::setprecision(1) << r.inference_ms << ",\"width\":" << r.width << ",\"height\":" << r.height
       << ",\"pipelines\":{\"yolo\":{\"ran\":" << (r.ran_yolo ? "true" : "false") << ",\"ms\":" << r.yolo_ms;
