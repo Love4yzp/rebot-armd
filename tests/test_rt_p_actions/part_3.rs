@@ -250,7 +250,7 @@ async fn review_m11_m12_m13_m14_production_adapters_detached_shell_and_same_side
         let snap = ActionSnapshot::capture(&sup, adm, Instant::now() + DEFAULT_ACTION_DEADLINE).await.unwrap();
         let setup = snap.env.grasp_setup.clone().unwrap();
         let pose_end = snap.env.config.arm_model.fk_f32(&snap.commanded_positions).unwrap();
-        let cam = armd::grasp::CamModel::assumed(&snap.env.config.arm_model, &setup, &snap.env.config.camera_mount);
+        let cam = armd::grasp::CamModel::resolved(&snap.env.config.arm_model, &setup, &snap.env.config.camera_mount, &armd::camera_orientation::CamView::sensor());
         // Project a reachable table point directly below the current end-link so approach is always IK-reachable!
         let target_pt = [pose_end.p[0], pose_end.p[1], setup.table_z_m + setup.grasp_height_m];
         let proj = cam.project(&pose_end, &target_pt).unwrap_or([cam.cx, cam.cy]);

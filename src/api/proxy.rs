@@ -502,7 +502,14 @@ pub async fn get_detection_latest(
         Some(q) if !q.is_empty() => format!("/api/results/latest?{q}"),
         _ => "/api/results/latest".to_string(),
     };
-    forward(&up, Method::GET, path, None, timeout).await
+    served(forward(&up, Method::GET, path, None, timeout).await)
+}
+
+/// A detection served to a client: the camera epoch it belongs to (an untagged grasp later is
+/// accepted only while it has not moved, `crate::camera_orientation::bind_request`).
+fn served(r: Response) -> Response {
+    if r.status().is_success() { crate::camera_orientation::note_detection_served(); }
+    r
 }
 
 /// Upstream `/api/trigger` waits this long when the query has no `wait_ms`.
@@ -523,7 +530,7 @@ pub async fn post_detection_trigger(
         Some(q) if !q.is_empty() => format!("/api/trigger?{q}"),
         _ => "/api/trigger".to_string(),
     };
-    forward(&up, Method::POST, path, Some(json_body(body)), timeout).await
+    served(forward(&up, Method::POST, path, Some(json_body(body)), timeout).await)
 }
 
 /// `wait_ms` from a trigger's JSON body, clamped to the upstream cap (the body wins over the query).

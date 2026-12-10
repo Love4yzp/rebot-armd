@@ -882,9 +882,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (release_server_stop, mut release_server_shutdown) = tokio::sync::oneshot::channel();
     let start_server = || {
         info!("armd API server listening on http://{listen_addr}");
-        let camera = armd::camera_orientation::Settings::from_env();
-        if armd::camera_orientation::enabled_from_env(&camera) {
-            armd::camera_orientation::Service::new(camera, std::sync::Arc::new(armd::camera_orientation::HttpVision::from_env())).start();
+        if armd::camera_orientation::enabled_from_env() {
+            let sup = supervisor.clone();
+            let unstamped = async move { sup.published_config().await.is_ok_and(|c| armd::camera_orientation::has_unstamped_calibration(&c.config.camera_mount, c.grasp_setup().as_ref())) };
+            armd::camera_orientation::Service::new(armd::camera_orientation::Settings::from_env(), std::sync::Arc::new(armd::camera_orientation::HttpVision::from_env()))
+                .start(Box::pin(unstamped));
         }
         let router = create_router_with_auth(supervisor.clone(), operator_auth);
         tokio::spawn(async move {

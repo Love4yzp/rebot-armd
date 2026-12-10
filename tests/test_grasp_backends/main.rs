@@ -149,7 +149,7 @@ fn mounted_dm() -> (ArmConfig, GraspSetup) {
 
 fn solve_camera_down(config: &ArmConfig, setup: &GraspSetup, lens: Vec3) -> [f64; 6] {
     let arm = &config.arm_model;
-    let cam = CamModel::assumed(arm, setup, &config.camera_mount);
+    let cam = CamModel::resolved(arm, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let az = lens[1].atan2(lens[0]);
     let r0 = kinematics::mat_mul(
         &kinematics::axis_r(&[0.0, 0.0, 1.0], az),
@@ -207,7 +207,7 @@ impl Scene {
     async fn start(owner: Owner, config: ArmConfig, setup: GraspSetup, q: Vec<f32>) -> Self {
         let dof = config.dof;
         let arm_dof = config.arm_dof();
-        let cam = CamModel::assumed(&config.arm_model, &setup, &config.camera_mount);
+        let cam = CamModel::resolved(&config.arm_model, &setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
         let q_arm: Vec<f64> = q.iter().take(arm_dof).map(|v| f64::from(*v)).collect();
         let start = config.arm_model.fk(&q_arm);
         let sup = Arc::new(ArmSupervisor::new(config));

@@ -1,7 +1,7 @@
 //! Shared grasp admission (legacy and adaptive): jaw predicate, best_refusal, error margin.
 //!
 //! The controller's camera model is the truth here (no calibration error): a banana-like
-//! footprint is projected through `CamModel::assumed` at the start pose to make the request's
+//! footprint is projected through `CamModel::resolved` at the start pose to make the request's
 //! box and contour.
 #[path = "../common/mod.rs"]
 mod common;
@@ -87,7 +87,7 @@ fn mounted() -> (ArmConfig, GraspSetup) {
 /// End_link pose with the optical axis down and the lens at `lens` (heading toward +azimuth of `lens`).
 fn solve_camera_down(config: &ArmConfig, setup: &GraspSetup, lens: Vec3) -> [f64; 6] {
     let arm = &config.arm_model;
-    let cam = CamModel::assumed(arm, setup, &config.camera_mount);
+    let cam = CamModel::resolved(arm, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let az = lens[1].atan2(lens[0]);
     let r0 = kinematics::mat_mul(&kinematics::axis_r(&[0.0, 0.0, 1.0], az), &grasp::look_down(&arm.fk(&INSPECT).r));
     let r = grasp::camera_down(&r0, &cam.rec);
@@ -121,7 +121,7 @@ async fn scene_q(config: ArmConfig, setup: GraspSetup, q: [f64; 6]) -> Scene {
     }
     let inner = sup.inner().read().await;
     let s = inner.grasp_setup().unwrap();
-    let cam = CamModel::assumed(&inner.config.arm_model, &s, &inner.config.camera_mount);
+    let cam = CamModel::resolved(&inner.config.arm_model, &s, &inner.config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = inner.config.arm_model.fk(&q);
     drop(inner);
     Scene { sup, start, cam, setup: s }
@@ -492,7 +492,7 @@ async fn adaptive_superset_legacy_parameter_sweep_60_cases_both_owners() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = cfg.arm_model.fk(&q0);
     let sc_exec = Scene { sup: sup.clone(), start, cam, setup: setup.clone() };
     for h in [0.015, 0.035] {
@@ -787,7 +787,7 @@ async fn run_live_legacy_case(
     let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
     let q0 = solve_camera_down(&cfg, &setup, [0.30, 0.0, 0.26]);
     let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q0[i] as f32 } else { 0.0 }).collect();
-    let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = cfg.arm_model.fk(&q0);
     let object_xy = [0.30, 0.0];
     let mut s = setup.clone();

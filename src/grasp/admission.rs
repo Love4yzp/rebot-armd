@@ -22,7 +22,7 @@ fn recheck_multiview_inner(
         gripper_calib_revision: inner.gripper_calib_revision, power_budget_revision: inner.power_budget_revision,
         arm_joints: inner.measured_positions.clone(), arm_dof: inner.config.arm_dof(),
         pose_end: planned.input.arm.fk(&planned.input.q0),
-        cam: super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam),
+        cam: super::CamModel::resolved(&planned.input.arm, &planned.request.setup, &planned.input.cam, &planned.request.view),
     };
     super::multiview::recheck_before_motion(supervisor.multiview_evidence(), Some(ref_id), &ctx)
 }
@@ -41,7 +41,7 @@ fn recheck_multiview_executor(
         gripper_calib_revision: env.gripper_calib_revision, power_budget_revision: env.power_budget_revision,
         arm_joints: snap.rt.positions.to_vec(), arm_dof: env.config.arm_dof(),
         pose_end: planned.input.arm.fk(&planned.input.q0),
-        cam: super::CamModel::assumed(&planned.input.arm, &planned.request.setup, &planned.input.cam),
+        cam: super::CamModel::resolved(&planned.input.arm, &planned.request.setup, &planned.input.cam, &planned.request.view),
     };
     super::multiview::recheck_before_motion(supervisor.multiview_evidence(), Some(ref_id), &ctx)
 }
@@ -194,7 +194,7 @@ pub fn begin_with_stamp(
     } else {
         crate::vision_detector::try_begin_vision_action()?
     };
-    crate::camera_orientation::revalidate_request(planned.request.camera.0, planned.request.camera.1.as_deref())?;
+    planned.request.view.still_current()?;
     let owner_ctx = OwnerCheckCtx::for_legacy(inner);
     let id = crate::rt_core::requests::actions::install_begin_macro_with_measurement(
         inner,
@@ -343,7 +343,7 @@ async fn begin_executor_inner(
     } else {
         crate::vision_detector::begin_vision_action(source.as_ref()).await?
     };
-    crate::camera_orientation::revalidate_request(planned.request.camera.0, planned.request.camera.1.as_deref())?;
+    planned.request.view.still_current()?;
     let (id, _req_id, ack_guard) = crate::macro_action::begin_macro_executor_with_barrier(
         supervisor,
         &action_stamp,

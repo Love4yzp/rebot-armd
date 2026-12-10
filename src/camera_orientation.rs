@@ -10,22 +10,31 @@
 //! missing = 0). The 0 <-> 180 delta is applied once, in [`crate::grasp::CamModel::resolved`]:
 //! `cx' = W - cx`, `cy' = H - cy`, `R_end_cam' = R_end_cam * diag(-1, -1, 1)`.
 //!
-//! The geometry gate ([`geometry_rotation_deg`], [`admit_geometry`]) is a process-wide atomic: one
-//! armd drives one camera, and the gate is read on every plan without a lock. It defaults to
-//! "ready, 0°", so a build or a test without the service behaves as before.
+//! Safety model (CO-D2): a frame is combined only with a camera model of the same rebot-vision
+//! instance, and an instance's orientation never changes. [`view`] gives the one snapshot
+//! [`CamView`] `{epoch, instance_id, rotation_deg}` every camera model is resolved with;
+//! [`BoundSource`] refuses frames of another instance; actions bound with [`bind_action`] are
+//! stopped by `MacroCtx` when the epoch moves; request-scoped consumers call
+//! [`CamView::still_current`] before they reply or move. Without the service (mock, sim, tests)
+//! the view is static: rotation 0, any instance.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::RwLock;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod conf;
 #[cfg(not(target_arch = "wasm32"))]
+mod bound;
+#[cfg(not(target_arch = "wasm32"))]
+pub use bound::{action_check, bind_action, bind_view, check_frame, BoundSource, ViewBinding};
+#[cfg(not(target_arch = "wasm32"))]
 mod service;
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{
-    enabled_from_env, install, service, Accepted, BoxFut, HttpVision, Service, Settings, VisionPort, VisionReport, CAPABILITY_VERSION, DEFAULT_CONF_PATH,
+    enabled, enabled_from_env, install, installed, Accepted, BoxFut, HttpVision, Service, Settings, VisionPort, VisionReport, CAPABILITY_VERSION, DEFAULT_CONF_PATH,
     DEFAULT_RESTART_TIMEOUT,
 };
 
@@ -105,6 +114,8 @@ pub enum FailCode {
     CameraConfigDurabilityUnknown,
     /// rebot-vision does not report what it latched: only 0° is usable.
     VisionTooOld,
+    /// The stored calibration has no capture stamp and the image is at 180°: confirm first.
+    CalibrationOrientationUnconfirmed,
 }
 
 /// A camera generation: one rebot-vision process (`instance_id`) and its delivered-frame counter.
@@ -126,6 +137,8 @@ pub struct CameraOrientationObs {
     pub generation: Generation,
     /// End of the restart budget (unix ms) while armd restarts rebot-vision.
     pub deadline_ms: Option<u64>,
+    /// Monotonic per armd process: increments on every published change (clients order by it).
+    pub seq: u64,
 }
 
 /// True when two image rotations (0 / 180) differ by 180°: values captured in one must be turned
@@ -134,118 +147,129 @@ pub fn turned(captured_deg: u16, current_deg: u16) -> bool {
     (captured_deg % 360 == 180) != (current_deg % 360 == 180)
 }
 
-// ---- geometry gate (process-wide) ----
+// ---- camera view (process-wide) ----
 
-const GATE_ROT180: u8 = 1;
-const GATE_UNSUPPORTED_MIRRORED: u8 = 2;
-const GATE_UNSUPPORTED_FLIPPED: u8 = 4;
-const GATE_UNAVAILABLE: u8 = 8;
-
-/// 0 = ready, 0°, supported (the default without the service).
-static GATE: AtomicU8 = AtomicU8::new(0);
-
-/// Publish the geometry gate: the rotation the running camera delivers (`applied`, else the
-/// configured one), whether the image is mirrored / flipped only, whether it is unavailable.
-pub fn publish_gate(rotation: Option<Orientation>, unsupported: Option<Orientation>, available: bool) {
-    let mut g = 0;
-    if rotation == Some(Orientation::Deg180) { g |= GATE_ROT180; }
-    match unsupported {
-        Some(Orientation::Mirrored) => g |= GATE_UNSUPPORTED_MIRRORED,
-        Some(Orientation::Flipped) => g |= GATE_UNSUPPORTED_FLIPPED,
-        _ => {}
-    }
-    if !available { g |= GATE_UNAVAILABLE; }
-    GATE.store(g, Ordering::Release);
-}
-
-/// Generation token: changes whenever the gate closes or a new camera generation becomes ready.
-static GEN_TOKEN: AtomicU64 = AtomicU64::new(0);
-
-/// The current generation token (plans record it; [`revalidate`] compares at motion commit).
-pub fn generation_token() -> u64 { GEN_TOKEN.load(Ordering::Acquire) }
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn bump_generation() { GEN_TOKEN.fetch_add(1, Ordering::AcqRel); }
-
-pub const CODE_GENERATION_CHANGED: &str = "CAMERA_GENERATION_CHANGED";
-
-/// `R_end_cam` in the image `rotation_deg`: the calibrated `q_end_cam` turned from its capture
-/// rotation (a preset mount is the sensor's 0), `R * diag(-1, -1, 1)` when they differ. The one
-/// conversion of every camera-frame consumer (camera model, `move_relative` frame `camera`).
-pub fn image_r_end_cam(arm: &crate::chain::ArmModel, mount: &crate::model::CameraMount, tilt_deg: f64, rotation_deg: u16) -> crate::kinematics::Mat3 {
-    let mut rec = arm.r_end_cam(mount, tilt_deg);
-    let basis = if mount.q_end_cam.is_some() { mount.capture_rotation_deg } else { 0 };
-    if turned(basis, rotation_deg) {
-        for row in &mut rec { row[0] = -row[0]; row[1] = -row[1]; }
-    }
-    rec
-}
-
-/// The image rotation (0 or 180) every camera model is resolved in ([`crate::grasp::CamModel::assumed`]).
-pub fn geometry_rotation_deg() -> u16 {
-    if GATE.load(Ordering::Acquire) & GATE_ROT180 != 0 { 180 } else { 0 }
-}
-
-/// Refusal codes of camera-geometry consumers.
 pub const CODE_UNSUPPORTED: &str = "CAMERA_ORIENTATION_UNSUPPORTED";
 pub const CODE_VISION_UNAVAILABLE: &str = "VISION_UNAVAILABLE";
+pub const CODE_GENERATION_CHANGED: &str = "CAMERA_GENERATION_CHANGED";
+pub const CODE_UNCONFIRMED: &str = "CALIBRATION_ORIENTATION_UNCONFIRMED";
 
-/// `Err((status, code, message_en, message_zh))` when camera geometry cannot be used now: the
-/// image is mirrored / flipped only, or the camera is restarting / failed.
-/// The orientation a geometry refusal is about (`mirrored` / `flipped`), for clients' text.
-pub fn refused_orientation() -> Option<Orientation> {
-    let g = GATE.load(Ordering::Acquire);
-    if g & GATE_UNSUPPORTED_MIRRORED != 0 { Some(Orientation::Mirrored) }
-    else if g & GATE_UNSUPPORTED_FLIPPED != 0 { Some(Orientation::Flipped) }
-    else { None }
+/// The camera generation a camera model belongs to: one snapshot of the gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CamView {
+    /// Gate epoch when taken ([`CamView::still_current`]); 0 for a static view.
+    pub epoch: u64,
+    /// The rebot-vision instance whose frames this view may be combined with; None = any.
+    pub instance_id: Option<String>,
+    /// Image rotation (0 / 180) the camera delivers.
+    pub rotation_deg: u16,
 }
 
-pub fn geometry_refusal() -> Result<(), (u16, &'static str, &'static str, &'static str)> {
-    let g = GATE.load(Ordering::Acquire);
-    if g & GATE_UNSUPPORTED_MIRRORED != 0 {
-        return Err((409, CODE_UNSUPPORTED,
-            "The camera image is mirrored left-right: grasp, measurement and camera calibration are off. Set the image to 0° or 180° in Settings › Camera image.",
-            "相机画面被左右镜像：抓取、测量和相机标定不可用。到「设置 › 相机画面方向」改成 0° 或 180°。"));
+impl CamView {
+    /// Without the service: rotation 0, any instance.
+    pub const fn sensor() -> Self { Self { epoch: 0, instance_id: None, rotation_deg: 0 } }
+
+    /// A view in the image a calibration was captured in (calibration's own resolve).
+    pub const fn capture_basis(rotation_deg: u16) -> Self { Self { epoch: 0, instance_id: None, rotation_deg } }
+
+    /// A frame of `instance` may be combined with this view.
+    pub fn accepts(&self, instance: Option<&str>) -> bool {
+        match &self.instance_id { None => true, Some(v) => instance == Some(v.as_str()) }
     }
-    if g & GATE_UNSUPPORTED_FLIPPED != 0 {
-        return Err((409, CODE_UNSUPPORTED,
-            "The camera image is flipped top-bottom only: grasp, measurement and camera calibration are off. Set the image to 0° or 180° in Settings › Camera image.",
-            "相机画面只做了上下翻转：抓取、测量和相机标定不可用。到「设置 › 相机画面方向」改成 0° 或 180°。"));
+
+    /// The gate has not moved since this view was taken (request-scoped consumers check it before
+    /// they reply or move).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn still_current(&self) -> Result<(), crate::supervisor::ArmError> {
+        let now = view()?;
+        if now.epoch != self.epoch { return Err(generation_changed()); }
+        Ok(())
     }
-    if g & GATE_UNAVAILABLE != 0 {
-        return Err((503, CODE_VISION_UNAVAILABLE,
-            "The camera is restarting or did not come back after an image orientation change. Wait for the image, or press Restart camera in Settings › Camera image.",
-            "相机正在重启，或改画面方向后没有恢复。等画面出现，或在「设置 › 相机画面方向」点「重启相机」。"));
-    }
-    Ok(())
 }
 
-/// [`geometry_refusal`] as an [`crate::supervisor::ArmError`] (`details.message_zh`).
+/// Refusal of [`view`]: `(status, code, message_en, message_zh, orientation)`.
+pub type Refusal = (u16, &'static str, &'static str, &'static str, Option<Orientation>);
+
+#[derive(Debug, Clone)]
+enum Gate {
+    /// No service: [`CamView::sensor`].
+    Disabled,
+    Ready(CamView),
+    Closed(Refusal),
+}
+
+static GATE: RwLock<Gate> = RwLock::new(Gate::Disabled);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn gate() -> Gate { GATE.read().unwrap_or_else(|e| e.into_inner()).clone() }
+
+/// The current camera view, or why camera geometry cannot be used now.
+pub fn current_view() -> Result<CamView, Refusal> {
+    match gate() {
+        Gate::Disabled => Ok(CamView::sensor()),
+        Gate::Ready(v) => Ok(v),
+        Gate::Closed(r) => Err(r),
+    }
+}
+
+/// [`current_view`] as an [`crate::supervisor::ArmError`] (`details.message_zh`, `details.effective`).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn admit_geometry() -> Result<(), crate::supervisor::ArmError> {
-    geometry_refusal().map_err(|(status, code, en, zh)| crate::supervisor::ArmError::Detailed {
+pub fn view() -> Result<CamView, crate::supervisor::ArmError> {
+    current_view().map_err(|(status, code, en, zh, eff)| crate::supervisor::ArmError::Detailed {
         status,
         code: code.into(),
         message: en.into(),
-        details: Box::new(serde_json::json!({ "message_zh": zh, "effective": refused_orientation() })),
+        details: Box::new(serde_json::json!({ "message_zh": zh, "effective": eff })),
     })
 }
 
-/// Motion commit of a plan computed at generation token `token`: the gate is open and no camera
-/// restart or camera.conf change happened since (else 409 `CAMERA_GENERATION_CHANGED`).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn revalidate(token: u64) -> Result<(), crate::supervisor::ArmError> {
-    admit_geometry()?;
-    if token != generation_token() { return Err(generation_changed()); }
-    Ok(())
+pub const REFUSE_MIRRORED: Refusal = (409, CODE_UNSUPPORTED,
+    "The camera image is mirrored left-right: grasp, measurement and camera calibration are off. Set the image to 0° or 180° in Settings › Camera image.",
+    "相机画面被左右镜像：抓取、测量和相机标定不可用。到「设置 › 相机画面方向」改成 0° 或 180°。", Some(Orientation::Mirrored));
+pub const REFUSE_FLIPPED: Refusal = (409, CODE_UNSUPPORTED,
+    "The camera image is flipped top-bottom only: grasp, measurement and camera calibration are off. Set the image to 0° or 180° in Settings › Camera image.",
+    "相机画面只做了上下翻转：抓取、测量和相机标定不可用。到「设置 › 相机画面方向」改成 0° 或 180°。", Some(Orientation::Flipped));
+pub const REFUSE_UNAVAILABLE: Refusal = (503, CODE_VISION_UNAVAILABLE,
+    "The camera is restarting or did not come back after an image orientation change. Wait for the image, or press Restart camera in Settings › Camera image.",
+    "相机正在重启，或改画面方向后没有恢复。等画面出现，或在「设置 › 相机画面方向」点「重启相机」。", None);
+pub const REFUSE_UNCONFIRMED: Refusal = (409, CODE_UNCONFIRMED,
+    "The camera calibration was made before armd recorded image orientations and the image is now turned 180°. Confirm in Settings › Camera image whether the grip marker sits on the jaws.",
+    "相机标定早于画面方向记录，且当前画面转了 180°。请在「设置 › 相机画面方向」确认夹爪标记是否在夹爪上。", None);
+
+/// Publish the gate (the service): a new ready view or a refusal; the epoch moves on every change.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn set_gate(ready: Option<(String, u16)>, refusal: Refusal) -> u64 {
+    let mut g = GATE.write().unwrap_or_else(|e| e.into_inner());
+    let same = match (&*g, &ready) {
+        (Gate::Ready(v), Some((inst, rot))) => v.instance_id.as_deref() == Some(inst.as_str()) && v.rotation_deg == *rot,
+        (Gate::Closed(r), None) => r.1 == refusal.1 && r.4 == refusal.4,
+        _ => false,
+    };
+    if same { return EPOCH.load(Ordering::Acquire); }
+    let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    *g = match ready {
+        Some((inst, rot)) => Gate::Ready(CamView { epoch, instance_id: Some(inst), rotation_deg: rot }),
+        None => Gate::Closed(refusal),
+    };
+    epoch
 }
 
-/// [`revalidate`] plus the request's `generation.instance_id` against the ready generation.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn revalidate_request(token: u64, instance: Option<&str>) -> Result<(), crate::supervisor::ArmError> {
-    revalidate(token)?;
-    check_request_generation(&serde_json::json!({ "generation": { "instance_id": instance } }))
+/// A ready view at `rotation_deg` for any instance, without the service (tests and simulators
+/// that stand in for rebot-vision); detections served since count as current.
+pub fn set_gate_for_test(rotation_deg: u16) {
+    let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    *GATE.write().unwrap_or_else(|e| e.into_inner()) = Gate::Ready(CamView { epoch, instance_id: None, rotation_deg });
+    note_detection_served();
 }
+
+/// Back to the static view (tests, a stopped service).
+pub fn disable_gate() {
+    *GATE.write().unwrap_or_else(|e| e.into_inner()) = Gate::Disabled;
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The gate epoch now.
+pub fn epoch() -> u64 { EPOCH.load(Ordering::Acquire) }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn generation_changed() -> crate::supervisor::ArmError {
@@ -257,23 +281,61 @@ pub fn generation_changed() -> crate::supervisor::ArmError {
     }
 }
 
-/// A request's `generation` `{instance_id, frame_seq}` (the frame its box came from):
-/// refused with `CAMERA_GENERATION_CHANGED` when that instance is not the ready generation.
-/// Absent (SDK and older clients) = accepted; the plan is still bound by [`revalidate`]: a camera
-/// restart or camera.conf change between planning and motion commit refuses it.
+/// Epoch when armd last served a detection (detection proxy): an untagged request body is
+/// accepted only while the gate has not moved since.
+static LAST_SERVED_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The detection proxy served a detection now.
+pub fn note_detection_served() { LAST_SERVED_EPOCH.store(epoch(), Ordering::Release); }
+
+/// The view a request is planned with: [`view`], then the body's `generation.instance_id` must be
+/// the view's instance (else `CAMERA_GENERATION_CHANGED`); a body without `generation` (SDK,
+/// older clients) is accepted only when no gate change happened since the last detection armd
+/// served. Every parser of a camera-geometry request calls it.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn check_request_generation(body: &serde_json::Value) -> Result<(), crate::supervisor::ArmError> {
-    let Some(want) = body.pointer("/generation/instance_id").and_then(serde_json::Value::as_str) else { return Ok(()) };
-    let current = service::installed().and_then(|s| s.observation().generation.instance_id);
-    if let Some(cur) = current {
-        if cur != want { return Err(generation_changed()); }
+pub fn bind_request(body: &serde_json::Value) -> Result<CamView, crate::supervisor::ArmError> {
+    let v = view()?;
+    if v.instance_id.is_none() { return Ok(v); }
+    match body.pointer("/generation/instance_id") {
+        Some(serde_json::Value::String(want)) => {
+            if v.accepts(Some(want)) { Ok(v) } else { Err(generation_changed()) }
+        }
+        Some(serde_json::Value::Null) | None => {
+            if LAST_SERVED_EPOCH.load(Ordering::Acquire) == v.epoch { Ok(v) } else { Err(generation_changed()) }
+        }
+        Some(_) => Err(crate::supervisor::ArmError::Rejected {
+            status: 400, code: "INVALID_COMMAND".into(), message: "generation must be {instance_id, frame_seq}".into(),
+        }),
     }
-    Ok(())
 }
 
-/// Stamp validated calibration intrinsics with the image rotation they were captured in, after
-/// [`admit_geometry`]: `capture_rotation_deg` is added only for 180 (0 is the legacy default, so
-/// files and rebot-vision requests at 0° are unchanged).
+/// `R_end_cam` in the image of `view`: the calibrated `q_end_cam` turned from its capture
+/// rotation (a preset mount is the sensor's 0), `R * diag(-1, -1, 1)` when they differ. The one
+/// conversion of every camera-frame consumer (camera model, `move_relative` frame `camera`).
+pub fn image_r_end_cam(arm: &crate::chain::ArmModel, mount: &crate::model::CameraMount, tilt_deg: f64, view: &CamView) -> crate::kinematics::Mat3 {
+    let mut rec = arm.r_end_cam(mount, tilt_deg);
+    let basis = if mount.q_end_cam.is_some() { resolve_stamp(mount.capture_rotation_deg) } else { 0 };
+    if turned(basis, view.rotation_deg) {
+        for row in &mut rec { row[0] = -row[0]; row[1] = -row[1]; }
+    }
+    rec
+}
+
+/// Stamp `capture_rotation_deg` of calibrations stored before armd recorded it: 0 unless the
+/// user confirmed 180 ([`service`]'s confirm endpoint).
+static LEGACY_ROTATION: AtomicU16 = AtomicU16::new(0);
+
+pub fn legacy_rotation() -> u16 { LEGACY_ROTATION.load(Ordering::Acquire) }
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn set_legacy_rotation(deg: u16) { LEGACY_ROTATION.store(deg, Ordering::Release); }
+
+/// A stored stamp, or the legacy rotation for a value stored without one.
+pub fn resolve_stamp(stamp: Option<u16>) -> u16 { stamp.unwrap_or_else(legacy_rotation) }
+
+/// Stamp validated calibration intrinsics with the image rotation they were captured in:
+/// `capture_rotation_deg` is added only for 180 (0 is the legacy default, so files and
+/// rebot-vision requests at 0° are unchanged).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stamp_capture(
     mut intrinsics: serde_json::Map<String, serde_json::Value>,
@@ -287,10 +349,11 @@ pub fn stamp_capture(
 }
 
 /// Capture rotation of a calibration apply from its `capture`
-/// `{rotation_deg, generations: [{instance_id, frame_seq}]}` (one generation per view): every view
-/// from one camera generation and `rotation_deg` 0 or 180, else 409 `CALIBRATION_CAPTURE_STALE`.
-/// The stamp is `rotation_deg`, never the current orientation. Without `capture` (older clients)
-/// only a ready 0° camera is accepted (stamp 0).
+/// `{rotation_deg, generations: [{instance_id, frame_seq}]}`: the rotation armd recorded for every
+/// view's instance (the client's `rotation_deg` is informative only); an instance armd did not
+/// see ready or mixed rotations ->
+/// 409 `CALIBRATION_CAPTURE_STALE`. Views of several instances at one rotation are valid. Without
+/// `capture` (older clients) only a ready 0° camera is accepted (stamp 0).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Value>) -> Result<u16, crate::supervisor::ArmError> {
     let stale = |en: &str, zh: &str| crate::supervisor::ArmError::Detailed {
@@ -298,31 +361,29 @@ pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Va
         details: Box::new(serde_json::json!({ "message_zh": zh })),
     };
     let Some(cap) = body.get("capture") else {
-        admit_geometry()?;
-        return if geometry_rotation_deg() == 0 { Ok(0) } else {
+        let v = view()?;
+        return if v.rotation_deg == 0 { Ok(0) } else {
             Err(stale("The views do not say which camera image orientation they were captured in. Capture them again.",
                 "这些视图没有记录采集时的画面方向，请重新采集。"))
         };
     };
-    let rot = match cap.get("rotation_deg").and_then(serde_json::Value::as_u64) {
-        Some(r @ (0 | 180)) => r as u16,
-        _ => return Err(stale("The views were captured in a mirrored, flipped or unknown camera image. Capture them again at 0° or 180°.",
-            "视图是在镜像、翻转或未知方向的画面中采集的。请在 0° 或 180° 下重新采集。")),
-    };
     let gens = cap.get("generations").and_then(serde_json::Value::as_array).filter(|a| !a.is_empty())
         .ok_or_else(|| stale("capture.generations must list {instance_id, frame_seq} for every view", "capture.generations 格式不对"))?;
-    let mut first: Option<&str> = None;
+    let mut rot: Option<u16> = None;
     for g in gens {
-        let Some(inst) = g.get("instance_id").and_then(serde_json::Value::as_str) else {
-            return Err(stale("A view has no camera generation. Capture the views again.", "有视图没有相机代次信息，请重新采集。"));
+        let recorded = g.get("instance_id").and_then(serde_json::Value::as_str).and_then(service::rotation_of_instance);
+        let Some(r) = recorded else {
+            return Err(stale("A view comes from a camera start armd did not see with a known image orientation. Capture the views again.",
+                "有视图来自 armd 未确认画面方向的相机启动，请重新采集。"));
         };
-        if first.is_some_and(|f| f != inst) {
-            return Err(stale("The camera restarted while the views were captured. Capture all views again.",
-                "采集视图期间相机重启过。请重新采集全部视图。"));
+        if rot.is_some_and(|x| x != r) {
+            return Err(stale("The views were captured in different image orientations. Capture all views again.",
+                "这些视图在不同的画面方向下采集，请重新采集全部视图。"));
         }
-        first = Some(inst);
+        rot = Some(r);
     }
-    Ok(rot)
+    // `capture.rotation_deg` is informative: the stamp is what armd recorded
+    Ok(rot.unwrap_or(0))
 }
 
 /// Key of the capture stamp in intrinsics objects, `camera_mount` and the grasp setup.
@@ -336,13 +397,18 @@ pub fn capture_rotation(intrinsics: Option<&serde_json::Value>) -> u16 {
         .map_or(0, |v| if v == 180 { 180 } else { 0 })
 }
 
-/// Validation of a stored capture stamp (0 or 180).
-pub fn validate_stamp(field: &str, deg: u16) -> Result<(), String> {
-    if deg == 0 || deg == 180 { Ok(()) } else { Err(format!("{field} must be 0 or 180")) }
+/// A calibration stored before armd recorded capture stamps: a calibrated mount or a principal
+/// point without `capture_rotation_deg`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn has_unstamped_calibration(mount: &crate::model::CameraMount, setup: Option<&crate::grasp::GraspSetup>) -> bool {
+    (mount.q_end_cam.is_some() && mount.capture_rotation_deg.is_none())
+        || setup.is_some_and(|s| (s.cx_px.is_some() || s.cy_px.is_some()) && s.capture_rotation_deg.is_none())
 }
 
-/// serde `skip_serializing_if` for stamps.
-pub fn is_zero_deg(v: &u16) -> bool { *v == 0 }
+/// Validation of a stored capture stamp (0 or 180; absent = legacy).
+pub fn validate_stamp(field: &str, deg: Option<u16>) -> Result<(), String> {
+    match deg { None | Some(0 | 180) => Ok(()), _ => Err(format!("{field} must be 0 or 180")) }
+}
 
 /// The observation field ([`CameraOrientationObs`]) of the installed service; None without one.
 pub fn observation() -> Option<CameraOrientationObs> {

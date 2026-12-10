@@ -29,14 +29,14 @@ async fn grasp_at_180_reaches_the_same_target_with_a_0_degree_calibration() {
         let rig = rig(setup.clone(), Truth::same(), 0.0, [0.02, -0.015], false).await;
         let s = GraspSetup { grip_pixel_norm: grip0, ..setup.clone() };
         rig.sup.inner().write().await.set_grasp_setup(s.clone());
-        let rot = image_180.then_some(armd::camera_orientation::Orientation::Deg180).or(Some(armd::camera_orientation::Orientation::Deg0));
-        armd::camera_orientation::publish_gate(rot, None, true);
+        // the camera reports a ready generation with this rotation
+        armd::camera_orientation::set_gate_for_test(if image_180 { 180 } else { 0 });
         let o = run_grasp(&rig).await;
         println!("image 180 {image_180}: {} {:?}, final xy error {:.2} mm", o.status.state, o.status.code, xy_err(&o.final_pose.p, &rig.object) * 1000.0);
         assert_holding_done(&o, &s, &rig.object, 0.004);
         finals.push(o.final_pose.p);
     }
-    armd::camera_orientation::publish_gate(Some(armd::camera_orientation::Orientation::Deg0), None, true);
+    armd::camera_orientation::disable_gate();
     SIM_IMAGE_180.store(false, Ordering::SeqCst);
     let d = ((finals[0][0] - finals[1][0]).powi(2) + (finals[0][1] - finals[1][1]).powi(2)).sqrt();
     assert!(d < 0.003, "grasp target in the base frame differs by {:.2} mm between 0° and 180°", d * 1000.0);

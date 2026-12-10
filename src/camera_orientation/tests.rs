@@ -142,24 +142,21 @@ fn apply_body(capture: serde_json::Value) -> serde_json::Map<String, serde_json:
 }
 
 #[test]
-fn calibration_capture_stamp_comes_from_the_samples_and_mixed_generations_are_refused() {
+fn calibration_capture_without_a_recorded_instance_is_stale() {
     let g = |i: &str| serde_json::json!({"instance_id": i, "frame_seq": 3});
-    // stamped with the samples' rotation even while the gate says 0
-    assert_eq!(capture_rotation_of_samples(&apply_body(serde_json::json!({"rotation_deg": 180, "generations": [g("a"), g("a")]}))).unwrap(), 180);
-    assert_eq!(capture_rotation_of_samples(&apply_body(serde_json::json!({"rotation_deg": 0, "generations": [g("b")]}))).unwrap(), 0);
     let refused = |c: serde_json::Value| match capture_rotation_of_samples(&apply_body(c)) {
         Err(crate::supervisor::ArmError::Detailed { code, .. }) => code,
         other => panic!("{other:?}"),
     };
-    assert_eq!(refused(serde_json::json!({"rotation_deg": 180, "generations": [g("a"), g("b")]})), "CALIBRATION_CAPTURE_STALE");
-    assert_eq!(refused(serde_json::json!({"rotation_deg": 90, "generations": [g("a")]})), "CALIBRATION_CAPTURE_STALE");
+    // no service: armd recorded no instance, whatever rotation the client claims
+    assert_eq!(refused(serde_json::json!({"rotation_deg": 180, "generations": [g("a")]})), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(refused(serde_json::json!({"rotation_deg": 0, "generations": []})), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(refused(serde_json::json!({"rotation_deg": 0, "generations": [{"frame_seq": 1}]})), "CALIBRATION_CAPTURE_STALE");
     // an older client without `capture`: accepted only while the camera is at 0°
     assert_eq!(capture_rotation_of_samples(&serde_json::Map::new()).unwrap(), 0);
-    publish_gate(Some(Orientation::Deg180), None, true);
+    set_gate_for_test(180);
     assert!(capture_rotation_of_samples(&serde_json::Map::new()).is_err());
-    publish_gate(Some(Orientation::Deg0), None, true);
+    disable_gate();
 }
 
 #[test]

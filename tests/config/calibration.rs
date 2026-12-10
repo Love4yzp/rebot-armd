@@ -49,9 +49,9 @@ fn quaternion_mount_equals_the_legacy_matrix_and_gives_back_the_tilt() {
 #[test]
 fn camera_model_uses_the_principal_point() {
     let setup = GraspSetup { cx_px: Some(300.0), cy_px: Some(190.0), ..Default::default() };
-    let cam = CamModel::assumed(&ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     assert_eq!((cam.cx, cam.cy), (300.0, 190.0));
-    let cam = CamModel::assumed(&ArmModel::REBOT_DEV_ARM, &GraspSetup::default(), &CameraMount::default());
+    let cam = CamModel::resolved(&ArmModel::REBOT_DEV_ARM, &GraspSetup::default(), &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     assert_eq!((cam.cx, cam.cy), (320.0, 180.0), "default: the image centre");
     assert!(GraspSetup { cx_px: Some(700.0), ..Default::default() }.validate().is_err());
     // the optional fields can be patched and unset
@@ -357,7 +357,7 @@ async fn apply_writes_vision_calibration_and_grasp_setup() {
     assert!((g.camera_tilt_deg + 15.0).abs() < 1e-3);
     assert_eq!((g.fx_px, g.fy_px, g.cx_px, g.cy_px, g.table_z_m, g.image_size_px), (831.5, 829.0, Some(318.2), Some(183.4), 0.012, [640.0, 360.0]));
     // grip pixel: armd's camera model at the look-down approach pose, on the grasp plane
-    let cam = CamModel::assumed(&ArmModel::REBOT_DEV_ARM, &g, &mount);
+    let cam = CamModel::resolved(&ArmModel::REBOT_DEV_ARM, &g, &mount, &armd::camera_orientation::CamView::sensor());
     let d = g.approach_height_m - g.grasp_height_m;
     let pc = k::mat_vec(&k::transpose(&cam.rec), &k::sub(&[d, 0.0, 0.0], &cam.offset));
     let want = [(831.5 * pc[0] / pc[2] + 318.2) / 640.0, (829.0 * pc[1] / pc[2] + 183.4) / 360.0];

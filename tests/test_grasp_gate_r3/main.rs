@@ -248,7 +248,7 @@ async fn run_r3_sim(
     overhead_depth_override: Option<OverheadDepthOverride>,
 ) -> SimRun {
     let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-    let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = cfg.arm_model.fk(&q0);
     let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q0[i] as f32 } else { 0.0 }).collect();
     let mut gcam = R3Camera::new(sup.clone(), cam.clone(), cam_cfg.clone());
@@ -355,7 +355,7 @@ async fn k1_legacy_centring_rejects_pre_settle_frame_when_http_latency_shifts_ca
     };
     let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.18]);
     let start_pose = cfg.arm_model.fk(&q0);
-    let cam_model = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam_model = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     // 64 mm wide object: refused OPENING at approach z=0.15 m, falsely passes if replaced by the
     // higher-id pre-settle start-pose frame (z=0.18 m) whose receipt-age `captured_at` was pushed
     // past the settle fence by HTTP latency while conservative `policy_captured_at` stayed before it.
@@ -442,7 +442,7 @@ async fn k1_legacy_overhead_rejects_pre_settle_frame_when_http_latency_shifts_ca
     };
     let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.18]);
     let start_pose = cfg.arm_model.fk(&q0);
-    let cam_model = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam_model = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let cam_cfg = R3CamCfg {
         object_xy: [0.30, 0.0],
         half_xy: [0.020, 0.032],

@@ -805,7 +805,7 @@ pub async fn begin_measure(source: &dyn DetectionSource) -> Result<MeasureGuard,
 }
 
 /// Camera-geometry admission under the vision lock: no camera restart in progress, and the image
-/// orientation usable ([`crate::camera_orientation::admit_geometry`]).
+/// orientation usable ([`crate::camera_orientation::view`]).
 fn camera_admission(st: &VisionUseState) -> Result<(), ArmError> {
     if st.camera_restart {
         return Err(ArmError::Detailed {
@@ -815,7 +815,7 @@ fn camera_admission(st: &VisionUseState) -> Result<(), ArmError> {
             details: Box::new(json!({"message_zh": "相机正在为画面方向重启，画面恢复后再试。"})),
         });
     }
-    crate::camera_orientation::admit_geometry()
+    crate::camera_orientation::view().map(|_| ())
 }
 
 /// Why an action of `kind` in `state` blocks a switch (None: it does not).

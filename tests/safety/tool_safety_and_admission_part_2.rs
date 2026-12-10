@@ -791,7 +791,7 @@ async fn r6_m4_startup_tool_swap_syncs_shared_camera_calibration_into_new_tool_g
 
     let mount_b = sup_b.inner().read().await.config.camera_mount.clone();
     let arm_b = sup_b.inner().read().await.config.arm_model.clone();
-    let cam_b = grasp::CamModel::assumed(&arm_b, &live_b, &mount_b);
+    let cam_b = grasp::CamModel::resolved(&arm_b, &live_b, &mount_b, &armd::camera_orientation::CamView::sensor());
     let expected_gp = calibration::grip_pixel_norm_for_tcp(&cam_b, &live_b, &tool_b.tcp_offset).unwrap();
     assert!(
         (live_b.grip_pixel_norm[0] - expected_gp[0]).abs() < 1e-6

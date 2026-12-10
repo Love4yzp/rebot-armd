@@ -374,7 +374,7 @@ fn num(o: &Map<String, Value>, key: &str, default: f64, lo: f64, hi: f64) -> Res
 pub fn parse_request(body: &Value) -> Result<Request, ArmError> {
     let empty = Map::new();
     let o = match body { Value::Null => &empty, Value::Object(o) => o, _ => return Err(invalid("Command body must be an object")) };
-    const KEYS: [&str; 14] = ["label", "min_score", "target", "motion", "axes", "views", "baseline_m", "speed_scale", "return_to_start", "debug", "pose_refine", "settle_min_s", "settle_dwell_s", "max_height_m"];
+    const KEYS: [&str; 15] = ["label", "min_score", "target", "motion", "axes", "views", "baseline_m", "speed_scale", "return_to_start", "debug", "pose_refine", "settle_min_s", "settle_dwell_s", "max_height_m", "generation"];
     if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) { return Err(invalid(format!("unknown field {k} ({})", KEYS.join(", ")))); }
     let label = match o.get("label") {
         None | Some(Value::Null) => None,
@@ -643,7 +643,7 @@ pub fn prepare_from_snapshot(
         crate::model::PlanningScope::arm_only(&snap.env.config),
         Some(0.0),
     )?;
-    let cam = CamModel::assumed(&snap.env.config.arm_model, &setup, &snap.env.config.camera_mount);
+    let cam = CamModel::resolved(&snap.env.config.arm_model, &setup, &snap.env.config.camera_mount, &crate::camera_orientation::bind_request(body)?);
     let vmin = snap
         .env
         .planning_limits(None)
@@ -756,7 +756,7 @@ async fn begin_executor_inner(
         deadline: now + DEFAULT_ACTION_DEADLINE,
     };
     let vision_guard = crate::vision_detector::begin_vision_action(source.as_ref()).await?;
-    crate::camera_orientation::revalidate(plan.cam.generation)?;
+    plan.cam.view.still_current()?;
     let (id, _req_id, ack_guard) = crate::macro_action::begin_macro_executor_with_barrier(
         sup,
         &action_stamp,
@@ -2041,6 +2041,7 @@ async fn run(
     deadline: Instant,
 ) {
     use crate::rt_core::requests::actions::{FinishState, HeldUpdate};
+    let src: Arc<dyn DetectionSource> = crate::camera_orientation::bind_action(id, plan.cam.view.clone(), src);
     let ctx = MacroCtx {
         sup: sup.clone(), id, stamp,
         deadline,
@@ -2390,7 +2391,7 @@ mod tests {
     fn orbit_keeps_the_pivot_on_the_same_pixel_and_the_distance() {
         let arm = crate::chain::ArmModel::default();
         let setup = GraspSetup::default();
-        let cam = CamModel::assumed(&arm, &setup, &crate::model::CameraMount::default());
+        let cam = CamModel::resolved(&arm, &setup, &crate::model::CameraMount::default(), &crate::camera_orientation::CamView::sensor());
         let pose = arm.fk(&[0.0, -1.167, -1.565, 1.435, 0.0, 0.0]);
         let c0 = camera_at(&cam, &pose);
         let centre = [cam.cx + 20.0, cam.cy + 10.0];
@@ -2415,7 +2416,7 @@ mod tests {
     #[test]
     fn view_poses_orbit_on_two_axes_and_translate() {
         let arm = crate::chain::ArmModel::default();
-        let cam = CamModel::assumed(&arm, &GraspSetup::default(), &crate::model::CameraMount::default());
+        let cam = CamModel::resolved(&arm, &GraspSetup::default(), &crate::model::CameraMount::default(), &crate::camera_orientation::CamView::sensor());
         let pose = arm.fk(&[0.0, -1.167, -1.565, 1.435, 0.0, 0.0]);
         let c0 = camera_at(&cam, &pose);
         let centre = [cam.cx, cam.cy];
@@ -2452,7 +2453,7 @@ mod tests {
     fn joint_errors_in_pixels() {
         let arm = crate::chain::ArmModel::default();
         let setup = GraspSetup { fx_px: 804.0, fy_px: 804.0, ..GraspSetup::default() };
-        let cam = CamModel::assumed(&arm, &setup, &crate::model::CameraMount::default());
+        let cam = CamModel::resolved(&arm, &setup, &crate::model::CameraMount::default(), &crate::camera_orientation::CamView::sensor());
         let q0 = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0];
         let c0 = camera_at(&cam, &arm.fk(&q0));
         let z = 0.45;
@@ -2487,7 +2488,7 @@ mod tests {
         inner.safety.set_torque(true).unwrap();
         inner.is_torqued = true;
         let setup = inner.grasp_setup().expect("grasp setup");
-        let cam = CamModel::assumed(&config.arm_model, &setup, &config.camera_mount);
+        let cam = CamModel::resolved(&config.arm_model, &setup, &config.camera_mount, &crate::camera_orientation::CamView::sensor());
         let pose0 = config.arm_model.fk_f32(&start).unwrap();
         let pivot = cam.plane_point(&pose0, [cam.cx, cam.cy], setup.table_z_m + LOOK_AT_ABOVE_TABLE_M).unwrap();
         let cam0 = camera_at(&cam, &pose0);
@@ -2819,7 +2820,7 @@ mod tests {
 
         let arm = crate::chain::ArmModel::default();
         let setup = GraspSetup { image_size_px: [w as f64, h as f64], fx_px: fx, fy_px: fy, cx_px: Some(cx), cy_px: Some(cy), ..GraspSetup::default() };
-        let cam = CamModel::assumed(&arm, &setup, &crate::model::CameraMount::default());
+        let cam = CamModel::resolved(&arm, &setup, &crate::model::CameraMount::default(), &crate::camera_orientation::CamView::sensor());
         let plan = Plan {
             request: parse_request(&Value::Null).unwrap(),
             boot_id: 1,

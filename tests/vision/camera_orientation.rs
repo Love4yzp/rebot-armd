@@ -155,6 +155,10 @@ impl Rig {
         }
         panic!("never ready: {}", self.get().await);
     }
+    /// Monitor steps until the service sees the generation (ready or not).
+    async fn settle_state(&self) {
+        for _ in 0..5 { self.svc.monitor_once().await; }
+    }
     async fn until_state(&self, state: &str) -> Value {
         for _ in 0..300 {
             let v = self.get().await;
@@ -207,7 +211,7 @@ async fn file_content_alone_never_opens_the_gate() {
     let r = rig_with(Some("CAM_ROTATION=0\n"), OperatorAuth::disabled(), |_| {}).await;
     // started, no vision report yet: closed
     assert_eq!(r.get().await["state"], "restarting");
-    assert_eq!(code(co::admit_geometry().unwrap_err()), "VISION_UNAVAILABLE");
+    assert_eq!(code(co::view().map(|_| ()).unwrap_err()), "VISION_UNAVAILABLE");
     // a report without frames advancing since armd first saw the instance: still closed
     r.vision.set(|s| s.frames = false);
     r.svc.monitor_once().await;
@@ -215,7 +219,7 @@ async fn file_content_alone_never_opens_the_gate() {
     assert_eq!(r.get().await["state"], "restarting");
     r.vision.set(|s| s.frames = true);
     r.settle().await;
-    assert!(co::admit_geometry().is_ok());
+    assert!(co::view().map(|_| ()).is_ok());
 }
 
 #[tokio::test]
@@ -228,7 +232,7 @@ async fn a_new_instance_with_zero_frames_is_not_ready() {
     let g = r.until_state("failed").await;
     assert_eq!((g["code"].as_str(), g["applied"].clone()), (Some("VISION_RESTART_TIMEOUT"), Value::Null));
     assert!(t0.elapsed() < Duration::from_millis(1500), "one budget: {:?}", t0.elapsed());
-    assert_eq!(code(co::admit_geometry().unwrap_err()), "VISION_UNAVAILABLE");
+    assert_eq!(code(co::view().map(|_| ()).unwrap_err()), "VISION_UNAVAILABLE");
     // frames arrive later: the monitor sees the generation and opens the gate
     r.vision.set(|s| s.frames = true);
     let g = r.settle().await;
@@ -258,7 +262,7 @@ async fn apply_restarts_vision_and_refuses_camera_work_and_stale_plans_meanwhile
     let _s = SERIAL.lock().await;
     let r = rig(Some("# console\nCAM_MIRROR=0\nFOO=1\n"), OperatorAuth::disabled()).await;
     let rev0 = r.get().await["revision"].as_u64().unwrap();
-    let planned_at = co::generation_token();
+    let planned_at = co::view().unwrap();
     let old_instance = r.get().await["generation"]["instance_id"].as_str().unwrap().to_string();
     r.vision.set(|s| s.hold = true);
     let (s, v) = r.set(json!(180)).await;
@@ -272,12 +276,15 @@ async fn apply_restarts_vision_and_refuses_camera_work_and_stale_plans_meanwhile
     r.vision.release.add_permits(1);
     let g = r.until_state("ready").await;
     assert_eq!(g["applied"].as_str(), Some("deg180"));
-    assert_eq!(co::geometry_rotation_deg(), 180);
-    // a plan made before the restart, or a box from the old instance, is refused at commit
-    assert_eq!(code(co::revalidate(planned_at).unwrap_err()), "CAMERA_GENERATION_CHANGED");
-    assert_eq!(code(co::revalidate_request(co::generation_token(), Some(&old_instance)).unwrap_err()), "CAMERA_GENERATION_CHANGED");
-    assert!(co::revalidate_request(co::generation_token(), g["generation"]["instance_id"].as_str()).is_ok());
-    assert!(co::revalidate_request(co::generation_token(), None).is_ok());
+    assert_eq!(co::view().unwrap().rotation_deg, 180);
+    // a plan made before the restart, or a box from the old instance, is refused
+    assert_eq!(code(planned_at.still_current().unwrap_err()), "CAMERA_GENERATION_CHANGED");
+    assert_eq!(code(co::bind_request(&json!({"generation": {"instance_id": old_instance}})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
+    assert!(co::bind_request(&json!({"generation": {"instance_id": g["generation"]["instance_id"]}})).is_ok());
+    // untagged (SDK): only while no camera change happened since the last served detection
+    assert_eq!(code(co::bind_request(&json!({})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
+    co::note_detection_served();
+    assert!(co::bind_request(&json!({})).is_ok());
     let (s, v) = r.set(json!(180)).await;
     assert_eq!((s, v["state"].as_str()), (200, Some("ready")), "{v}");
 }
@@ -354,7 +361,7 @@ async fn external_edits_close_the_gate_supersede_an_apply_and_mirror_refuses() {
     std::fs::write(&r.conf, "# touched\nCAM_ROTATION=0\n").unwrap();
     let g = r.get().await;
     assert_eq!((g["revision"].as_u64(), g["state"].as_str(), g["source"].as_str()), (Some(rev0 + 1), Some("restarting"), Some("external")));
-    assert_eq!(code(co::admit_geometry().unwrap_err()), "VISION_UNAVAILABLE");
+    assert_eq!(code(co::view().map(|_| ()).unwrap_err()), "VISION_UNAVAILABLE");
     // an apply overtaken by an external edit during the restart: restarts once more for it
     r.vision.set(|s| s.hold = true);
     assert_eq!(r.set(json!(180)).await.0, 202);
@@ -368,7 +375,7 @@ async fn external_edits_close_the_gate_supersede_an_apply_and_mirror_refuses() {
     // mirror-only set elsewhere: refused with the orientation named
     std::fs::write(&r.conf, "CAM_MIRROR=1\n").unwrap();
     assert_eq!(r.get().await["effective"].as_str(), Some("mirrored"));
-    match co::admit_geometry().unwrap_err() {
+    match co::view().map(|_| ()).unwrap_err() {
         armd::supervisor::ArmError::Detailed { code, details, .. } => {
             assert_eq!(code, "CAMERA_ORIENTATION_UNSUPPORTED");
             assert_eq!(details["effective"], "mirrored");
@@ -411,4 +418,179 @@ fn the_restart_command_runs_without_operator_credentials() {
     let env = std::fs::read_to_string(&out).unwrap();
     assert!(!env.contains("OPERATOR") && !env.contains("4321") && !env.contains("secret-token"), "{env}");
     assert!(env.contains("PATH="), "{env}");
+}
+
+// ---- CO-D2: bound sources, parsers, confirmation, disabled service, detached restart ----
+
+/// A detection source whose frames name a settable rebot-vision instance.
+struct InstanceSource { instance: Mutex<Option<String>>, delivered: Mutex<Vec<Option<String>>> }
+
+impl DetectionSource for InstanceSource {
+    fn inference_enabled(&self) -> BoxFuture<'_, Result<bool, String>> { Box::pin(async { Ok(false) }) }
+    fn set_inference(&self, _enabled: bool) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+    fn next_frame(&self, _after: Option<u64>, _wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+        let inst = self.instance.lock().unwrap().clone();
+        self.delivered.lock().unwrap().push(inst.clone());
+        Box::pin(async move {
+            Ok(Some(DetectionFrame { frame_id: 1, captured_at: Instant::now(), policy_captured_at: None, image_size_px: [640.0, 360.0],
+                detections: Vec::new(), depth: None, model_generation: None, instance_id: inst }))
+        })
+    }
+    fn mode_info(&self) -> BoxFuture<'_, Result<ModeInfo, String>> { Box::pin(async { Ok(ModeInfo::parse(None)) }) }
+}
+
+#[tokio::test]
+async fn a_frame_of_another_instance_never_reaches_a_bound_model_and_stops_the_action() {
+    let _s = SERIAL.lock().await;
+    let r = rig(None, OperatorAuth::disabled()).await;
+    let view = co::view().unwrap();
+    assert_eq!(view.instance_id.as_deref(), Some("i1"));
+    let src = Arc::new(InstanceSource { instance: Mutex::new(Some("i1".into())), delivered: Mutex::new(Vec::new()) });
+    let bound = co::bind_action(4242, view.clone(), src.clone());
+    assert!(bound.next_frame(None, 0).await.unwrap().is_some());
+    assert!(co::action_check(4242).is_ok());
+    // vision crashed and came back between two monitor polls: its first frame reaches the action
+    *src.instance.lock().unwrap() = Some("i9".into());
+    let e = bound.next_frame(None, 0).await.unwrap_err();
+    assert!(e.starts_with("CAMERA_GENERATION_CHANGED"), "{e}");
+    // the gate closed at once: the action's MacroCtx check fails, new plans are refused
+    assert_eq!(co::action_check(4242).unwrap_err().0, "CAMERA_GENERATION_CHANGED");
+    assert_eq!(code(co::view().unwrap_err()), "VISION_UNAVAILABLE");
+    // a frame without an instance while the view names one is refused too
+    *src.instance.lock().unwrap() = None;
+    assert!(bound.next_frame(None, 0).await.is_err());
+    drop(bound);
+    assert!(co::action_check(4242).is_ok(), "binding ends with the source");
+    r.vision.set(|s| s.instance += 1);
+    r.settle().await;
+}
+
+#[tokio::test]
+async fn cockpit_bodies_with_generation_pass_the_real_parsers_and_a_closed_gate_refuses() {
+    let _s = SERIAL.lock().await;
+    let r = rig(None, OperatorAuth::disabled()).await;
+    let g = r.get().await["generation"].clone();
+    // bodies as the cockpit sends them (amendment 3)
+    let multiview = json!({"label": "cup", "target": {"box_norm": [0.4, 0.4, 0.6, 0.6], "frame_id": 7}, "speed_scale": 0.3, "generation": g});
+    let measure = json!({"label": "cup", "pipelines": ["yolo", "depth"], "generation": g});
+    let grasp = json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "frame_id": 7, "generation": g});
+    assert!(armd::measure_multiview::parse_request(&multiview).is_ok());
+    assert!(armd::depth_measure::parse_request(&measure).is_ok());
+    assert!(armd::grasp::parse_grasp(&grasp, &armd::grasp::GraspSetup::default()).is_ok());
+    for body in [&multiview, &measure, &grasp] { assert!(co::bind_request(body).is_ok(), "{body}"); }
+    // closed gate: every camera-geometry entry refuses
+    r.vision.set(|s| s.hold = true);
+    assert_eq!(r.set(json!(180)).await.0, 202);
+    for body in [&multiview, &measure, &grasp] { assert_eq!(code(co::bind_request(body).unwrap_err()), "VISION_UNAVAILABLE"); }
+    assert!(armd::motion::parse_move_relative(&json!({"frame": "camera", "d": [0.01, 0.0, 0.0]})).is_err());
+    assert!(armd::motion::parse_move_relative(&json!({"frame": "base", "d": [0.01, 0.0, 0.0]})).is_ok());
+    let (s, v) = r.post("/api/v1/grasp/measure", Some(measure.clone()), None).await;
+    assert_eq!((s, v["code"].as_str()), (503, Some("VISION_UNAVAILABLE")), "{v}");
+    r.vision.release.add_permits(1);
+    r.until_state("ready").await;
+    // the old generation's boxes are refused after the restart
+    for body in [&multiview, &measure, &grasp] { assert_eq!(code(co::bind_request(body).unwrap_err()), "CAMERA_GENERATION_CHANGED"); }
+}
+
+#[tokio::test]
+async fn an_unstamped_calibration_at_180_waits_for_confirmation() {
+    let _s = SERIAL.lock().await;
+    let marker = tempfile::tempdir().unwrap();
+    let marker_path = marker.path().join("camera-orientation.migrated");
+    let mp = marker_path.clone();
+    let r = rig_with(Some("CAM_ROTATION=180\n"), OperatorAuth::disabled(), move |s| s.marker_path = mp).await;
+    r.svc.check_legacy_calibration(true);
+    r.settle_state().await;
+    let g = r.get().await;
+    assert_eq!((g["state"].as_str(), g["code"].as_str(), g["applied"].as_str()), (Some("ready"), Some("CALIBRATION_ORIENTATION_UNCONFIRMED"), Some("deg180")));
+    assert_eq!(code(co::view().unwrap_err()), "CALIBRATION_ORIENTATION_UNCONFIRMED");
+    assert!(!marker_path.exists());
+    // "the grip marker sits on the jaws": the calibration was made in this 180° image
+    let (s, v) = r.post("/api/v1/vision/orientation/confirm", Some(json!({"calibration_rotation": 180})), None).await;
+    assert!((200..300).contains(&s), "{s} {v}");
+    assert_eq!(std::fs::read_to_string(&marker_path).unwrap().trim(), "180");
+    let view = co::view().unwrap();
+    assert_eq!((view.rotation_deg, co::legacy_rotation()), (180, 180));
+    // an unstamped calibrated mount is not turned at 180: the model is the calibrated one
+    let mount = armd::model::CameraMount { q_end_cam: Some([std::f64::consts::FRAC_1_SQRT_2, 0.0, std::f64::consts::FRAC_1_SQRT_2, 0.0]), ..Default::default() };
+    let arm = armd::chain::ArmModel::REBOT_DEV_ARM;
+    let raw = arm.r_end_cam(&mount, 0.0);
+    assert_eq!(co::image_r_end_cam(&arm, &mount, 0.0, &view), raw);
+    assert!(r.get().await["code"].is_null());
+    co::disable_gate();
+}
+
+#[tokio::test]
+async fn without_the_flag_there_is_no_capability_and_the_routes_answer_404() {
+    let _s = SERIAL.lock().await;
+    // a process with no installed service (nextest runs every test in its own process)
+    assert!(co::installed().is_none());
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let deps = GraspDeps { source: Arc::new(NoDetector), setup_path: None };
+    let router = armd::api::create_router_with(sup, armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), deps, OperatorAuth::disabled());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    assert_eq!(reqwest::get(format!("http://{addr}/api/v1/vision/orientation")).await.unwrap().status().as_u16(), 404);
+    let post = reqwest::Client::new().post(format!("http://{addr}/api/v1/vision/orientation")).json(&json!({"rotation": 180})).send().await.unwrap();
+    assert_eq!(post.status().as_u16(), 404);
+    let schema: Value = reqwest::get(format!("http://{addr}/api/v1/observation/schema")).await.unwrap().json().await.unwrap();
+    assert!(schema["capabilities"]["camera_orientation"].is_null(), "{}", schema["capabilities"]);
+    // camera geometry keeps the static view (mock, sim)
+    assert_eq!(co::view().unwrap(), co::CamView::sensor());
+}
+
+#[tokio::test]
+async fn a_restart_command_outliving_the_budget_is_not_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let done = dir.path().join("done");
+    let script = dir.path().join("restart.sh");
+    std::fs::write(&script, format!("#!/bin/sh\nsleep 0.6\ntouch {}\n", done.display())).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let v = co::HttpVision { upstream: armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), restart_cmd: vec![script.display().to_string()] };
+    let e = v.restart(Duration::from_millis(150)).await.unwrap_err();
+    assert!(e.contains("still running"), "{e}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(done.exists(), "the init script ran to its end after armd stopped waiting");
+}
+
+#[tokio::test]
+async fn calibration_stamps_come_from_armds_instance_record() {
+    let _s = SERIAL.lock().await;
+    let r = rig(None, OperatorAuth::disabled()).await;
+    let cap = |c: Value| co::capture_rotation_of_samples(json!({"capture": c}).as_object().unwrap());
+    let g = |i: &str| json!({"instance_id": i, "frame_seq": 4});
+    // i1 was ready at 0°: the client's rotation_deg is informative only
+    assert_eq!(cap(json!({"rotation_deg": 180, "generations": [g("i1")]})).unwrap(), 0);
+    assert_eq!(r.set(json!(180)).await.0, 202);
+    r.until_state("ready").await; // i2 at 180°
+    assert_eq!(cap(json!({"rotation_deg": 180, "generations": [g("i2")]})).unwrap(), 180);
+    // views of both rotations (a loaded session plus new views) are refused; unseen instance too
+    assert_eq!(code(cap(json!({"rotation_deg": 180, "generations": [g("i1"), g("i2")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
+    assert_eq!(code(cap(json!({"rotation_deg": 180, "generations": [g("i7")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
+    // views of several instances at one rotation are valid
+    r.vision.set(|s| s.instance += 1); // vision restarted by its runner, same file: i3 at 180°
+    r.settle().await;
+    assert_eq!(cap(json!({"rotation_deg": 180, "generations": [g("i2"), g("i3")]})).unwrap(), 180);
+}
+
+#[tokio::test]
+async fn an_edit_by_the_console_restarts_vision_only_when_no_camera_work_runs() {
+    let _s = SERIAL.lock().await;
+    let r = rig(Some("CAM_ROTATION=0\n"), OperatorAuth::disabled()).await;
+    // K92 with armd alive writes camera.conf only (armd's CLI writer, same flock)
+    assert_eq!(co::conf::cli_main(&["set-rotation".into(), "180".into(), "--path".into(), r.conf.display().to_string()]), 0);
+    let g0 = r.get().await; // the watcher's rescan
+    assert_eq!(g0["source"], "external");
+    assert_eq!(code(co::view().unwrap_err()), "VISION_UNAVAILABLE");
+    {
+        let _measuring = armd::vision_detector::measure_in_flight(); // camera work started before the edit
+        r.svc.monitor_once().await;
+        assert_eq!(r.vision.restarts(), 0, "never under running camera work");
+    }
+    r.svc.monitor_once().await;
+    let g = r.until_state("ready").await;
+    assert_eq!((g["applied"].as_str(), g["source"].as_str()), (Some("deg180"), Some("external")));
+    assert_eq!(r.vision.restarts(), 1);
+    assert!(g["seq"].as_u64().unwrap() > 0);
 }

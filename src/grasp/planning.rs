@@ -39,9 +39,9 @@ pub struct GraspRequest {
     pub approach: crate::backlash::Request,
     /// Optional server-issued `measurement_ref` from `/api/v1/action/measure_multiview`.
     pub measurement_ref: Option<String>,
-    /// Camera generation token at parse and the request's `generation.instance_id`
-    /// (`crate::camera_orientation::revalidate_request` at motion commit).
-    pub camera: (u64, Option<String>),
+    /// The camera view the request is planned with (`crate::camera_orientation::bind_request`):
+    /// every camera model and frame of the grasp belongs to it.
+    pub view: crate::camera_orientation::CamView,
 }
 
 /// Body of `/api/v1/action/grasp`: `{label, box_norm, frame_id?, ts_ms?, task?, overrides?, tag?}`.
@@ -104,7 +104,7 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         planner_source: resolved.source,
         approach,
         measurement_ref,
-        camera: (crate::camera_orientation::generation_token(), body.pointer("/generation/instance_id").and_then(Value::as_str).map(str::to_string)),
+        view: crate::camera_orientation::CamView::sensor(),
     })
 }
 
@@ -358,7 +358,7 @@ fn binding_ctx_from_env(
     epoch: u64,
     explicit_lease_gen: Option<u64>,
 ) -> super::multiview::BindingContext {
-    let cam = CamModel::assumed(&pending.input.arm, &pending.request.setup, &pending.input.cam);
+    let cam = CamModel::resolved(&pending.input.arm, &pending.request.setup, &pending.input.cam, &pending.request.view);
     let pose_end = pending.input.arm.fk(&pending.input.q0);
     let lease_generation = explicit_lease_gen.or_else(|| {
         (owner.authority.lease_generation != 0).then_some(owner.authority.lease_generation)
@@ -481,7 +481,8 @@ fn prepare_from_env_parts(
         };
         policy.open_rad
     };
-    let request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
+    let mut request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
+    request.view = crate::camera_orientation::bind_request(body)?;
     let adaptive = request.planner == Planner::Adaptive;
     let source = request.planner_source;
     check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
@@ -676,7 +677,7 @@ fn plan_suction_top_down(
     };
     let s = &request.setup;
     let spec = s.suction_spec();
-    let cam = CamModel::assumed(&input.arm, s, &input.cam);
+    let cam = CamModel::resolved(&input.arm, s, &input.cam, &request.view);
     let base_env = super::envelope_with_contact(input.ws.as_ref(), &input.cam, &cam.rec, physical_contact_end_m);
     let full_env = suction_full_envelope(&base_env, &input.tcp_offset, &spec);
     let rigid_env = suction_rigid_envelope(&base_env, &input.tcp_offset, &spec);
@@ -1126,6 +1127,7 @@ pub async fn dry_run_task_with_context(
     body: &Value,
     log_ctx: crate::grasp_select::SelectionLogContext,
 ) -> DryRun {
+    let epoch0 = crate::camera_orientation::epoch();
     let DryRunPlanResult {
         mut reachable,
         mut code,
@@ -1203,6 +1205,11 @@ pub async fn dry_run_task_with_context(
                 }
             }
         }
+    }
+    // the reply is valid only for the camera generation it was planned with
+    if reachable && crate::camera_orientation::epoch() != epoch0 {
+        let e = crate::camera_orientation::generation_changed();
+        (reachable, code, message) = (false, Some(crate::camera_orientation::CODE_GENERATION_CHANGED.into()), Some(e.to_string()));
     }
     DryRun {
         reachable,
@@ -1302,9 +1309,6 @@ async fn dry_run_plan(
             Err(e) => Err(e),
         };
     let pending_res = pending_res.and_then(|p| {
-        // after the body checks: the camera image orientation refuses like a live grasp
-        crate::camera_orientation::admit_geometry()?;
-        crate::camera_orientation::check_request_generation(body)?;
         if p.suction {
             check_suction_tool_io_ready(supervisor)?;
         }

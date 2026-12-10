@@ -208,7 +208,7 @@ pub fn prepare_from_snapshot(
     let base_table_clearance = match (snap.env.workspace_policy.as_ref(), gs) {
         (Some(w), gs_opt) => {
             let rec = gs_opt
-                .map(|s| crate::grasp::CamModel::assumed(&snap.env.config.arm_model, s, &snap.env.config.camera_mount).rec)
+                .map(|s| crate::grasp::CamModel::resolved(&snap.env.config.arm_model, s, &snap.env.config.camera_mount, &crate::camera_orientation::CamView::sensor()).rec)
                 .unwrap_or_else(|| crate::kinematics::rpy_to_r(0.0, 0.0, f64::from(snap.env.config.camera_mount.rot_deg).to_radians()));
             let pts = crate::grasp::envelope_with_contact(
                 Some(w),
@@ -222,7 +222,7 @@ pub fn prepare_from_snapshot(
             Some((pts, bound))
         }
         (None, Some(s)) => {
-            let rec = crate::grasp::CamModel::assumed(&snap.env.config.arm_model, s, &snap.env.config.camera_mount).rec;
+            let rec = crate::grasp::CamModel::resolved(&snap.env.config.arm_model, s, &snap.env.config.camera_mount, &crate::camera_orientation::CamView::sensor()).rec;
             let pts = crate::grasp::envelope_with_contact(
                 None,
                 &snap.env.config.camera_mount,

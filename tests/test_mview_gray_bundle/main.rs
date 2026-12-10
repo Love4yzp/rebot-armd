@@ -121,7 +121,7 @@ async fn run_one(debug: bool, settle_min_s: Option<f64>, idle_tick: Duration) ->
     let mut config = ArmConfig::rebot_dm();
     config.lease_timeout_ms = 120_000;
     let setup = SupervisorInner::new(config.clone()).grasp_setup().unwrap();
-    let cam = CamModel::assumed(&config.arm_model, &setup, &config.camera_mount);
+    let cam = CamModel::resolved(&config.arm_model, &setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let pose = config.arm_model.fk_f32(&START).unwrap();
     let look = cam.plane_point(&pose, [cam.cx, cam.cy], setup.table_z_m).unwrap();
     let sup = Arc::new(ArmSupervisor::new(config));

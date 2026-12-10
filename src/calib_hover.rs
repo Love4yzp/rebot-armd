@@ -143,6 +143,8 @@ pub struct HoverJob {
 #[derive(Debug, Clone)]
 pub struct HoverPlan {
     pub job: HoverJob,
+    /// Camera generation of the board marker pixels (`crate::camera_orientation`).
+    pub view: crate::camera_orientation::CamView,
     pub epoch: u64,
     pub workspace_revision: u64,
     pub calibration_revision: u64,
@@ -193,7 +195,7 @@ pub fn prepare_from_snapshot(
     epoch: u64,
 ) -> Result<HoverPlan, ArmError> {
     // the board markers are camera pixels: refused while the image is mirrored / restarting
-    crate::camera_orientation::admit_geometry()?;
+    let view = crate::camera_orientation::view()?;
     if epoch != snap.owner.authority.epoch {
         return Err(crate::safety::SafetyError::EpochMismatch {
             expected: snap.owner.authority.epoch,
@@ -346,6 +348,7 @@ pub fn prepare_from_snapshot(
         + (p.discard + p.frames) as f64 * (TRIGGER_WAIT_MS as f64 / 1000.0 + 0.5) + 3.0 * crate::motion::SETTLE_MAX_S;
     let pending = job.points.iter().filter(|q| q.state == "pending").count() as f64;
     Ok(HoverPlan {
+        view,
         job,
         epoch,
         workspace_revision: snap.env.workspace_revision,
@@ -614,10 +617,11 @@ async fn measured(ctx: &MacroCtx) -> (Vec<f32>, bool) {
 }
 
 /// One ArUco trigger: (frame_id, board markers, image size).
-async fn trigger(up: &crate::api::proxy::DetectorUpstream) -> Result<Option<(u64, Value, [f64; 2])>, String> {
+async fn trigger(up: &crate::api::proxy::DetectorUpstream, view: &crate::camera_orientation::CamView) -> Result<Option<(u64, Value, [f64; 2])>, String> {
     let body = json!({"pipelines": ["aruco"], "wait_ms": TRIGGER_WAIT_MS}).to_string();
     let (status, v) = crate::api::proxy::request_status_json(up, "POST", "/api/trigger", Some(body.as_bytes()), Duration::from_millis(TRIGGER_WAIT_MS + 1500)).await?;
     if !status.is_success() { return Err(format!("rebot-vision trigger returned {status}")); }
+    crate::camera_orientation::check_frame(view, v.get("instance_id").and_then(Value::as_str))?;
     if v.get("timeout").and_then(Value::as_bool) == Some(true) || v.get("success").and_then(Value::as_bool) == Some(false) { return Ok(None); }
     let Some(frame_id) = v.get("frame_id").and_then(Value::as_u64) else { return Ok(None); };
     let size = [v.get("width").and_then(Value::as_f64).unwrap_or(640.0), v.get("height").and_then(Value::as_f64).unwrap_or(360.0)];
@@ -660,7 +664,10 @@ async fn capture(ctx: &MacroCtx, plan: &HoverPlan, point: &mut HoverPoint, up: &
     for _ in 0..MAX_TRIGGERS {
         if point.observations.len() >= p.frames { break; }
         recheck(ctx, plan).await?;
-        let got = trigger(up).await.map_err(|e| fail("VISION_UNREACHABLE", e))?;
+        let got = trigger(up, &plan.view).await.map_err(|e| {
+            let gen = e.starts_with(crate::camera_orientation::CODE_GENERATION_CHANGED);
+            fail(if gen { crate::camera_orientation::CODE_GENERATION_CHANGED } else { "VISION_UNREACHABLE" }, e)
+        })?;
         let Some((frame_id, markers, image_size)) = got else { continue; };
         if last.is_some_and(|l| frame_id <= l) { continue; }
         last = Some(frame_id);
@@ -739,6 +746,7 @@ async fn run(
         timeout_code: "HOVER_TIMEOUT",
         timeout_message: "the hovers did not finish within their time bound".into(),
     };
+    let _camera = crate::camera_orientation::bind_view(id, plan.view.clone());
     let t0 = Instant::now();
     let mut job = plan.job.clone();
     let total = job.points.iter().filter(|p| p.state == "pending").count().max(1) as f32;

@@ -351,7 +351,7 @@ impl Drop for Rig {
 /// Camera model, start pose and where the image centre meets the table.
 fn geometry(config: &ArmConfig) -> (CamModel, Pose, [f64; 3]) {
     let setup = SupervisorInner::new(config.clone()).grasp_setup().expect("grasp setup");
-    let cam = CamModel::assumed(&config.arm_model, &setup, &config.camera_mount);
+    let cam = CamModel::resolved(&config.arm_model, &setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let pose = config.arm_model.fk_f32(&START).unwrap();
     let look = cam.plane_point(&pose, [cam.cx, cam.cy], setup.table_z_m).expect("the start view sees the table");
     (cam, pose, look)

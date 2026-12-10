@@ -543,7 +543,7 @@ fn test_so_arm_default_grasp_no_workspace_violation() {
     for profile in ["profiles/so_arm101.json", "profiles/so_arm100.json"] {
         let config = ArmConfig::from_profile_file(profile).expect("profile loads");
         let setup = config.grasp.as_ref().expect("grasp setup exists");
-        let cam = grasp::CamModel::assumed(&config.arm_model, setup, &config.camera_mount);
+        let cam = grasp::CamModel::resolved(&config.arm_model, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
         let pts = grasp::envelope(config.workspace.as_ref(), &config.camera_mount, &cam.rec);
 
         // 1. Check points are all behind or at TCP (x <= 0) in tool frame
@@ -614,7 +614,7 @@ fn test_so_arm_default_grasp_no_workspace_violation() {
 fn test_5dof_grasp_off_axis_yaw_free_orchestrator_and_plan() {
     let config = load_so101_config();
     let setup = config.grasp.as_ref().expect("grasp setup exists");
-    let _cam = grasp::CamModel::assumed(&config.arm_model, setup, &config.camera_mount);
+    let _cam = grasp::CamModel::resolved(&config.arm_model, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let target = [0.20, 0.06, setup.table_z_m + setup.grasp_height_m];
 
     // 1. Initial downward solve at approach height for off-axis target
@@ -853,7 +853,7 @@ fn test_5dof_grasp_plan_from_tilted_scan_to_off_axis_target_no_branch_flip() {
         grasp.acquire_camera_down = armd::grasp::AcquireCameraDown::Auto;
     }
     let setup = config.grasp.as_ref().expect("grasp setup exists");
-    let cam = grasp::CamModel::assumed(&config.arm_model, setup, &config.camera_mount);
+    let cam = grasp::CamModel::resolved(&config.arm_model, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let arm = &config.arm_model;
 
     // Scan pose with tool pitched down ~45 deg (-x_tool[2] in [0.6, 0.85]):
@@ -938,7 +938,7 @@ async fn test_5dof_orchestrator_probe_lateral_returns_fallback() {
         fn next_frame(&self, _after: Option<u64>, _wait_ms: u64) -> grasp::BoxFuture<'_, Result<Option<grasp::DetectionFrame>, String>> { Box::pin(async { Ok(None) }) }
     }
 
-    let cam = grasp::CamModel::assumed(&config.arm_model, &setup, &config.camera_mount);
+    let cam = grasp::CamModel::resolved(&config.arm_model, &setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let ctx = armd::macro_action::MacroCtx {
         sup: supervisor.clone(),
         id: 1,

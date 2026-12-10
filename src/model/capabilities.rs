@@ -349,7 +349,7 @@ impl Capabilities {
             },
             policy_runtime,
             #[cfg(not(target_arch = "wasm32"))]
-            camera_orientation: Some(CameraOrientationCapability { version: crate::camera_orientation::CAPABILITY_VERSION }),
+            camera_orientation: crate::camera_orientation::enabled().then_some(CameraOrientationCapability { version: crate::camera_orientation::CAPABILITY_VERSION }),
             #[cfg(target_arch = "wasm32")]
             camera_orientation: None,
             cell: None,

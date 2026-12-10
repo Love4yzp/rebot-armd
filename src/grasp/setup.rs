@@ -46,8 +46,8 @@ pub struct GraspSetup {
     pub cy_px: Option<f64>,
     /// Image rotation (0 / 180, `crate::camera_orientation`) `cx_px`, `cy_px` and
     /// `grip_pixel_norm` were captured in; 0 when absent.
-    #[serde(skip_serializing_if = "crate::camera_orientation::is_zero_deg")]
-    pub capture_rotation_deg: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_rotation_deg: Option<u16>,
     /// Centring is done when the box centre is within this many pixels of the grip pixel ...
     pub centre_tol_px: f64,
     /// ... for this many consecutive frames.
@@ -247,7 +247,7 @@ impl Default for GraspSetup {
             fy_px: 600.0,
             cx_px: None,
             cy_px: None,
-            capture_rotation_deg: 0,
+            capture_rotation_deg: None,
             centre_tol_px: 10.0,
             stable_frames: 3,
             median_frames: 3,
@@ -433,13 +433,13 @@ impl GraspSetup {
         let Some(v) = patch.get("capture_rotation_deg") else { return Ok(self.clone()) };
         let deg = v.as_u64().filter(|d| *d == 0 || *d == 180).ok_or("capture_rotation_deg must be 0 or 180")? as u16;
         let mut out = self.clone();
-        if crate::camera_orientation::turned(self.capture_rotation_deg, deg) {
+        if crate::camera_orientation::turned(crate::camera_orientation::resolve_stamp(self.capture_rotation_deg), deg) {
             let [w, h] = out.image_size_px;
             out.cx_px = out.cx_px.map(|c| w - c);
             out.cy_px = out.cy_px.map(|c| h - c);
             out.grip_pixel_norm = out.grip_pixel_norm.map(|g| 1.0 - g);
         }
-        out.capture_rotation_deg = deg;
+        out.capture_rotation_deg = Some(deg);
         Ok(out)
     }
 

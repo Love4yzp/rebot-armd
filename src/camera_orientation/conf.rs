@@ -179,12 +179,34 @@ pub fn write_atomic_with(path: &Path, text: &[u8], dir_sync: DirSync) -> Result<
 /// [`write_atomic_with`] with the real directory fsync.
 pub fn write_atomic(path: &Path, text: &[u8]) -> Result<(), WriteError> { write_atomic_with(path, text, sync_dir) }
 
+/// Exclusive `flock` on `<camera.conf>.lock`, held by every commit (armd's service and the
+/// `camera-conf` CLI of the init script); released when dropped.
+pub struct ConfLock {
+    _file: std::fs::File,
+}
+
+pub fn lock(path: &Path) -> std::io::Result<ConfLock> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(std::path::PathBuf::from(name))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on an fd owned by `f` for its lifetime.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(ConfLock { _file: f })
+}
+
 /// Set the rotation canonically (mirror 0, flip 0) in `path`, keeping other lines. Returns the
 /// written bytes. Used by armd's API and by `armd camera-conf set-rotation` (console settings).
 pub fn set_rotation(path: &Path, rotation: u16) -> std::io::Result<Vec<u8>> {
     if rotation != 0 && rotation != 180 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "rotation must be 0 or 180"));
     }
+    let _lock = lock(path)?;
     let existing = match std::fs::read(path) {
         Ok(raw) => Some(raw),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

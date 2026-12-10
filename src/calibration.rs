@@ -461,7 +461,7 @@ impl CalibrationDeps {
 
 /// The live camera mount for a calibration: the profile mount's flip / rot_deg / body size with
 /// the calibrated offset and quaternion, tilt_deg derived from the quaternion.
-fn calibrated_mount(inner: &SupervisorInner, offset: [f32; 3], q: [f64; 4], capture_rotation_deg: u16) -> CameraMount {
+fn calibrated_mount(inner: &SupervisorInner, offset: [f32; 3], q: [f64; 4], capture_rotation_deg: Option<u16>) -> CameraMount {
     let mut m = CameraMount { offset_m: Some(offset), q_end_cam: Some(q), capture_rotation_deg, ..inner.profile_camera_mount.clone() };
     m.tilt_deg = inner.config.arm_model.mount_tilt_deg(&m) as f32;
     m
@@ -1012,13 +1012,13 @@ fn refresh_grasp_setup_camera_fields(
             setup.cy_px = Some(cy);
         }
         setup.image_size_px = IMAGE_SIZE_PX;
-        setup.capture_rotation_deg = crate::camera_orientation::capture_rotation(Some(intr));
+        setup.capture_rotation_deg = mount.capture_rotation_deg;
     }
     setup.camera_tilt_deg = f64::from(mount.tilt_deg);
     if let Some(z) = table_z_m.filter(|z| z.is_finite()) {
         setup.table_z_m = z;
     }
-    let cam = CamModel::resolved(arm_model, setup, mount, setup.capture_rotation_deg);
+    let cam = CamModel::resolved(arm_model, setup, mount, &crate::camera_orientation::CamView::capture_basis(crate::camera_orientation::resolve_stamp(setup.capture_rotation_deg)));
     if let Some(p) = grip_pixel_norm_for_tcp(&cam, setup, tcp_offset)
         .filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v)))
     {
@@ -1050,7 +1050,7 @@ struct ArmdState {
 
 pub(crate) fn mount_summary(m: &CameraMount) -> Value {
     json!({"flip": m.flip, "rot_deg": m.rot_deg, "tilt_deg": m.tilt_deg, "offset_m": m.offset_m, "q_end_cam": m.q_end_cam,
-        "capture_rotation_deg": m.capture_rotation_deg})
+        "capture_rotation_deg": crate::camera_orientation::resolve_stamp(m.capture_rotation_deg)})
 }
 
 // ---- rebot-vision ----
@@ -1351,7 +1351,7 @@ fn calibrated_mount_from_published(
     pub_cfg: &crate::rt_core::requests::config::PublishedConfig,
     offset: [f32; 3],
     q: [f64; 4],
-    capture_rotation_deg: u16,
+    capture_rotation_deg: Option<u16>,
 ) -> CameraMount {
     let mut m = CameraMount {
         offset_m: Some(offset),
@@ -1394,7 +1394,7 @@ fn after_state_from_published(
             .with_correction(Some(&k.joints))
             .map_err(|e| CalibError::new(400, "UNSUPPORTED", e))?;
     }
-    let mount = calibrated_mount_from_published(pub_cfg, req.offset_m, req.q_end_cam, u16::from(req.intrinsics.get(crate::camera_orientation::STAMP_KEY).and_then(Value::as_u64) == Some(180)) * 180);
+    let mount = calibrated_mount_from_published(pub_cfg, req.offset_m, req.q_end_cam, Some(crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())))));
     let g = |k: &str| req.intrinsics[k].as_f64().unwrap_or(f64::NAN);
     let mut setup = GraspSetup {
         fx_px: g("fx"),
@@ -1407,7 +1407,7 @@ fn after_state_from_published(
         capture_rotation_deg: mount.capture_rotation_deg,
         ..base
     };
-    let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, setup.capture_rotation_deg);
+    let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::capture_basis(crate::camera_orientation::resolve_stamp(setup.capture_rotation_deg)));
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
     if let Some(p) = grip_pixel_model.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))) {
         setup.grip_pixel_norm = p;
@@ -2869,7 +2869,7 @@ mod tests {
         let setup = GraspSetup { table_z_m: 0.01, approach_height_m: 0.15, grasp_height_m: 0.015, fx_px: 820.0, fy_px: 818.0,
             cx_px: Some(318.0), cy_px: Some(183.0), ..Default::default() };
         let mount = CameraMount { offset_m: Some([-0.0731, 0.0005, 0.066]), q_end_cam: Some(k::r_to_quat(&k::cam_mount(false, 0.0, -38.0))), ..Default::default() };
-        let cam = CamModel::assumed(&crate::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount);
+        let cam = CamModel::resolved(&crate::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount, &crate::camera_orientation::CamView::sensor());
         let got = grip_pixel_norm(&cam, &setup).unwrap();
         // end_link frame: the grasp-plane point is (approach - grasp) along end_link x
         let d = setup.approach_height_m - setup.grasp_height_m;

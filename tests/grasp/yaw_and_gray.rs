@@ -166,7 +166,7 @@ fn depth_angle_fields_parse_and_rescale_like_the_mask_angle() {
     assert_eq!((d[1].depth_angle_deg, d[1].depth_width_px), (None, None));
     // the same rescale as angle_deg / grasp_width_px
     let setup = GraspSetup { fx_px: 600.0, fy_px: 600.0, image_size_px: [640.0, 360.0], ..Default::default() };
-    let cam = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     let mk = |mask: bool| Detection {
         angle_deg: mask.then_some(30.0), grasp_width_px: mask.then_some(40.0), length_px: Some(80.0),
         depth_angle_deg: (!mask).then_some(30.0), depth_width_px: (!mask).then_some(40.0),
@@ -189,7 +189,7 @@ fn depth_angle_fields_parse_and_rescale_like_the_mask_angle() {
 #[test]
 fn depth_measurement_width_from_the_detector_else_the_depth_pipeline() {
     let setup = GraspSetup { camera_tilt_deg: 0.0, fx_px: 600.0, fy_px: 600.0, image_size_px: [640.0, 360.0], ..Default::default() };
-    let cam = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     let pose = Pose::new(look_down(&inspect_r()), [0.3, 0.0, 0.20]);
     let cal = DepthCalibration { a: 1.0, b: 0.0, source: "metric_table" };
     let base = Detection { disp_fg: Some(6.25), disp_bg: Some(5.0), depth_conf: Some(0.95), length_px: Some(50.0), ..det([0.45, 0.45, 0.55, 0.55], None) };
@@ -209,7 +209,7 @@ fn depth_measurement_width_from_the_detector_else_the_depth_pipeline() {
 #[test]
 fn depth_calibration_and_measurement_report_why_they_fail() {
     let setup = GraspSetup { camera_tilt_deg: 0.0, fx_px: 600.0, fy_px: 600.0, image_size_px: [640.0, 360.0], ..Default::default() };
-    let cam = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     let pose = Pose::new(look_down(&inspect_r()), [0.3, 0.0, 0.20]);
     let why = |d: Option<&DepthFrameInfo>| calibrate_depth_why(&cam, &pose, d, None, 0.0).err();
     assert_eq!(why(None), Some("no_depth_frame"));

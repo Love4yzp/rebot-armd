@@ -1192,7 +1192,9 @@ pub(in crate::grasp) async fn run(
 ) {
     use crate::rt_core::requests::actions::{FinishState, HeldUpdate};
     let setup = planned.request.setup.clone();
-    let cam = CamModel::assumed(&planned.input.arm, &setup, &planned.input.cam);
+    // one view for the whole grasp: the plan's model, frames only of its instance, MacroCtx stops it
+    let source: Arc<dyn DetectionSource> = crate::camera_orientation::bind_action(id, planned.request.view.clone(), source);
+    let cam = CamModel::resolved(&planned.input.arm, &setup, &planned.input.cam, &planned.request.view);
     // one mode reading per grasp: the preflight's, else read here
     let mode = match planned.mode.take() {
         Some(m) => m,
@@ -1436,7 +1438,7 @@ mod tests {
         };
 
         let source = Arc::new(DummyDetectionSource);
-        let cam = CamModel::assumed(&sup.inner().read().await.config.arm_model, &setup, &CameraMount::default());
+        let cam = CamModel::resolved(&sup.inner().read().await.config.arm_model, &setup, &CameraMount::default(), &crate::camera_orientation::CamView::sensor());
         let ctx = MacroCtx {
             sup: sup.clone(),
             id,

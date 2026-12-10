@@ -1,7 +1,7 @@
 //! Adaptive grasp pose selection (`strategy: "adaptive"` dry run) against the B601-DM model.
 //!
 //! The controller's camera model is the truth here (no calibration error): a banana-like
-//! footprint is projected through `CamModel::assumed` at the start pose to make the request's
+//! footprint is projected through `CamModel::resolved` at the start pose to make the request's
 //! box and contour.
 use std::sync::Arc;
 use armd::grasp::{self, BoxFuture, CamModel, DetectionFrame, DetectionSource, GraspSetup};
@@ -85,7 +85,7 @@ fn mounted() -> (ArmConfig, GraspSetup) {
 /// End_link pose with the optical axis down and the lens at `lens` (heading toward +azimuth of `lens`).
 fn solve_camera_down(config: &ArmConfig, setup: &GraspSetup, lens: Vec3) -> [f64; 6] {
     let arm = &config.arm_model;
-    let cam = CamModel::assumed(arm, setup, &config.camera_mount);
+    let cam = CamModel::resolved(arm, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let az = lens[1].atan2(lens[0]);
     let r0 = kinematics::mat_mul(&kinematics::axis_r(&[0.0, 0.0, 1.0], az), &grasp::look_down(&arm.fk(&INSPECT).r));
     let r = grasp::camera_down(&r0, &cam.rec);
@@ -119,7 +119,7 @@ async fn scene_q(config: ArmConfig, setup: GraspSetup, q: [f64; 6]) -> Scene {
     }
     let inner = sup.inner().read().await;
     let s = inner.grasp_setup().unwrap();
-    let cam = CamModel::assumed(&inner.config.arm_model, &s, &inner.config.camera_mount);
+    let cam = CamModel::resolved(&inner.config.arm_model, &s, &inner.config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = inner.config.arm_model.fk(&q);
     drop(inner);
     Scene { sup, start, cam, setup: s }

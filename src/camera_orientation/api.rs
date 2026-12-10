@@ -1,63 +1,72 @@
-//! REST handlers: `GET`/`POST /api/v1/vision/orientation`, `POST /api/v1/vision/orientation/restart`.
+//! REST handlers: `GET`/`POST /api/v1/vision/orientation`, `POST .../restart`, `POST .../confirm`.
+//! Without the service (`ARMD_CAMERA_ORIENTATION` not `on`) every route answers 404.
 
 use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode, response::{IntoResponse, Response}, Json};
 use serde_json::{json, Value};
 
-use super::service::{service, Accepted};
+use super::service::{installed, Accepted, Service};
 use crate::api::rest::ApiError;
 use crate::supervisor::{ArmError, ArmSupervisor};
 
 pub const PATH: &str = "/api/v1/vision/orientation";
 pub const RESTART_PATH: &str = "/api/v1/vision/orientation/restart";
+pub const CONFIRM_PATH: &str = "/api/v1/vision/orientation/confirm";
 
 fn invalid(message: &str) -> ApiError {
     ArmError::Detailed {
         status: 400,
         code: "INVALID_CAMERA_ORIENTATION".into(),
         message: message.into(),
-        details: Box::new(json!({"message_zh": "请求体应为 {\"rotation\": 0 | 180}"})),
+        details: Box::new(json!({"message_zh": "请求体格式不对"})),
     }
     .into()
 }
 
-/// The `rotation` of a POST body `{"rotation": 0 | 180}`.
-pub fn parse_body(body: &[u8]) -> Result<u16, ApiError> {
-    const SHAPE: &str = "Body must be {\"rotation\": 0 | 180}";
-    let v: Value = serde_json::from_slice(body).map_err(|_| invalid(SHAPE))?;
-    let o = v.as_object().ok_or_else(|| invalid(SHAPE))?;
-    if o.keys().any(|k| k != "rotation") { return Err(invalid(SHAPE)); }
-    match o.get("rotation").and_then(Value::as_u64) {
+fn enabled() -> Result<Arc<Service>, ApiError> {
+    installed().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Camera image orientation is not enabled on this armd".into(), "NOT_FOUND".into()))
+}
+
+/// `{"<key>": 0 | 180}` with no other field.
+fn parse_rotation(body: &[u8], key: &str) -> Result<u16, ApiError> {
+    let shape = format!("Body must be {{\"{key}\": 0 | 180}}");
+    let v: Value = serde_json::from_slice(body).map_err(|_| invalid(&shape))?;
+    let o = v.as_object().ok_or_else(|| invalid(&shape))?;
+    if o.keys().any(|k| k != key) { return Err(invalid(&shape)); }
+    match o.get(key).and_then(Value::as_u64) {
         Some(r @ (0 | 180)) => Ok(r as u16),
-        _ => Err(invalid(SHAPE)),
+        _ => Err(invalid(&shape)),
     }
 }
 
+/// The rotation of a POST body `{"rotation": 0 | 180}`.
+pub fn parse_body(body: &[u8]) -> Result<u16, ApiError> { parse_rotation(body, "rotation") }
+
+/// [`Service::rescan`] off the async runtime (it may wait for a camera.conf commit).
+async fn rescan(s: &Arc<Service>) {
+    let s = Arc::clone(s);
+    let _ = tokio::task::spawn_blocking(move || s.rescan()).await;
+}
+
 /// 202 `{revision, state: "restarting", deadline_ms}`.
-fn accepted(s: &super::Service, revision: u64) -> Response {
+fn accepted(s: &Service, revision: u64) -> Response {
     let deadline_ms = s.observation().deadline_ms;
     (StatusCode::ACCEPTED, Json(json!({"revision": revision, "state": "restarting", "deadline_ms": deadline_ms}))).into_response()
 }
 
 /// `GET /api/v1/vision/orientation` (no operator session).
-pub async fn get_orientation() -> Json<Value> {
-    let s = service();
+pub async fn get_orientation() -> Result<Json<Value>, ApiError> {
+    let s = enabled()?;
     rescan(&s).await;
-    Json(s.status_json())
-}
-
-/// [`super::Service::rescan`] off the async runtime (it may wait for a camera.conf commit).
-async fn rescan(s: &std::sync::Arc<super::Service>) {
-    let s = std::sync::Arc::clone(s);
-    let _ = tokio::task::spawn_blocking(move || s.rescan()).await;
+    Ok(Json(s.status_json()))
 }
 
 /// `POST /api/v1/vision/orientation` (operator): write camera.conf canonically and restart
 /// rebot-vision. 202 while restarting, 200 when already in effect.
 pub async fn post_orientation(State(supervisor): State<Arc<ArmSupervisor>>, body: axum::body::Bytes) -> Result<Response, ApiError> {
+    let s = enabled()?;
     let rotation = parse_body(&body)?;
-    let s = service();
     rescan(&s).await;
     Ok(match s.apply(&supervisor, rotation).await? {
         Accepted::Restarting(revision) => accepted(&s, revision),
@@ -67,8 +76,17 @@ pub async fn post_orientation(State(supervisor): State<Arc<ArmSupervisor>>, body
 
 /// `POST /api/v1/vision/orientation/restart` (operator): restart rebot-vision for the saved setting.
 pub async fn post_restart(State(supervisor): State<Arc<ArmSupervisor>>) -> Result<Response, ApiError> {
-    let s = service();
+    let s = enabled()?;
     rescan(&s).await;
     let revision = s.restart(&supervisor).await?;
     Ok(accepted(&s, revision))
+}
+
+/// `POST /api/v1/vision/orientation/confirm {"calibration_rotation": 0|180}` (operator): the image
+/// rotation calibrations stored without a capture stamp were made in.
+pub async fn post_confirm(body: axum::body::Bytes) -> Result<Response, ApiError> {
+    let s = enabled()?;
+    let rotation = parse_rotation(&body, "calibration_rotation")?;
+    let revision = s.confirm(rotation)?;
+    Ok(Json(json!({"revision": revision, "calibration_rotation": rotation})).into_response())
 }

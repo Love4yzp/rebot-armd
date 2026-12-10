@@ -1215,13 +1215,12 @@ fn resolve_goal_base(input: &PlanInput, spec: &GoalSpec) -> (Pose, bool) {
                 RelFrame::Tool => {
                     let p = kinematics::add(&start.p, &kinematics::mat_vec(&start.r, d));
                     // intrinsic rotations in end_link axes: x = roll, y = pitch, z = yaw
-                    let local = kinematics::mat_mul(
-                        &kinematics::mat_mul(&kinematics::axis_r(&[0.0, 0.0, 1.0], *dyaw), &kinematics::axis_r(&[0.0, 1.0, 0.0], *dpitch)),
-                        &kinematics::axis_r(&[1.0, 0.0, 0.0], *droll));
+                    let local = kinematics::mat_mul(&kinematics::mat_mul(&kinematics::axis_r(&[0.0, 0.0, 1.0], *dyaw), &kinematics::axis_r(&[0.0, 1.0, 0.0], *dpitch)), &kinematics::axis_r(&[1.0, 0.0, 0.0], *droll));
                     Pose::new(kinematics::mat_mul(&start.r, &local), p)
                 }
                 RelFrame::Camera => {
-                    let rec = crate::camera_orientation::image_r_end_cam(&input.arm, &input.cam, f64::from(input.cam.tilt_deg), crate::camera_orientation::geometry_rotation_deg());
+                    let view = crate::camera_orientation::current_view().unwrap_or(crate::camera_orientation::CamView::sensor()); // checked at parse
+                    let rec = crate::camera_orientation::image_r_end_cam(&input.arm, &input.cam, f64::from(input.cam.tilt_deg), &view);
                     let rc = kinematics::cam_rotation(&start_end, &rec);
                     let p = kinematics::add(&start.p, &kinematics::mat_vec(&rc, d));
                     let mut r = start_end.r;
@@ -1363,7 +1362,8 @@ pub fn parse_move_relative(body: &Value) -> Result<(GoalSpec, Speed, Option<Stri
     let frame = match body.get("frame").and_then(Value::as_str) {
         Some("base") => RelFrame::Base,
         Some("tool") => RelFrame::Tool,
-        Some("camera") => RelFrame::Camera,
+        // the image frame needs a ready camera generation (closed, mirrored or unconfirmed: refused)
+        Some("camera") => { crate::camera_orientation::current_view().map_err(|r| MotionError::Unsupported(format!("{}: {}", r.1, r.2)))?; RelFrame::Camera }
         _ => return Err(MotionError::InvalidCommand("frame must be \"base\", \"tool\" or \"camera\"".into())),
     };
     let d = match body.get("d") { None | Some(Value::Null) => [0.0; 3], Some(v) => vec_n::<3>(v, "d")? };

@@ -8,7 +8,7 @@ async fn phase_b_swept_joint_pregrasp_fallback_locks_j7_both_owners() {
     // First compute a deterministic scene where straight Cartesian `start -> pregrasp` hits a
     // keep-out box placed on the Cartesian chord midpoint while swept-joint arcs cleanly around it.
     let (base_cfg, setup) = fast_mounted_config();
-    let cam = CamModel::assumed(&base_cfg.arm_model, &setup, &base_cfg.camera_mount);
+    let cam = CamModel::resolved(&base_cfg.arm_model, &setup, &base_cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let poly = banana([0.30, 0.0], 0.12, 30.0, 0.034, 90.0);
 
     // Solve camera-down above [0.30, 0.0, 0.30] on the wound-J6 branch (`q0[5] ≈ -5.93 rad`,
@@ -82,7 +82,7 @@ async fn phase_b_swept_joint_pregrasp_fallback_locks_j7_both_owners() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase_b_keepout_carried_object_sat_and_checked_only_hints() {
     let (base_cfg, setup) = fast_mounted_config();
-    let cam = CamModel::assumed(&base_cfg.arm_model, &setup, &base_cfg.camera_mount);
+    let cam = CamModel::resolved(&base_cfg.arm_model, &setup, &base_cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let q0_leg = solve_camera_down(&base_cfg, &setup, [0.30, 0.0, 0.26]);
     let poly_leg = banana([0.30, 0.0], 0.12, 30.0, 0.034, 90.0);
     let req_leg = adaptive_request(&cam, &base_cfg.arm_model.fk(&q0_leg), setup.table_z_m, &poly_leg, 0.035);

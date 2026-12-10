@@ -17,7 +17,7 @@ async fn phase_b_executor_ws_end_to_end_live_dry_run_and_lease_loss() {
     let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
     let q7: [f32; 7] = std::array::from_fn(|i| if i < 6 { q0[i] as f32 } else { gp.closed_rad });
     let (drv, _sim) = PhaseBDriver::new(&cfg, &q7, Some(obj_j7), true);
-    let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start_end = cfg.arm_model.fk(&q0);
     let arm_model = cfg.arm_model.clone();
 
