@@ -132,7 +132,7 @@ function camoReduce(m, ev) {
       // the take-control dialog opened (no lease) or the operator dialog was cancelled: the confirm stays for a retry
       if (ev.retireFail && (ev.cancelled || ev.code === 'OPERATOR_REQUIRED')) { m.pending = target; m.retire = true; return m; }
       // the calibration was retired, then the turn was refused: say so and name the backup (fix 5 J)
-      if (ev.retiredBackup && ev.code !== 'OPERATOR_REQUIRED') { m.result = { kind: 'write', e: ev.code || String(ev.status || 'error'), d: target, retiredBackup: ev.retiredBackup, at: now }; return m; }
+      if (ev.retiredBackup && ev.code !== 'OPERATOR_REQUIRED' && ev.code !== 'CAMERA_CONFIG_DURABILITY_UNKNOWN') { m.result = { kind: 'write', e: ev.code || String(ev.status || 'error'), d: target, retiredBackup: ev.retiredBackup, at: now }; return m; }
       if (ev.retireFail) { m.result = { kind: 'write', e: ev.code, d: target, retire: true, at: now }; return m; }
       // a camera calibration exists: turning the image retires it; the confirm says so, the next apply retires first
       if (ev.code === 'CALIBRATION_WOULD_BE_RETIRED') { m.pending = target; m.retire = true; return m; }
@@ -141,7 +141,7 @@ function camoReduce(m, ev) {
         const why = ev.code === 'VISION_BUSY' ? 'vision' : 'other';
         m.result = { kind: 'busy', why, at: now }; m.out.push({ toast: 'busy', why }); return m;
       }
-      if (ev.code === 'CAMERA_CONFIG_DURABILITY_UNKNOWN') { m.result = { kind: 'durability', d: target, at: now }; return m; }
+      if (ev.code === 'CAMERA_CONFIG_DURABILITY_UNKNOWN') { m.result = { kind: 'durability', d: target, at: now, backup: ev.retiredBackup || null }; return m; }
       // Restart camera refused: the setting stays saved, the failure box stays with the reason
       if (restart) { m.result = { kind: 'failed', code: a.failCode, d: target, from: null, restartErr: ev.code || String(ev.status || 'error') }; return m; }
       m.result = { kind: 'write', e: ev.code || String(ev.status || 'error'), d: target, at: now };
@@ -154,9 +154,9 @@ function camoReduce(m, ev) {
       if (!a) return m;
       // armd's deadline (its clock: skew = armd - page) plus a grace; without one, a long safety limit
       const end = a.deadline != null ? a.deadline - (ev.skew || 0) + CAMO_GRACE_MS : a.at + CAMO_SAFETY_MS;
-      if (now > end) { m.result = { kind: 'failed', code: 'VISION_RESTART_TIMEOUT', d: a.target, from: a.from }; m.apply = null; return m; }
+      if (now > end) { m.result = { kind: 'failed', code: 'VISION_RESTART_TIMEOUT', d: a.target, from: a.from, backup: a.backup || null }; m.apply = null; return m; }
       if (a.posting || !s || s.revision !== a.rev) return m;
-      if (s.state === 'failed') { m.result = { kind: 'failed', code: s.code || 'VISION_RESTART_TIMEOUT', d: a.target, from: a.from }; m.apply = null; return m; }
+      if (s.state === 'failed') { m.result = { kind: 'failed', code: s.code || 'VISION_RESTART_TIMEOUT', d: a.target, from: a.from, backup: a.backup || null }; m.apply = null; return m; }
       if (camoGenReady(s, a) && (ev.playing || !a.prePlaying)) {
         m.result = a.restart ? null : { kind: 'success', d: a.target, from: a.from, retired: a.retired, backup: a.backup || null };
         m.apply = null;
@@ -179,18 +179,19 @@ function camoView(m, ctx) {
     const phase = a.posting && !a.restart ? 'save' : camoGenReady(s, a) ? 'frame' : 'restart';
     return { ...base, state: 'applying', target: a.target, phase, secs: Math.max(0, Math.floor((ctx.now - a.at) / 1000)), restart: !!a.restart };
   }
-  if (r && r.kind === 'failed') return { ...base, state: 'failed', code: r.code, target: r.d, from: r.from, restartErr: r.restartErr || null };
+  if (r && r.kind === 'failed') return { ...base, state: 'failed', code: r.code, target: r.d, from: r.from, restartErr: r.restartErr || null, backup: r.backup || null };
   if (s.state === 'failed') return { ...base, state: 'failed', code: s.code || 'VISION_UNAVAILABLE', target: cur, from: null };
   if (s.state === 'restarting') return { ...base, state: 'applying', target: cur, phase: 'restart', secs: null, external: true };
   if (r && r.kind === 'write') return { ...base, state: 'writeFailed', e: r.e, target: r.d, retire: !!r.retire, retiredBackup: r.retiredBackup || null };
-  if (r && r.kind === 'durability') return { ...base, state: 'durability', target: r.d };
+  if (r && r.kind === 'durability') return { ...base, state: 'durability', target: r.d, backup: r.backup || null };
   if (r && r.kind === 'success') return { ...base, state: 'success', target: r.d, from: r.from, retired: !!r.retired, backup: r.backup || null };
   const live = camoActionKind(ctx.action);
   if (live) return { ...base, state: 'busy', a: live, live: true };
   if (r && r.kind === 'busy') return { ...base, state: 'busy', a: r.a, why: r.why || null, live: false };
   // turning retires the calibration only when one exists and it was made at another (or an unknown) orientation than
   // the target (fix 6, Fable M3); turning to the calibration's own orientation keeps it
-  if (m.pending != null) { const c = camoCal(s); return { ...base, state: 'pending', target: m.pending, retire: (c.present && c.orientation !== m.pending) || !!m.retire }; }
+  // the POST goes first; the retire confirm appears only after armd's 409 CALIBRATION_WOULD_BE_RETIRED (fix 7: 11)
+  if (m.pending != null) return { ...base, state: 'pending', target: m.pending, retire: !!m.retire };
   if (mixed) return { ...base, state: 'mixed' };
   const cal = camoCal(s);
   if (cal.present && cur != null && s.state === 'ready' && cal.orientation !== cur) return { ...base, state: 'mismatch', cal: cal.orientation };
@@ -422,6 +423,7 @@ function camoRenderSet(v) {
     const w = camoEl('div', 'tools-warn err'); w.setAttribute('role', 'alert');
     w.append(camoEl('b', '', t(un ? 'camo.err.unavail.t' : 'camo.err.t')), t(un ? 'camo.err.unavail' : 'camo.err.timeout', { d }));
     if (v.restartErr) w.append(camoEl('span', 'camo-rs-err', ' ' + t('camo.err.restart', { e: camoErrText(v.restartErr), d })));
+    if (v.backup) w.append(camoEl('span', 'camo-rs-err', ' ' + t('camo.retired.after', { b: v.backup }))); // the setting is committed, the calibration gone
     ex.appendChild(w);
     const rs = camoBtn(t('camo.restart'), () => camoApply(v.target, { restart: true, failCode: v.code }), 'btn btn-primary', 'camo-restart');
     rs.dataset.op = CAMO_PATH + '/restart';
@@ -431,7 +433,7 @@ function camoRenderSet(v) {
     st.className = 'calib-live err';
     txt = v.retiredBackup ? t('camo.retire.postfail', { b: v.retiredBackup, e: camoErrText(v.e) }) : v.retire ? t('camo.mm.err', { e: camoErrText(v.e) }) : t('camo.err.write', { e: camoErrText(v.e) });
   } else if (v.state === 'durability') {
-    st.className = 'calib-live err'; txt = t('camo.e.CAMERA_CONFIG_DURABILITY_UNKNOWN');
+    st.className = 'calib-live err'; txt = t('camo.e.CAMERA_CONFIG_DURABILITY_UNKNOWN') + (v.backup ? ' ' + t('camo.retired.after', { b: v.backup }) : '');
   } else if (v.state === 'busy') {
     st.className = 'calib-live warn'; txt = camoBusyText(v);
   } else if (v.state === 'mixed') {
