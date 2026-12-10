@@ -552,7 +552,6 @@ int main(int argc, char** argv) {
     }
 
     // camera.conf as the VI layer applies it at this camera start (reported in /api/status)
-    // intrinsics are turned into the image once the VI orientation is latched (first frame)
     rv::ArucoStage aruco_stage;
     if (!aruco_stage.init(g_cfg.aruco)) return 1;
     MA_LOGI(TAG, "ArUco %s, marker %.3f m, fx=%.1f fy=%.1f cx=%.1f cy=%.1f, undistort %s, filter margin>=%.1f side>=%.1fpx ids=%s",
@@ -740,7 +739,7 @@ int main(int argc, char** argv) {
         rv::Intrinsics intr;
         uint64_t intr_rev = 0;
         if (ctl.take_intrinsics(intr, intr_rev)) {
-            aruco_stage.set_camera(rv::cam_for_latched_image(intr.cam, intr.capture_rotation_deg), intr.marker_size);
+            aruco_stage.set_camera(intr.cam, intr.marker_size);
             ctl.finish_intrinsics(intr_rev);
             MA_LOGI(TAG, "Intrinsics revision %llu applied: fx=%.2f fy=%.2f cx=%.2f cy=%.2f k=%g,%g,%g p=%g,%g marker %.4f m",
                     static_cast<unsigned long long>(intr_rev), intr.cam.fx, intr.cam.fy, intr.cam.cx, intr.cam.cy,
@@ -975,8 +974,6 @@ int main(int argc, char** argv) {
         // this process. Latched before the first frame is delivered; frame_seq counts from there.
         if (!rv::camera_latched()) {
             rv::latch_vi_orientation(getVideoMirror() != 0, getVideoFlip() != 0);
-            const rv::IntrinsicsState is = ctl.intrinsics();
-            aruco_stage.set_camera(rv::cam_for_latched_image(is.in.cam, is.in.capture_rotation_deg), is.in.marker_size);
             MA_LOGI(TAG, "VI orientation %s (mirror %d, flip %d)", rv::effective_orientation(rv::latched_camera_orientation()),
                     getVideoMirror(), getVideoFlip());
         }

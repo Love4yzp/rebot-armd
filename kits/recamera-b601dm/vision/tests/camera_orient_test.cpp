@@ -69,27 +69,6 @@ int main() {
     CHECK(same(latched_camera_orientation(), true, false, 0) && delivered_frames() == 0);
     CHECK(std::string(effective_orientation(latched_camera_orientation())) == "mirrored");
 
-    // intrinsics turned between images: zero-based centre, tangential terms negated
-    aruco::CameraModel c;
-    c.fx = 820;
-    c.fy = 818;
-    c.cx = 331;
-    c.cy = 170.5;
-    c.k1 = 0.1;
-    c.p1 = 0.002;
-    c.p2 = -0.001;
-    const aruco::CameraModel t = cam_for_image(c, 0, 180, 640, 360);
-    CHECK(t.cx == 639 - 331 && t.cy == 359 - 170.5 && t.p1 == -0.002 && t.p2 == 0.001 && t.k1 == 0.1 && t.fx == 820);
-    const aruco::CameraModel back = cam_for_image(t, 180, 0, 640, 360);
-    CHECK(back.cx == c.cx && back.cy == c.cy && back.p1 == c.p1 && back.p2 == c.p2);
-    CHECK(cam_for_image(c, 180, 180, 640, 360).cx == c.cx);
-    CHECK(cam_for_image(c, 0, -1, 640, 360).cx == c.cx);
-    // a distorted point maps to the turned point: distortion is consistent with the 180° turn
-    double dx = 0, dy = 0, tx = 0, ty = 0;
-    c.distort(120.0, 80.0, dx, dy);
-    t.distort(639 - 120.0, 359 - 80.0, tx, ty);
-    CHECK(std::fabs(tx - (639 - dx)) < 1e-9 && std::fabs(ty - (359 - dy)) < 1e-9);
-
     // PUT /api/calibration/intrinsics carries the capture rotation; vision.json keeps it only for 180
     const std::string put = R"({"fx":820,"fy":818,"cx":331,"cy":170.5,"k1":0,"k2":0,"p1":0,"p2":0,"k3":0,)"
                             R"("width":640,"height":360,"expected_revision":0)";

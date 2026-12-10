@@ -10,7 +10,6 @@
 #include <mutex>
 #include <sstream>
 
-#include "intrinsics.h"
 
 namespace rv {
 
@@ -104,7 +103,10 @@ void latch_vi_orientation(bool mirror, bool flip) {
 
 bool camera_latched() { return g_is_latched.load(); }
 
-uint64_t note_delivered_frame() { return g_frames.fetch_add(1) + 1; }
+uint64_t note_delivered_frame() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_frames.fetch_add(1) + 1;
+}
 
 uint64_t delivered_frames() { return g_frames.load(); }
 
@@ -114,27 +116,15 @@ CameraOrientation latched_camera_orientation() {
 }
 
 void put_camera_orientation(nlohmann::json& j) {
-    const CameraOrientation c = latched_camera_orientation();
-    const bool latched = camera_latched();
+    // one consistent tuple: orientation, latch and frame count read under the latch lock
+    std::lock_guard<std::mutex> lock(g_mu);
+    const CameraOrientation c = g_latched;
+    const bool latched = g_is_latched.load();
+    const uint64_t frames = g_frames.load();
     j["camera_orientation"] = {{"mirror", c.mirror ? 1 : 0},
                                {"flip", c.flip ? 1 : 0},
                                {"effective", latched ? nlohmann::json(effective_orientation(c)) : nlohmann::json(nullptr)},
-                               {"frame_seq", delivered_frames()}};
-}
-
-aruco::CameraModel cam_for_image(const aruco::CameraModel& cam, int captured, int image, int width, int height) {
-    if (image < 0 || (captured == 180) == (image == 180)) return cam;
-    aruco::CameraModel out = cam;
-    out.cx = width - 1 - cam.cx;
-    out.cy = height - 1 - cam.cy;
-    out.p1 = -cam.p1;
-    out.p2 = -cam.p2;
-    return out;
-}
-
-aruco::CameraModel cam_for_latched_image(const aruco::CameraModel& cam, int captured) {
-    return cam_for_image(cam, captured, effective_rotation(latched_camera_orientation()), kIntrinsicsWidth,
-                         kIntrinsicsHeight);
+                               {"frame_seq", frames}};
 }
 
 }  // namespace rv

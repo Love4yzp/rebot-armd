@@ -19,8 +19,8 @@ constexpr int kIntrinsicsHeight = 360;
 struct Intrinsics {
     aruco::CameraModel cam;
     double marker_size = 0.05;
-    /** Image rotation (0 / 180, camera.conf) the intrinsics were calibrated in; applied with
-     *  cam_for_latched_image (camera_orient.h). */
+    /** Image rotation (0 / 180, camera.conf) the intrinsics were calibrated in; recorded only
+     *  (armd refuses geometry when it differs from the image, CO-D3). */
     int capture_rotation_deg = 0;
 };
 

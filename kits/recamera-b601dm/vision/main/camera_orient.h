@@ -1,15 +1,15 @@
 // Camera image orientation as rebot-vision sees it: the VI's mirror / flip bits latched at this
-// process's first frame (reported in /api/status "camera_orientation" with frame_seq), the
-// camera.conf parser (parity tests with the VI loader), and the ArUco intrinsics turned into the
-// latched image when they were calibrated in the other 180° orientation. Portable (no SDK);
-// host tests in tests/camera_orient_test.cpp.
+// process's first frame (reported in /api/status "camera_orientation" with frame_seq) and the
+// camera.conf parser (parity tests with the VI loader). The
+// stored intrinsics' capture orientation is recorded but never converted (CO-D3: a calibration
+// is valid only in the orientation it was captured in). Portable (no SDK); host tests in
+// tests/camera_orient_test.cpp.
 #ifndef REBOT_VISION_CAMERA_ORIENT_H_
 #define REBOT_VISION_CAMERA_ORIENT_H_
 
 #include <cstdint>
 #include <string>
 
-#include "camera_model.h"
 #include "json.hpp"
 
 namespace rv {
@@ -40,6 +40,9 @@ int effective_rotation(const CameraOrientation& c);
  * started). Called on the first frame, before the frame is delivered; until then no frame counts.
  */
 void latch_vi_orientation(bool mirror, bool flip);
+// The H.264 / JPEG stream to the cockpit (RTSP / WS, af framework) starts with the camera and is
+// framework-owned: it is not gated by this latch. Only detections, triggers and status (what armd
+// computes geometry from) wait for it; armd opens camera geometry only after the latch.
 
 /** latch_vi_orientation ran. */
 bool camera_latched();
@@ -55,17 +58,6 @@ CameraOrientation latched_camera_orientation();
 
 /** /api/status "camera_orientation": {mirror, flip, effective, frame_seq}; effective null before the latch. */
 void put_camera_orientation(nlohmann::json& j);
-
-/**
- * Intrinsics calibrated in image rotation `captured` (0 / 180) expressed in image rotation
- * `image` at width x height (zero-based pixel centres): when they differ by 180°,
- * cx' = w - 1 - cx, cy' = h - 1 - cy, p1' = -p1, p2' = -p2 (radial terms unchanged).
- * `image` < 0 (mirrored / flipped) returns `cam` unchanged.
- */
-aruco::CameraModel cam_for_image(const aruco::CameraModel& cam, int captured, int image, int width, int height);
-
-/** cam_for_image into the latched image at the intrinsics size (640 x 360). */
-aruco::CameraModel cam_for_latched_image(const aruco::CameraModel& cam, int captured);
 
 }  // namespace rv
 
