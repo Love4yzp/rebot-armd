@@ -262,18 +262,11 @@ pub fn bind_checked(body: &serde_json::Value, calibration: Option<&crate::calibr
 }
 
 /// The stored calibration changed (apply, restore, retire): running geometry actions stop (the
-/// epoch moves and the ready view is re-issued with it under the gate lock); detections served
-/// before stay valid (they do not depend on the calibration).
+/// epoch moves and the ready view is re-issued with it under the gate lock).
 pub fn calibration_changed() {
     let mut g = GATE.write().unwrap_or_else(|e| e.into_inner());
-    let old = EPOCH.load(Ordering::Acquire);
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    if let Gate::Ready(v) = &mut *g {
-        if LAST_SERVED_EPOCH.load(Ordering::Acquire) == v.epoch { LAST_SERVED_EPOCH.store(epoch, Ordering::Release); }
-        v.epoch = epoch;
-    } else if LAST_SERVED_EPOCH.load(Ordering::Acquire) == old {
-        LAST_SERVED_EPOCH.store(epoch, Ordering::Release);
-    }
+    if let Gate::Ready(v) = &mut *g { v.epoch = epoch; }
 }
 
 pub const REFUSE_MIRRORED: Refusal = (409, CODE_UNSUPPORTED,
@@ -305,11 +298,10 @@ pub(crate) fn set_gate(ready: Option<(String, u16)>, refusal: Refusal) -> u64 {
 }
 
 /// A ready view at `rotation_deg` for any instance, without the service (tests and simulators
-/// that stand in for rebot-vision); detections served since count as current.
+/// that stand in for rebot-vision).
 pub fn set_gate_for_test(rotation_deg: u16) {
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     *GATE.write().unwrap_or_else(|e| e.into_inner()) = Gate::Ready(CamView { epoch, instance_id: None, rotation_deg });
-    note_detection_served();
 }
 
 /// Back to the static view (tests, a stopped service).
@@ -331,34 +323,41 @@ pub fn generation_changed() -> crate::supervisor::ArmError {
     }
 }
 
-/// Epoch when armd last served a detection (detection proxy): an untagged request body is
-/// accepted only while the gate has not moved since.
-static LAST_SERVED_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// The detection proxy served a detection now.
-pub fn note_detection_served() { LAST_SERVED_EPOCH.store(epoch(), Ordering::Release); }
+pub const CODE_GENERATION_REQUIRED: &str = "CAMERA_GENERATION_REQUIRED";
 
 /// The view a request is planned with: [`view`], then the body's `generation.instance_id` must be
-/// the view's instance (else `CAMERA_GENERATION_CHANGED`); a body without `generation` (SDK,
-/// older clients) that names an image box (`box_norm`, `target.box_norm`) is accepted only when
-/// no gate change happened since the last detection armd served; one without a box measures the
-/// current image and is accepted. Every parser of a camera-geometry request calls it.
+/// the view's instance (else `CAMERA_GENERATION_CHANGED`). With the service (feature on) a body
+/// naming an image box (`box_norm`, `target.box_norm`) must carry `generation {instance_id,
+/// frame_seq}` of the frame the box was picked in, else 409 `CAMERA_GENERATION_REQUIRED`; a body
+/// without a box measures the current image and needs none. Every parser of a camera-geometry
+/// request calls it.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bind_request(body: &serde_json::Value) -> Result<CamView, crate::supervisor::ArmError> {
     let v = view()?;
-    if v.instance_id.is_none() { return Ok(v); }
-    match body.pointer("/generation/instance_id") {
-        Some(serde_json::Value::String(want)) => {
-            if v.accepts(Some(want)) { Ok(v) } else { Err(generation_changed()) }
+    if matches!(gate(), Gate::Disabled) { return Ok(v); }
+    let has_box = body.get("box_norm").is_some() || body.pointer("/target/box_norm").is_some();
+    match body.get("generation") {
+        Some(g) if g.is_object() => {
+            let inst = g.get("instance_id").and_then(serde_json::Value::as_str);
+            let seq = g.get("frame_seq").and_then(serde_json::Value::as_u64);
+            if has_box && (inst.is_none() || seq.is_none()) { return Err(generation_required()); }
+            if v.accepts(inst) || inst.is_none() { Ok(v) } else { Err(generation_changed()) }
         }
-        Some(serde_json::Value::Null) | None => {
-            // only a body naming an image box can carry a stale detection
-            let has_box = body.get("box_norm").is_some() || body.pointer("/target/box_norm").is_some();
-            if !has_box || LAST_SERVED_EPOCH.load(Ordering::Acquire) == v.epoch { Ok(v) } else { Err(generation_changed()) }
-        }
+        Some(serde_json::Value::Null) | None if has_box => Err(generation_required()),
+        Some(serde_json::Value::Null) | None => Ok(v),
         Some(_) => Err(crate::supervisor::ArmError::Rejected {
             status: 400, code: "INVALID_COMMAND".into(), message: "generation must be {instance_id, frame_seq}".into(),
         }),
+    }
+}
+
+/// 409 `CAMERA_GENERATION_REQUIRED`: an image box without the camera generation of its frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn generation_required() -> crate::supervisor::ArmError {
+    crate::supervisor::ArmError::Detailed {
+        status: 409, code: CODE_GENERATION_REQUIRED.into(),
+        message: "This request names an image box but not the camera generation of its frame (generation {instance_id, frame_seq}). Update the SDK / MCP server, detect again and send the detection's instance_id and frame_seq.".into(),
+        details: Box::new(serde_json::json!({ "message_zh": "请求包含图像框，但没有该帧的相机代号（generation {instance_id, frame_seq}）。请更新 SDK / MCP，重新检测并带上检测结果的 instance_id 和 frame_seq。" })),
     }
 }
 

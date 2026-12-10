@@ -287,11 +287,8 @@ async fn apply_restarts_vision_and_refuses_camera_work_and_stale_plans_meanwhile
     assert_eq!(code(planned_at.still_current().unwrap_err()), "CAMERA_GENERATION_CHANGED");
     assert_eq!(code(co::bind_request(&json!({"generation": {"instance_id": old_instance}})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
     assert!(co::bind_request(&json!({"generation": {"instance_id": g["generation"]["instance_id"]}})).is_ok());
-    // untagged box (SDK): only while no camera change happened since the last served detection
-    let boxed = json!({"box_norm": [0.4, 0.4, 0.6, 0.6]});
-    assert_eq!(code(co::bind_request(&boxed).unwrap_err()), "CAMERA_GENERATION_CHANGED");
-    co::note_detection_served();
-    assert!(co::bind_request(&boxed).is_ok());
+    // an image box always names the generation of its frame (fix5 C)
+    assert_eq!(code(co::bind_request(&json!({"box_norm": [0.4, 0.4, 0.6, 0.6]})).unwrap_err()), "CAMERA_GENERATION_REQUIRED");
     let (s, v) = r.set(json!(180)).await;
     assert_eq!((s, v["state"].as_str()), (200, Some("ready")), "{v}");
 }
@@ -610,16 +607,27 @@ async fn a_rebot_vision_before_its_first_frame_is_waiting_not_old() {
 }
 
 #[tokio::test]
-async fn requests_without_a_box_are_not_held_to_the_served_detection_rule() {
+async fn image_boxes_require_the_generation_and_requests_without_a_box_need_none() {
     let _s = SERIAL.lock().await;
     let r = rig(None, OperatorAuth::disabled()).await;
-    // a vision restart: no detection served since
-    r.vision.set(|s| s.instance += 1);
-    r.settle().await;
+    let g = r.get().await["generation"].clone();
     assert!(co::bind_request(&json!({"label": "cup"})).is_ok(), "Arm.measure() / measure_multiview(label) carry no box");
     assert!(co::bind_request(&json!({"label": "cup", "pipelines": ["yolo", "depth"]})).is_ok());
-    assert_eq!(code(co::bind_request(&json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6]})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
-    assert_eq!(code(co::bind_request(&json!({"label": "cup", "target": {"box_norm": [0.4, 0.4, 0.6, 0.6]}})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
+    let inst_only = json!({"instance_id": g["instance_id"]});
+    for body in [json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6]}), json!({"label": "cup", "target": {"box_norm": [0.4, 0.4, 0.6, 0.6]}}),
+        json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "generation": null}), json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "generation": inst_only})] {
+        let e = co::bind_request(&body).unwrap_err();
+        let text = format!("{e}");
+        assert_eq!(code(e), "CAMERA_GENERATION_REQUIRED", "{body}");
+        assert!(text.contains("SDK"), "{text}");
+    }
+    assert!(co::bind_request(&json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "generation": g})).is_ok());
+    // the HTTP measure path (no box) needs no generation: it does not answer CAMERA_GENERATION_REQUIRED
+    let (_, v) = r.post("/api/v1/grasp/measure", Some(json!({"label": "cup"})), None).await;
+    assert_ne!(v["code"].as_str(), Some("CAMERA_GENERATION_REQUIRED"), "{v}");
+    // without the service (feature off) an untagged box binds as before
+    co::disable_gate();
+    assert!(co::bind_request(&json!({"box_norm": [0.4, 0.4, 0.6, 0.6]})).is_ok());
 }
 
 /// Spawn the real armd binary (mock arm) and return its address and process.

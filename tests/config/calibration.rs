@@ -1293,7 +1293,7 @@ async fn measure_code(r: &Rig) -> (u16, Value) {
 }
 
 #[tokio::test]
-async fn a_recalibration_clears_the_mismatch_end_to_end_and_keeps_untagged_boxes() {
+async fn a_recalibration_clears_the_mismatch_end_to_end() {
     let mut r = rig().await;
     armd::camera_orientation::set_gate_for_test(0);
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await;
@@ -1311,8 +1311,9 @@ async fn a_recalibration_clears_the_mismatch_end_to_end_and_keeps_untagged_boxes
     assert_eq!(r.mock.lock().unwrap().values["capture_rotation_deg"], json!(180), "rebot-vision's copy in the same transaction");
     let (s, v) = measure_code(&r).await;
     assert_ne!(v["code"].as_str(), Some("CALIBRATION_ORIENTATION_MISMATCH"), "{s} {v}");
-    // a detection served before the recalibration still binds an untagged box
-    assert!(armd::camera_orientation::bind_request(&json!({"box_norm": [0.4, 0.4, 0.6, 0.6]})).is_ok());
+    // an image box binds with the generation of its frame, never untagged (fix5 C)
+    assert!(armd::camera_orientation::bind_request(&json!({"box_norm": [0.4, 0.4, 0.6, 0.6], "generation": {"instance_id": "sim", "frame_seq": 3}})).is_ok());
+    assert!(armd::camera_orientation::bind_request(&json!({"box_norm": [0.4, 0.4, 0.6, 0.6]})).is_err());
     // samples of another orientation are refused
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await;
     assert_eq!((reply["type"].as_str(), reply["code"].as_str()), (Some("command_reject"), Some("CALIBRATION_CAPTURE_STALE")), "{reply}");
