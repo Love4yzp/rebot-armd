@@ -491,6 +491,8 @@ async function opFlow(unlock) {
     const v = view(); assert.equal(v.state, 'writeFailed'); assert.equal(v.retiredBackup, 'b8', 'retire then refused turn: names the backup');`);
   assert.match(html, /txt = v\.retiredBackup \? t\('camo\.retire\.postfail', \{ b: v\.retiredBackup, e: camoErrText\(v\.e\) \}\)/);
   assert.match(html, /toast\(t\('camo\.mm\.retired', \{ b: r\.data\.backup_id \|\| '\?' \}\), 'ok'\)/, 'backup id in the retire toast');
+  assert.match(html, /if \(camoMismatch\(\)\) \{\n    const box = camoEl\('div', 'tools-warn camo-cw'\); box\.id = 'camo-cw-mm';/, 'wizard under a mismatch: recalibration starts with the retire');
+  assert.match(html, /const b = camoBtn\(t\('camo\.mm\.recal'\), \(\) => camoRetire\(\), 'btn btn-primary', 'camo-cw-mm-btn'\);/);
   pass('CO-D4 / amendment 9: mismatch from calibration {present, orientation} (unknown legacy: Recalibrate only), retire confirm, WS retire then POST, 409 WOULD_BE_RETIRED, take-control cancel keeps the confirm');
 
   // every contract code has words in both languages (restart and write errors are never shown as raw codes)

@@ -992,4 +992,6 @@ Object.assign(I18N.zh, {
   'camo.e.CALIBRATION_WOULD_BE_RETIRED': '转动画面会删除相机标定',
   'camo.retire.postfail': '相机标定已删除（备份 {b}），但画面没有转动：{e}。请重新标定相机，或再转一次画面。',
   'ec.gen_required': '这个框没有附带检测时的相机画面信息。请重新识别；程序必须发送画面代次信息（请更新 SDK / MCP 服务）。',
+  'camo.cw.mm.t': '先删除旧的相机标定',
+  'camo.cw.mm.d': '当前的相机标定是在另一个画面方向（或未知方向）下做的。删除之前 ArUco 位姿保持关闭：请先点「删除相机标定并重新标定」开始重新标定（保留备份）。',
 });

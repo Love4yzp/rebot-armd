@@ -985,4 +985,6 @@ Object.assign(I18N.en, {
   'camo.e.CALIBRATION_WOULD_BE_RETIRED': 'turning the image would remove the camera calibration',
   'camo.retire.postfail': 'The camera calibration was removed (backup {b}), but the image was not turned: {e}. Recalibrate the camera, or turn the image again.',
   'ec.gen_required': 'The box came without the camera frame it was detected in. Detect again; programs must send the frame generation (update the SDK / MCP server).',
+  'camo.cw.mm.t': 'Remove the old camera calibration first',
+  'camo.cw.mm.d': 'The current camera calibration was made with the image turned the other way (or at an unknown orientation). ArUco poses stay off until it is removed: start the recalibration with "Remove camera calibration and recalibrate" (a backup is kept).',
 });

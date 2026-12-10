@@ -536,6 +536,16 @@ async function camoRetire() {
 
 /* ---- E4: calibration wizard cue (board / place steps, before the first capture) ---- */
 function camoWizardCue(body) {
+  // the old calibration was made at the other (or an unknown) orientation: armd keeps ArUco poses off until it is removed,
+  // so recalibration starts with "Remove camera calibration and recalibrate"
+  if (camoMismatch()) {
+    const box = camoEl('div', 'tools-warn camo-cw'); box.id = 'camo-cw-mm'; box.setAttribute('role', 'alert');
+    const b = camoBtn(t('camo.mm.recal'), () => camoRetire(), 'btn btn-primary', 'camo-cw-mm-btn');
+    b.dataset.op = CAMO_RETIRE;
+    box.append(camoEl('b', '', t('camo.cw.mm.t')), camoEl('span', '', t('camo.cw.mm.d')), b);
+    body.appendChild(box);
+    return;
+  }
   if (!camoAvail() || !CAMO.srv || camoMixed() || (typeof CWZ !== 'undefined' && CWZ.views && CWZ.views.length)) return;
   const cur = camoDeg(CAMO.srv.effective), to = cur === 180 ? 0 : 180;
   const box = camoEl('div', 'tools-warn camo-cw'); box.id = 'camo-cw';
