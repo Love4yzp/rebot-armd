@@ -472,13 +472,9 @@ pub(super) async fn handle_executor_calibration_ws(
         return None;
     }
 
-    // `/api/v1/calibration/restore` (and retire: a restore of the staged retired calibration)
-    let body = if path == RETIRE_PATH {
-        match crate::calibration::stage_retire_target(recv_supervisor, recv_calib).await {
-            Ok(b) => b,
-            Err(e) => return Some(calibration_reject(&request_id, &e)),
-        }
-    } else { body };
+    // `/api/v1/calibration/restore` (and retire: a restore of the staged retired calibration,
+    // staged inside the spawned job so this handler's future stays small)
+    let retire = path == RETIRE_PATH;
     if !body.is_object() {
         return Some(calibration_reject(
             &request_id,
@@ -530,6 +526,12 @@ pub(super) async fn handle_executor_calibration_ws(
     let (sup, calib, tx) = (recv_supervisor.clone(), recv_calib.clone(), ack_tx.clone());
     let req_id_job = request_id.clone();
     let job = tokio::spawn(async move {
+        let body = if retire {
+            match Box::pin(crate::calibration::stage_retire_target(&sup, &calib)).await {
+                Ok(b) => b,
+                Err(e) => { pre_guard.release().await; return calibration_reject(&req_id_job, &e); }
+            }
+        } else { body };
         match crate::calibration::restore_executor_with_guard(
             &sup,
             &calib,
