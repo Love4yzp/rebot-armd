@@ -567,10 +567,20 @@ pub const DEFAULT_SNAPSHOT_PORT: u16 = 8001;
 /// GET /api/v1/camera/snapshot -> rebot-vision `GET /snapshot.jpg` on the detector's host,
 /// port [`DEFAULT_SNAPSHOT_PORT`]: the current camera JPEG from armd's origin, so the cockpit can
 /// read its pixels (the fingertip sticker measurement of the calibration wizard).
-/// The JPEG is the producer's (the af framework's stream server): armd adds no provenance of its
-/// own (CO-D4 R6: provenance only from the producer; this one sends none).
+/// The JPEG is the producer's (the af framework's stream server, no frame provenance). armd adds
+/// `X-Camera-Epoch` (and `X-Camera-Instance-Id`, the ready rebot-vision instance) only when the
+/// camera epoch was the same before and after the fetch (contract amendment 9): every frame of one
+/// epoch has the same orientation and calibration basis. The epoch is read before the view, so a
+/// gate change between the two reads moves the epoch and drops both headers.
 pub async fn get_camera_snapshot(Extension(up): Extension<DetectorUpstream>) -> Response {
-    forward(&snapshot_upstream(&up), Method::GET, "/snapshot.jpg".into(), None, Duration::from_secs(3)).await
+    let epoch = crate::camera_orientation::epoch();
+    let instance = crate::camera_orientation::current_view().ok().and_then(|v| v.instance_id);
+    let mut resp = forward(&snapshot_upstream(&up), Method::GET, "/snapshot.jpg".into(), None, Duration::from_secs(3)).await;
+    if resp.status().is_success() && crate::camera_orientation::epoch() == epoch {
+        resp.headers_mut().insert("x-camera-epoch", HeaderValue::from(epoch));
+        if let Some(v) = instance.and_then(|i| HeaderValue::from_str(&i).ok()) { resp.headers_mut().insert("x-camera-instance-id", v); }
+    }
+    resp
 }
 
 /// rebot-vision's video server: the detector's host, port [`DEFAULT_SNAPSHOT_PORT`] or `ARMD_SNAPSHOT_PORT`.

@@ -9,7 +9,12 @@ const JPEG: &[u8] = include_bytes!("../fixtures/calib_t20/f03.jpg");
 
 #[tokio::test]
 async fn snapshot_is_passed_through_from_the_video_port() {
-    let app = axum::Router::new().route("/snapshot.jpg", axum::routing::get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], JPEG) }));
+    // `turn`: the camera epoch moves while the JPEG is fetched (a restart or calibration change)
+    static TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let app = axum::Router::new().route("/snapshot.jpg", axum::routing::get(|| async {
+        if TURN.load(std::sync::atomic::Ordering::SeqCst) { armd::camera_orientation::set_gate_for_test(180); }
+        ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], JPEG)
+    }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -24,6 +29,21 @@ async fn snapshot_is_passed_through_from_the_video_port() {
     assert_eq!(r.headers()["content-type"], "image/jpeg");
     assert_eq!(r.headers()["cache-control"], "no-store");
     assert_eq!(r.bytes().await.unwrap().as_ref(), JPEG);
+    // the camera epoch held across the fetch: armd names it (no ready instance id without the service)
+    armd::camera_orientation::set_gate_for_test(0);
+    let epoch = armd::camera_orientation::epoch();
+    let r = reqwest::get(format!("http://{addr}/api/v1/camera/snapshot")).await.unwrap();
+    assert_eq!(r.headers().get("x-camera-epoch").and_then(|v| v.to_str().ok()), Some(epoch.to_string().as_str()));
+    assert!(!r.headers().contains_key("x-camera-instance-id"));
+    assert_eq!(r.bytes().await.unwrap().as_ref(), JPEG);
+    // the epoch moved during the fetch: no provenance header
+    TURN.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = reqwest::get(format!("http://{addr}/api/v1/camera/snapshot")).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(!r.headers().contains_key("x-camera-epoch") && !r.headers().contains_key("x-camera-instance-id"), "{:?}", r.headers());
+    assert_ne!(armd::camera_orientation::epoch(), epoch);
+    TURN.store(false, std::sync::atomic::Ordering::SeqCst);
+    armd::camera_orientation::disable_gate();
     // video server down: 502 like the other detector routes
     unsafe { std::env::set_var("ARMD_SNAPSHOT_PORT", "9") };
     let r = reqwest::get(format!("http://{addr}/api/v1/camera/snapshot")).await.unwrap();

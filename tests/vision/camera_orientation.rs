@@ -712,3 +712,19 @@ async fn turning_away_from_the_calibration_orientation_is_refused_until_it_is_re
     r.until_state("ready").await;
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn a_snapshot_names_the_ready_instance_and_epoch_it_was_fetched_in() {
+    let _s = SERIAL.lock().await;
+    let r = rig(None, OperatorAuth::disabled()).await;
+    let app = axum::Router::new().route("/snapshot.jpg", axum::routing::get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], &b"\xff\xd8\xff\xd9"[..]) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    // no other test of this binary reads the variable
+    unsafe { std::env::set_var("ARMD_SNAPSHOT_PORT", port.to_string()) };
+    let resp = reqwest::get(format!("http://{}/api/v1/camera/snapshot", r.addr)).await.unwrap();
+    let h = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    assert_eq!((h("x-camera-instance-id"), h("x-camera-epoch")), (Some("i1".into()), Some(co::epoch().to_string())));
+    co::disable_gate();
+}
