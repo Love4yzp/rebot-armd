@@ -36,15 +36,14 @@ fn operator(auth: &crate::auth::OperatorAuth, headers: &axum::http::HeaderMap, p
     Ok(())
 }
 
-/// The rotation of a POST body `{"rotation": 0 | 180, "retire_calibration"?: bool}`
-/// (`retire_calibration` is accepted; the retirement itself is the WS command
-/// `/api/v1/calibration/retire`, see [`super::Service::apply`]).
+/// The rotation of a POST body `{"rotation": 0 | 180}`. A stored calibration of another
+/// orientation is retired first with the WS command `/api/v1/calibration/retire` (contract
+/// amendment 9; see [`super::Service::apply`]).
 pub fn parse_body(body: &[u8]) -> Result<u16, ApiError> {
-    let shape = "Body must be {\"rotation\": 0 | 180, \"retire_calibration\"?: bool}";
+    let shape = "Body must be {\"rotation\": 0 | 180}";
     let v: Value = serde_json::from_slice(body).map_err(|_| invalid(shape))?;
     let o = v.as_object().ok_or_else(|| invalid(shape))?;
-    if o.keys().any(|k| k != "rotation" && k != "retire_calibration") { return Err(invalid(shape)); }
-    if o.get("retire_calibration").is_some_and(|f| !f.is_boolean()) { return Err(invalid(shape)); }
+    if o.keys().any(|k| k != "rotation") { return Err(invalid(shape)); }
     match o.get("rotation").and_then(Value::as_u64) {
         Some(r @ (0 | 180)) => Ok(r as u16),
         _ => Err(invalid(shape)),

@@ -114,6 +114,10 @@ fn slow_sync(dir: &Path) -> std::io::Result<()> {
 fn failing_sync(_dir: &Path) -> std::io::Result<()> { Err(std::io::Error::other("EIO (test)")) }
 
 async fn rig_with(initial: Option<&str>, auth: OperatorAuth, tune: impl FnOnce(&mut Settings)) -> Rig {
+    rig_sup(Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm())), initial, auth, tune).await
+}
+
+async fn rig_sup(sup: Arc<ArmSupervisor>, initial: Option<&str>, auth: OperatorAuth, tune: impl FnOnce(&mut Settings)) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("camera.conf");
     if let Some(text) = initial { std::fs::write(&conf, text).unwrap(); }
@@ -122,7 +126,6 @@ async fn rig_with(initial: Option<&str>, auth: OperatorAuth, tune: impl FnOnce(&
     tune(&mut settings);
     let svc = Service::new(settings, vision.clone());
     co::install(svc.clone());
-    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
     let deps = GraspDeps { source: Arc::new(NoDetector), setup_path: None };
     let router = armd::api::create_router_with(sup, armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), deps, auth);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -188,7 +191,9 @@ async fn post_needs_the_operator_and_a_valid_body_and_get_does_not() {
     assert_eq!((s, v["code"].as_str()), (403, Some("OPERATOR_REQUIRED")), "{v}");
     let (s, v) = r.post("/api/v1/vision/orientation/restart", None, None).await;
     assert_eq!((s, v["code"].as_str()), (403, Some("OPERATOR_REQUIRED")), "{v}");
-    for body in [json!({"rotation": 90}), json!({"rotation": "180"}), json!({"rotation": 180, "mirror": 1}), json!([180])] {
+    // retire_calibration is not a POST field (amendment 9: retire is its own WS command)
+    for body in [json!({"rotation": 90}), json!({"rotation": "180"}), json!({"rotation": 180, "mirror": 1}), json!([180]),
+        json!({"rotation": 180, "retire_calibration": true})] {
         let (s, v) = r.post("/api/v1/vision/orientation", Some(body.clone()), Some(&token)).await;
         assert_eq!((s, v["code"].as_str()), (400, Some("INVALID_CAMERA_ORIENTATION")), "{body} {v}");
     }
@@ -663,4 +668,47 @@ async fn armd_without_the_flag_has_no_capability_and_404_before_the_operator_che
     assert_eq!(r.status().as_u16(), 403);
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// A supervisor with a camera calibration whose orientation record is `record`.
+async fn calibrated(dir: &Path, record: Option<u16>) -> Arc<ArmSupervisor> {
+    let q = armd::kinematics::r_to_quat(&armd::chain::ArmModel::REBOT_DEV_ARM.cam_mount(false, 0.0, -38.0));
+    let file = armd::calibration::CalibrationFile {
+        camera_mount: armd::model::CameraMount { offset_m: Some([-0.0731, 0.0005, 0.066]), q_end_cam: Some(q), ..Default::default() },
+        intrinsics: Some(json!({"fx": 830.0})), table_z_m: Some(0.01), orientation: record, ..Default::default()
+    };
+    let cal = dir.join("calibration.json");
+    std::fs::write(&cal, serde_json::to_string(&file).unwrap()).unwrap();
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    armd::calibration::load_into(&sup, &cal, None).await.unwrap();
+    assert!(sup.published_config().await.unwrap().camera_calibrated());
+    sup
+}
+
+#[tokio::test]
+async fn turning_away_from_the_calibration_orientation_is_refused_until_it_is_retired() {
+    let _s = SERIAL.lock().await;
+    let cdir = tempfile::tempdir().unwrap();
+    // recorded 0, image at 0: turning to 180 would leave a mismatched calibration
+    let r = rig_sup(calibrated(cdir.path(), Some(0)).await, Some("KEEP=1\n"), OperatorAuth::disabled(), |_| {}).await;
+    r.settle().await;
+    let (s, v) = r.set(json!(180)).await;
+    assert_eq!((s, v["code"].as_str(), v["retire_path"].as_str()), (409, Some("CALIBRATION_WOULD_BE_RETIRED"), Some("/api/v1/calibration/retire")), "{v}");
+    assert_eq!((r.text(), r.vision.restarts()), ("KEEP=1\n".to_string(), 0), "nothing changed");
+    let (s, v) = r.set(json!(0)).await;
+    assert_eq!((s, v["state"].as_str()), (200, Some("ready")), "{v}");
+    // a calibration without a record at a 0 image counts as 0: refused as well
+    let cdir = tempfile::tempdir().unwrap();
+    let r = rig_sup(calibrated(cdir.path(), None).await, None, OperatorAuth::disabled(), |_| {}).await;
+    r.settle().await;
+    let (s, v) = r.set(json!(180)).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("CALIBRATION_WOULD_BE_RETIRED")), "{v}");
+    // recorded 180 while the image is at 0 (turned elsewhere): turning back to 180 fits it
+    let cdir = tempfile::tempdir().unwrap();
+    let r = rig_sup(calibrated(cdir.path(), Some(180)).await, None, OperatorAuth::disabled(), |_| {}).await;
+    r.settle().await;
+    let (s, v) = r.set(json!(180)).await;
+    assert_eq!((s, v["state"].as_str()), (202, Some("restarting")), "{v}");
+    r.until_state("ready").await;
+    co::disable_gate();
 }
