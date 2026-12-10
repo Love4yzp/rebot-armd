@@ -73,13 +73,16 @@ function makeFake() {
   const f = {
     mirror: 0, flip: 0, rotation: 0, revision: 1, state: 'ready', code: null, applied: 'deg0', changed_at_ms: Date.now(), source: 'armd',
     hold: false, failNext: false, restartMs: 900, forced: [], posts: [], action: null, timer: null,
-    inst: 1, seq: 100, deadline: null, getDelay: 0,
+    inst: 1, seq: 100, deadline: null, getDelay: 0, unconfirmed: false, pub: 1, pubKey: '', hits: 0,
   };
   f.effective = () => { const r = f.rotation === 180 ? 1 : 0, h = f.mirror ^ r, v = f.flip ^ r; return h && v ? 'deg180' : h ? 'mirrored' : v ? 'flipped' : 'deg0'; };
   // generation: a new vision instance per restart, frame_seq advancing while it delivers frames (contract amendment 2)
   f.gen = () => (f.state === 'ready' ? { instance_id: 'v' + f.inst, frame_seq: f.seq++ } : { instance_id: null, frame_seq: null });
-  f.view = () => ({ configured: { mirror: f.mirror, flip: f.flip, rotation: f.rotation }, effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.code, changed_at_ms: f.changed_at_ms, source: f.source, generation: f.gen(), deadline_ms: f.deadline });
-  f.ws = () => ({ effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.code, generation: f.gen(), deadline_ms: f.deadline });
+  // amendment 5: seq = publication counter, bumps when the published state changes
+  f.seqNow = () => { const k = [f.mirror, f.flip, f.rotation, f.revision, f.state, f.code, f.applied, f.inst, f.unconfirmed].join(); if (k !== f.pubKey) { f.pubKey = k; f.pub++; } return f.pub; };
+  f.codeNow = () => f.code || (f.unconfirmed ? 'CALIBRATION_ORIENTATION_UNCONFIRMED' : null);
+  f.view = () => ({ seq: f.seqNow(), configured: { mirror: f.mirror, flip: f.flip, rotation: f.rotation }, effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.codeNow(), changed_at_ms: f.changed_at_ms, source: f.source, generation: f.gen(), deadline_ms: f.deadline });
+  f.ws = () => ({ seq: f.seqNow(), effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.codeNow(), generation: f.gen(), deadline_ms: f.deadline });
   f.finish = () => {
     clearTimeout(f.timer); f.timer = null; f.deadline = null;
     if (f.failNext) { f.failNext = false; f.state = 'failed'; f.code = 'VISION_RESTART_TIMEOUT'; f.applied = null; return; }
@@ -93,6 +96,7 @@ function makeFake() {
   f.post = (p, body) => {
     f.posts.push([p, body]);
     if (f.forced.length) return f.forced.shift();
+    if (p.endsWith('/confirm')) { if (body.calibration_rotation !== 0 && body.calibration_rotation !== 180) return { status: 400, body: { code: 'INVALID_CAMERA_ORIENTATION' } }; f.unconfirmed = false; return { status: 200, body: {} }; }
     if (p.endsWith('/restart')) { f.restart(); return { status: 202, body: { revision: f.revision, state: 'restarting', deadline_ms: f.deadline } }; }
     if (body.rotation !== 0 && body.rotation !== 180) return { status: 400, body: { code: 'INVALID_CAMERA_ORIENTATION', message: 'rotation 0 or 180' } };
     if (f.action) return { status: 409, body: { code: 'MOTION_BUSY', kind: f.action.kind, message: 'an action is running' } };
@@ -221,6 +225,7 @@ async function startFront(armdPort, fake, imgs) {
         up.end(body); return;
       }
       if (u.pathname.startsWith('/api/v1/vision/orientation')) {
+        fake.hits++;
         if (!st.cap) return json(res, 404, { code: 'NOT_FOUND' });
         if (req.method === 'GET') { const v = fake.view(); if (fake.getDelay) { setTimeout(() => json(res, 200, v), fake.getDelay); return; } return json(res, 200, v); }
         const r = fake.post(u.pathname, JSON.parse(String(body) || '{}'));
@@ -305,7 +310,7 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   const front = await startFront(armdPort, fake, imgs);
   const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
   const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
-  const ZH_ONLY = new Set(['confirm', 'failure', 'mixed']);
+  const ZH_ONLY = new Set(['confirm', 'failure', 'mixed', 'unconfirmed']);
   const snap = async (name) => { if (!zh || ZH_ONLY.has(name)) shots.push(await shot(page, name, width, lang)); };
   // first run: chip on the video, dot on Settings
   await waitFor(page, () => !document.getElementById('camo-chip').hidden);
@@ -345,6 +350,8 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   assert.equal(await text(page, '#cam-chip'), want('vrestart'));
   assert.equal(await text(page, '#vhint-title'), want('vrestart'));
   assert.deepEqual(fake.posts[0], ['/api/v1/vision/orientation', { rotation: 180 }]);
+  // CO-D2: camera-view jog is fenced while the camera geometry is not usable
+  assert.deepEqual(await page.evaluate(() => [CFG.view.Rec, camoViewReady()]), [null, false], 'jog fenced while applying (wjGuard: unit test; the WASM module is not loaded here)');
   await sleep(1200);
   await snap('applying');
   // success: the new image, Looks right focused, Back to 0°
@@ -354,6 +361,7 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'camo-looks');
   await waitFor(page, () => !document.getElementById('camo-guide').hidden);
   await snap('success');
+  assert.ok(await page.evaluate(() => Array.isArray(CFG.view.Rec) && camoViewReady()), 'jog available again with the new generation');
   if (fake.real) {
     const post = fake.replies.find((r) => r.method === 'POST' && r.path === '/api/v1/vision/orientation');
     assert.equal(post.status, 202, JSON.stringify(post));
@@ -417,6 +425,20 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   const toasts = await page.$$eval('#toasts .toast', (xs) => xs.map((x) => x.textContent));
   assert.ok(toasts.some((x) => x.includes(want('ext'))), JSON.stringify(toasts));
   await snap('external');
+  if (!fake.real) {
+    // CO-D2 C6: an unconfirmed calibration at 180: two candidate grip markers on the live image, confirm or recalibrate
+    fake.unconfirmed = true;
+    await waitFor(page, () => document.getElementById('camo-unc-recal'));
+    assert.equal(await page.$eval('#camo-banner', (e) => !e.hidden && e.getAttribute('role')), 'alert');
+    assert.equal(await page.evaluate(() => [camoViewReady(), CFG.view.Rec]).then((x) => x.join()), 'false,', 'jog fenced while unconfirmed');
+    await page.evaluate(() => { GR.setup = { ...(GR.setup || {}), grip_pixel_norm: [0.36, 0.78] }; camoFlush(true); });
+    await waitFor(page, () => document.getElementById('camo-unc-1') && document.getElementById('camo-unc-2'));
+    await snap('unconfirmed');
+    await page.click('#camo-unc-1');
+    await waitFor(page, () => !document.getElementById('camo-unc-recal') && document.getElementById('camo-banner').hidden, null, 10000);
+    assert.deepEqual(fake.posts.at(-1), ['/api/v1/vision/orientation/confirm', { calibration_rotation: 180 }], 'marker 1 = calibrated at the current orientation');
+    assert.ok(await page.evaluate(() => camoViewReady()), 'confirmed: jog available');
+  }
   // out of order: a GET answered late with the state from before an external save must not win
   fake.getDelay = 1500;
   await page.evaluate(() => camoGet());
@@ -522,7 +544,7 @@ const REAL = process.env.CAMO_REAL === '1';
     }
     for (const [w, l] of [[1280, 'en'], [400, 'en'], [1280, 'zh'], [400, 'zh']]) {
       await scenario(browser, port, imgs, w, l, mk);
-      pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, VISION_BUSY, gset, wizard (+ restart drops views), operator`);
+      pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, unconfirmed, VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
     }
     if (REAL) return;
     // older armd: no capability -> nothing of the feature shows
@@ -532,6 +554,7 @@ const REAL = process.env.CAMO_REAL === '1';
     await sleep(1500);
     for (const id of ['camo-set', 'gset-camo', 'camo-chip', 'camo-banner']) assert.equal(await page.$eval('#' + id, (e) => e.hidden), true, id);
     assert.equal(fake.posts.length, 0);
+    assert.equal(fake.hits, 0, 'no request to /api/v1/vision/orientation without the capability');
     assert.deepEqual(errors, []);
     await context.close();
     await front.close();
