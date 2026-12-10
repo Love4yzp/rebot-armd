@@ -10,16 +10,16 @@
 
 - 「设置 › 相机画面方向」把相机画面设为 0° 或 180°（相机倒装时）。armd 写入 `/userdata/local/camera.conf`（与 reCamera 控制台同一个文件），只重启 rebot-vision，机械臂保持使能。控制台的 rebot-teleop 设置里有同一项（相机分组，画面旋转）。
 - **相机标定只在采集时的画面方向下有效。** armd 随标定记录该方向（`calibration.json` 的 `orientation`，与标定在同一步写入；恢复备份时带回备份自己的记录）。
-- **在控制台转动画面会先移除相机标定。** 已存另一方向的相机标定时，`POST /api/v1/vision/orientation` 返回 `409 CALIBRATION_WOULD_BE_RETIRED`（`MOTION_BUSY` 等忙碌拒绝在它之前返回）。控制台随后执行 WS 命令 `/api/v1/calibration/retire`（需要机械臂控制权和操作员会话），再转动画面。移除的内容：手眼标定、指尖、悬停验收和用标定板测得的桌面高度；标定写入抓取配置的值（主点、抓取点、焦距、桌面高度）恢复为配置预设值；rebot-vision 的主点和畸变复位（其焦距保留）；运动学修正、关节零点和 MIT 鉴定保留。回复给出备份名（`backup_id`）。移除后若转动失败，标定仍是移除状态。转回已存标定的方向时保留标定。
+- **在控制台转动画面会先移除相机标定。** 已存另一方向的相机标定时，`POST /api/v1/vision/orientation` 返回 `409 CALIBRATION_WOULD_BE_RETIRED`（`MOTION_BUSY` 等忙碌拒绝在它之前返回）。控制台先请用户确认，执行 WS 命令 `/api/v1/calibration/retire`（需要机械臂控制权和操作员会话），再发送转动请求。以下任一项存在即视为已存相机标定：手眼标定、armd 写入的 rebot-vision 内参、标定得到的主点、与配置不同的抓取点（包括未做手眼标定时在画面中选取的抓取点）。移除的内容：手眼标定、指尖、悬停验收和用标定板测得的桌面高度；标定写入抓取配置的值（主点、抓取点、焦距、桌面高度）恢复为配置预设值；rebot-vision 的主点和畸变复位（其焦距保留）；运动学修正、关节零点和 MIT 鉴定保留。回复给出备份名（`backup_id`）。移除成功后若转动被拒绝（例如 `VISION_BUSY`），标定保持移除、画面未转动：可恢复回复中给出的备份，或再次转动。若设置已写入但持久性未知（`CAMERA_CONFIG_DURABILITY_UNKNOWN`），画面会转动、标定已移除；备份名在移除标定的回复中。转回已存标定的方向时保留标定。
 - 恢复备份：`GET /api/v1/calibration` 列出备份；WS 命令 `/api/v1/calibration/restore`、参数 `{"backup": "<名称>"}`（需要机械臂控制权和操作员会话）恢复其中一个，连同它的方向记录。移除标定时的临时目录不会出现在备份列表中，也不能恢复。
 - 在别处（reCamera 控制台）转动画面后，抓取、测量和相机坐标系移动会以 `CALIBRATION_ORIENTATION_MISMATCH` 拒绝，直到重新标定或把画面转回。采集和悬停检查在转动后的画面中可用，但 rebot-vision 仍保存旧标定的方向时不报告 ArUco 标记位姿：请从「移除相机标定并重新标定」开始（见下文）。
 - 没有相机标定时两种方向都使用配置预设值；相机正装而画面为 180° 时，预设几何不正确（请在实际使用的方向下标定相机）。
-- 本版本之前的标定没有方向记录：画面为 0° 时按 0° 处理；画面为 180° 时方向未知，只有重新标定能解除拒绝。在升级前于 180° 标定、又转回 0° 的设备必须重新标定（armd 无法判断）；同样，画面为 180° 的旧标定在之后转到 0° 时按 0° 处理。
+- 本版本之前的标定没有方向记录：画面为 0° 时按 0° 处理；画面为 180° 时方向未知，只有重新标定能解除拒绝。在升级前于 180° 标定、又转回 0° 的设备必须重新标定（armd 无法判断）；同样，画面为 180° 的旧标定在别处（reCamera 控制台）转到 0° 后按 0° 处理；在控制台转到 0° 时则先移除该标定（`CALIBRATION_WOULD_BE_RETIRED`）。
 - 开启本功能时，任何方向下的标定应用都必须列出其样本（`capture {orientation, generations}`），否则拒绝（`CALIBRATION_CAPTURE_STALE`）。只有所有视图都来自当前相机启动时，存储的标定会话才记录画面方向；来自更早相机启动的样本，只有当同一样本（实例和帧）存在于同一方向下存储的会话中时才接受。本版本之前存储的会话没有记录，不能应用：请重新采集。
 - 已存内参的方向与画面不一致时，不报告 ArUco 标记位姿（仍报告标记角点）。没有方向记录的内参：预设或已移除的内参（主点在画面中心、无畸变）在 0° 和 180° 都报告位姿；本版本之前写入的标定内参（无记录、已标定的值）只在 0° 报告位姿。
 - 在别处转动画面（方向不一致）后，请用「移除相机标定并重新标定」重新标定：它先移除旧标定，向导才能重新得到标记位姿。能访问 rebot-vision 控制端口的客户端仍可直接写入方向记录（该端口在本版本之前就存在）。
 - SDK 和 MCP：开启本功能时，带图像框（`box_norm`、`target.box_norm`）的抓取、抓取试算或测量必须在请求体根部发送来源检测的 `generation: {instance_id, frame_seq}`（多视角测量的 `target.box_norm` 也是如此，不放在 `target` 里）；没有时 armd 返回 `409 CAMERA_GENERATION_REQUIRED`。不带框的请求不需要。
-- 未开启本功能（未设置 `ARMD_CAMERA_ORIENTATION`）时：标定应用不向 rebot-vision 发送方向记录，新标定无法定位的抓取点保持不变，存储的会话不记录方向，图像框不需要 generation，`/api/v1/calibration/retire` 和方向相关路由返回 404，相机快照不带 `X-Camera-*` 头。armd 接受 `capture` 和 `generation` 字段，但不要求。
+- 未开启本功能（未设置 `ARMD_CAMERA_ORIENTATION`；安装包为 armd 和 rebot-vision 设置）时：标定应用不保存、不预览、不向 rebot-vision 发送方向记录，也不校验 `capture`；rebot-vision 报告 ArUco 位姿时不做方向检查；新标定无法定位的抓取点保持不变，存储的会话不记录方向，图像框不需要 generation，`/api/v1/calibration/retire` 和方向相关路由返回 404，相机快照不带 `X-Camera-*` 头。armd 接受 `capture` 和 `generation` 字段，但不要求。
 - 只镜像或只翻转的画面（在别处设置）会拒绝相机几何计算（`CAMERA_ORIENTATION_UNSUPPORTED`）；控制台提供 0° 或 180°。
 - rebot-vision 重启期间拒绝相机几何计算（`VISION_UNAVAILABLE`）；按旧相机规划的动作以 `CAMERA_GENERATION_CHANGED` 结束。
 - 接口：`GET`/`POST /api/v1/vision/orientation`、`POST /api/v1/vision/orientation/restart`，观测字段 `camera_orientation`，能力 `camera_orientation`（版本 1）。安装包以 `ARMD_CAMERA_ORIENTATION=on` 启动 armd；未设置时这些路由返回 404。
