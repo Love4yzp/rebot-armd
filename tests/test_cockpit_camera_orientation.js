@@ -309,7 +309,8 @@ async function opFlow(unlock) {
   assert.match(html, /target: \{ box_norm: b \}, [^\n]*camoGenBody\(MS\.sel\.gen\)/);
   assert.match(html, /api\('\/api\/v1\/grasp\/measure', \{ label: MS\.sel\.label, [^\n]*camoGenBody\(MS\.sel\.gen\)/, 'quick estimate (single-view measure) carries the generation too');
   assert.match(html, /gen: \(S\.detections && S\.detections\.gen\) \|\| null/);
-  assert.match(html, /if \(code === 'CAMERA_GENERATION_CHANGED' && typeof camoGenChanged === 'function'\) camoGenChanged\(\)/);
+  assert.match(html, /if \(\(code === 'CAMERA_GENERATION_CHANGED' \|\| code === 'CAMERA_GENERATION_REQUIRED'\) && typeof camoGenChanged === 'function'\) camoGenChanged\(\)/, 'GENERATION_CHANGED / REQUIRED drop the selection');
+  assert.match(html, /CAMERA_GENERATION_REQUIRED: 'ec\.gen_required'/, 'CAMERA_GENERATION_REQUIRED worded (fix 5 C)');
   pass('box submissions carry the frame generation; CAMERA_GENERATION_CHANGED drops the selection');
 
   // calibration: a generation change mid-calibration drops the captured views
@@ -347,13 +348,22 @@ async function opFlow(unlock) {
   assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i2', 2), fg('i2', 3)])})`), true);
   assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i3', 1, 'e8')])})`), false, 'two camera epochs (restart mid-collection)');
   assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i2', 2, null)])})`), false, 'a frame without X-Camera-Epoch');
-  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg(null, null, 'e7')])})`), true, 'one epoch is enough (amendment 9)');
+  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg(null, null, 'e7')])})`), false, 'a frame without the instance (fix 5 F: instance + epoch)');
+  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i3', 2)])})`), false, 'one epoch but two instances');
   assert.equal(G(`return camoTipFramesOk(${JSON.stringify([{ ...fg('i2', 1), rotation_deg: 0 }])})`), false, 'another orientation');
   assert.equal(G(`return camoTipFramesOk([])`), false);
   // apply: every fingertip frame's generation is listed with the views
   assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify(v1)} }]; CWV.tip = { ok: true }; CWV.tipGens = ${JSON.stringify([fg('i2', 5), fg('i2', 6)])}; const b = camoCaptureBody({}); CWV.tip = null; return b.capture`),
     { orientation: 180, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', frame_seq: 5 }, { instance_id: 'i2', frame_seq: 6 }] });
   assert.deepEqual(G(`CWZ.views = [{ generation: { instance_id: null, frame_seq: null, rotation_deg: 180 } }, { generation: ${JSON.stringify({ ...v1 })} }]; CWV.tip = null; return camoCaptureBody({}).capture.generations`), [{ instance_id: null, frame_seq: null }, { instance_id: 'i2', frame_seq: 70 }], 'a sample without provenance is listed as such (armd refuses; no silent filtering)');
+  // fix 5 D: every calibration-apply body (wizard dry-run / apply, fingertip previews on both paths, hover resume
+  // dry-run) goes through one provenance builder
+  assert.equal((html.match(/commandRPC\('\/api\/v1\/calibration\/apply', /g) || []).length, 7, 'seven apply call sites');
+  assert.equal((html.match(/commandRPC\('\/api\/v1\/calibration\/apply', (cwCaptureBody\(|\{ \.\.\.cwApplyBody\(\))/g) || []).length, 6, 'previews + resume through cwCaptureBody, wizard dry-run through cwApplyBody');
+  assert.match(html, /CWZ\.applied = await commandRPC\('\/api\/v1\/calibration\/apply', \{ \.\.\.body, dry_run: false \}[^\n]*\n/);
+  assert.match(html, /const body = cwApplyBody\(\);/);
+  assert.match(html, /const cwApplyBody = \(\) => cwCaptureBody\(/);
+  assert.match(html, /function cwCaptureBody\(b\) \{ return typeof camoCaptureBody === 'function' \? camoCaptureBody\(b\) : b; \}/);
   pass('calibration: samples carry generation, a change drops views, stale device sessions refused, apply sends the samples\' stamp');
 
   // grip write stamp, jog paths, texts
@@ -463,14 +473,24 @@ async function opFlow(unlock) {
     const camoDispatch = (e) => events.push(e.type + (e.cancelled ? ':cancelled' : e.retireFail ? ':retireFail' : '')); const camoPlaying = () => true; const camoVideoDown = () => {}; const opRequire = async () => false;
   `, rt);
   await vm.runInContext(`rpcReply.push({ ok: { backup_id: 'b1' } }); camoRetire()`, rt);
-  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order, opened, toasts])', rt)), [[['ws', '/api/v1/calibration/retire']], 1, ['camo.mm.retired']]);
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order, opened, toasts])', rt)), [[['ws', '/api/v1/calibration/retire']], 1, ['camo.mm.retired']]); // t() stub: key only
   await vm.runInContext(`order.length = 0; rpcReply.push({ err: { code: 'CANCELLED', cancelled: true } }); camoRetire()`, rt);
   assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order.length, CAMO.retireErr, opened])', rt)), [1, null, 1], 'take-control dialog: no error text, no wizard');
   await vm.runInContext(`order.length = 0; rpcReply.push({ ok: { backup_id: 'b2' } }); camoApply(180, { retire: true })`, rt);
   assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(order)', rt)), [['ws', '/api/v1/calibration/retire'], ['post', '/api/v1/vision/orientation', { rotation: 180 }]], 'confirm -> WS retire -> POST (no flag)');
+  // fix 5 I/J: the backup id reaches the success state; a POST refused after the retire names it
+  await vm.runInContext(`order.length = 0; events.length = 0; rpcReply.push({ ok: { backup_id: 'b9' } }); camoApply(180, { retire: true })`, rt);
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(events)', rt)), ['post', 'retired', 'postOk']);
   await vm.runInContext(`order.length = 0; events.length = 0; rpcReply.push({ err: { code: 'LEASE_BUSY' } }); camoApply(180, { retire: true })`, rt);
   assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order, events])', rt)), [[['ws', '/api/v1/calibration/retire']], ['post', 'postErr:retireFail']], 'retire refused: the image is not turned');
   assert.match(html, /\|\| path === '\/api\/v1\/calibration\/retire';/, 'sent again after the operator unlock (opCanRetry)');
+  run(`reset(); ev({ type: 'post', target: 180, retire: true }); ev({ type: 'retired', backup: 'b7' }); ev({ type: 'postOk', revision: 2, state: 'restarting' });
+    snap('deg180', 2, { applied: 'deg180', state: 'ready', generation: gen('i2', 1) }); camoReduce(m, { type: 'tick', now: ${NOW} + 100, playing: true });
+    const v = view(); assert.equal(v.state, 'success'); assert.equal(v.retired, true); assert.equal(v.backup, 'b7', 'backup id in the success box');`);
+  run(`reset(); ev({ type: 'post', target: 180, retire: true }); ev({ type: 'retired', backup: 'b8' }); ev({ type: 'postErr', code: 'MOTION_BUSY', status: 409, target: 180, retiredBackup: 'b8' });
+    const v = view(); assert.equal(v.state, 'writeFailed'); assert.equal(v.retiredBackup, 'b8', 'retire then refused turn: names the backup');`);
+  assert.match(html, /txt = v\.retiredBackup \? t\('camo\.retire\.postfail', \{ b: v\.retiredBackup, e: camoErrText\(v\.e\) \}\)/);
+  assert.match(html, /toast\(t\('camo\.mm\.retired', \{ b: r\.data\.backup_id \|\| '\?' \}\), 'ok'\)/, 'backup id in the retire toast');
   pass('CO-D4 / amendment 9: mismatch from calibration {present, orientation} (unknown legacy: Recalibrate only), retire confirm, WS retire then POST, 409 WOULD_BE_RETIRED, take-control cancel keeps the confirm');
 
   // every contract code has words in both languages (restart and write errors are never shown as raw codes)

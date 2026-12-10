@@ -349,7 +349,7 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   const front = await startFront(armdPort, fake, imgs);
   const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
   const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
-  const ZH_ONLY = new Set(['confirm', 'failure', 'mixed', 'mismatch', 'retire']);
+  const ZH_ONLY = new Set(['confirm', 'failure', 'mixed', 'mismatch', 'retire', 'retire-postfail']);
   const snap = async (name) => { if (!zh || ZH_ONLY.has(name)) shots.push(await shot(page, name, width, lang)); };
   // first run: chip on the video, dot on Settings
   await waitFor(page, () => !document.getElementById('camo-chip').hidden);
@@ -504,6 +504,7 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     await page.click('#camo-mm-recal');
     await waitFor(page, () => !document.getElementById('cwiz').hidden && document.getElementById('camo-banner').hidden, null, 10000);
     assert.equal(fake.retires, 1, 'retired through the WS command');
+    assert.ok((await page.$$eval('#toasts .toast', (xs) => xs.map((x) => x.textContent))).some((x) => x.includes('b1')), 'backup id in the retire toast (fix 5 I)');
     assert.ok(await page.evaluate(() => camoViewReady() && Array.isArray(CFG.view.Rec)), 'no calibration: jog available');
     await page.evaluate(() => cwOpen(false));
     // CO-D4 R4: with a calibration, turning the image says it removes the calibration; armd's 409 shows that confirm
@@ -520,13 +521,25 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     await waitFor(page, () => document.getElementById('camo-looks'), null, 15000);
     assert.equal(fake.retires, 2);
     assert.deepEqual(fake.posts.slice(n), [['/api/v1/vision/orientation', { rotation: 0 }]], 'POST after the retire, no flag');
-    assert.match(await text(page, '#camo-extra'), zh ? /相机标定已删除/ : /camera calibration was removed/);
+    assert.match(await text(page, '#camo-extra'), zh ? /相机标定已删除（备份 b2）/ : /camera calibration was removed \(backup b2\)/, 'backup id in the success box (fix 5 I)');
     await page.click('#camo-looks');
     // back to 180° for the rest of the walk (no calibration now: a plain apply)
     await page.click('#camo-seg button[data-v="180"]');
     await page.click('#camo-apply');
     await waitFor(page, () => document.getElementById('camo-looks'), null, 15000);
     await page.click('#camo-looks');
+    // fix 5 J: the retire succeeds, then the turn is refused: the calibration is gone, the text names the backup
+    fake.cal = { o: 180 };
+    await waitFor(page, () => CAMO.srv.calibration && CAMO.srv.calibration.present);
+    await page.evaluate(() => { camoOpen(); camoSelect(0, true); });
+    await waitFor(page, () => document.querySelector('.camo-retire'));
+    fake.forced.push({ status: 409, body: { code: 'MOTION_BUSY', action_kind: 'grasp', message: 'busy' } });
+    await page.click('#camo-apply');
+    await waitFor(page, () => document.getElementById('camo-status').classList.contains('err'), null, 10000);
+    assert.equal(fake.retires, 3);
+    assert.match(await text(page, '#camo-status'), zh ? /相机标定已删除（备份 b3），但画面没有转动/ : /The camera calibration was removed \(backup b3\), but the image was not turned/);
+    assert.equal(await page.evaluate(() => CAMO.srv.effective), 'deg180', 'image not turned');
+    await snap('retire-postfail');
   }
   // out of order: a GET answered late with the state from before an external save must not win
   fake.getDelay = 1500;
@@ -738,7 +751,7 @@ const REAL = process.env.CAMO_REAL === '1';
     }
     for (const [w, l] of process.env.CAMO_MM_ONLY ? [] : [[1280, 'en'], [400, 'en'], [1280, 'zh'], [400, 'zh']]) { // CAMO_MM_ONLY=1: only the real mismatch scenario
       await scenario(browser, port, imgs, w, l, mk);
-      pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, mismatch (+ unknown legacy, take control + WS retire), retire confirm -> WS retire -> POST, VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
+      pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, mismatch (+ unknown legacy, take control + WS retire), retire confirm -> WS retire -> POST (+ refused turn names the backup), VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
     }
     if (REAL) {
       for (const [w, l] of [[1280, 'en'], [400, 'zh']]) {
