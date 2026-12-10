@@ -637,10 +637,13 @@ function camoSessionStale(s) {
 // frames), all at one orientation (CO-D4 R6). Samples without provenance are listed as such: armd refuses them.
 function camoCaptureBody(body) {
   if (!camoAvail() || !body || typeof CWZ === 'undefined') return body;
-  const gens = camoCalibSamples().map(([g]) => g).filter(Boolean);
-  if (!gens.length) return body;
-  const uniq = [...new Map(gens.map((g) => [g.instance_id + ':' + g.frame_seq, { instance_id: g.instance_id, frame_seq: g.frame_seq }])).values()];
-  return { ...body, capture: { orientation: Number(gens[0].rotation_deg) || 0, generations: uniq } };
+  const samples = camoCalibSamples();
+  if (!samples.length) return body;
+  // never filtered (fix 6, codex C2): a sample without provenance is sent as {instance_id: null, frame_seq: null}
+  const gens = samples.map(([g]) => g || { instance_id: null, frame_seq: null, rotation_deg: null });
+  const uniq = [...new Map(gens.map((g, i) => [g.instance_id == null ? 'none:' + i : g.instance_id + ':' + g.frame_seq, { instance_id: g.instance_id ?? null, frame_seq: g.frame_seq ?? null }])).values()];
+  const withRot = gens.find((g) => g.rotation_deg === 0 || g.rotation_deg === 180);
+  return { ...body, capture: { orientation: withRot ? withRot.rotation_deg : camoImageDeg(), generations: uniq } };
 }
 
 /* ---- everything outside the section: banner, chip, grasp row, Settings dot, video, jog frame, toasts ---- */
