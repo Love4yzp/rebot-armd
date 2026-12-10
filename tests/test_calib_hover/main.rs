@@ -265,3 +265,22 @@ async fn stop_during_capture_ends_the_run() {
     assert_ne!(job["points"][0]["state"], "done");
     assert_eq!(job["end"]["is_torqued"], true, "a stop holds the arm (torque on)");
 }
+
+/// fix7 1: with the orientation feature a hover body names the board capture's generation; one of
+/// another camera start (or none) is refused at admission, also when retried after a camera change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hover_body_is_bound_to_the_board_capture_generation() {
+    let mut r = Rig::new().await;
+    armd::camera_orientation::set_gate_for_test(0); // a ready view (any instance), the feature on
+    let with_gen = |g: Value| { let mut b = body(vec![point("a", 0.30, 0.0)]); b["generation"] = g; b };
+    let rej = r.rpc(armd::calib_hover::PATH, body(vec![point("a", 0.30, 0.0)])).await;
+    assert_eq!((rej["type"].as_str(), rej["code"].as_str()), (Some("command_reject"), Some("CAMERA_GENERATION_REQUIRED")), "{rej}");
+    let rej = r.rpc(armd::calib_hover::PATH, with_gen(json!({"instance_id": "i1"}))).await;
+    assert_eq!(rej["code"].as_str(), Some("CAMERA_GENERATION_REQUIRED"), "frame_seq is required: {rej}");
+    let ok = r.rpc(armd::calib_hover::PATH, with_gen(json!({"instance_id": "i1", "frame_seq": 7}))).await;
+    assert_eq!(ok["type"], "command_ack", "{ok}");
+    assert_eq!(r.triggers.load(Ordering::SeqCst), 0);
+    let stop = r.rpc("/api/v1/motion/stop", json!({})).await;
+    assert_eq!(stop["type"], "command_ack", "{stop}");
+    armd::camera_orientation::disable_gate();
+}

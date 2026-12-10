@@ -198,8 +198,18 @@ pub fn prepare_from_snapshot(
     body: &Value,
     epoch: u64,
 ) -> Result<HoverPlan, ArmError> {
-    // the board markers are camera pixels: refused while the image is mirrored / restarting
+    // the board markers are camera pixels: refused while the image is mirrored / restarting; with the
+    // orientation feature the body names the board capture's generation and must be of this view
+    // (fix7 1: a body computed in an older camera start, or retried after a restart, is refused)
     let view = crate::camera_orientation::view()?;
+    if crate::camera_orientation::gate_active() {
+        let g = body.get("generation");
+        match (g.and_then(|g| g.get("instance_id")).and_then(Value::as_str), g.and_then(|g| g.get("frame_seq")).and_then(Value::as_u64)) {
+            (Some(i), Some(_)) if view.accepts(Some(i)) => {}
+            (Some(_), Some(_)) => return Err(crate::camera_orientation::generation_changed()),
+            _ => return Err(crate::camera_orientation::generation_required()),
+        }
+    }
     if epoch != snap.owner.authority.epoch {
         return Err(crate::safety::SafetyError::EpochMismatch {
             expected: snap.owner.authority.epoch,
@@ -219,7 +229,7 @@ pub fn prepare_from_snapshot(
     let floor = f64::from(ws.floor_z_m);
     let mut job = if let Some(r) = o.get("resume") {
         for k in o.keys() {
-            if k != "resume" && k != "candidate_fingerprint" {
+            if k != "resume" && k != "candidate_fingerprint" && k != "generation" {
                 return Err(invalid(format!("resume takes no other field ({k})")));
             }
         }
@@ -279,7 +289,7 @@ pub fn prepare_from_snapshot(
         job
     } else {
         for k in o.keys() {
-            if !["candidate_fingerprint", "points", "rpy_rad", "approach_speed_mps", "descent_speed_mps", "settle_s", "frames", "discard"].contains(&k.as_str()) {
+            if !["candidate_fingerprint", "points", "rpy_rad", "approach_speed_mps", "descent_speed_mps", "settle_s", "frames", "discard", "generation"].contains(&k.as_str()) {
                 return Err(invalid(format!("unknown field: {k}")));
             }
         }
@@ -757,12 +767,15 @@ async fn run(
         timeout_message: "the hovers did not finish within their time bound".into(),
     };
     let _camera = crate::camera_orientation::bind_view(id, plan.view.clone());
+    // the view the plan was admitted in must still hold before the first move (fix7 1)
+    let first: Result<(), Stop> = plan.view.still_current().map_err(|e| Stop::Fail(crate::camera_orientation::CODE_GENERATION_CHANGED.into(), e.to_string()));
     let t0 = Instant::now();
     let mut job = plan.job.clone();
     let total = job.points.iter().filter(|p| p.state == "pending").count().max(1) as f32;
     let mut k = 0.0f32;
-    let mut result: Result<(), Stop> = Ok(());
+    let mut result: Result<(), Stop> = first;
     for i in 0..job.points.len() {
+        if result.is_err() { break; }
         if job.points[i].state != "pending" { continue; }
         if !ctx.is_executor() {
             sup.inner().write().await.set_action_phase(id, &format!("point:{}", job.points[i].id), k / total, None, None);
