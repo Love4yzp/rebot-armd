@@ -143,7 +143,8 @@ function readConf(file) {
 const confEff = (b) => { const r = b.rotation === 180 ? 1 : 0, h = b.mirror ^ r, v = b.flip ^ r; return h && v ? 'deg180' : h ? 'mirrored' : v ? 'flipped' : 'deg0'; };
 async function startVision(confPath) {
   const http = require('node:http');
-  const v = { inst: 1, seq: 0, up: true, hold: false, failNext: false, restartMs: 900, latched: confEff(readConf(confPath)), timer: null, restarts: 0 };
+  const v = { inst: 1, seq: 0, up: true, hold: false, failNext: false, restartMs: 900, latched: confEff(readConf(confPath)), timer: null, restarts: 0,
+    intr: { fx: 505.2, fy: 504.8, cx: 331.5, cy: 176.2, k1: 0.012, k2: -0.003, p1: 0.0004, p2: -0.0002, k3: 0, width: 640, height: 360, revision: 1 }, intrPuts: 0 };
   v.come = () => { v.inst++; v.seq = 0; v.latched = confEff(readConf(confPath)); v.up = true; };
   v.restart = () => {
     v.restarts++; v.up = false; clearTimeout(v.timer);
@@ -153,6 +154,19 @@ async function startVision(confPath) {
   v.release = () => { v.hold = false; if (!v.up) v.come(); };
   const srv = http.createServer((req, res) => {
     if (req.url === '/restart' && req.method === 'POST') { v.restart(); res.end('ok\n'); return; }
+    // rebot-vision's ArUco intrinsics (armd's calibration apply / retire read and write them)
+    if (req.url === '/api/calibration/intrinsics') {
+      if (req.method === 'GET') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(v.intr)); return; }
+      const b = []; req.on('data', (c) => b.push(c));
+      req.on('end', () => {
+        let j = {}; try { j = JSON.parse(String(Buffer.concat(b)) || '{}'); } catch (_) {}
+        const json = (st, o) => { res.writeHead(st, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+        if (j.expected_revision !== v.intr.revision) return json(409, { code: 'REVISION_MISMATCH', revision: v.intr.revision });
+        delete j.expected_revision; Object.assign(v.intr, j, { revision: v.intr.revision + 1 }); v.intrPuts++;
+        return json(200, v.intr);
+      });
+      return;
+    }
     // detection frames (armd proxies /api/v1/detection/trigger and /latest here): stamped per delivered frame
     if (req.url.startsWith('/api/trigger') || req.url.startsWith('/api/results/latest')) {
       if (!v.up) { res.writeHead(503); res.end(); return; }
@@ -578,16 +592,17 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
 /* CAMO_REAL=1, calibrated arm (CO-D4): calibration.json with a calibrated camera mount (no record, image at 0°: made at
    0°). A console change to 180° leaves the mismatch; armd refuses geometry with CALIBRATION_ORIENTATION_MISMATCH;
    "Turn image back to 0°" ends it and keeps the calibration; turning from the cockpit retires it (retire_calibration). */
-async function realMismatchScenario(browser, imgs, width, lang) {
+async function realMismatchScenario(browser, imgs, width, lang, legacy = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-camo-cal-'));
   const confPath = path.join(dir, 'camera.conf'), calPath = path.join(dir, 'calibration.json');
   fs.writeFileSync(confPath, 'CAM_MIRROR=0\nCAM_FLIP=0\nCAM_ROTATION=0\n');
-  fs.writeFileSync(calPath, JSON.stringify({ camera_mount: { offset_m: [-0.0728, 0.0012, 0.0655], q_end_cam: [0.5, 0.5, 0.5, 0.5] }, solved_at: '2026-12-01T00:00:00Z' }));
+  // legacy: no orientation record (a calibration from before 1.6.8); else the record made at 0°
+  fs.writeFileSync(calPath, JSON.stringify({ camera_mount: { offset_m: [-0.0728, 0.0012, 0.0655], q_end_cam: [0.5, 0.5, 0.5, 0.5] }, solved_at: '2026-12-01T00:00:00Z', ...(legacy ? {} : { orientation: 0 }) }));
   const vision = await startVision(confPath);
   const cmd = path.join(dir, 'restart-vision.sh');
   fs.writeFileSync(cmd, `#!/bin/sh\nexec curl -s -X POST http://127.0.0.1:${vision.port}/restart\n`, { mode: 0o755 });
   const port = await freePort();
-  const armd = await startArmd(port, { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_CALIBRATION: calPath, ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_VISION_RESTART_TIMEOUT_S: '4' });
+  const armd = await startArmd(port, { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_CALIBRATION: calPath, ARMD_GRASP_SETUP: path.join(dir, 'grasp_setup.json'), ARMD_CALIBRATION_BACKUPS: path.join(dir, 'calibration-backups'), ARMD_CALIBRATION_SESSIONS: path.join(dir, 'calibration-sessions'), ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_VISION_RESTART_TIMEOUT_S: '4' });
   const fake = makeReal(port, vision, confPath);
   const front = await startFront(port, fake, imgs);
   const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
@@ -595,7 +610,7 @@ async function realMismatchScenario(browser, imgs, width, lang) {
   try {
     await fake.reset();
     const g0 = await fake.get();
-    assert.deepEqual(g0.calibration, { present: true, orientation: 0 }, 'calibration.json mount without a record at 0° = made at 0° (CO-D4 R2): ' + JSON.stringify(g0));
+    assert.deepEqual(g0.calibration, { present: true, orientation: 0 }, (legacy ? 'no record, image at 0° = treated as 0° (CO-D4 R2): ' : 'record 0: ') + JSON.stringify(g0));
     const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
     ctx = context;
     await page.evaluate(() => camoOpen());
@@ -603,6 +618,27 @@ async function realMismatchScenario(browser, imgs, width, lang) {
     assert.equal(await page.evaluate(() => camoCur().state), 'idle', 'at 0°: no mismatch');
     // a change in the console (camera.conf + vision restart) leaves a mismatch (CO-D4 R5)
     fake.external({ rotation: 180 });
+    if (legacy) {
+      // armd: a calibration without a record is unknown at 180 (CO-D4 R2): only "Remove camera calibration and recalibrate"
+      await waitFor(page, () => document.getElementById('camo-mm-recal'), null, 20000);
+      assert.deepEqual((await fake.get()).calibration, { present: true, orientation: null });
+      assert.equal(await page.$('#camo-mm-back'), null, 'never "Turn image back" for an unknown legacy calibration');
+      assert.equal(await text(page, '#camo-banner-open'), want('mmBannerU'));
+      shots.push(await shot(page, 'real-mismatch-legacy', width, lang));
+      await page.click('#camo-mm-recal'); // without control: the take-control dialog first
+      await waitFor(page, () => !document.getElementById('take-modal').hidden, null, 10000);
+      await page.click('#take-confirm');
+      await waitFor(page, () => S.leaseGeneration != null, null, 10000);
+      await page.click('#camo-mm-recal');
+      await waitFor(page, () => !document.getElementById('cwiz').hidden && document.getElementById('camo-banner').hidden, null, 15000);
+      const g = await fake.get();
+      assert.deepEqual(g.calibration, { present: false, orientation: null }, 'retired through the real WS command: ' + JSON.stringify(g));
+      // amendment 9: retire resets the camera fields of rebot-vision's intrinsics (principal point, distortion), fx/fy may stay
+      assert.ok(vision.intrPuts >= 1 && vision.intr.cx === 320 && vision.intr.cy === 180 && vision.intr.k1 === 0 && vision.intr.fx === 505.2, 'vision intrinsics reset: ' + JSON.stringify(vision.intr));
+      assert.ok(await page.evaluate(() => camoViewReady()), 'no calibration: camera geometry available');
+      assert.deepEqual(errors, [], 'page errors');
+      return;
+    }
     await waitFor(page, () => document.getElementById('camo-mm-back'), null, 20000);
     const o = await page.evaluate(() => S.obs.camera_orientation);
     assert.deepEqual(o.calibration, { present: true, orientation: 0 }, 'observation carries calibration: ' + JSON.stringify(o));
@@ -624,6 +660,8 @@ async function realMismatchScenario(browser, imgs, width, lang) {
     await waitFor(page, () => CAMO.srv.state === 'ready' && CAMO.srv.applied === 'deg0' && !document.getElementById('camo-mm-back'), null, 20000);
     assert.equal(await page.evaluate(() => camoMismatch()), false);
     assert.deepEqual((await fake.get()).calibration, { present: true, orientation: 0 }, 'turning back keeps the calibration');
+    await waitFor(page, () => document.getElementById('camo-looks'), null, 15000); // the turn back finishes with its success box
+    await page.click('#camo-looks');
     // turning from the cockpit with a calibration (amendment 9): the confirm says it is removed; Apply = WS
     // /api/v1/calibration/retire (needs control: the first Apply opens the take-control dialog), then the POST
     await page.evaluate(() => camoSelect(180, true));
@@ -704,6 +742,8 @@ const REAL = process.env.CAMO_REAL === '1';
     }
     if (REAL) {
       for (const [w, l] of [[1280, 'en'], [400, 'zh']]) {
+        await realMismatchScenario(browser, imgs, w, l, true);
+        pass(`real armd, legacy calibration without a record (${w} px ${l}): console turn -> unknown orientation, only Remove and recalibrate (take control, WS retire) -> calibration absent`);
         await realMismatchScenario(browser, imgs, w, l);
         pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it (take control, WS retire, POST)`);
       }
