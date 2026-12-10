@@ -558,8 +558,8 @@ function camoFrameGen(raw, headers) {
 // all carry the same one (frames without it have no provenance); else the measurement is not used
 function camoTipFramesOk(gens) {
   if (!camoAvail()) return true;
-  if (!gens.length || gens.some((g) => !g || g.epoch == null)) return false;
-  return gens.every((g) => g.epoch === gens[0].epoch && g.rotation_deg === camoImageDeg());
+  if (!gens.length || gens.some((g) => !g || g.epoch == null || g.instance_id == null)) return false; // instance + epoch (fix 5 F)
+  return gens.every((g) => g.epoch === gens[0].epoch && g.instance_id === gens[0].instance_id && g.rotation_deg === camoImageDeg());
 }
 // stamp a parsed detection list with its frame's generation (the selection keeps it)
 function camoStampGen(list, raw) { if (Array.isArray(list) && camoAvail()) list.gen = camoFrameGen(raw); return list; }
