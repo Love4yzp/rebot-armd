@@ -114,7 +114,8 @@ function wjQueueTap(ax, s, rad, srcId = null) {
     else if (!r.dead) return false;
   }
   const j = isTurn ? 0 : (ax === 'p' ? 3 : 4);
-  WJ.tap = { ax, j, k: ax === 'p' ? 0 : ax === 'r' ? 1 : -1, rem: s * rad, src: srcId, stallSince: 0, waitSeq: 0, waitTarget: null, waitSince: 0 };
+  const ls = isLook && typeof camoViewSign === 'function' ? camoViewSign() : 1; // look taps in the image frame
+  WJ.tap = { ax, j, k: ax === 'p' ? 0 : ax === 'r' ? 1 : -1, rem: s * rad * ls, src: srcId, stallSince: 0, waitSeq: 0, waitTarget: null, waitSince: 0 };
   return true;
 }
 function wjQueueLookTap(ax, s, rad, srcId = null) { return wjQueueTap(ax, s, rad, srcId); }
@@ -306,8 +307,8 @@ function wjCamR(tcp) {
   const rec = WJ.body && WJ.body.snapshot && WJ.body.snapshot.r_end_cam;
   if (!Array.isArray(rec) || rec.length !== 3 || !rec.every((row) => Array.isArray(row) && row.length === 3 && row.every(Number.isFinite))) return null;
   if (!tcp || !tcp.slice(3, 6).every(Number.isFinite)) return null;
-  const R = wjRpyR(tcp[3], tcp[4], tcp[5]);
-  return R.map((row) => [0, 1, 2].map((j) => row[0] * rec[0][j] + row[1] * rec[1][j] + row[2] * rec[2][j]));
+  const R = wjRpyR(tcp[3], tcp[4], tcp[5]), ri = typeof camoRec === 'function' ? camoRec(rec, camoViewDeg()) : rec; // image frame (camera_orientation.js)
+  return R.map((row) => [0, 1, 2].map((j) => row[0] * ri[0][j] + row[1] * ri[1][j] + row[2] * ri[2][j]));
 }
 // J1 vertical axis horizontal pivot [x, y] and base-Z axis sign (+1/-1 per armd rad).
 // Builtin B601-DM J1 is at base origin (+z); URDF chain arms (e.g. SO-ARM101) may offset J1 in base_link.
@@ -797,7 +798,8 @@ function wjActiveTick(inp, now) {
         rates[3 + WJ.tap.k] = rModel / wjViewJointSign(3 + WJ.tap.k);
       }
     } else {
-      let wp = inp.v.p, wr = inp.v.r;
+      const ls = isView && typeof camoViewSign === 'function' ? camoViewSign() : 1; // look in the image frame
+      let wp = inp.v.p * ls, wr = inp.v.r * ls;
       const wn = Math.hypot(wp, wr);
       if (wn > 1) { wp /= wn; wr /= wn; }
       rates[3] = (wp * W) / wjViewJointSign(3);
@@ -841,6 +843,7 @@ function wjActiveTick(inp, now) {
         }
       } else {
         ({ frame, tw } = wjTwist(inp.v, g.tcp));
+        if (frame === 2 && typeof camoTwistToMount === 'function') tw = camoTwistToMount(tw); // image -> mount frame, once
       }
     }
     for (let i = 0; i < 6; i++) io[24 + i] = tw[i];

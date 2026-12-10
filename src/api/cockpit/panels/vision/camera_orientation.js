@@ -260,6 +260,13 @@ function camoGateGrasp() {
 // image rotation now (0 | 180) and the stamps of calibrated image-space values (missing = recorded at 0°)
 function camoImageDeg() { const s = CAMO.srv; if (!camoAvail() || !s) return 0; const d = camoDeg(s.applied || s.effective); return d == null ? 0 : d; }
 function camoViewDeg() { return camoImageDeg() - (CFG.view.qEndCam ? Number(CFG.view.qEndCamRot) || 0 : 0); }
+/* Camera-frame jog (contract amendment 4): armd's jog snapshot r_end_cam and frame-2 twists are in the mount
+   (calibration) frame, the user steers in the image frame. Each camera-frame path the page drives turns exactly once:
+   browser IK (camMountNow), WASM frame-2 twists (wjCamR image frame + camoTwistToMount) and view look rates
+   (camoViewSign). move_relative(frame="camera") is converted by armd: the page sends it unturned. */
+function camoViewSign() { return ((((camoViewDeg() % 360) + 360) % 360) === 180 ? -1 : 1); }
+// a twist [vx, vy, vz, wx, wy, wz] in image-frame components -> mount-frame components (Rz(180): x, y negated)
+function camoTwistToMount(tw) { return camoViewSign() === -1 ? [-tw[0], -tw[1], tw[2], -tw[3], -tw[4], tw[5]] : tw; }
 const camoGripStamp = () => Number(GR.setup && GR.setup.capture_rotation_deg) || 0;
 function camoGripView(gp) { return Array.isArray(gp) ? camoGripMap(gp, camoGripStamp(), camoImageDeg()) : gp; }
 function camoGripStore(pt) { return camoGripMap(pt, camoImageDeg(), camoGripStamp()); }
