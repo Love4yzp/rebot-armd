@@ -43,7 +43,7 @@ function opReasonKey(path, body) {
 function opCanRetry(path, body) {
   return (path === '/api/v1/mode/gravity_comp' && !!body && body.enable === true)
     || path === '/api/v1/detection/trigger' || path === '/api/v1/vision/depth' || path === '/api/v1/vision/models' || path === '/api/v1/vision/detector' || path === '/api/v1/safety/clear_fault' || path === '/api/v1/calibration/apply'
-    || path === '/api/v1/vision/orientation' || path === '/api/v1/vision/orientation/restart';
+    || path === '/api/v1/vision/orientation' || path === '/api/v1/vision/orientation/restart' || path === '/api/v1/calibration/retire';
 }
 /* Ask for the operator PIN because `path` was refused (or is about to be: a [data-op] control). Resolves true
    after an unlock, false on cancel. opt.retry: the dialog says the action continues after the unlock (default:

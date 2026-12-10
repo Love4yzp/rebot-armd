@@ -5,12 +5,14 @@
    settings row, the calibration wizard cue, the first-run HUD chip, the mixed-state banner and the video placeholder
    link to it. No 0/180 conversion (CO-D3/CO-D4): a camera calibration is valid only at the image orientation it was
    made at (armd's one record, camera_orientation.calibration {present, orientation}). Turning the image here retires
-   the calibration (backup kept; retire_calibration: true after the confirm). A change elsewhere leaves a mismatch: the
+   the calibration first (confirm, then the WS command /api/v1/calibration/retire, then the POST; a backup is kept,
+   contract amendment 9). A change elsewhere leaves a mismatch: the
    page offers "Remove camera calibration and recalibrate" and, when the orientation is known, "Turn image back", and
    keeps grasp, measure and camera-view jog off meanwhile. Everything stays hidden without the capability.
    Pure parts (camoReduce, camoView, camoOlder, ...) are exercised by tests/test_cockpit_camera_orientation.js.
    ================================================================= */
 const CAMO_PATH = '/api/v1/vision/orientation';
+const CAMO_RETIRE = '/api/v1/calibration/retire'; // WS command, lease + operator (amendment 9)
 const CAMO_GRACE_MS = 5000;      // after armd's deadline_ms before the page calls it failed (armd normally reports first)
 const CAMO_SAFETY_MS = 120000;   // no deadline_ms from armd: the page gives up after this long
 const CAMO_RACE_MS = 8000;       // a busy refusal stays in the section this long
@@ -127,7 +129,10 @@ function camoReduce(m, ev) {
       m.apply = null;
       const target = a ? a.target : ev.target, restart = !!(a && a.restart);
       if (ev.code === 'OPERATOR_REQUIRED') { if (restart) m.result = { kind: 'failed', code: a.failCode, d: target, from: null }; else m.pending = target; return m; }
-      // a camera calibration exists: turning the image retires it; the confirm says so and the next apply sends the flag
+      // the take-control dialog opened (no lease) or the operator dialog was cancelled: the confirm stays for a retry
+      if (ev.retireFail && (ev.cancelled || ev.code === 'OPERATOR_REQUIRED')) { m.pending = target; m.retire = true; return m; }
+      if (ev.retireFail) { m.result = { kind: 'write', e: ev.code, d: target, retire: true, at: now }; return m; }
+      // a camera calibration exists: turning the image retires it; the confirm says so, the next apply retires first
       if (ev.code === 'CALIBRATION_WOULD_BE_RETIRED') { m.pending = target; m.retire = true; return m; }
       if (ev.code === 'MOTION_BUSY') { m.result = { kind: 'busy', a: ev.kind || 'motion', at: now }; m.out.push({ toast: 'busy', a: ev.kind || 'motion' }); return m; }
       if (ev.code === 'CAMERA_ORIENTATION_BUSY' || ev.code === 'VISION_BUSY') {
@@ -174,7 +179,7 @@ function camoView(m, ctx) {
   if (r && r.kind === 'failed') return { ...base, state: 'failed', code: r.code, target: r.d, from: r.from, restartErr: r.restartErr || null };
   if (s.state === 'failed') return { ...base, state: 'failed', code: s.code || 'VISION_UNAVAILABLE', target: cur, from: null };
   if (s.state === 'restarting') return { ...base, state: 'applying', target: cur, phase: 'restart', secs: null, external: true };
-  if (r && r.kind === 'write') return { ...base, state: 'writeFailed', e: r.e, target: r.d };
+  if (r && r.kind === 'write') return { ...base, state: 'writeFailed', e: r.e, target: r.d, retire: !!r.retire };
   if (r && r.kind === 'durability') return { ...base, state: 'durability', target: r.d };
   if (r && r.kind === 'success') return { ...base, state: 'success', target: r.d, from: r.from, retired: !!r.retired };
   const live = camoActionKind(ctx.action);
@@ -221,10 +226,20 @@ async function camoPost(path, body) {
   if (res.ok) return { ok: true, status: res.status, data: d || {} };
   return { ok: false, status: res.status, code: (d && d.code) || String(res.status), kind: d && (d.action_kind || d.kind || d.action), message: d && d.message };
 }
+// retire the camera calibration (armd archives it as a backup): WS command; commandRPC takes the lease, opens the
+// operator dialog when needed and sends it again after the unlock
+async function camoRetireWs() {
+  try { const d = await commandRPC(CAMO_RETIRE, {}, true, 15000); return { ok: true, data: d || {} }; }
+  catch (e) { return { ok: false, code: (e && e.code) || 'error', cancelled: typeof isCancelledErr === 'function' && isCancelledErr(e) }; }
+}
 async function camoApply(deg, opts = {}) {
   const restart = !!opts.restart, path = restart ? CAMO_PATH + '/restart' : CAMO_PATH;
-  const body = restart ? {} : { rotation: deg, ...(opts.retire ? { retire_calibration: true } : {}) };
+  const body = restart ? {} : { rotation: deg };
   camoDispatch({ type: 'post', target: deg, restart, playing: camoPlaying(), failCode: opts.failCode, retire: !!opts.retire });
+  if (opts.retire && !restart) { // confirmed: the calibration goes first, then the image turns
+    const rr = await camoRetireWs();
+    if (!rr.ok) { camoDispatch({ type: 'postErr', code: rr.code, target: deg, retireFail: true, cancelled: rr.cancelled }); return rr; }
+  }
   const r = await camoPost(path, body);
   if (r.ok) {
     camoDispatch({ type: 'postOk', revision: r.data.revision, state: r.data.state, deadline_ms: r.data.deadline_ms });
@@ -235,7 +250,7 @@ async function camoApply(deg, opts = {}) {
   camoDispatch({ type: 'postErr', code: r.code, status: r.status, kind: r.kind, target: deg });
   if (r.code === 'OPERATOR_REQUIRED' && !opts.retried) {
     const ok = await opRequire(path, body, { retry: true });
-    if (ok) return camoApply(deg, { restart, retried: true, failCode: opts.failCode, retire: opts.retire });
+    if (ok) return camoApply(deg, { restart, retried: true, failCode: opts.failCode });
   }
   return r;
 }
@@ -403,7 +418,7 @@ function camoRenderSet(v) {
     const back = v.from != null && v.from !== v.target ? camoBtn(t('camo.undo', { d: camoDegText(v.from) }), () => camoApply(v.from), 'btn', 'camo-back') : null;
     const a = acts(rs); if (back) a.appendChild(back); else a.classList.add('one');
   } else if (v.state === 'writeFailed') {
-    st.className = 'calib-live err'; txt = t('camo.err.write', { e: camoErrText(v.e) });
+    st.className = 'calib-live err'; txt = v.retire ? t('camo.mm.err', { e: camoErrText(v.e) }) : t('camo.err.write', { e: camoErrText(v.e) });
   } else if (v.state === 'durability') {
     st.className = 'calib-live err'; txt = t('camo.e.CAMERA_CONFIG_DURABILITY_UNKNOWN');
   } else if (v.state === 'busy') {
@@ -489,7 +504,7 @@ function camoRenderMismatch(ex, v) {
   ex.appendChild(w);
   const acts = camoEl('div', 'camo-acts stack');
   const recal = camoBtn(t('camo.mm.recal'), () => camoRetire(), 'btn btn-primary', 'camo-mm-recal');
-  recal.dataset.op = CAMO_PATH + '/retire_calibration';
+  recal.dataset.op = CAMO_RETIRE;
   acts.append(recal);
   if (known) { // a legacy calibration of unknown orientation: never offer turning back (CO-D4 R2)
     const back = camoBtn(t('camo.mm.back', { a }), () => camoApply(v.cal), 'btn', 'camo-mm-back');
@@ -500,20 +515,15 @@ function camoRenderMismatch(ex, v) {
   if (CAMO.retireErr) ex.appendChild(camoEl('div', 'calib-live err', t('camo.mm.err', { e: camoErrText(CAMO.retireErr) })));
 }
 // "Remove camera calibration and recalibrate": armd archives the calibration (backup kept), then the wizard opens
-async function camoRetire(retried = false) {
-  const path = CAMO_PATH + '/retire_calibration';
+async function camoRetire() {
   CAMO.retireErr = null;
-  const r = await camoPost(path, {});
+  const r = await camoRetireWs();
   if (r.ok) {
     toast(t('camo.mm.retired'), 'ok'); camoGet();
     ssetOpen(false); if (typeof cwOpen === 'function') cwOpen(true);
     return r;
   }
-  if (r.code === 'OPERATOR_REQUIRED' && !retried) {
-    const ok = await opRequire(path, {}, { retry: true });
-    if (ok) return camoRetire(true);
-  }
-  CAMO.retireErr = r.code; camoFlush(true);
+  CAMO.retireErr = r.cancelled ? null : r.code; camoFlush(true); // cancelled: the take-control dialog says why
   return r;
 }
 
