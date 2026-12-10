@@ -239,7 +239,6 @@ impl ArmConfig {
             return Err("Invalid camera mount".into());
         }
         if let Some(q) = &cam.q_end_cam { unit_quaternion(q)?; }
-        crate::camera_orientation::validate_stamp("camera_mount.capture_rotation_deg", cam.capture_rotation_deg)?;
         if let Some(g) = &self.gripper_policy {
             let lim = self.gripper_index().and_then(|idx| self.limits.get(idx));
             if lim.is_none() {

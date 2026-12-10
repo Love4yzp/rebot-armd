@@ -175,8 +175,6 @@ struct State {
     job: u64,
     job_active: bool,
     deadline_ms: Option<u64>,
-    /// Image rotation of every instance seen ready (calibration capture stamps).
-    instances: std::collections::HashMap<String, u16>,
     /// A camera.conf edit by someone else: armd restarts rebot-vision when no vision work runs.
     restart_pending: bool,
     /// The last commit renamed camera.conf but its directory sync failed.
@@ -225,6 +223,11 @@ pub enum Accepted {
     Restarting(u64),
     /// 200: the orientation is already in effect.
     Already(u64),
+}
+
+/// The image rotation the running camera delivers (applied, else configured; 0 when neither).
+fn st_rot(st: &State) -> u16 {
+    st.applied.or(Some(st.configured.effective())).and_then(Orientation::rotation_deg).unwrap_or(0)
 }
 
 /// Contract kind of a running action (`MOTION_BUSY` body `action_kind`).
@@ -329,7 +332,6 @@ impl State {
         self.phase = Phase::Ready;
         self.code = code;
         self.deadline_ms = None;
-        if let Some(rot) = latched.rotation_deg() { self.instances.insert(self.ready.as_ref().map(|g| g.0.clone()).unwrap_or_default(), rot); }
     }
 }
 
@@ -353,7 +355,7 @@ impl Service {
                 configured, raw, revision: 1, changed_at_ms: unix_ms(), source: Source::External,
                 phase: Phase::Restarting, code: None, applied: None, ready: None, seen: None, blocked: None,
                 closed_since: Instant::now(), job: 0, job_active: false, deadline_ms: None,
-                instances: std::collections::HashMap::new(), restart_pending: false, durability_unknown: false,
+                restart_pending: false, durability_unknown: false,
             }),
             seq: std::sync::atomic::AtomicU64::new(0),
             supervisor: Mutex::new(None),
@@ -385,8 +387,14 @@ impl Service {
         set_gate(ready, refusal);
     }
 
-    /// Rotation armd saw instance `id` deliver (ready), for calibration capture stamps.
-    pub fn instance_rotation(&self, id: &str) -> Option<u16> { self.lock().instances.get(id).copied() }
+    /// The stored calibration (latest published config) for an image at `rotation_deg`.
+    fn calibration_info(&self, rotation_deg: u16) -> super::CalibrationInfo {
+        let sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(std::sync::Weak::upgrade);
+        match sup.and_then(|s| s.published_config_hub().latest()) {
+            Some(c) => super::calibration_info(c.calibration.as_ref().and_then(|f| f.orientation), c.camera_calibrated(), rotation_deg),
+            None => super::calibration_info(None, false, rotation_deg),
+        }
+    }
 
     /// A bound source saw a frame of `instance`: when it is not the ready generation the gate
     /// closes now (no wait for the monitor).
@@ -394,7 +402,10 @@ impl Service {
         let mut st = self.lock();
         if st.ready.as_ref().map(|g| g.0.as_str()) == instance && instance.is_some() { return; }
         tracing::warn!("camera orientation: frame of instance {instance:?} outside the ready generation; camera geometry closed");
+        let was_ready = st.ready.as_ref().map(|g| g.0.clone());
         st.close(Phase::Restarting);
+        // block the instance that was ready, never a newer one the monitor already saw
+        st.blocked = was_ready;
         self.publish(&st);
     }
 
@@ -409,7 +420,7 @@ impl Service {
             effective: st.configured.effective(), applied: st.applied, revision: st.revision, state: st.phase, code,
             generation: Generation { instance_id, frame_seq }, deadline_ms: st.deadline_ms,
             seq: self.seq.load(std::sync::atomic::Ordering::Acquire),
-            calibration_rotation: super::calibration_rotation(),
+            calibration: self.calibration_info(st.applied.or(Some(st.configured.effective())).and_then(Orientation::rotation_deg).unwrap_or(0)),
         }
     }
 
@@ -421,7 +432,7 @@ impl Service {
             "configured": {"mirror": u8::from(st.configured.mirror), "flip": u8::from(st.configured.flip), "rotation": st.configured.rotation},
             "effective": o.effective, "applied": o.applied, "revision": o.revision, "state": o.state, "code": o.code,
             "generation": o.generation, "deadline_ms": o.deadline_ms, "seq": o.seq,
-            "calibration_rotation": o.calibration_rotation,
+            "calibration": o.calibration,
             "changed_at_ms": st.changed_at_ms,
             "source": match st.source { Source::Armd => "armd", Source::External => "external" },
         })
@@ -522,6 +533,18 @@ impl Service {
                 return Ok(Accepted::Already(st.revision));
             }
         }
+        // turning the image from armd never leaves a mismatched calibration (CO-D4 R4): a stored
+        // camera calibration is retired first (WS /api/v1/calibration/retire, lease + operator:
+        // calibration transactions are lease-bound), then the image turns
+        // turning back to the recorded orientation needs no retirement (the calibration fits again)
+        let fits = |c: &crate::rt_core::requests::config::PublishedConfig| c.calibration.as_ref().and_then(|f| f.orientation)
+            .or_else(|| (st_rot(&self.lock()) == 0).then_some(0)) == Some(rotation);
+        if supervisor.published_config().await.is_ok_and(|c| c.camera_calibrated() && !fits(&c)) {
+            return Err(detailed(409, "CALIBRATION_WOULD_BE_RETIRED",
+                "Turning the image removes the camera calibration (a backup is kept). Retire it (/api/v1/calibration/retire), then turn the image and recalibrate.",
+                "转动画面会移除相机标定（保留备份）。请先移除标定（/api/v1/calibration/retire），再转动画面并重新标定。",
+                json!({"retire_path": "/api/v1/calibration/retire"})));
+        }
         let guard = self.admit(supervisor).await?;
         let this = Arc::clone(self);
         let committed = tokio::task::spawn_blocking(move || this.commit(rotation))
@@ -603,6 +626,8 @@ impl Service {
                 tracing::warn!("camera orientation: vision restart attempt {attempt} failed: {e}");
             }
             loop {
+                // readiness inside the budget only (the monitor takes a later generation)
+                if Instant::now() >= deadline { break 'attempts; }
                 let seen = self.poll_status().await;
                 if seen == Seen::Ready { ready = true; break 'attempts; }
                 let (blocked_new_rev, superseded) = {
@@ -640,12 +665,6 @@ impl Service {
     pub async fn monitor_once(self: &Arc<Self>) {
         if self.lock().job_active { return; }
         let sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(std::sync::Weak::upgrade);
-        if let Some(sup) = &sup {
-            if let Ok(c) = sup.published_config().await {
-                let rot = super::calibration_rotation_of(&c.config.camera_mount, c.grasp_setup().as_ref());
-                if super::set_calibration_rotation(rot) { self.publish(&self.lock()); }
-            }
-        }
         if self.lock().restart_pending && self.actions_idle(sup.as_ref()).await {
             if let Ok(guard) = crate::vision_detector::try_begin_camera_restart() {
                 tracing::info!("camera orientation: camera.conf changed elsewhere; restarting rebot-vision");
@@ -699,9 +718,6 @@ pub fn enabled_from_env() -> bool { std::env::var("ARMD_CAMERA_ORIENTATION").as_
 
 /// The orientation feature is on: the flag, or an installed service (tests).
 pub fn enabled() -> bool { enabled_from_env() || installed().is_some() }
-
-/// Rotation of instance `id` as the installed service recorded it.
-pub(super) fn rotation_of_instance(id: &str) -> Option<u16> { installed()?.instance_rotation(id) }
 
 /// [`Service::foreign`] on the installed service.
 pub(super) fn foreign_instance(instance: Option<&str>) {

@@ -509,25 +509,25 @@ async fn a_restart_command_outliving_the_budget_is_not_killed() {
 }
 
 #[tokio::test]
-async fn calibration_stamps_come_from_armds_instance_record() {
+async fn calibration_samples_must_be_of_the_ready_camera_or_a_session_stored_in_the_same_orientation() {
     let _s = SERIAL.lock().await;
     let r = rig(None, OperatorAuth::disabled()).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("ARMD_CALIBRATION_SESSIONS", dir.path()); // own process (nextest)
     let cap = |c: Value| co::capture_rotation_of_samples(json!({"capture": c}).as_object().unwrap());
     let g = |i: &str| json!({"instance_id": i, "frame_seq": 4});
-    // i1 was ready at 0°: the client's rotation_deg is informative only
-    assert_eq!(cap(json!({"rotation_deg": 180, "generations": [g("i1")]})).unwrap(), 0);
-    assert_eq!(r.set(json!(180)).await.0, 202);
-    r.until_state("ready").await; // i2 at 180°
-    assert_eq!(cap(json!({"rotation_deg": 180, "generations": [g("i2")]})).unwrap(), 180);
-    // views of both rotations (a loaded session plus new views) are refused; unseen instance too
-    assert_eq!(code(cap(json!({"rotation_deg": 180, "generations": [g("i1"), g("i2")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
-    assert_eq!(code(cap(json!({"rotation_deg": 180, "generations": [g("i7")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
-    // views of several instances at one rotation are valid
-    r.vision.set(|s| s.instance += 1); // vision restarted by its runner, same file: i3 at 180°
+    assert_eq!(cap(json!({"orientation": 0, "generations": [g("i1")]})).unwrap(), 0);
+    assert_eq!(code(cap(json!({"orientation": 180, "generations": [g("i1")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
+    assert_eq!(code(cap(json!({"orientation": 0, "generations": [g("i7")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
+    // a session stored by armd (orientation persisted at 0) admits its views after a restart
+    let stored = armd::calibration_sessions::store(dir.path(), json!({"kind": "camera", "views": [{"generation": g("i7")}], "orientation": 180})
+        .as_object().unwrap().clone(), 10).unwrap();
+    let body: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(format!("{}.json", stored["id"].as_str().unwrap()))).unwrap()).unwrap();
+    assert_eq!(body["orientation"], 0, "armd writes the orientation, not the client");
+    r.vision.set(|s| s.instance += 1);
     r.settle().await;
-    assert_eq!(cap(json!({"rotation_deg": 180, "generations": [g("i2"), g("i3")]})).unwrap(), 180);
+    assert_eq!(cap(json!({"orientation": 0, "generations": [g("i7"), g("i2")]})).unwrap(), 0);
 }
-
 #[tokio::test]
 async fn an_edit_by_the_console_restarts_vision_only_when_no_camera_work_runs() {
     let _s = SERIAL.lock().await;
@@ -577,7 +577,7 @@ async fn a_calibration_apply_is_bound_to_the_camera_view_it_was_parsed_in() {
     let r = rig(None, OperatorAuth::disabled()).await;
     let body = json!({"intrinsics": {"fx": 820.0, "fy": 818.0, "cx": 331.0, "cy": 170.5, "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0, "k3": 0.0,
         "width": 640, "height": 360}, "camera_mount": {"offset_m": [-0.07, 0.0, 0.066], "q_end_cam": [1.0, 0.0, 0.0, 0.0]}, "table_z_m": 0.0,
-        "capture": {"rotation_deg": 0, "generations": [{"instance_id": "i1", "frame_seq": 3}]}});
+        "capture": {"orientation": 0, "generations": [{"instance_id": "i1", "frame_seq": 3}]}});
     let req = armd::calibration::parse_apply(&body).unwrap();
     assert!(req.view.still_current().is_ok());
     // the camera restarts between the parse and the write: the apply refuses before writing
@@ -615,32 +615,6 @@ async fn requests_without_a_box_are_not_held_to_the_served_detection_rule() {
     assert!(co::bind_request(&json!({"label": "cup", "pipelines": ["yolo", "depth"]})).is_ok());
     assert_eq!(code(co::bind_request(&json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6]})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
     assert_eq!(code(co::bind_request(&json!({"label": "cup", "target": {"box_norm": [0.4, 0.4, 0.6, 0.6]}})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
-}
-
-#[tokio::test]
-async fn a_calibration_of_the_other_orientation_refuses_geometry_until_recalibrated() {
-    let _s = SERIAL.lock().await;
-    let r = rig(None, OperatorAuth::disabled()).await;
-    co::set_calibration_rotation(Some(0));
-    assert_eq!(r.get().await["calibration_rotation"], 0);
-    assert!(co::view().is_ok());
-    assert_eq!(r.set(json!(180)).await.0, 202);
-    r.until_state("ready").await;
-    // the camera is ready at 180, the calibration was made at 0: every geometry use refuses
-    let (s, v) = r.post("/api/v1/grasp/measure", Some(json!({"label": "cup"})), None).await;
-    assert_eq!((s, v["code"].as_str(), v["calibration_rotation"].clone(), v["image_rotation"].clone()),
-        (409, Some("CALIBRATION_ORIENTATION_MISMATCH"), json!(0), json!(180)), "{v}");
-    assert!(v["message_zh"].as_str().is_some_and(|m| m.contains("180")), "{v}");
-    assert!(armd::motion::parse_move_relative(&json!({"frame": "camera", "d": [0.01, 0.0, 0.0]})).is_err());
-    // recalibration is allowed and stamps the current orientation
-    assert_eq!(co::view_for_capture().unwrap().rotation_deg, 180);
-    let g = |i: &Value| json!({"instance_id": i, "frame_seq": 9});
-    let inst = r.get().await["generation"]["instance_id"].clone();
-    assert_eq!(co::capture_rotation_of_samples(json!({"capture": {"rotation_deg": 180, "generations": [g(&inst)]}}).as_object().unwrap()).unwrap(), 180);
-    co::set_calibration_rotation(Some(180));
-    assert!(co::view().is_ok());
-    assert_eq!(r.get().await["calibration_rotation"], 180);
-    co::set_calibration_rotation(None);
 }
 
 /// Spawn the real armd binary (mock arm) and return its address and process.

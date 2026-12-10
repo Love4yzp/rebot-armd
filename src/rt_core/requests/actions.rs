@@ -2839,9 +2839,9 @@ fn prepare_move_common(
     }
     let kind_name = if relative { "move_relative" } else { "move_to" };
     let (spec, mut speed, tag) = if relative {
-        motion::parse_move_relative(body)
-            .map_err(ArmError::from)
-            .map_err(no_hint)?
+        // the image camera frame: the stored calibration must fit the camera view (same snapshot)
+        if body.get("frame").and_then(Value::as_str) == Some("camera") { crate::camera_orientation::view().and_then(|v| crate::camera_orientation::check_calibration(&v, snap.env.calibration.as_ref().and_then(|c| c.orientation), snap.env.camera_calibrated)).map_err(no_hint)?; }
+        motion::parse_move_relative(body).map_err(ArmError::from).map_err(no_hint)?
     } else {
         motion::parse_move_to(body)
             .map_err(ArmError::from)

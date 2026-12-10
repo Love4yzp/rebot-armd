@@ -98,6 +98,11 @@ pub struct CalibrationFile {
     /// refuses MIT ([`CalibrationFile::mit_record`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mit_qualification: Option<Value>,
+    /// Image orientation (0 / 180) the camera calibration was captured in, written in the same
+    /// transaction as the camera calibration (apply; a restored backup brings its own). None =
+    /// a calibration from before 1.6.8 (`crate::camera_orientation::check_calibration`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<u16>,
 }
 
 /// `calibration.json` `tool`: the fingertip measured with the 4-dot sticker. `tip_end = X · tip_cam`
@@ -461,8 +466,8 @@ impl CalibrationDeps {
 
 /// The live camera mount for a calibration: the profile mount's flip / rot_deg / body size with
 /// the calibrated offset and quaternion, tilt_deg derived from the quaternion.
-fn calibrated_mount(inner: &SupervisorInner, offset: [f32; 3], q: [f64; 4], capture_rotation_deg: Option<u16>) -> CameraMount {
-    let mut m = CameraMount { offset_m: Some(offset), q_end_cam: Some(q), capture_rotation_deg, ..inner.profile_camera_mount.clone() };
+fn calibrated_mount(inner: &SupervisorInner, offset: [f32; 3], q: [f64; 4]) -> CameraMount {
+    let mut m = CameraMount { offset_m: Some(offset), q_end_cam: Some(q), ..inner.profile_camera_mount.clone() };
     m.tilt_deg = inner.config.arm_model.mount_tilt_deg(&m) as f32;
     m
 }
@@ -634,7 +639,7 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
                 return Ok(());
             }
             let q = crate::model::unit_quaternion(&file.camera_mount.q_end_cam.unwrap_or([1.0, 0.0, 0.0, 0.0])).unwrap_or([1.0, 0.0, 0.0, 0.0]);
-            let mount = calibrated_mount(&inner, file.camera_mount.offset_m.unwrap_or([0.0; 3]), q, file.camera_mount.capture_rotation_deg);
+            let mount = calibrated_mount(&inner, file.camera_mount.offset_m.unwrap_or([0.0; 3]), q);
             file.camera_mount = mount.clone();
 
             // Pre-validate candidate kinematics and synced grasp_setup BEFORE committing any live state.
@@ -761,7 +766,7 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
 fn compute_reset_camera_model(inner: &SupervisorInner) -> Option<GraspSetup> {
     let (cur, prof) = (inner.grasp_setup()?, inner.profile_grasp.clone()?);
     let setup = GraspSetup { fx_px: prof.fx_px, fy_px: prof.fy_px, cx_px: prof.cx_px, cy_px: prof.cy_px, image_size_px: prof.image_size_px,
-        grip_pixel_norm: prof.grip_pixel_norm, camera_tilt_deg: f64::from(inner.profile_camera_mount.tilt_deg), capture_rotation_deg: prof.capture_rotation_deg, ..cur.clone() };
+        grip_pixel_norm: prof.grip_pixel_norm, camera_tilt_deg: f64::from(inner.profile_camera_mount.tilt_deg), ..cur.clone() };
     if setup == cur { return None; }
     Some(setup)
 }
@@ -961,7 +966,7 @@ pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
         rms: o.get("rms").filter(|v| !v.is_null()).cloned(),
         solved_at,
         dry_run,
-        view: crate::camera_orientation::view_for_capture().map_err(CalibError::from)?,
+        view: crate::camera_orientation::view().map_err(CalibError::from)?,
         kinematics,
     })
 }
@@ -1016,7 +1021,6 @@ fn refresh_grasp_setup_camera_fields(
             setup.cy_px = Some(cy);
         }
         setup.image_size_px = IMAGE_SIZE_PX;
-        setup.capture_rotation_deg = mount.capture_rotation_deg;
     }
     setup.camera_tilt_deg = f64::from(mount.tilt_deg);
     if let Some(z) = table_z_m.filter(|z| z.is_finite()) {
@@ -1052,9 +1056,41 @@ struct ArmdState {
     grip_pixel_model: Option<[f64; 2]>,
 }
 
+/// Stage the "retired" camera calibration as a backup named in the returned restore body
+/// (`/api/v1/calibration/retire`, CO-D4): the current state with the camera calibration removed
+/// (profile camera mount, no intrinsics, tool record, acceptance or orientation record; grasp
+/// setup principal point and grip point back to the image centre). Restoring it runs the restore
+/// transaction, which first archives the current calibration as a backup.
+pub async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -> Result<Value, CalibError> {
+    let pub_cfg = sup.published_config().await.map_err(CalibError::from)?;
+    if !pub_cfg.camera_calibrated() { return Err(CalibError::new(409, "NO_CAMERA_CALIBRATION", "No camera calibration is stored.")); }
+    let mut target = armd_state_from_published(&pub_cfg);
+    target.camera_mount = pub_cfg.profile_camera_mount.clone();
+    if let Some(c) = target.calibration.as_mut() {
+        (c.camera_mount, c.intrinsics, c.table_z_m, c.solved_at, c.rms) = (CameraMount::default(), None, None, None, None);
+        (c.tool, c.acceptance, c.table_z_source, c.orientation, c.stale) = (None, None, None, None, None);
+    }
+    // a file without a camera calibration holds only joint zero / MIT records (else none; the
+    // archive keeps everything, a kinematics correction included)
+    target.calibration = target.calibration.filter(|c| c.validate().is_ok());
+    if let Some(g) = target.grasp_setup.as_mut() {
+        (g.cx_px, g.cy_px, g.grip_pixel_norm) = (None, None, [0.5, 0.5]);
+        g.camera_tilt_deg = f64::from(pub_cfg.profile_camera_mount.tilt_deg);
+    }
+    let vision = vision_get(deps).await?;
+    let name = format!("retire-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"));
+    let dir = deps.backup_dir.join(&name);
+    let manifest = serde_json::to_string_pretty(&target).map_err(|e| CalibError::new(500, "INTERNAL", e.to_string()))?;
+    blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        crate::persist::write_atomic(&dir.join("manifest.json"), &manifest)?;
+        crate::persist::write_atomic(&dir.join("vision_intrinsics.json"), &serde_json::to_string_pretty(&vision).unwrap_or_default())
+    }).await.map_err(|e| CalibError::new(500, "PERSIST_FAILED", e))?;
+    Ok(json!({"backup": name}))
+}
+
 pub(crate) fn mount_summary(m: &CameraMount) -> Value {
-    json!({"flip": m.flip, "rot_deg": m.rot_deg, "tilt_deg": m.tilt_deg, "offset_m": m.offset_m, "q_end_cam": m.q_end_cam,
-        "capture_rotation_deg": m.capture_rotation_deg.unwrap_or(0)})
+    json!({"flip": m.flip, "rot_deg": m.rot_deg, "tilt_deg": m.tilt_deg, "offset_m": m.offset_m, "q_end_cam": m.q_end_cam})
 }
 
 // ---- rebot-vision ----
@@ -1355,12 +1391,10 @@ fn calibrated_mount_from_published(
     pub_cfg: &crate::rt_core::requests::config::PublishedConfig,
     offset: [f32; 3],
     q: [f64; 4],
-    capture_rotation_deg: Option<u16>,
 ) -> CameraMount {
     let mut m = CameraMount {
         offset_m: Some(offset),
         q_end_cam: Some(q),
-        capture_rotation_deg,
         ..pub_cfg.profile_camera_mount.clone()
     };
     m.tilt_deg = pub_cfg.config.arm_model.mount_tilt_deg(&m) as f32;
@@ -1398,7 +1432,7 @@ fn after_state_from_published(
             .with_correction(Some(&k.joints))
             .map_err(|e| CalibError::new(400, "UNSUPPORTED", e))?;
     }
-    let mount = calibrated_mount_from_published(pub_cfg, req.offset_m, req.q_end_cam, Some(crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())))));
+    let mount = calibrated_mount_from_published(pub_cfg, req.offset_m, req.q_end_cam);
     let g = |k: &str| req.intrinsics[k].as_f64().unwrap_or(f64::NAN);
     let mut setup = GraspSetup {
         fx_px: g("fx"),
@@ -1408,7 +1442,6 @@ fn after_state_from_published(
         image_size_px: IMAGE_SIZE_PX,
         table_z_m: req.table_z_m,
         camera_tilt_deg: f64::from(mount.tilt_deg),
-        capture_rotation_deg: mount.capture_rotation_deg,
         ..base
     };
     let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
@@ -1495,6 +1528,7 @@ fn after_state_from_published(
         table_z_source: Some(req.table_z_source.clone()),
         tool,
         acceptance: None,
+        orientation: Some(crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())))),
         mit_qualification: pub_cfg
             .calibration
             .as_ref()
@@ -2254,6 +2288,8 @@ async fn run_executor_calibration_txn(
                     backup.display()
                 );
             } else if let Some(restored_name) = extra_restored {
+                // retire: the archive of the removed calibration is the backup to restore it from
+                if restored_name.starts_with("retire-") { out["backup_id"] = json!(backup.file_name().map(|n| n.to_string_lossy().into_owned())); }
                 out["restored"] = json!(restored_name);
                 tracing::info!("Camera calibration restored from backup {restored_name} via executor worker");
             }
@@ -2428,14 +2464,13 @@ pub(crate) async fn apply_executor_with_guard(
         .await;
         let _ = done_tx.send(res);
     });
-    done_rx.await.unwrap_or_else(|e| {
+    let r = done_rx.await.unwrap_or_else(|e| {
         tracing::error!("calibration apply worker failed: {e}");
-        Err(CalibError::new(
-            500,
-            "INTERNAL",
-            "calibration task failed: channel closed; check GET /api/v1/calibration and the backups",
-        ))
-    })
+        Err(CalibError::new(500, "INTERNAL", "calibration task failed: channel closed; check GET /api/v1/calibration and the backups"))
+    });
+    // the stored camera calibration (and its orientation record) changed: running geometry stops
+    if r.is_ok() { crate::camera_orientation::calibration_changed(); }
+    r
 }
 
 /// Executor-mode `/api/v1/calibration/restore` through PR C's two-phase config worker.
@@ -2695,14 +2730,13 @@ pub(crate) async fn restore_executor_with_guard(
         .await;
         let _ = done_tx.send(res);
     });
-    done_rx.await.unwrap_or_else(|e| {
+    let r = done_rx.await.unwrap_or_else(|e| {
         tracing::error!("calibration restore worker failed: {e}");
-        Err(CalibError::new(
-            500,
-            "INTERNAL",
-            "calibration task failed: channel closed; check GET /api/v1/calibration and the backups",
-        ))
-    })
+        Err(CalibError::new(500, "INTERNAL", "calibration task failed: channel closed; check GET /api/v1/calibration and the backups"))
+    });
+    // the stored camera calibration (and its orientation record) changed: running geometry stops
+    if r.is_ok() { crate::camera_orientation::calibration_changed(); }
+    r
 }
 
 fn floor_json(profile: f32, (eff, src, z): (f32, &'static str, Option<f64>)) -> Value {

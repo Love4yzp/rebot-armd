@@ -84,9 +84,11 @@ pub fn store(dir: &Path, mut body: Map<String, Value>, size: usize) -> Result<Va
     body.insert("id".into(), json!(id));
     body.insert("created_at".into(), json!(created_at));
     body.insert("stored_at".into(), json!(stored_at));
-    // the camera generation in effect when stored (samples carry their own capture_generations)
-    if let Some(o) = crate::camera_orientation::observation() {
-        body.insert("camera_generation".into(), json!({"instance_id": o.generation.instance_id, "orientation": o.applied}));
+    // armd's record of the image orientation the views were captured in (the client cannot set
+    // it): a later apply accepts these views' camera starts only with this orientation
+    body.remove("orientation");
+    if let Ok(v) = crate::camera_orientation::view() {
+        body.insert("orientation".into(), json!(v.rotation_deg));
     }
     let text = serde_json::to_string(&Value::Object(body.clone())).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string()))?;
     let summary = body.get("summary").cloned().unwrap_or(Value::Null);
@@ -103,6 +105,25 @@ pub fn store(dir: &Path, mut body: Map<String, Value>, size: usize) -> Result<Va
         }
     }
     Ok(meta)
+}
+
+/// The sessions directory armd uses (`ARMD_CALIBRATION_SESSIONS`, else next to calibration.json).
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("ARMD_CALIBRATION_SESSIONS").map_or_else(
+        || crate::calibration::path_from_env().parent().unwrap_or(Path::new(".")).join("calibration-sessions"),
+        PathBuf::from,
+    )
+}
+
+/// The armd-persisted image orientation of the stored session whose views name `instance`.
+pub fn orientation_of_instance(dir: &Path, instance: &str) -> Option<u16> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_metas(dir).iter().filter_map(|m| m.get("id").and_then(Value::as_str)).find_map(|id| {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(data_path(dir, id)).ok()?).ok()?;
+        let names = v.get("views")?.as_array()?.iter().any(|w| w.pointer("/generation/instance_id").and_then(Value::as_str) == Some(instance));
+        // `orientation` missing = 0 (sessions stored before armd recorded it)
+        names.then(|| v.get("orientation").and_then(Value::as_u64).map_or(Some(0), |r| u16::try_from(r).ok())).flatten()
+    })
 }
 
 /// Session list (newest first), the `stored_seq` ordering key left out.

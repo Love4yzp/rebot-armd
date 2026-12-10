@@ -182,7 +182,7 @@ async fn mock_put(State(m): State<Mock>, axum::Json(body): axum::Json<Value>) ->
         if body["expected_revision"].as_u64() != Some(m.revision) {
             return (StatusCode::CONFLICT, axum::Json(json!({"error": "REVISION_MISMATCH", "revision": m.revision}))).into_response();
         }
-        for k in ["fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3", "width", "height", "marker_size"] {
+        for k in ["fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3", "width", "height", "marker_size", "capture_rotation_deg"] {
             if let Some(v) = body.get(k) { m.values.insert(k.into(), v.clone()); }
         }
         m.revision += 1;
@@ -198,6 +198,7 @@ async fn spawn_mock() -> (String, Mock) {
     for (k, v) in [("fx", 824.0), ("fy", 824.0), ("cx", 320.0), ("cy", 180.0), ("k1", 0.0), ("k2", 0.0), ("p1", 0.0), ("p2", 0.0), ("k3", 0.0), ("marker_size", 0.05)] {
         values.insert(k.into(), json!(v));
     }
+    values.insert("capture_rotation_deg".into(), json!(0)); // the real rebot-vision GET always has it
     values.insert("width".into(), json!(640));
     values.insert("height".into(), json!(360));
     let mock: Mock = Arc::new(Mutex::new(MockVision { values, ..Default::default() }));
@@ -1271,4 +1272,69 @@ async fn invalid_mit_record_keeps_joint_zero_and_camera_calibration() {
         let e = inner.calibration_load_error.as_deref().unwrap_or("");
         assert!(e.contains("mit_qualification"), "{bad}: the record must be flagged: {e:?}");
     }
+}
+
+// ---- CO-D4: one orientation record, written by the calibration transaction ----
+
+fn apply_at(rot: u16) -> Value {
+    let mut b = apply_body(false);
+    b["capture"] = json!({"orientation": rot, "generations": [{"instance_id": "sim", "frame_seq": 1}]});
+    b
+}
+
+fn record(r: &Rig) -> Value {
+    let t = std::fs::read_to_string(&r.deps.path).unwrap();
+    serde_json::from_str::<Value>(&t).unwrap()["orientation"].clone()
+}
+
+async fn measure_code(r: &Rig) -> (u16, Value) {
+    let resp = reqwest::Client::new().post(format!("http://{}/api/v1/grasp/measure", r.addr)).json(&json!({"label": "cup"})).send().await.unwrap();
+    (resp.status().as_u16(), resp.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn a_recalibration_clears_the_mismatch_end_to_end_and_keeps_untagged_boxes() {
+    let mut r = rig().await;
+    armd::camera_orientation::set_gate_for_test(0);
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert_eq!(record(&r), json!(0), "the transaction wrote the record");
+    // the image is turned elsewhere: geometry refuses, naming both orientations
+    armd::camera_orientation::set_gate_for_test(180);
+    let (s, v) = measure_code(&r).await;
+    assert_eq!((s, v["code"].as_str(), v["calibration_rotation"].clone(), v["image_rotation"].clone()),
+        (409, Some("CALIBRATION_ORIENTATION_MISMATCH"), json!(0), json!(180)), "{v}");
+    // recalibration in the turned image is allowed and clears it
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(180)).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert_eq!(record(&r), json!(180));
+    assert_eq!(r.mock.lock().unwrap().values["capture_rotation_deg"], json!(180), "rebot-vision's copy in the same transaction");
+    let (s, v) = measure_code(&r).await;
+    assert_ne!(v["code"].as_str(), Some("CALIBRATION_ORIENTATION_MISMATCH"), "{s} {v}");
+    // a detection served before the recalibration still binds an untagged box
+    assert!(armd::camera_orientation::bind_request(&json!({"box_norm": [0.4, 0.4, 0.6, 0.6]})).is_ok());
+    // samples of another orientation are refused
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await;
+    assert_eq!((reply["type"].as_str(), reply["code"].as_str()), (Some("command_reject"), Some("CALIBRATION_CAPTURE_STALE")), "{reply}");
+    armd::camera_orientation::disable_gate();
+}
+
+#[tokio::test]
+async fn retiring_archives_the_calibration_and_its_backup_restores_with_the_record() {
+    let mut r = rig().await;
+    armd::camera_orientation::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    let backup_id = reply["backup_id"].as_str().expect("backup_id").to_string();
+    // no camera calibration remains (the file held nothing else, so it is gone)
+    let file: Value = std::fs::read_to_string(&r.deps.path).ok().map_or(Value::Null, |t| serde_json::from_str(&t).unwrap());
+    assert!(file["camera_mount"]["q_end_cam"].is_null() && file["orientation"].is_null() && file["intrinsics"].is_null(), "{file}");
+    let v: Value = reqwest::get(format!("http://{}/api/v1/calibration", r.addr)).await.unwrap().json().await.unwrap();
+    assert!(v["camera_mount"]["q_end_cam"].is_null(), "{v}");
+    // the image may now turn without a mismatch; restoring the archive brings its record back
+    let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": backup_id})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert_eq!(record(&r), json!(0));
+    armd::camera_orientation::disable_gate();
 }

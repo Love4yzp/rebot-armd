@@ -5,11 +5,12 @@
 //! offers 0° and 180° (mirror = flip = 1); a mirror-only or flip-only image is reported as
 //! `mirrored` / `flipped` and refuses every camera-geometry consumer.
 //!
-//! Calibration values (hand-eye `q_end_cam`, grasp intrinsics and `grip_pixel_norm`, vision
-//! intrinsics) are stamped with the orientation they were captured in (`capture_rotation_deg`,
-//! missing = 0) and are valid only in that orientation (CO-D3: no 0 <-> 180 conversion): every
-//! geometry use refuses `CALIBRATION_ORIENTATION_MISMATCH` until the user recalibrates or turns the
-//! image back. Calibration capture and apply are allowed and stamp the current orientation.
+//! A camera calibration is valid only in the image orientation it was captured in (CO-D4, no 0 <->
+//! 180 conversion). One record, `calibration.json` `orientation`, is written in the same
+//! transaction as the calibration; geometry checks it against the view with the config snapshot
+//! the camera model is built from ([`check_calibration`]). Turning the image from armd retires the
+//! calibration (archived, reset); an external turn leaves `CALIBRATION_ORIENTATION_MISMATCH` until
+//! the user recalibrates (capture and apply ignore the mismatch) or turns the image back.
 //!
 //! Safety model (CO-D2): a frame is combined only with a camera model of the same rebot-vision
 //! instance, and an instance's orientation never changes. [`view`] gives the one snapshot
@@ -20,7 +21,7 @@
 //! the view is static: rotation 0, any instance.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -138,8 +139,8 @@ pub struct CameraOrientationObs {
     pub deadline_ms: Option<u64>,
     /// Monotonic per armd process: increments on every published change (clients order by it).
     pub seq: u64,
-    /// Capture orientation (0 / 180) of the stored camera calibration; None without one.
-    pub calibration_rotation: Option<u16>,
+    /// The stored camera calibration and the orientation it is valid in.
+    pub calibration: CalibrationInfo,
 }
 
 // ---- camera view (process-wide) ----
@@ -195,9 +196,10 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn gate() -> Gate { GATE.read().unwrap_or_else(|e| e.into_inner()).clone() }
 
-/// The current camera view for calibration capture and apply: the camera must be ready; the
-/// stored calibration's orientation does not matter (that is how the user recalibrates).
-pub fn capture_view() -> Result<CamView, Refusal> {
+/// The current camera view, or why camera geometry cannot be used now (closed, mirrored,
+/// flipped). Whether the stored calibration fits the view is checked with the config snapshot the
+/// camera model is built from ([`check_calibration`]).
+pub fn current_view() -> Result<CamView, Refusal> {
     match gate() {
         Gate::Disabled => Ok(CamView::sensor()),
         Gate::Ready(v) => Ok(v),
@@ -205,62 +207,74 @@ pub fn capture_view() -> Result<CamView, Refusal> {
     }
 }
 
-/// The current camera view for camera geometry, or why it cannot be used now: also refused when
-/// the stored calibration was captured in another image orientation.
-pub fn current_view() -> Result<CamView, Refusal> {
-    let v = capture_view()?;
-    match calibration_rotation() {
-        Some(c) if !matches!(gate(), Gate::Disabled) && c != v.rotation_deg => Err(REFUSE_MISMATCH),
-        _ => Ok(v),
+/// [`current_view`] as an [`crate::supervisor::ArmError`] (`details.message_zh`, `details.effective`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn view() -> Result<CamView, crate::supervisor::ArmError> {
+    current_view().map_err(|(status, code, en, zh, eff)| crate::supervisor::ArmError::Detailed {
+        status, code: code.into(), message: en.into(),
+        details: Box::new(serde_json::json!({ "message_zh": zh, "effective": eff })),
+    })
+}
+
+/// `camera_orientation.calibration`: whether a camera calibration is stored and the image
+/// orientation it is valid in (None: none stored, or a pre-1.6.8 calibration at a 180° image).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationInfo {
+    pub present: bool,
+    pub orientation: Option<u16>,
+}
+
+/// [`CalibrationInfo`] of a stored calibration (`calibrated`: the snapshot's camera calibration
+/// flag) for an image at `rotation_deg`. A calibration without a record is from before the record
+/// existed: valid at 0, unknown at 180 (it may have been made in a turned image).
+pub fn calibration_info(record: Option<u16>, calibrated: bool, rotation_deg: u16) -> CalibrationInfo {
+    if !calibrated { return CalibrationInfo { present: false, orientation: None }; }
+    CalibrationInfo { present: true, orientation: record.or((rotation_deg == 0).then_some(0)) }
+}
+
+/// The stored calibration (from the same config snapshot as the camera model) is valid for
+/// `view`; else 409 `CALIBRATION_ORIENTATION_MISMATCH` with `calibration_rotation` (None: unknown
+/// legacy, only recalibration fixes it) and `image_rotation` at the top level of the body.
+/// Without the service (static view) or without a camera calibration (presets) it passes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_calibration(view: &CamView, record: Option<u16>, calibrated: bool) -> Result<(), crate::supervisor::ArmError> {
+    if view.epoch == 0 && view.instance_id.is_none() && matches!(gate(), Gate::Disabled) { return Ok(()); }
+    let info = calibration_info(record, calibrated, view.rotation_deg);
+    if !info.present || info.orientation == Some(view.rotation_deg) { return Ok(()); }
+    let b = view.rotation_deg;
+    let (en, zh) = match info.orientation {
+        Some(a) => (format!("Camera calibration was made with the image at {a}°; the image is now {b}°. Recalibrate, or turn the image back to {a}°."),
+                    format!("相机标定时画面方向为 {a}°，现在是 {b}°。请重新标定，或把画面转回 {a}°。")),
+        None => (format!("The camera calibration was made before armd recorded the image orientation and the image is now {b}°. Recalibrate the camera."),
+                 format!("相机标定早于画面方向记录，当前画面为 {b}°。请重新标定相机。")),
+    };
+    Err(crate::supervisor::ArmError::Detailed { status: 409, code: CODE_MISMATCH.into(), message: en,
+        details: Box::new(serde_json::json!({ "message_zh": zh, "calibration_rotation": info.orientation, "image_rotation": b })) })
+}
+
+/// [`bind_request`] then [`check_calibration`] with the snapshot's calibration (`calibration`,
+/// `calibrated`: the same snapshot the camera model is built from).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn bind_checked(body: &serde_json::Value, calibration: Option<&crate::calibration::CalibrationFile>, calibrated: bool) -> Result<CamView, crate::supervisor::ArmError> {
+    let v = bind_request(body)?;
+    check_calibration(&v, calibration.and_then(|c| c.orientation), calibrated)?;
+    Ok(v)
+}
+
+/// The stored calibration changed (apply, restore, retire): running geometry actions stop (the
+/// epoch moves and the ready view is re-issued with it under the gate lock); detections served
+/// before stay valid (they do not depend on the calibration).
+pub fn calibration_changed() {
+    let mut g = GATE.write().unwrap_or_else(|e| e.into_inner());
+    let old = EPOCH.load(Ordering::Acquire);
+    let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Gate::Ready(v) = &mut *g {
+        if LAST_SERVED_EPOCH.load(Ordering::Acquire) == v.epoch { LAST_SERVED_EPOCH.store(epoch, Ordering::Release); }
+        v.epoch = epoch;
+    } else if LAST_SERVED_EPOCH.load(Ordering::Acquire) == old {
+        LAST_SERVED_EPOCH.store(epoch, Ordering::Release);
     }
 }
-
-/// Capture orientation of the stored calibration (u16::MAX = none), kept by the service.
-static CALIB_ROTATION: AtomicU16 = AtomicU16::new(u16::MAX);
-
-pub fn calibration_rotation() -> Option<u16> {
-    let r = CALIB_ROTATION.load(Ordering::Acquire);
-    (r != u16::MAX).then_some(r)
-}
-
-/// Record the stored calibration's capture orientation; a change moves the epoch (running
-/// geometry actions stop). Returns true when it changed.
-pub fn set_calibration_rotation(rot: Option<u16>) -> bool {
-    let changed = CALIB_ROTATION.swap(rot.unwrap_or(u16::MAX), Ordering::AcqRel) != rot.unwrap_or(u16::MAX);
-    if changed { EPOCH.fetch_add(1, Ordering::AcqRel); }
-    changed
-}
-
-/// Capture orientation of a stored calibration: the calibrated mount's stamp, else the grasp
-/// setup's when it has a calibrated principal point; None without a camera calibration.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn calibration_rotation_of(mount: &crate::model::CameraMount, setup: Option<&crate::grasp::GraspSetup>) -> Option<u16> {
-    if mount.q_end_cam.is_some() { return Some(mount.capture_rotation_deg.unwrap_or(0)); }
-    setup.filter(|s| s.cx_px.is_some() || s.cy_px.is_some()).map(|s| s.capture_rotation_deg.unwrap_or(0))
-}
-
-/// A refusal as an [`crate::supervisor::ArmError`] (`details.message_zh`, `details.effective`); a
-/// mismatch names both orientations.
-#[cfg(not(target_arch = "wasm32"))]
-fn refusal_error((status, code, en, zh, eff): Refusal) -> crate::supervisor::ArmError {
-    if code == CODE_MISMATCH {
-        let (a, b) = (calibration_rotation().unwrap_or(0), capture_view().map_or(0, |v| v.rotation_deg));
-        return crate::supervisor::ArmError::Detailed { status, code: code.into(),
-            message: format!("Camera calibration was made with the image at {a}°; the image is now {b}°. Recalibrate, or turn the image back to {a}°."),
-            details: Box::new(serde_json::json!({ "message_zh": format!("相机标定时画面方向为 {a}°，现在是 {b}°。请重新标定，或把画面转回 {a}°。"),
-                "calibration_rotation": a, "image_rotation": b })) };
-    }
-    crate::supervisor::ArmError::Detailed { status, code: code.into(), message: en.into(),
-        details: Box::new(serde_json::json!({ "message_zh": zh, "effective": eff })) }
-}
-
-/// [`current_view`] as an [`crate::supervisor::ArmError`].
-#[cfg(not(target_arch = "wasm32"))]
-pub fn view() -> Result<CamView, crate::supervisor::ArmError> { current_view().map_err(refusal_error) }
-
-/// [`capture_view`] as an [`crate::supervisor::ArmError`] (calibration capture and apply).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn view_for_capture() -> Result<CamView, crate::supervisor::ArmError> { capture_view().map_err(refusal_error) }
 
 pub const REFUSE_MIRRORED: Refusal = (409, CODE_UNSUPPORTED,
     "The camera image is mirrored left-right: grasp, measurement and camera calibration are off. Set the image to 0° or 180° in Settings › Camera image.",
@@ -271,9 +285,6 @@ pub const REFUSE_FLIPPED: Refusal = (409, CODE_UNSUPPORTED,
 pub const REFUSE_UNAVAILABLE: Refusal = (503, CODE_VISION_UNAVAILABLE,
     "The camera is restarting or did not come back after an image orientation change. Wait for the image, or press Restart camera in Settings › Camera image.",
     "相机正在重启，或改画面方向后没有恢复。等画面出现，或在「设置 › 相机画面方向」点「重启相机」。", None);
-pub const REFUSE_MISMATCH: Refusal = (409, CODE_MISMATCH,
-    "Camera calibration was made with the image in the other orientation. Recalibrate, or turn the image back.",
-    "相机标定时的画面方向与现在不同。请重新标定，或把画面转回去。", None);
 
 /// Publish the gate (the service): a new ready view or a refusal; the epoch moves on every change.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -366,48 +377,44 @@ pub fn stamp_capture(
     intrinsics
 }
 
-/// Capture rotation of a calibration apply from its `capture`
-/// `{rotation_deg, generations: [{instance_id, frame_seq}]}`: the rotation armd recorded for every
-/// view's instance (the client's `rotation_deg` is informative only); an instance armd did not
-/// see ready or mixed rotations ->
-/// 409 `CALIBRATION_CAPTURE_STALE`. Views of several instances at one rotation are valid. Without
-/// `capture` (older clients) only a ready 0° camera is accepted (stamp 0).
+/// Capture orientation of a calibration apply (its record): `capture`
+/// `{orientation, generations: [{instance_id, frame_seq}]}` lists every contributing sample. The
+/// orientation must be the current image's; a sample of the ready instance is of it, a sample of
+/// another instance must come from a stored session whose armd-persisted orientation is the same
+/// (`crate::calibration_sessions::orientation_of_instance`); anything else is 409
+/// `CALIBRATION_CAPTURE_STALE`. Without `capture` (older clients) only a 0° image is accepted.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Value>) -> Result<u16, crate::supervisor::ArmError> {
     let stale = |en: &str, zh: &str| crate::supervisor::ArmError::Detailed {
         status: 409, code: "CALIBRATION_CAPTURE_STALE".into(), message: en.into(),
         details: Box::new(serde_json::json!({ "message_zh": zh })),
     };
-    let current = view_for_capture()?.rotation_deg;
+    let v = view()?;
     let Some(cap) = body.get("capture") else {
-        let v = view_for_capture()?;
         return if v.rotation_deg == 0 { Ok(0) } else {
             Err(stale("The views do not say which camera image orientation they were captured in. Capture them again.",
                 "这些视图没有记录采集时的画面方向，请重新采集。"))
         };
     };
+    if cap.get("orientation").and_then(serde_json::Value::as_u64) != Some(u64::from(v.rotation_deg)) {
+        return Err(stale("The views were captured in another image orientation than the camera's now. Capture them again.",
+            "这些视图的画面方向与相机现在的不同，请重新采集。"));
+    }
     let gens = cap.get("generations").and_then(serde_json::Value::as_array).filter(|a| !a.is_empty())
-        .ok_or_else(|| stale("capture.generations must list {instance_id, frame_seq} for every view", "capture.generations 格式不对"))?;
-    let mut rot: Option<u16> = None;
+        .ok_or_else(|| stale("capture.generations must list {instance_id, frame_seq} for every sample", "capture.generations 格式不对"))?;
     for g in gens {
-        let recorded = g.get("instance_id").and_then(serde_json::Value::as_str).and_then(service::rotation_of_instance);
-        let Some(r) = recorded else {
-            return Err(stale("A view comes from a camera start armd did not see with a known image orientation. Capture the views again.",
-                "有视图来自 armd 未确认画面方向的相机启动，请重新采集。"));
+        let inst = g.get("instance_id").and_then(serde_json::Value::as_str);
+        let ok = match inst {
+            Some(i) if v.instance_id.as_deref() == Some(i) || v.instance_id.is_none() => true,
+            Some(i) => crate::calibration_sessions::orientation_of_instance(&crate::calibration_sessions::default_dir(), i) == Some(v.rotation_deg),
+            None => false,
         };
-        if rot.is_some_and(|x| x != r) {
-            return Err(stale("The views were captured in different image orientations. Capture all views again.",
-                "这些视图在不同的画面方向下采集，请重新采集全部视图。"));
+        if !ok {
+            return Err(stale("A sample comes from a camera start without a known image orientation. Capture the views again.",
+                "有样本来自未知画面方向的相机启动，请重新采集。"));
         }
-        rot = Some(r);
     }
-    // `capture.rotation_deg` is informative: the views must come from the current orientation
-    let rot = rot.unwrap_or(current);
-    if rot != current {
-        return Err(stale("The views were captured in the other image orientation. Capture them again.",
-            "这些视图是在另一个画面方向下采集的，请重新采集。"));
-    }
-    Ok(rot)
+    Ok(v.rotation_deg)
 }
 
 /// Key of the capture stamp in intrinsics objects, `camera_mount` and the grasp setup.
@@ -421,10 +428,6 @@ pub fn capture_rotation(intrinsics: Option<&serde_json::Value>) -> u16 {
         .map_or(0, |v| if v == 180 { 180 } else { 0 })
 }
 
-/// Validation of a stored capture stamp (0 or 180; absent = legacy).
-pub fn validate_stamp(field: &str, deg: Option<u16>) -> Result<(), String> {
-    match deg { None | Some(0 | 180) => Ok(()), _ => Err(format!("{field} must be 0 or 180")) }
-}
 
 /// The observation field ([`CameraOrientationObs`]) of the installed service; None without one.
 pub fn observation() -> Option<CameraOrientationObs> {

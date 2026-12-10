@@ -31,11 +31,16 @@ macro_rules! calib_entry {
 pub(super) const ENTRIES: &[DispatchEntry] = &[
     calib_entry!("/api/v1/calibration/apply"),
     calib_entry!("/api/v1/calibration/restore"),
+    calib_entry!(RETIRE_PATH),
     calib_entry!(crate::motor_zero::PATH),
     calib_entry!(crate::motor_zero::RESTORE_PATH),
     calib_entry!(crate::mit::TIMEOUT_PATH),
     calib_entry!(crate::mit::QUALIFICATION_PATH),
 ];
+
+/// Retire the camera calibration (CO-D4): archive it and reset to the profile (a restore of a
+/// staged target, so the restore transaction archives the current calibration first).
+pub(crate) const RETIRE_PATH: &str = "/api/v1/calibration/retire";
 
 /// Returns true if `path` is one of the WS calibration / motor-zero / joint-zero / MIT endpoints.
 pub(super) fn is_calibration_path(path: &str) -> bool {
@@ -467,7 +472,13 @@ pub(super) async fn handle_executor_calibration_ws(
         return None;
     }
 
-    // `/api/v1/calibration/restore`
+    // `/api/v1/calibration/restore` (and retire: a restore of the staged retired calibration)
+    let body = if path == RETIRE_PATH {
+        match crate::calibration::stage_retire_target(recv_supervisor, recv_calib).await {
+            Ok(b) => b,
+            Err(e) => return Some(calibration_reject(&request_id, &e)),
+        }
+    } else { body };
     if !body.is_object() {
         return Some(calibration_reject(
             &request_id,

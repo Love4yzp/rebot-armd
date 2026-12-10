@@ -290,10 +290,6 @@ pub struct CameraMount {
     /// Must be unit within [`Q_UNIT_TOL`]; it is normalised when loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub q_end_cam: Option<[f64; 4]>,
-    /// Image rotation (0 / 180, `crate::camera_orientation`) `q_end_cam` was calibrated in;
-    /// 0 when absent and for a preset mount.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture_rotation_deg: Option<u16>,
 }
 
 /// Tolerance on |q| - 1 of `camera_mount.q_end_cam`.

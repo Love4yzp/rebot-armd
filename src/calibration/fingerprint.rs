@@ -19,11 +19,7 @@ fn fnv64(s: &str) -> String {
 pub fn x_fingerprint(intrinsics: Option<&Value>, mount: &CameraMount) -> String {
     let intr: Vec<Value> = INTRINSIC_KEYS.iter().map(|k| intrinsics.and_then(|i| i.get(*k)).and_then(Value::as_f64).map_or(Value::Null, |v| json!(v))).collect();
     let x = format!("x1|{}|{}|{}", Value::Array(intr), json!(mount.q_end_cam), json!(mount.offset_m));
-    // the capture image rotation is part of X; 0 keeps the fingerprints of older files
-    match mount.capture_rotation_deg.unwrap_or(0) {
-        0 => fnv64(&x),
-        r => fnv64(&format!("{x}|r{r}")),
-    }
+    fnv64(&x)
 }
 
 /// Fingerprint of everything an acceptance depends on: [`x_fingerprint`], the kinematic
