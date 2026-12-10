@@ -484,6 +484,12 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     assert.equal(await page.evaluate(() => camoGateWhy()), want('mmGate'));
     assert.deepEqual(await page.evaluate(() => [camoViewReady(), CFG.view.Rec, camoJogWhy()]), [false, null, 'camo.mm.jog'], 'camera-view jog refuses with the reason');
     await snap('mismatch');
+    // fix 6: the 0/180 segment back to the calibration's own orientation is a plain turn (no retire line)
+    await page.evaluate(() => camoSelect(0, true));
+    await waitFor(page, () => document.getElementById('camo-apply'));
+    assert.equal(await page.$('.camo-retire'), null, 'no retire when turning to the calibration orientation');
+    await page.keyboard.press('Escape');
+    await waitFor(page, () => document.getElementById('camo-mm-back'));
     // Turn image back to 0°: a normal apply without the retire flag (refused here as busy, the request is what counts)
     fake.forced.push({ status: 409, body: { code: 'MOTION_BUSY', action_kind: 'grasp', message: 'busy' } });
     await page.click('#camo-mm-back');

@@ -356,6 +356,8 @@ async function opFlow(unlock) {
   assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify(v1)} }]; CWV.tip = { ok: true }; CWV.tipGens = ${JSON.stringify([fg('i2', 5), fg('i2', 6)])}; const b = camoCaptureBody({}); CWV.tip = null; return b.capture`),
     { orientation: 180, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', frame_seq: 5 }, { instance_id: 'i2', frame_seq: 6 }] });
   assert.deepEqual(G(`CWZ.views = [{ generation: { instance_id: null, frame_seq: null, rotation_deg: 180 } }, { generation: ${JSON.stringify({ ...v1 })} }]; CWV.tip = null; return camoCaptureBody({}).capture.generations`), [{ instance_id: null, frame_seq: null }, { instance_id: 'i2', frame_seq: 70 }], 'a sample without provenance is listed as such (armd refuses; no silent filtering)');
+  assert.deepEqual(G(`CWZ.views = [{}, { generation: ${JSON.stringify(v1)} }, {}]; CWV.tip = null; return camoCaptureBody({}).capture`),
+    { orientation: 180, generations: [{ instance_id: null, frame_seq: null }, { instance_id: 'i2', frame_seq: 70 }, { instance_id: null, frame_seq: null }] }, 'views without any generation field are sent too, one entry each (fix 6)');
   // fix 5 D: every calibration-apply body (wizard dry-run / apply, fingertip previews on both paths, hover resume
   // dry-run) goes through one provenance builder
   assert.equal((html.match(/commandRPC\('\/api\/v1\/calibration\/apply', /g) || []).length, 7, 'seven apply call sites');
@@ -445,6 +447,9 @@ async function opFlow(unlock) {
   run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: 0 } }); ev({ type: 'select', deg: 0 }); assert.equal(view().state, 'pending', 'the user can still choose');`);
   // R4: a calibration exists -> the confirm says turning retires it and Apply sends retire_calibration
   run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: true, orientation: 0 } }); ev({ type: 'select', deg: 180 }); const v = view(); assert.equal(v.state, 'pending'); assert.equal(v.retire, true);`);
+  // fix 6 (Fable M3): retire only when the calibration's orientation differs from the target
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: 0 } }); ev({ type: 'select', deg: 0 }); assert.equal(view().retire, false, 'segment back to the calibration orientation: no retire');`);
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: null } }); ev({ type: 'select', deg: 0 }); assert.equal(view().retire, true, 'unknown orientation: retire');`);
   run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: false, orientation: null } }); ev({ type: 'select', deg: 180 }); assert.equal(view().retire, false, 'no calibration: no retire');
     ev({ type: 'post', target: 180 }); ev({ type: 'postErr', code: 'CALIBRATION_WOULD_BE_RETIRED', status: 409 });
     const v = view(); assert.equal(v.state, 'pending'); assert.equal(v.target, 180); assert.equal(v.retire, true, '409 CALIBRATION_WOULD_BE_RETIRED shows the retire confirm');
@@ -481,6 +486,7 @@ async function opFlow(unlock) {
   // fix 5 I/J: the backup id reaches the success state; a POST refused after the retire names it
   await vm.runInContext(`order.length = 0; events.length = 0; rpcReply.push({ ok: { backup_id: 'b9' } }); camoApply(180, { retire: true })`, rt);
   assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(events)', rt)), ['post', 'retired', 'postOk']);
+  assert.ok(JSON.parse(vm.runInContext('JSON.stringify(toasts)', rt)).includes('camo.mm.retired'), 'backup toast right after the retire (fix 6)');
   await vm.runInContext(`order.length = 0; events.length = 0; rpcReply.push({ err: { code: 'LEASE_BUSY' } }); camoApply(180, { retire: true })`, rt);
   assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order, events])', rt)), [[['ws', '/api/v1/calibration/retire']], ['post', 'postErr:retireFail']], 'retire refused: the image is not turned');
   assert.match(html, /\|\| path === '\/api\/v1\/calibration\/retire';/, 'sent again after the operator unlock (opCanRetry)');
