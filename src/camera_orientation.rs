@@ -298,12 +298,13 @@ pub fn check_camera_move(body: &serde_json::Value, record: Option<u16>, calibrat
     Ok(true)
 }
 
-/// The view a camera-frame `move_relative` is admitted with (taken before planning; the commit
-/// requires it to be still current, fix5 A). None for other bodies or a closed gate (planning
-/// then refuses).
+/// The view a camera-frame `move_relative` is admitted with (before planning; the WS submit and
+/// the RT installation require its epoch, fix5 A / fix6 1). Ok(None) for other bodies and without
+/// the service; a closed gate refuses (never None).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn camera_move_view(body: &serde_json::Value) -> Option<CamView> {
-    (body.get("frame").and_then(serde_json::Value::as_str) == Some("camera")).then(|| view().ok()).flatten()
+pub fn camera_move_admit(body: &serde_json::Value) -> Result<Option<CamView>, crate::supervisor::ArmError> {
+    if body.get("frame").and_then(serde_json::Value::as_str) != Some("camera") || !gate_active() { return Ok(None); }
+    view().map(Some)
 }
 
 /// The stored calibration changed (apply, restore, retire): running geometry actions stop (the

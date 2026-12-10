@@ -484,6 +484,7 @@ pub enum ActionCommand {
         calibration_revision: Option<u64>,
         gripper_calib_revision: Option<u64>,
         power_budget_revision: Option<u64>,
+        camera_epoch: Option<u64>, // camera-frame move: installed only in this camera epoch
     },
     /// A7 macro parent start (reserves ACK/Refused + Parent Terminal independently).
     BeginMacro(BeginMacroSpec),
@@ -534,6 +535,7 @@ pub enum ActionSubmit<'a, P> {
         calibration_revision: Option<u64>,
         gripper_calib_revision: Option<u64>,
         power_budget_revision: Option<u64>,
+        camera_epoch: Option<u64>,
     },
     BeginMacro(BeginMacroSpec),
     InstallChild {
@@ -5634,20 +5636,13 @@ pub fn commit_action(
             calibration_revision,
             gripper_calib_revision,
             power_budget_revision,
+            camera_epoch,
             ..
         } => {
+            // a camera-frame move commits only in the camera epoch it was planned in (lock-free load)
+            if camera_epoch.is_some_and(|e| e != crate::camera_orientation::epoch()) { return Err(CommitRefusal::code("CAMERA_GENERATION_CHANGED")); }
             let slot = slot.ok_or(CommitRefusal::code("PLAN_RETIRED"))?;
-            let stamp = ActionStamp::from_descriptor(
-                d,
-                prepared_boot,
-                admission_request_id,
-                calibration_revision,
-                poses_revision,
-                None,
-                None,
-                gripper_calib_revision,
-                power_budget_revision,
-            );
+            let stamp = ActionStamp::from_descriptor(d, prepared_boot, admission_request_id, calibration_revision, poses_revision, None, None, gripper_calib_revision, power_budget_revision);
             check_action_authority(inner, &stamp, &owner_ctx, check_workspace_revision, true)
                 .map_err(|r| CommitRefusal::code(r.code))?;
             let Primitive::Action(staged) = slot.primitive else {

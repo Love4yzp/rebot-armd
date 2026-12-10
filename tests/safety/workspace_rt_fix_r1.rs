@@ -67,6 +67,7 @@ fn submit_and_step_slot(
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();

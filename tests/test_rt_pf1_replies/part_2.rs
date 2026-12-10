@@ -290,6 +290,7 @@ async fn pf1_zero_rt_allocs_from_admission_to_retirement_and_slot_reuse() {
                 calibration_revision: None,
                 gripper_calib_revision: g_prep.stamp.gripper_calib_revision,
                 power_budget_revision: None,
+                camera_epoch: None,
             },
             ExternalDestinationPolicy::ConnectionOnly,
             false,

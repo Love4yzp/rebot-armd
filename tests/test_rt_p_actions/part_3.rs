@@ -410,7 +410,7 @@ fn review_m15_rt_gripper_opening_records_baseline_samples_and_recycles_spares() 
                 poses_revision: None,
                 calibration_revision: None,
                 gripper_calib_revision: prep.stamp.gripper_calib_revision,
-                power_budget_revision: None,
+                power_budget_revision: None, camera_epoch: None,
             }),
         )
         .unwrap();

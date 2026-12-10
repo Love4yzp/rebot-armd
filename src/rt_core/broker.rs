@@ -1059,7 +1059,7 @@ impl<P> Broker<P> {
                         poses_revision,
                         calibration_revision,
                         gripper_calib_revision,
-                        power_budget_revision,
+                        power_budget_revision, camera_epoch,
                     } => match self.plans.stage(write) {
                         Some(plan) => CommandKind::Action(ActionCommand::InstallPrepared {
                             plan,
@@ -1070,7 +1070,7 @@ impl<P> Broker<P> {
                             poses_revision,
                             calibration_revision,
                             gripper_calib_revision,
-                            power_budget_revision,
+                            power_budget_revision, camera_epoch,
                         }),
                         None => {
                             self.stats.refused_admission += 1;

@@ -127,6 +127,7 @@ async fn executor_owner_consumes_queued_baseline_records_off_control_thread() {
                 calibration_revision: prepared.stamp.calibration_revision,
                 gripper_calib_revision: prepared.stamp.gripper_calib_revision,
                 power_budget_revision: prepared.stamp.power_budget_revision,
+                camera_epoch: None,
             },
             ExternalDestinationPolicy::ConnectionOnly,
             false,

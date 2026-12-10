@@ -156,6 +156,7 @@ fn submit_slot_prepared(
     broker.submit(client, seq, authority, deadline, Submit::Action(ActionSubmit::InstallPrepared {
         write: &write, kind, prepared_boot, admission_request_id: 0, check_workspace_revision,
         poses_revision, calibration_revision: None, gripper_calib_revision: None, power_budget_revision,
+    camera_epoch: None,
     }))
 }
 

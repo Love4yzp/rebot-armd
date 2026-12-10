@@ -581,6 +581,7 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
         calibration_revision: snap.stamp.calibration_revision,
         gripper_calib_revision: snap.stamp.gripper_calib_revision,
         power_budget_revision: snap.stamp.power_budget_revision,
+        camera_epoch: None,
     };
     let d = Descriptor {
         stamp: Stamp {

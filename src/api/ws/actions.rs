@@ -442,6 +442,7 @@ async fn submit_prepared_executor_ws(
     prepared: PreparedWsAction,
     original_submit_deadline: Option<Instant>,
     wire_tracker: Arc<crate::rt_core::reply_router::WsWireAckTracker>,
+    camera_epoch: Option<u64>, // camera-frame move: the RT owner installs it only in this camera epoch (fix6 1)
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::broker::{AdmitError, ClientId, CommandRefusalDetail, Reply};
     use crate::rt_core::ops::PlanSlot;
@@ -607,6 +608,7 @@ async fn submit_prepared_executor_ws(
                 calibration_revision,
                 gripper_calib_revision,
                 power_budget_revision,
+                camera_epoch,
             },
             ExternalDestinationPolicy::ConnectionOnly,
             true,
@@ -980,18 +982,7 @@ pub(super) async fn handle_executor_ws_action(
             recv_supervisor.hub(),
             wire_ack_tracker,
         );
-        match submit_prepared_executor_ws(
-            recv_supervisor,
-            recv_conn_id,
-            PreparedWsAction::GripperZeroCheck {
-                prepared,
-                persist_ctx_id,
-            },
-            None,
-            Arc::clone(wire_ack_tracker),
-        )
-        .await
-        {
+        match submit_prepared_executor_ws(recv_supervisor, recv_conn_id, PreparedWsAction::GripperZeroCheck { prepared, persist_ctx_id }, None, Arc::clone(wire_ack_tracker), None).await {
             Ok((started, ack_guard)) => {
                 let reply = off_lock_action_ack(recv_supervisor, &request_id_val, Some(started), cur_epoch);
                 return Some(ExecutorActionDispatch::Reply {
@@ -1039,7 +1030,8 @@ pub(super) async fn handle_executor_ws_action(
         let retryable = matches!(kind, PendingPlanKind::MoveTo | PendingPlanKind::MoveRelative | PendingPlanKind::MoveToPose);
         let original_boot = snap.stamp.boot;
         // camera-frame move_relative: the view admitted now must still be current at commit (fix5 A)
-        let camera_view = matches!(kind, PendingPlanKind::MoveRelative).then(|| crate::camera_orientation::camera_move_view(body)).flatten();
+        let camera_view = match matches!(kind, PendingPlanKind::MoveRelative).then(|| crate::camera_orientation::camera_move_admit(body)).transpose() {
+            Ok(v) => v.flatten(), Err(e) => return immediate(off_lock_action_reject(&request_id_val, epoch, e.into())) }; // closed gate: refused (fix6 1)
         let mut snap = snap;
         let mut original_submit_deadline = None;
         let mut attempt = 0;
@@ -1163,13 +1155,7 @@ pub(super) async fn handle_executor_ws_action(
             if retryable && original_submit_deadline.is_none() {
                 original_submit_deadline = Some(Instant::now() + req::DEFAULT_ACTION_DEADLINE);
             }
-            match submit_prepared_executor_ws(
-                recv_supervisor,
-                recv_conn_id,
-                prepared,
-                original_submit_deadline,
-                Arc::clone(wire_ack_tracker),
-            )
+            match submit_prepared_executor_ws(recv_supervisor, recv_conn_id, prepared, original_submit_deadline, Arc::clone(wire_ack_tracker), camera_view.as_ref().map(|v| v.epoch))
             .await
             {
                 Ok((started, ack_guard)) => {

@@ -84,6 +84,7 @@ async fn executor_zero_check_no_lease_disconnect_refuses_persist_by_connection_i
                 calibration_revision: prepared.stamp.calibration_revision,
                 gripper_calib_revision: prepared.stamp.gripper_calib_revision,
                 power_budget_revision: prepared.stamp.power_budget_revision,
+                camera_epoch: None,
             },
             armd::rt_core::reply_router::ExternalDestinationPolicy::ConnectionOrGlobal,
             false,

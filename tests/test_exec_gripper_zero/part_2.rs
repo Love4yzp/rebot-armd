@@ -1263,6 +1263,7 @@ async fn executor_zero_check_drop_waiter_preserves_admitted_ctx_and_worker_exit_
                     calibration_revision: prepared.stamp.calibration_revision,
                     gripper_calib_revision: prepared.stamp.gripper_calib_revision,
                     power_budget_revision: prepared.stamp.power_budget_revision,
+                    camera_epoch: None,
                 },
                 armd::rt_core::reply_router::ExternalDestinationPolicy::ConnectionOrGlobal,
                 false,
