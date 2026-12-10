@@ -53,6 +53,9 @@ pub struct VisionReport {
     /// `camera_orientation.effective`: what the VI consumed at this process's camera start;
     /// None from an older rebot-vision.
     pub latched: Option<Orientation>,
+    /// The status has `camera_orientation` (a current rebot-vision); with `latched` None it has
+    /// not latched the VI yet (before its first frame).
+    pub reports_orientation: bool,
     /// `camera_orientation.frame_seq`: delivered frames of this process.
     pub frame_seq: Option<u64>,
 }
@@ -62,6 +65,7 @@ impl VisionReport {
         Self {
             instance_id: v.get("instance_id").and_then(Value::as_str).map(str::to_string),
             latched: v.pointer("/camera_orientation/effective").and_then(Value::as_str).and_then(Orientation::parse),
+            reports_orientation: v.get("camera_orientation").is_some_and(Value::is_object),
             frame_seq: v.pointer("/camera_orientation/frame_seq").and_then(Value::as_u64),
         }
     }
@@ -325,6 +329,8 @@ impl State {
                 self.make_ready(latched, inst, seq, None);
                 Seen::Ready
             }
+            // a current rebot-vision before its first frame: nothing latched yet
+            _ if r.reports_orientation => Seen::Waiting,
             _ => {
                 // an older rebot-vision does not say what the VI consumed: only 0° is safe
                 if self.ready.as_ref().is_some_and(|g| g.0 == inst) { return Seen::Ready; }

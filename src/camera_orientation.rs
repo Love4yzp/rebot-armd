@@ -290,8 +290,9 @@ pub fn note_detection_served() { LAST_SERVED_EPOCH.store(epoch(), Ordering::Rele
 
 /// The view a request is planned with: [`view`], then the body's `generation.instance_id` must be
 /// the view's instance (else `CAMERA_GENERATION_CHANGED`); a body without `generation` (SDK,
-/// older clients) is accepted only when no gate change happened since the last detection armd
-/// served. Every parser of a camera-geometry request calls it.
+/// older clients) that names an image box (`box_norm`, `target.box_norm`) is accepted only when
+/// no gate change happened since the last detection armd served; one without a box measures the
+/// current image and is accepted. Every parser of a camera-geometry request calls it.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bind_request(body: &serde_json::Value) -> Result<CamView, crate::supervisor::ArmError> {
     let v = view()?;
@@ -301,7 +302,9 @@ pub fn bind_request(body: &serde_json::Value) -> Result<CamView, crate::supervis
             if v.accepts(Some(want)) { Ok(v) } else { Err(generation_changed()) }
         }
         Some(serde_json::Value::Null) | None => {
-            if LAST_SERVED_EPOCH.load(Ordering::Acquire) == v.epoch { Ok(v) } else { Err(generation_changed()) }
+            // only a body naming an image box can carry a stale detection
+            let has_box = body.get("box_norm").is_some() || body.pointer("/target/box_norm").is_some();
+            if !has_box || LAST_SERVED_EPOCH.load(Ordering::Acquire) == v.epoch { Ok(v) } else { Err(generation_changed()) }
         }
         Some(_) => Err(crate::supervisor::ArmError::Rejected {
             status: 400, code: "INVALID_COMMAND".into(), message: "generation must be {instance_id, frame_seq}".into(),

@@ -25,6 +25,8 @@ struct FakeState {
     healthy: bool,
     /// an older rebot-vision: no camera_orientation in its status
     old: bool,
+    /// a new rebot-vision before its first frame: the key is there, effective null (real wire)
+    prelatch: bool,
     hold: bool,
     restart_delay: Duration,
     restarts: u32,
@@ -44,7 +46,7 @@ impl FakeVision {
         Arc::new(Self {
             conf: conf.to_path_buf(),
             st: Mutex::new(FakeState { instance: 1, latched, frame_seq: 10, frames: true, unreachable: false, healthy: true,
-                old: false, hold: false, restart_delay: Duration::ZERO, restarts: 0, stamped: Ok(None) }),
+                old: false, prelatch: false, hold: false, restart_delay: Duration::ZERO, restarts: 0, stamped: Ok(None) }),
             release: tokio::sync::Semaphore::new(0),
         })
     }
@@ -58,6 +60,9 @@ impl VisionPort for FakeVision {
         if st.frames { st.frame_seq += 1; }
         let r = if st.unreachable {
             Err("connection refused".to_string())
+        } else if st.prelatch {
+            Ok(json!({"instance_id": format!("i{}", st.instance),
+                "camera_orientation": {"mirror": 0, "flip": 0, "effective": null, "frame_seq": 0}}))
         } else if st.old {
             Ok(json!({"instance_id": format!("i{}", st.instance), "measured": {"input_fps": 30.0}}))
         } else {
@@ -288,10 +293,11 @@ async fn apply_restarts_vision_and_refuses_camera_work_and_stale_plans_meanwhile
     assert_eq!(code(planned_at.still_current().unwrap_err()), "CAMERA_GENERATION_CHANGED");
     assert_eq!(code(co::bind_request(&json!({"generation": {"instance_id": old_instance}})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
     assert!(co::bind_request(&json!({"generation": {"instance_id": g["generation"]["instance_id"]}})).is_ok());
-    // untagged (SDK): only while no camera change happened since the last served detection
-    assert_eq!(code(co::bind_request(&json!({})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
+    // untagged box (SDK): only while no camera change happened since the last served detection
+    let boxed = json!({"box_norm": [0.4, 0.4, 0.6, 0.6]});
+    assert_eq!(code(co::bind_request(&boxed).unwrap_err()), "CAMERA_GENERATION_CHANGED");
     co::note_detection_served();
-    assert!(co::bind_request(&json!({})).is_ok());
+    assert!(co::bind_request(&boxed).is_ok());
     let (s, v) = r.set(json!(180)).await;
     assert_eq!((s, v["state"].as_str()), (200, Some("ready")), "{v}");
 }
@@ -670,4 +676,32 @@ async fn confirming_180_stamps_rebot_visions_intrinsics_through_its_api() {
     let body = put.lock().unwrap().clone().unwrap();
     // the PUT rebot-vision validates (parse_intrinsics_put): all values, the stamp, expected_revision
     assert_eq!((body["capture_rotation_deg"].clone(), body["expected_revision"].clone(), body["cx"].clone()), (json!(180), json!(4), json!(331.0)));
+}
+
+// ---- CO-D3 / review 3 ----
+
+#[tokio::test]
+async fn a_rebot_vision_before_its_first_frame_is_waiting_not_old() {
+    let _s = SERIAL.lock().await;
+    let r = rig_with(Some("CAM_ROTATION=0\n"), OperatorAuth::disabled(), |_| {}).await;
+    r.vision.set(|s| s.prelatch = true);
+    for _ in 0..3 { r.svc.monitor_once().await; }
+    let g = r.get().await;
+    assert_eq!((g["state"].as_str(), g["code"].clone(), g["applied"].clone()), (Some("restarting"), Value::Null, Value::Null), "{g}");
+    assert_eq!(code(co::view().unwrap_err()), "VISION_UNAVAILABLE");
+    r.vision.set(|s| s.prelatch = false);
+    r.settle().await;
+}
+
+#[tokio::test]
+async fn requests_without_a_box_are_not_held_to_the_served_detection_rule() {
+    let _s = SERIAL.lock().await;
+    let r = rig(None, OperatorAuth::disabled()).await;
+    // a vision restart: no detection served since
+    r.vision.set(|s| s.instance += 1);
+    r.settle().await;
+    assert!(co::bind_request(&json!({"label": "cup"})).is_ok(), "Arm.measure() / measure_multiview(label) carry no box");
+    assert!(co::bind_request(&json!({"label": "cup", "pipelines": ["yolo", "depth"]})).is_ok());
+    assert_eq!(code(co::bind_request(&json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6]})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
+    assert_eq!(code(co::bind_request(&json!({"label": "cup", "target": {"box_norm": [0.4, 0.4, 0.6, 0.6]}})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
 }
