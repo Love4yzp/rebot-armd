@@ -740,6 +740,7 @@ int main(int argc, char** argv) {
         uint64_t intr_rev = 0;
         if (ctl.take_intrinsics(intr, intr_rev)) {
             aruco_stage.set_camera(intr.cam, intr.marker_size);
+            aruco_stage.set_pose_enabled(rv::pose_valid(intr.capture_rotation_deg));
             ctl.finish_intrinsics(intr_rev);
             MA_LOGI(TAG, "Intrinsics revision %llu applied: fx=%.2f fy=%.2f cx=%.2f cy=%.2f k=%g,%g,%g p=%g,%g marker %.4f m",
                     static_cast<unsigned long long>(intr_rev), intr.cam.fx, intr.cam.fy, intr.cam.cx, intr.cam.cy,
@@ -974,6 +975,7 @@ int main(int argc, char** argv) {
         // this process. Latched before the first frame is delivered; frame_seq counts from there.
         if (!rv::camera_latched()) {
             rv::latch_vi_orientation(getVideoMirror() != 0, getVideoFlip() != 0);
+            aruco_stage.set_pose_enabled(rv::pose_valid(ctl.intrinsics().in.capture_rotation_deg));
             MA_LOGI(TAG, "VI orientation %s (mirror %d, flip %d)", rv::effective_orientation(rv::latched_camera_orientation()),
                     getVideoMirror(), getVideoFlip());
         }

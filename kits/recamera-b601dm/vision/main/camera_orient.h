@@ -53,6 +53,9 @@ uint64_t note_delivered_frame();
 /** Frames counted by note_delivered_frame. */
 uint64_t delivered_frames();
 
+/** ArUco pose is valid: intrinsics calibrated in `captured` (0 / 180) match the latched image. */
+bool pose_valid(int captured);
+
 /** The latched orientation (rotation 0: the VI bits are final). */
 CameraOrientation latched_camera_orientation();
 

@@ -81,6 +81,9 @@ struct MarkerOut {
     double t[3] = {0, 0, 0};
     double r_deg[3] = {0, 0, 0};
     double error = 0;
+    /** Pose valid: the intrinsics' calibration orientation is the image's (else `"pose": null`;
+     *  corners stay for a recalibration). */
+    bool pose = true;
 };
 
 /** Markers JSON array (aruco-detector field set); pixel coordinates multiplied by scale. */

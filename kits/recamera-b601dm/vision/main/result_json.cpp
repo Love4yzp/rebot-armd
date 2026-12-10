@@ -127,6 +127,14 @@ std::string markers_json(const std::vector<MarkerOut>& markers, double sx, doubl
     for (size_t i = 0; i < markers.size(); ++i) {
         const MarkerOut& m = markers[i];
         if (i) out.push_back(',');
+        if (!m.pose) {
+            snprintf(item, sizeof(item),
+                     "{\"id\":%d,\"margin\":%.1f,\"center\":[%.1f,%.1f],\"corners\":[[%.1f,%.1f],[%.1f,%.1f],[%.1f,%.1f],[%.1f,%.1f]],\"pose\":null}",
+                     m.id, m.margin, m.c[0] * sx, m.c[1] * sy, m.p[0][0] * sx, m.p[0][1] * sy, m.p[1][0] * sx,
+                     m.p[1][1] * sy, m.p[2][0] * sx, m.p[2][1] * sy, m.p[3][0] * sx, m.p[3][1] * sy);
+            out.append(item);
+            continue;
+        }
         snprintf(item, sizeof(item),
                  "{\"id\":%d,\"margin\":%.1f,\"center\":[%.1f,%.1f],\"corners\":[[%.1f,%.1f],[%.1f,%.1f],[%.1f,%.1f],[%.1f,%.1f]],"
                  "\"pose\":{\"t\":[%.4f,%.4f,%.4f],\"r_deg\":[%.2f,%.2f,%.2f],\"error\":%.4f}}",

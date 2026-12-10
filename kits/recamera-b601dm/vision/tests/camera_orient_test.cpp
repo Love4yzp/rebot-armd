@@ -68,6 +68,11 @@ int main() {
     latch_vi_orientation(true, false);
     CHECK(same(latched_camera_orientation(), true, false, 0) && delivered_frames() == 0);
     CHECK(std::string(effective_orientation(latched_camera_orientation())) == "mirrored");
+    CHECK(!pose_valid(0) && !pose_valid(180));  // mirrored: no pose
+    latch_vi_orientation(true, true);              // 180°
+    CHECK(pose_valid(180) && !pose_valid(0));
+    latch_vi_orientation(false, false);
+    CHECK(pose_valid(0) && !pose_valid(180));
 
     // PUT /api/calibration/intrinsics carries the capture rotation; vision.json keeps it only for 180
     const std::string put = R"({"fx":820,"fy":818,"cx":331,"cy":170.5,"k1":0,"k2":0,"p1":0,"p2":0,"k3":0,)"
