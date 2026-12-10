@@ -764,6 +764,15 @@ pub(crate) async fn begin_vision_action(
 }
 
 /// Unconditionally marks a vision action as running until dropped (for direct worker spawns).
+/// [`vision_action_in_flight`] for the grasp whose mode read failed (no model switch check), still
+/// excluded by a camera restart reservation like every other vision action.
+pub(crate) fn vision_action_in_flight_unless_restarting() -> Result<VisionActionGuard, ArmError> {
+    let mut st = VISION_USE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.camera_restart { return Err(camera_admission(&st).err().unwrap_or_else(crate::camera_orientation::generation_changed)); }
+    st.vision_actions = st.vision_actions.saturating_add(1);
+    Ok(VisionActionGuard(()))
+}
+
 pub(crate) fn vision_action_in_flight() -> VisionActionGuard {
     let mut st = VISION_USE.lock().unwrap_or_else(|e| e.into_inner());
     st.vision_actions = st.vision_actions.saturating_add(1);

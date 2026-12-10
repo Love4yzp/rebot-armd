@@ -190,7 +190,7 @@ pub fn begin_with_stamp(
     };
     apply_measurement_ref_fence(supervisor, &planned, &mut spec, Some(&mut action_stamp))?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
-        crate::vision_detector::vision_action_in_flight()
+        crate::vision_detector::vision_action_in_flight_unless_restarting()?
     } else {
         crate::vision_detector::try_begin_vision_action()?
     };
@@ -339,7 +339,7 @@ async fn begin_executor_inner(
     };
     apply_measurement_ref_fence(supervisor, &planned, &mut spec, Some(&mut action_stamp))?;
     let vision_guard = if planned.mode.as_ref().is_some_and(Result::is_err) {
-        crate::vision_detector::vision_action_in_flight()
+        crate::vision_detector::vision_action_in_flight_unless_restarting()?
     } else {
         crate::vision_detector::begin_vision_action(source.as_ref()).await?
     };
