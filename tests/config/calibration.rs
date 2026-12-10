@@ -193,6 +193,8 @@ async fn mock_put(State(m): State<Mock>, axum::Json(body): axum::Json<Value>) ->
         for k in ["fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3", "width", "height", "marker_size", "capture_rotation_deg"] {
             if let Some(v) = body.get(k) { m.values.insert(k.into(), v.clone()); }
         }
+        // as rebot-vision: a PUT without the stamp leaves the record unstamped (intrinsics.cpp)
+        if body.get("capture_rotation_deg").is_none() { m.values.remove("capture_rotation_deg"); }
         m.revision += 1;
         if m.fail_put_after_apply == Some(m.puts) { return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": "fsync failed"}))).into_response(); }
         (mock_body(&m), m.slow_reply_after_apply.filter(|(n, _)| *n == m.puts).map(|(_, ms)| ms))
@@ -206,7 +208,7 @@ async fn spawn_mock() -> (String, Mock) {
     for (k, v) in [("fx", 824.0), ("fy", 824.0), ("cx", 320.0), ("cy", 180.0), ("k1", 0.0), ("k2", 0.0), ("p1", 0.0), ("p2", 0.0), ("k3", 0.0), ("marker_size", 0.05)] {
         values.insert(k.into(), json!(v));
     }
-    values.insert("capture_rotation_deg".into(), json!(0)); // the real rebot-vision GET always has it
+    // no capture_rotation_deg: rebot-vision's GET has no key while the record is unstamped (fix7 7)
     values.insert("width".into(), json!(640));
     values.insert("height".into(), json!(360));
     let mock: Mock = Arc::new(Mutex::new(MockVision { values, ..Default::default() }));
