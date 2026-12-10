@@ -593,6 +593,7 @@ async fn submit_prepared_executor_ws(
             return Err(ActionRefusal::new("DEADLINE_EXPIRED").into_arm_error_with_epoch(auth.epoch));
         }
         let write = |dst: &mut PlanSlot| *dst = slot.clone();
+        #[cfg(any(test, feature = "testing"))] maybe_before_action_submit();
         match handle.submit_external_action_with_zero_check_ctx(
             client,
             0,

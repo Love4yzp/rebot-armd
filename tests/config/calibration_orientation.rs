@@ -181,6 +181,12 @@ async fn a_camera_frame_move_is_refused_when_the_camera_view_changes_during_plan
     set_test_ws_blocking_plan_paused(&conn, false);
     let reply = reply_for(&mut r, id).await;
     assert_eq!((reply["type"].as_str(), reply["code"].as_str()), (Some("command_reject"), Some("CAMERA_GENERATION_CHANGED")), "{reply}");
+    // the camera changes after every off-RT check, between the broker submission and the RT
+    // installation (fix7 7): the epoch the WS path carries refuses it in the owner
+    armd::api::ws::set_test_ws_before_action_submit(Some(Arc::new(armd::camera_orientation::calibration_changed)));
+    let reply = cmd(&mut r, "/api/v1/action/move_relative", json!({"frame": "camera", "d": [0.0, 0.0, 0.005]})).await;
+    armd::api::ws::set_test_ws_before_action_submit(None);
+    assert_eq!((reply["type"].as_str(), reply["code"].as_str()), (Some("command_reject"), Some("CAMERA_GENERATION_CHANGED")), "{reply}");
     // unchanged view: the same move is admitted
     let reply = cmd(&mut r, "/api/v1/action/move_relative", json!({"frame": "camera", "d": [0.0, 0.0, 0.005]})).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
