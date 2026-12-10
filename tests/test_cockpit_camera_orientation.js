@@ -18,6 +18,12 @@ function fnSource(name) {
   assert.notEqual(at, -1, 'missing function ' + name);
   return html.slice(at, html.indexOf('\n}', at) + 2);
 }
+// a one-line function declaration
+function lineFn(name) {
+  const at = html.indexOf('function ' + name + '(');
+  assert.notEqual(at, -1, 'missing function ' + name);
+  return html.slice(at, html.indexOf('\n', at) + 1);
+}
 function constSource(name) {
   const at = html.indexOf('const ' + name + ' =');
   assert.notEqual(at, -1, 'missing const ' + name);
@@ -331,15 +337,46 @@ async function opFlow(unlock) {
 
   // grip write stamp, jog paths, texts
   assert.match(html, /grip_pixel_norm: \(st \? camoGripStore\(pt\) : pt\)[^\n]*capture_rotation_deg: camoGripStamp\(\)/, 'graspSetGrip sends capture_rotation_deg');
-  const wj = html.slice(html.indexOf('function wjTwist('), html.indexOf('function wjTwist(') + 6000);
-  assert.doesNotMatch(wj, /camoRec|camoViewDeg|camoImageDeg/, 'WASM jog (frame 2 + server r_end_cam): armd converts, the page does not');
+  // WASM camera-frame jog (amendment 4: armd's r_end_cam and frame-2 twists stay in the mount frame): exactly one turn
+  const w = vm.createContext({ console });
+  vm.runInContext(`
+    ${['camoRec', 'wjRpyR', 'wjCamR', 'wjHorizFwd', 'wjTwist'].map(fnSource).join('\n')}
+    ${lineFn('camoViewSign')}${lineFn('camoTwistToMount')}
+    var deg = 0; const camoViewDeg = () => deg;
+    var WJ = { caps: { linear_mps: 0.1, angular_rps: 0.5 }, body: { snapshot: { r_end_cam: [[0, -1, 0], [0, 0, -1], [1, 0, 0]] } } };
+    const viewActive = () => true, wjSimpleTurn = () => false, wjBaseAxis = () => ({ x: 0, y: 0, zSign: 1 });
+    // what the page sends: wjTwist, then the frame-2 conversion at the call site
+    var send = (v, tcp, d, rec) => { deg = d; WJ.body.snapshot.r_end_cam = rec; let { frame, tw } = wjTwist(v, tcp); if (frame === 2) tw = camoTwistToMount(tw); return { frame, tw: tw.map((x) => x + 0) }; };
+  `, w);
+  const W = (c) => JSON.parse(JSON.stringify(vm.runInContext(c, w)));
+  const rec = [[0, -1, 0], [0, 0, -1], [1, 0, 0]], tcp = [0.25, 0, 0.2, 0, Math.PI / 2, 0];
+  const near = (a, b, msg) => assert.ok(a.every((x, i) => Math.abs(x - b[i]) < 1e-12), msg + ' ' + JSON.stringify([a, b]));
+  // no r_end_cam: the twist is in camera-frame terms; image-left at 180 = mount-right (one turn), at 0 unchanged
+  const left0 = W(`send({ x: 0, y: 1, z: 0, p: 0, r: 0 }, null, 0, null)`), left180 = W(`send({ x: 0, y: 1, z: 0, p: 0, r: 0 }, null, 180, null)`);
+  assert.equal(left0.frame, 2);
+  near(left180.tw, [-left0.tw[0], -left0.tw[1], left0.tw[2], -left0.tw[3], -left0.tw[4], left0.tw[5]], 'image-left at 180 = turned once');
+  const look0 = W(`send({ x: 0, y: 0, z: 0, p: 1, r: 1 }, null, 0, null)`), look180 = W(`send({ x: 0, y: 0, z: 0, p: 1, r: 1 }, null, 180, null)`);
+  near(look180.tw, [0, 0, 0, -look0.tw[3], -look0.tw[4], 0], 'look rates turned once');
+  // with r_end_cam: lift is world up (no turn), forward along the optical axis (no turn), image-left turned once
+  const lift0 = W(`send({ x: 0, y: 0, z: 1, p: 0, r: 0 }, ${JSON.stringify(tcp)}, 0, ${JSON.stringify(rec)})`);
+  const lift180 = W(`send({ x: 0, y: 0, z: 1, p: 0, r: 0 }, ${JSON.stringify(tcp)}, 180, ${JSON.stringify(rec)})`);
+  near(lift180.tw, lift0.tw, 'world-up lift: same mount twist at 0 and 180');
+  const fl0 = W(`send({ x: 1, y: 1, z: 0, p: 0, r: 0 }, ${JSON.stringify(tcp)}, 0, ${JSON.stringify(rec)})`);
+  const fl180 = W(`send({ x: 1, y: 1, z: 0, p: 0, r: 0 }, ${JSON.stringify(tcp)}, 180, ${JSON.stringify(rec)})`);
+  near(fl180.tw, [-fl0.tw[0], -fl0.tw[1], fl0.tw[2], 0, 0, 0], 'image-left turned once, forward kept');
+  // a second turn would cancel: with deg 360 nothing turns
+  near(W(`send({ x: 0, y: 1, z: 0, p: 0, r: 0 }, null, 360, null)`).tw, left0.tw, '360 = none');
+  assert.match(html, /if \(frame === 2 && typeof camoTwistToMount === 'function'\) tw = camoTwistToMount\(tw\)/);
+  assert.match(html, /rem: s \* rad \* ls/, 'look taps steer in the image frame');
+  assert.match(html, /let wp = inp\.v\.p \* ls, wr = inp\.v\.r \* ls/, 'continuous look steers in the image frame');
+  assert.doesNotMatch(html, /frame: 'camera'/, 'the page sends no move_relative(frame="camera") (armd converts that one)');
   assert.match(html, /CFG\.view\.Rec = typeof camoRec === 'function' \? camoRec\(R, camoViewDeg\(\)\) : R/, 'browser-IK view jog: one conversion (imageDeg - mount stamp)');
   assert.match(html, /const errWhy = \(code\) => \(code === 'CAMERA_ORIENTATION_UNSUPPORTED' && typeof camoUnsupportedWhy === 'function' \? camoUnsupportedWhy\(\)/);
   assert.match(html, /id="camo-banner" role="alert"/);
   const enGrp = html.slice(html.indexOf('/* Camera image orientation (ux-spec'));
   assert.doesNotMatch(enGrp.slice(0, enGrp.indexOf('});')), /'camo\.state\.(mirrored|flipped)': '(mirrored|flipped)'/, 'no enum spellings as labels');
   assert.match(html, /st\.className = 'calib-live vh'; txt = camoProgressText\(v\)/, 'progress stays in the live region while applying');
-  pass('grip write stamp, one conversion per jog path, flipped UNSUPPORTED text, alert banner, labels, progress live region');
+  pass('grip write stamp, WASM jog: one turn at 180 / none at 0 (amendment 4), browser jog one conversion, flipped UNSUPPORTED text, alert banner, labels, progress live region');
 
   // capability gate: the module code is wired through typeof guards, older armd hides everything
   assert.match(html, /\$\('btn-sset'\)\.hidden = !colAvail\(\) && !toolsAvail\(\) && !\(typeof camoAvail === 'function' && camoAvail\(\)\)/);
