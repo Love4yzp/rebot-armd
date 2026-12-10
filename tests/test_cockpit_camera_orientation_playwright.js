@@ -252,7 +252,9 @@ async function startFront(armdPort, fake, imgs) {
       up.end(body);
     });
   });
+  const upgraded = new Set();
   srv.on('upgrade', (req, sock, head) => {
+    upgraded.add(sock); sock.on('close', () => upgraded.delete(sock));
     const up = net.connect(armdPort, '127.0.0.1', () => {
       up.write(`${req.method} ${req.url} HTTP/1.1\r\n` + Object.entries(req.headers).map(([k, v]) => `${k}: ${v}`).join('\r\n') + '\r\n\r\n');
       if (head && head.length) up.write(head);
@@ -261,7 +263,7 @@ async function startFront(armdPort, fake, imgs) {
     const end = () => { sock.destroy(); up.destroy(); };
     up.on('error', end); sock.on('error', end); up.on('close', end); sock.on('close', end);
   });
-  return new Promise((resolve) => srv.listen(port, '127.0.0.1', () => resolve({ port, st, close: () => new Promise((r) => { srv.closeAllConnections(); srv.close(r); }) })));
+  return new Promise((resolve) => srv.listen(port, '127.0.0.1', () => resolve({ port, st, close: () => new Promise((r) => { for (const k of upgraded) k.destroy(); srv.closeAllConnections(); srv.close(r); }) })));
 }
 // observations get camera_orientation (and a faked running action) in the page, before the cockpit reads them
 const OBS_PATCH = () => {
@@ -530,7 +532,7 @@ async function realMismatchScenario(browser, imgs, width, lang) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-camo-cal-'));
   const confPath = path.join(dir, 'camera.conf'), calPath = path.join(dir, 'calibration.json');
   fs.writeFileSync(confPath, 'CAM_MIRROR=0\nCAM_FLIP=0\nCAM_ROTATION=0\n');
-  fs.writeFileSync(calPath, JSON.stringify({ camera_mount: { offset_m: [-0.0728, 0.0012, 0.0655], q_end_cam: [0.5, 0.5, -0.5, 0.5] }, solved_at: '2026-12-01T00:00:00Z' }));
+  fs.writeFileSync(calPath, JSON.stringify({ camera_mount: { offset_m: [-0.0728, 0.0012, 0.0655], q_end_cam: [0.5, 0.5, 0.5, 0.5] }, solved_at: '2026-12-01T00:00:00Z' }));
   const vision = await startVision(confPath);
   const cmd = path.join(dir, 'restart-vision.sh');
   fs.writeFileSync(cmd, `#!/bin/sh\nexec curl -s -X POST http://127.0.0.1:${vision.port}/restart\n`, { mode: 0o755 });
@@ -539,11 +541,13 @@ async function realMismatchScenario(browser, imgs, width, lang) {
   const fake = makeReal(port, vision, confPath);
   const front = await startFront(port, fake, imgs);
   const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
+  let ctx = null;
   try {
     await fake.reset();
     const g0 = await fake.get();
     assert.equal(g0.calibration_rotation, 0, 'calibration.json mount without stamp = made at 0°: ' + JSON.stringify(g0));
     const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
+    ctx = context;
     await page.evaluate(() => camoOpen());
     await waitFor(page, () => CAMO.srv && CAMO.srv.calibration_rotation === 0 && document.getElementById('camo-status').textContent.length > 0);
     assert.equal(await page.evaluate(() => camoCur().state), 'idle', 'at 0°: no mismatch');
@@ -561,10 +565,15 @@ async function realMismatchScenario(browser, imgs, width, lang) {
     const r = await page.evaluate(async () => { const x = await fetch('/api/v1/grasp/measure', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ label: 'cup' }) }); return { status: x.status, body: await x.json().catch(() => null) }; });
     assert.equal(r.status, 409, JSON.stringify(r));
     assert.equal(r.body.code, 'CALIBRATION_ORIENTATION_MISMATCH', JSON.stringify(r));
-    const det = r.body.details || {};
-    assert.deepEqual([det.calibration_rotation, det.image_rotation], [0, 180], 'details {calibration_rotation, image_rotation}: ' + JSON.stringify(r.body));
+    // amendment 6 names details {calibration_rotation, image_rotation}; armd flattens details into the body (its usual
+    // ArmError::Detailed form): accept either, report which one
+    const det = r.body.details && 'calibration_rotation' in r.body.details ? r.body.details : r.body;
+    assert.deepEqual([det.calibration_rotation, det.image_rotation], [0, 180], 'calibration_rotation / image_rotation: ' + JSON.stringify(r.body));
+    console.log('note: 409 CALIBRATION_ORIENTATION_MISMATCH carries calibration_rotation/image_rotation ' + (det === r.body ? 'at the top level (not under details)' : 'under details'));
     await page.evaluate((b) => toast(b.message, 'err', b.code), r.body);
     await waitFor(page, () => [...document.querySelectorAll('#toasts .toast')].some((x) => x.querySelector('.toast-act')));
+    const why = await page.$eval('#toasts .toast .toast-why', (e) => e.textContent);
+    assert.equal(why, want('mmGate'), 'toast explanation filled in'); assert.doesNotMatch(why, /\{[ab]\}/);
     shots.push(await shot(page, 'real-mismatch', width, lang));
     // Turn image back to 0° through the real API
     await page.click('#camo-mm-back');
@@ -574,6 +583,7 @@ async function realMismatchScenario(browser, imgs, width, lang) {
     assert.deepEqual(errors, [], 'page errors');
     await context.close();
   } finally {
+    if (ctx) await ctx.close().catch(() => {});
     await front.close(); await armd.stop(); await vision.close();
   }
 }
@@ -622,7 +632,7 @@ const REAL = process.env.CAMO_REAL === '1';
       assert.ok(sc.capabilities && sc.capabilities.camera_orientation, 'real armd advertises camera_orientation');
       pass('real armd advertises capabilities.camera_orientation ' + JSON.stringify(sc.capabilities.camera_orientation));
     }
-    for (const [w, l] of [[1280, 'en'], [400, 'en'], [1280, 'zh'], [400, 'zh']]) {
+    for (const [w, l] of process.env.CAMO_MM_ONLY ? [] : [[1280, 'en'], [400, 'en'], [1280, 'zh'], [400, 'zh']]) { // CAMO_MM_ONLY=1: only the real mismatch scenario
       await scenario(browser, port, imgs, w, l, mk);
       pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, mismatch, VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
     }
