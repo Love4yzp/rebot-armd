@@ -339,6 +339,7 @@ async function opFlow(unlock) {
   assert.match(html, /const gen = typeof camoFrameGen === 'function' && camoAvail\(\) \? camoFrameGen\(null, r\.headers\) : null;/);
   assert.equal(G(`const h = { get: (k) => ({ 'x-camera-epoch': '7', 'x-vision-instance-id': 'i2', 'x-vision-frame-seq': '3' })[k] ?? null }; return camoFrameGen(null, h).epoch`), '7', 'X-Camera-Epoch read from the snapshot');
   assert.equal(G(`return camoFrameGen(null, { get: () => null }).epoch`), null);
+  assert.deepEqual(G(`const h = { get: (k) => ({ 'x-camera-epoch': '9', 'x-camera-instance-id': 'i5' })[k] ?? null }; const g = camoFrameGen(null, h); return [g.instance_id, g.epoch]`), ['i5', '9'], 'X-Camera-Instance-Id (armd d9b460e6)');
   assert.match(html, /frames\.push\(\{ key: f\.key, points: d\.points, gen: f\.gen \}\)/, 'each frame keeps its own generation');
   assert.match(html, /if \(typeof camoTipFramesOk === 'function' && !camoTipFramesOk\(frames\.map\(\(f\) => f\.gen\)\)\) \{ CWV\.tip = \{ ok: false, why: 'gen' \}/, 'validated before measureTip');
   vm.runInContext(fnSource('camoTipFramesOk'), g);
