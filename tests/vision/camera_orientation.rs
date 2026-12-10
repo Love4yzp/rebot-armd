@@ -476,6 +476,18 @@ async fn a_frame_of_another_instance_never_reaches_a_bound_model_and_stops_the_a
     assert!(late.next_frame(None, 0).await.is_err(), "the old model still refuses the frame");
     assert_eq!(co::view().unwrap(), ready, "the gate did not move");
     assert_eq!(r.get().await["state"], "ready");
+    // the same instance re-issued with a new epoch (a calibration change, fix6 7): late evidence of
+    // the earlier epoch does not close it
+    co::calibration_changed();
+    let reissued = co::view().unwrap();
+    assert_eq!((reissued.instance_id.clone(), reissued.epoch != ready.epoch), (ready.instance_id.clone(), true));
+    let late = co::bind_action(4244, ready.clone(), src.clone());
+    assert!(late.next_frame(None, 0).await.is_err());
+    assert_eq!(co::view().unwrap(), reissued, "the re-issued view stays ready");
+    // evidence against the current view still closes the gate
+    let now = co::bind_action(4245, reissued.clone(), src.clone());
+    assert!(now.next_frame(None, 0).await.is_err());
+    assert_eq!(code(co::view().unwrap_err()), "VISION_UNAVAILABLE");
 }
 
 #[tokio::test]

@@ -207,6 +207,9 @@ pub fn current_view() -> Result<CamView, Refusal> {
     }
 }
 
+/// `v` is the ready view now (same instance and epoch).
+pub fn is_current_view(v: &CamView) -> bool { matches!(gate(), Gate::Ready(cur) if cur == *v) }
+
 /// The orientation service drives the gate (feature on); false for the static view.
 pub fn gate_active() -> bool { !matches!(gate(), Gate::Disabled) }
 
