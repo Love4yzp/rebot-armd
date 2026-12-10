@@ -1388,8 +1388,8 @@ case "$1" in
     restart) lock || exit 1; stop || exit $?; sleep 2; start; exit $? ;;
     status) status; exit $? ;;
     register) register_active_app; exit $? ;;
-    start-vision) lock || exit 1; start_vision; exit $? ;;
-    stop-vision) lock || exit 1; stop_rt_settle; stop_vision; exit $? ;;
+    start-vision) start_vision; exit $? ;;
+    stop-vision) stop_rt_settle; stop_vision; exit $? ;;
     restart-vision) lock || exit 1; restart_vision; exit $? ;;
     rt-priorities) apply_rt_priorities; [ "$2" = "--settle" ] && start_rt_settle; exit 0 ;;
     rt-priorities-settle) rt_priorities_settle; exit 0 ;;

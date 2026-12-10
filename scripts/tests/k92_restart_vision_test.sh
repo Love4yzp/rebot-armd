@@ -80,11 +80,11 @@ rm -f "$T/ignore_term"
 for p in $STUCK; do kill -KILL "$p" 2>/dev/null; done
 sleep 0.3
 
-# lifecycle lock: start/stop/restart-vision wait for a live lock holder (LOCK_TRIES=2: ~1 s)
+# lifecycle lock: restart-vision waits for a live start/stop lock holder (LOCK_TRIES=2: ~1 s)
 sleep 30 & LOCKER=$!
 echo $LOCKER >> "$T/pids"
 mkdir "$T/var/run/rebot-teleop.lock" && echo $LOCKER > "$T/var/run/rebot-teleop.lock/pid"
-for cmd in restart-vision start-vision stop-vision; do
+for cmd in restart-vision; do
     "$K92" $cmd > "$T/lock.out" 2>&1
     RC=$?
     check "$cmd refuses while another lifecycle command holds the lock" '[ "$RC" -eq 1 ] && grep -q "still running" "$T/lock.out"'
