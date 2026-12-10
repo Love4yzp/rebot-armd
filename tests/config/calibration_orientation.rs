@@ -302,3 +302,28 @@ async fn a_vision_write_is_bound_to_the_rebot_vision_instance_it_read() {
     co::disable_gate();
 }
 
+
+#[tokio::test]
+async fn a_picked_grip_point_counts_as_camera_calibration_and_retire_resets_it() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let mut r = rig().await;
+    let svc = co::Service::new(co::Settings { conf_path: r._dir.path().join("camera.conf"), poll: Duration::from_millis(5), ..co::Settings::default() },
+        Arc::new(StatusPort { instance: Arc::new(1.into()), seq: 0.into() }));
+    co::install(svc.clone());
+    for _ in 0..20 { svc.monitor_once().await; if co::view().is_ok() { break; } }
+    let profile_grip = armd::ArmConfig::rebot_dm().grasp.unwrap_or_default().grip_pixel_norm;
+    assert!(!r.sup.published_config().await.unwrap().camera_calibration_present());
+    // the cockpit grip picker, no camera calibration (fix7 5)
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78]})).await["type"], "command_ack");
+    assert!(r.sup.published_config().await.unwrap().camera_calibration_present(), "a picked grip point is camera calibration");
+    // turning the image would use it mirrored: the turn is refused until it is retired
+    let e = svc.apply(&r.sup, 180).await.map(|_| ()).expect_err("refused");
+    assert!(format!("{e:?}").contains("CALIBRATION_WOULD_BE_RETIRED"), "{e:?}");
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    let live = r.sup.published_config().await.unwrap();
+    assert_eq!(live.grasp_setup().unwrap().grip_pixel_norm, profile_grip, "the grasp plan uses the profile's grip point again");
+    assert!(!live.camera_calibration_present());
+    co::disable_gate();
+}

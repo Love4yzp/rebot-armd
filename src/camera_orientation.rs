@@ -252,12 +252,21 @@ pub struct CalibrationInfo {
 }
 
 /// Any part of the camera calibration set is stored: the hand-eye mount, the intrinsics copy
-/// (rebot-vision's intrinsics are written with it) or a calibrated principal point in the grasp
-/// setup (fix5 G: an orientation check covers all of them, not the mount alone).
+/// (rebot-vision's intrinsics are written with it), a calibrated principal point in the grasp
+/// setup, or a grip point other than the profile's (picked in the image, fix7 5): an orientation
+/// check covers all of them, not the mount alone (fix5 G).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn calibration_present(cal: Option<&crate::calibration::CalibrationFile>, grasp: Option<&crate::grasp::GraspSetup>) -> bool {
-    cal.is_some_and(|c| c.camera_mount.q_end_cam.is_some() || c.intrinsics.is_some()) || grasp.is_some_and(|g| g.cx_px.is_some() || g.cy_px.is_some())
+    let profile_grip = PROFILE_GRIP.read().unwrap_or_else(|e| e.into_inner()).unwrap_or(crate::grasp::GraspSetup::default().grip_pixel_norm);
+    cal.is_some_and(|c| c.camera_mount.q_end_cam.is_some() || c.intrinsics.is_some())
+        || grasp.is_some_and(|g| g.cx_px.is_some() || g.cy_px.is_some() || g.grip_pixel_norm.iter().zip(profile_grip).any(|(a, b)| (a - b).abs() > 1e-6))
 }
+
+/// The profile's grasp-setup grip point (set when the supervisor is built; [`calibration_present`]).
+static PROFILE_GRIP: RwLock<Option<[f64; 2]>> = RwLock::new(None);
+
+/// Record the profile's grip point (supervisor construction).
+pub fn set_profile_grip(p: Option<[f64; 2]>) { *PROFILE_GRIP.write().unwrap_or_else(|e| e.into_inner()) = p; }
 
 /// [`CalibrationInfo`] of a stored calibration (`calibrated`: the snapshot's camera calibration
 /// flag) for an image at `rotation_deg`. A calibration without a record is from before the record

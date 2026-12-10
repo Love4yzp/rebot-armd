@@ -70,6 +70,7 @@ impl SupervisorInner {
         let profile_camera_mount = config.camera_mount.clone();
         let profile_floor_z_m = config.workspace.as_ref().map(|w| w.floor_z_m);
         let profile_grasp = config.grasp.clone();
+        crate::camera_orientation::set_profile_grip(profile_grasp.as_ref().map(|g| g.grip_pixel_norm));
         let mock_gripper_stall_offset = std::env::var("ARMD_MOCK_GRIPPER_STALL_OFFSET").ok().and_then(|s| s.parse::<f32>().ok());
         let mock_servo = match mock_servo::MockServoModel::from_env(config.arm_dof(), &positions) {
             Ok(m) => m,
