@@ -275,9 +275,11 @@ function cartStep(ax, s, pid = null) {
   }
   if (viewActive()) {
     if (!C.Tg) return;
+    if (!CFG.view.Rec) { toast(t('camo.jog.off'), 'warn'); return; } // camera geometry not usable (orientation change)
     const n = CFG.cart.steps[C.stepIdx], v = { x: 0, y: 0, z: 0, p: 0, r: 0 };
-    // look up / down and left / right: n degrees of J4 / J5, played out by cartTickView at the look rate
-    if (ax === 'p' || ax === 'r') { C.wq[ax === 'p' ? 0 : 1] += s * n / DEG; cartKick(); return; }
+    // look up / down and left / right: n degrees of J4 / J5 (in the image frame), played out by cartTickView at the look rate
+    const ls = typeof camoViewSign === 'function' ? camoViewSign() : 1;
+    if (ax === 'p' || ax === 'r') { C.wq[ax === 'p' ? 0 : 1] += ls * s * n / DEG; cartKick(); return; }
     v[ax] = s; // one tap: n mm along the camera axis / world Z
     C.Tg = VIK.integrate(C.Tg, v, 1, { vl: n / 1000, wl: n / DEG, Rec: CFG.view.Rec, levelCos: CFG.view.levelCos });
     cartKick();
@@ -560,7 +562,8 @@ function cartTick() {
 function restJoints() { return Array.isArray(S.home) && S.home.length >= 6 ? S.home : [0, 0, 0, 0, 0, 0, 0]; }
 // camera mount at the rest pose, recomputed when the schema brings the joint map and home
 // + the camera image's 180° turn (camera_orientation.js): without it camera-view jog directions invert
-const camMountNow = () => { const R = VIK.camMount(CFG.view.camFlip, CFG.view.camRotDeg, toModel6(restJoints()), CFG.view.qEndCam); CFG.view.Rec = typeof camoRec === 'function' ? camoRec(R, camoViewDeg()) : R; };
+// null while the camera geometry is not usable (camera_orientation.js camoViewReady): camera-view jog refuses then
+const camMountNow = () => { const R = VIK.camMount(CFG.view.camFlip, CFG.view.camRotDeg, toModel6(restJoints()), CFG.view.qEndCam); CFG.view.Rec = typeof camoRec !== 'function' ? R : camoViewReady() ? camoRec(R, camoViewDeg()) : null; };
 camMountNow();
 // model-space limits for J1..J6: motor soft limits minus the margin, through sign / offset
 function modelLimits6() {
@@ -625,6 +628,7 @@ function cartTickView() {
   if (gripStalled) S.gripCmdAt = 0;
   const gripMoving = (S.gripCmdAt > 0 && gripErr > 0.015 && !gripStalled) || gv !== 0;
   const motion = v.x || v.y || v.z || v.p || v.r;
+  if (!CFG.view.Rec) { C.wq = [0, 0]; if (motion) { cartSync(pos); C.tailUntil = 0; C.status = 'blocked'; C.msg = 'camo.jog.off'; return; } }
   const input = motion || gripMoving;
   if (input) cartKick();
   const settling = now - C.lastInput < CFG.cart.settleMs;
@@ -654,7 +658,8 @@ function cartTickView() {
   }
 
   // 1. look stick / look steps: wrist joints only, applied first; the result is the orientation held below
-  let wp = v.p, wr = v.r;
+  const ls = typeof camoViewSign === 'function' ? camoViewSign() : 1; // look in the image frame
+  let wp = v.p * ls, wr = v.r * ls;
   const wn = Math.hypot(wp, wr);
   if (wn > 1) { wp /= wn; wr /= wn; }
   const wmax = wl * dt * factor;

@@ -649,6 +649,7 @@ function wjGuard(o) {
   if (!Number.isSafeInteger(o.jog_gen) || !Number.isSafeInteger(o.stop_generation)) return 'wj.r.fields';
   if (WJ.endedAt != null && !(o.jog_gen > WJ.endedAt)) return 'wj.g.gen';
   if (!S.ws || S.ws.readyState !== 1) return 'wj.g.epoch';
+  if (viewActive() && typeof camoViewReady === 'function' && !camoViewReady()) return 'camo.jog.off'; // camera geometry not usable
   return '';
 }
 function wjArm(o) {
@@ -716,6 +717,7 @@ function wjActiveTick(inp, now) {
   if (S.epoch !== g.epoch) return wjEnd('epoch');
   if (S.mode !== 'cart' || !armUi.allows('cart_mode') || (typeof CWZ !== 'undefined' && CWZ.running)) return wjEnd('mode');
   if (!canMove() || gcOn()) return wjEnd('stopped');
+  if (viewActive() && typeof camoViewReady === 'function' && !camoViewReady()) { wjEnd('stopped'); wjReason('camo.jog.off'); return; }
   if (WJ.tap) {
     const isTurnTap = WJ.tap.ax === 'y';
     if (isTurnTap) {
