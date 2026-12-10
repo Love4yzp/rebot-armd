@@ -117,6 +117,10 @@ pub struct HoverParams {
 pub struct HoverJob {
     pub id: String,
     pub candidate_fingerprint: String,
+    /// rebot-vision instance the observations were taken with: a resume in another camera
+    /// generation is refused (its points would mix two cameras).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_instance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,6 +256,9 @@ pub fn prepare_from_snapshot(
                 Value::Null,
             ));
         }
+        if job.camera_instance.is_some() && view.instance_id.is_some() && job.camera_instance != view.instance_id {
+            return Err(crate::camera_orientation::generation_changed());
+        }
         for p in job.points.iter_mut().filter(|p| p.state != "done") {
             p.state = "pending".into();
             p.code = None;
@@ -316,6 +323,7 @@ pub fn prepare_from_snapshot(
         let t = now();
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         HoverJob {
+            camera_instance: view.instance_id.clone(),
             id: format!("hv-{nanos:x}"),
             candidate_fingerprint: fp.into(),
             tool_id: Some(snap.env.config.active_tool.id.clone()),
