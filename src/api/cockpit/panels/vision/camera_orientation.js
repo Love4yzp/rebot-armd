@@ -3,9 +3,11 @@
    GET/POST /api/v1/vision/orientation, POST /api/v1/vision/orientation/restart, observation.camera_orientation
    {effective, applied, revision, state, code}. Settings › Camera image (#camo-set) is the only control; the grasp
    settings row, the calibration wizard cue, the first-run HUD chip, the mixed-state banner and the video placeholder
-   link to it. No 0/180 conversion (CO-D3): a camera calibration is valid only at the image orientation it was made at;
-   armd reports it (calibration_rotation) and the page shows the mismatch with two ways out (recalibrate, turn back),
-   and keeps grasp, measure and camera-view jog off meanwhile. Everything stays hidden without the capability.
+   link to it. No 0/180 conversion (CO-D3/CO-D4): a camera calibration is valid only at the image orientation it was
+   made at (armd's one record, camera_orientation.calibration {present, orientation}). Turning the image here retires
+   the calibration (backup kept; retire_calibration: true after the confirm). A change elsewhere leaves a mismatch: the
+   page offers "Remove camera calibration and recalibrate" and, when the orientation is known, "Turn image back", and
+   keeps grasp, measure and camera-view jog off meanwhile. Everything stays hidden without the capability.
    Pure parts (camoReduce, camoView, camoOlder, ...) are exercised by tests/test_cockpit_camera_orientation.js.
    ================================================================= */
 const CAMO_PATH = '/api/v1/vision/orientation';
@@ -96,15 +98,15 @@ function camoReduce(m, ev) {
     case 'select': {
       const cur = m.srv ? camoDeg(m.srv.effective) : null;
       m.pending = ev.deg === cur ? null : ev.deg;
-      m.result = null; m.note = null;
+      m.result = null; m.note = null; m.retire = false;
       return m;
     }
     case 'cancel': m.pending = null; return m;
     case 'post': {
       const g = m.srv && m.srv.generation;
       m.apply = { target: ev.target, from: m.srv ? camoDeg(m.srv.effective) : null, rev: null, posting: true, at: now, prePlaying: !!ev.playing,
-        restart: !!ev.restart, preInst: g ? g.instance_id : null, sawRestart: false, deadline: null, failCode: ev.failCode || null };
-      m.pending = null; m.result = null; m.note = null;
+        restart: !!ev.restart, preInst: g ? g.instance_id : null, sawRestart: false, deadline: null, failCode: ev.failCode || null, retired: !!ev.retire };
+      m.pending = null; m.result = null; m.note = null; m.retire = false;
       return m;
     }
     case 'postOk': {
@@ -125,6 +127,8 @@ function camoReduce(m, ev) {
       m.apply = null;
       const target = a ? a.target : ev.target, restart = !!(a && a.restart);
       if (ev.code === 'OPERATOR_REQUIRED') { if (restart) m.result = { kind: 'failed', code: a.failCode, d: target, from: null }; else m.pending = target; return m; }
+      // a camera calibration exists: turning the image retires it; the confirm says so and the next apply sends the flag
+      if (ev.code === 'CALIBRATION_WOULD_BE_RETIRED') { m.pending = target; m.retire = true; return m; }
       if (ev.code === 'MOTION_BUSY') { m.result = { kind: 'busy', a: ev.kind || 'motion', at: now }; m.out.push({ toast: 'busy', a: ev.kind || 'motion' }); return m; }
       if (ev.code === 'CAMERA_ORIENTATION_BUSY' || ev.code === 'VISION_BUSY') {
         const why = ev.code === 'VISION_BUSY' ? 'vision' : 'other';
@@ -147,7 +151,7 @@ function camoReduce(m, ev) {
       if (a.posting || !s || s.revision !== a.rev) return m;
       if (s.state === 'failed') { m.result = { kind: 'failed', code: s.code || 'VISION_RESTART_TIMEOUT', d: a.target, from: a.from }; m.apply = null; return m; }
       if (camoGenReady(s, a) && (ev.playing || !a.prePlaying)) {
-        m.result = a.restart ? null : { kind: 'success', d: a.target, from: a.from };
+        m.result = a.restart ? null : { kind: 'success', d: a.target, from: a.from, retired: a.retired };
         m.apply = null;
         m.out.push({ checked: !a.restart });
       }
@@ -172,14 +176,14 @@ function camoView(m, ctx) {
   if (s.state === 'restarting') return { ...base, state: 'applying', target: cur, phase: 'restart', secs: null, external: true };
   if (r && r.kind === 'write') return { ...base, state: 'writeFailed', e: r.e, target: r.d };
   if (r && r.kind === 'durability') return { ...base, state: 'durability', target: r.d };
-  if (r && r.kind === 'success') return { ...base, state: 'success', target: r.d, from: r.from };
+  if (r && r.kind === 'success') return { ...base, state: 'success', target: r.d, from: r.from, retired: !!r.retired };
   const live = camoActionKind(ctx.action);
   if (live) return { ...base, state: 'busy', a: live, live: true };
   if (r && r.kind === 'busy') return { ...base, state: 'busy', a: r.a, why: r.why || null, live: false };
-  if (m.pending != null) return { ...base, state: 'pending', target: m.pending };
+  if (m.pending != null) return { ...base, state: 'pending', target: m.pending, retire: camoCal(s).present || !!m.retire };
   if (mixed) return { ...base, state: 'mixed' };
-  const cal = camoCalRot(s);
-  if (cal != null && cur != null && s.state === 'ready' && cal !== cur) return { ...base, state: 'mismatch', cal };
+  const cal = camoCal(s);
+  if (cal.present && cur != null && s.state === 'ready' && cal.orientation !== cur) return { ...base, state: 'mismatch', cal: cal.orientation };
   if (r && r.kind === 'drop') return { ...base, state: 'ext', dropped: r.d };
   if (m.note) return { ...base, state: 'ext', at: m.note.at };
   return { ...base, state: 'idle', tooOld: s.code === 'VISION_TOO_OLD', durability: s.code === 'CAMERA_CONFIG_DURABILITY_UNKNOWN' };
@@ -218,8 +222,9 @@ async function camoPost(path, body) {
   return { ok: false, status: res.status, code: (d && d.code) || String(res.status), kind: d && (d.action_kind || d.kind || d.action), message: d && d.message };
 }
 async function camoApply(deg, opts = {}) {
-  const restart = !!opts.restart, path = restart ? CAMO_PATH + '/restart' : CAMO_PATH, body = restart ? {} : { rotation: deg };
-  camoDispatch({ type: 'post', target: deg, restart, playing: camoPlaying(), failCode: opts.failCode });
+  const restart = !!opts.restart, path = restart ? CAMO_PATH + '/restart' : CAMO_PATH;
+  const body = restart ? {} : { rotation: deg, ...(opts.retire ? { retire_calibration: true } : {}) };
+  camoDispatch({ type: 'post', target: deg, restart, playing: camoPlaying(), failCode: opts.failCode, retire: !!opts.retire });
   const r = await camoPost(path, body);
   if (r.ok) {
     camoDispatch({ type: 'postOk', revision: r.data.revision, state: r.data.state, deadline_ms: r.data.deadline_ms });
@@ -230,7 +235,7 @@ async function camoApply(deg, opts = {}) {
   camoDispatch({ type: 'postErr', code: r.code, status: r.status, kind: r.kind, target: deg });
   if (r.code === 'OPERATOR_REQUIRED' && !opts.retried) {
     const ok = await opRequire(path, body, { retry: true });
-    if (ok) return camoApply(deg, { restart, retried: true, failCode: opts.failCode });
+    if (ok) return camoApply(deg, { restart, retried: true, failCode: opts.failCode, retire: opts.retire });
   }
   return r;
 }
@@ -248,7 +253,7 @@ function camoGateWhy() {
   if (camoMixed()) return t(CAMO.srv.effective === 'flipped' ? 'camo.grasp.off.f' : 'camo.grasp.off');
   if (camoApplying() || camoFailed()) return t('camo.gate.restart');
   if (CAMO.srv.code === 'VISION_TOO_OLD' && CAMO.srv.effective !== 'deg0') return t('camo.e.VISION_TOO_OLD');
-  if (camoMismatch()) return t('camo.mm.gate', { a: camoDegText(camoCalRot(CAMO.srv)), b: camoDegText(camoDeg(CAMO.srv.effective)) });
+  if (camoMismatch()) return camoMismatchWhy();
   return null;
 }
 /* Camera geometry usable now for client-solved camera-frame jog (CO-D2/CO-D3): armd reports a ready generation that
@@ -261,18 +266,23 @@ function camoViewReady() {
   if (!s || s.state !== 'ready' || camoDeg(s.applied) == null || CAMO.apply || camoMismatch()) return false;
   return !('generation' in s) || !!(s.generation && s.generation.instance_id != null);
 }
-// the orientation the camera calibration was made at (amendment 6: 0 | 180, null without a calibration)
-function camoCalRot(s) { const c = s && s.calibration_rotation; return c === 0 || c === 180 ? c : null; }
-// calibration made at the other orientation than the image now: grasp, measure and camera-view jog are off
+// armd's calibration record (amendment 8): present, and the orientation it was made at (null: none, or a legacy
+// calibration of unknown orientation at 180)
+function camoCal(s) {
+  const c = s && s.calibration;
+  if (!c || typeof c !== 'object') return { present: false, orientation: null };
+  return { present: !!c.present, orientation: c.orientation === 0 || c.orientation === 180 ? c.orientation : null };
+}
+// a calibration made at another (or an unknown) orientation than the image now: grasp, measure and camera-view jog off
 function camoMismatch() {
-  const s = CAMO.srv, cal = camoCalRot(s), cur = s ? camoDeg(s.effective) : null;
-  return !!(camoAvail() && cal != null && cur != null && cal !== cur);
+  const s = CAMO.srv, cal = camoCal(s), cur = s ? camoDeg(s.effective) : null;
+  return !!(camoAvail() && cal.present && cur != null && cal.orientation !== cur);
 }
 // armd's CALIBRATION_ORIENTATION_MISMATCH explained with both orientations (generic words when not known here)
 function camoMismatchWhy() {
-  const cal = camoCalRot(CAMO.srv), cur = CAMO.srv ? camoDeg(CAMO.srv.effective) : null;
-  if (cal == null || cur == null || cal === cur) return t('camo.mm.gate0');
-  return t('camo.mm.gate', { a: camoDegText(cal), b: camoDegText(cur) });
+  const cal = camoCal(CAMO.srv).orientation, cur = CAMO.srv ? camoDeg(CAMO.srv.effective) : null;
+  if (cur == null || cal === cur) return t('camo.mm.gate0');
+  return cal == null ? t('camo.mm.gateu', { b: camoDegText(cur) }) : t('camo.mm.gate', { a: camoDegText(cal), b: camoDegText(cur) });
 }
 // why camera-view jog refuses (camo.jog.off while the camera restarts; the mismatch says what to do)
 function camoJogWhy() { return camoMismatch() ? 'camo.mm.jog' : 'camo.jog.off'; }
@@ -361,8 +371,8 @@ function camoRenderSet(v) {
     st.hidden = true;
     const box = camoEl('div', 'camo-confirm'); box.setAttribute('role', 'group'); box.setAttribute('aria-labelledby', 'camo-cf-t');
     const p = camoEl('p'); const q = camoEl('b', '', t('camo.confirm.q', { d })); q.id = 'camo-cf-t'; p.append(q, ' ' + t('camo.confirm.d'));
-    box.append(p, camoEl('small', '', t('camo.calib')));
-    const ap = camoBtn(t('camo.apply'), () => camoApply(v.target), 'btn btn-primary', 'camo-apply');
+    if (v.retire) box.append(p, camoEl('small', 'camo-retire', t('camo.retire'))); else box.append(p);
+    const ap = camoBtn(t('camo.apply'), () => camoApply(v.target, { retire: v.retire }), 'btn btn-primary', 'camo-apply');
     ap.dataset.op = CAMO_PATH;
     const row = camoEl('div', 'camo-acts'); row.append(ap, camoBtn(t('camo.cancel'), () => camoDispatch({ type: 'cancel' }), 'btn', 'camo-cancel'));
     box.appendChild(row); ex.appendChild(box);
@@ -377,7 +387,8 @@ function camoRenderSet(v) {
   } else if (v.state === 'success') {
     st.hidden = true;
     const ok = camoEl('div', 'calib-live ok', t('camo.ok', { d })); ok.setAttribute('role', 'status');
-    ex.append(ok, camoEl('small', '', t('camo.calib')));
+    ex.append(ok);
+    if (v.retired) ex.append(camoEl('small', '', t('camo.retired.after')));
     acts(camoBtn(t('camo.looks'), () => { camoMarkChecked(); camoDispatch({ type: 'dismiss' }); }, 'btn btn-primary', 'camo-looks'),
       v.from != null ? camoBtn(t('camo.undo', { d: camoDegText(v.from) }), () => camoApply(v.from), 'btn', 'camo-undo') : camoEl('span'));
   } else if (v.state === 'failed') {
@@ -472,16 +483,38 @@ function camoOnSset(open) {
 
 /* ---- calibration made at the other image orientation (CO-D3): no conversion; the two ways out ---- */
 function camoRenderMismatch(ex, v) {
-  const a = camoDegText(v.cal), b = camoDegText(v.cur);
+  const known = v.cal === 0 || v.cal === 180, a = camoDegText(v.cal), b = camoDegText(v.cur);
   const w = camoEl('div', 'tools-warn'); w.setAttribute('role', 'alert');
-  w.append(camoEl('b', '', t('camo.mm.t')), t('camo.mm.d', { a, b }));
+  w.append(camoEl('b', '', t('camo.mm.t')), known ? t('camo.mm.d', { a, b }) : t('camo.mm.du', { b }));
   ex.appendChild(w);
   const acts = camoEl('div', 'camo-acts stack');
-  acts.append(camoBtn(t('camo.mm.recal'), () => { ssetOpen(false); if (typeof cwOpen === 'function') cwOpen(true); }, 'btn btn-primary', 'camo-mm-recal'));
-  const back = camoBtn(t('camo.mm.back', { a }), () => camoApply(v.cal), 'btn', 'camo-mm-back');
-  back.dataset.op = CAMO_PATH;
-  acts.append(back);
+  const recal = camoBtn(t('camo.mm.recal'), () => camoRetire(), 'btn btn-primary', 'camo-mm-recal');
+  recal.dataset.op = CAMO_PATH + '/retire_calibration';
+  acts.append(recal);
+  if (known) { // a legacy calibration of unknown orientation: never offer turning back (CO-D4 R2)
+    const back = camoBtn(t('camo.mm.back', { a }), () => camoApply(v.cal), 'btn', 'camo-mm-back');
+    back.dataset.op = CAMO_PATH;
+    acts.append(back);
+  }
   ex.appendChild(acts);
+  if (CAMO.retireErr) ex.appendChild(camoEl('div', 'calib-live err', t('camo.mm.err', { e: camoErrText(CAMO.retireErr) })));
+}
+// "Remove camera calibration and recalibrate": armd archives the calibration (backup kept), then the wizard opens
+async function camoRetire(retried = false) {
+  const path = CAMO_PATH + '/retire_calibration';
+  CAMO.retireErr = null;
+  const r = await camoPost(path, {});
+  if (r.ok) {
+    toast(t('camo.mm.retired'), 'ok'); camoGet();
+    ssetOpen(false); if (typeof cwOpen === 'function') cwOpen(true);
+    return r;
+  }
+  if (r.code === 'OPERATOR_REQUIRED' && !retried) {
+    const ok = await opRequire(path, {}, { retry: true });
+    if (ok) return camoRetire(true);
+  }
+  CAMO.retireErr = r.code; camoFlush(true);
+  return r;
 }
 
 /* ---- E4: calibration wizard cue (board / place steps, before the first capture) ---- */
@@ -534,7 +567,6 @@ function camoGenChanged() {
 // (its instance is gone anyway, armd checks the stored stamps at apply).
 function camoSampleStale(g, cur, loaded) {
   if (!g) return false;
-  if (g.mixed) return true;
   if ((Number(g.rotation_deg) || 0) !== cur.rotation_deg) return true;
   if (loaded) return false;
   return cur.state !== 'ready' || (g.revision != null && cur.revision != null && g.revision !== cur.revision)
@@ -585,7 +617,8 @@ function camoRenderOutside(v) {
   const mixed = av && v.mixed, mm = av && camoMismatch(), show = mixed || mm;
   const bn = $('camo-banner');
   bn.hidden = !show;
-  if (show) setText($('camo-banner-open'), mm ? t('camo.mm.banner', { a: camoDegText(camoCalRot(CAMO.srv)) }) : t(v.eff === 'flipped' ? 'camo.banner.f' : 'camo.banner'));
+  const calO = camoCal(CAMO.srv).orientation;
+  if (show) setText($('camo-banner-open'), mm ? (calO == null ? t('camo.mm.banneru') : t('camo.mm.banner', { a: camoDegText(calO) })) : t(v.eff === 'flipped' ? 'camo.banner.f' : 'camo.banner'));
   bn.classList.toggle('low', show && !$('cal-stale').hidden);
   const first = camoFirstRun();
   $('camo-chip').hidden = !first;
