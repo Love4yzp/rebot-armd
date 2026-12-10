@@ -1218,8 +1218,8 @@ fn resolve_goal_base(input: &PlanInput, spec: &GoalSpec) -> (Pose, bool) {
                     Pose::new(kinematics::mat_mul(&start.r, &local), p)
                 }
                 RelFrame::Camera => {
-                    let view = crate::camera_orientation::current_view().unwrap_or(crate::camera_orientation::CamView::sensor()); // checked at parse
-                    let rec = crate::camera_orientation::image_r_end_cam(&input.arm, &input.cam, f64::from(input.cam.tilt_deg), &view);
+                    // the stored mount as it is (CO-D3); the camera view was checked at parse
+                    let rec = input.arm.r_end_cam(&input.cam, f64::from(input.cam.tilt_deg));
                     let rc = kinematics::cam_rotation(&start_end, &rec);
                     let p = kinematics::add(&start.p, &kinematics::mat_vec(&rc, d));
                     let mut r = start_end.r;

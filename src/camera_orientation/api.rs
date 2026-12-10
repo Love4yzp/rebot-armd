@@ -1,5 +1,6 @@
-//! REST handlers: `GET`/`POST /api/v1/vision/orientation`, `POST .../restart`, `POST .../confirm`.
-//! Without the service (`ARMD_CAMERA_ORIENTATION` not `on`) every route answers 404.
+//! REST handlers: `GET`/`POST /api/v1/vision/orientation`, `POST .../restart`.
+//! Without the service (`ARMD_CAMERA_ORIENTATION` not `on`) every route answers 404, also before
+//! any operator check (the POST routes check the operator in the handler, after that).
 
 use std::sync::Arc;
 
@@ -12,7 +13,6 @@ use crate::supervisor::{ArmError, ArmSupervisor};
 
 pub const PATH: &str = "/api/v1/vision/orientation";
 pub const RESTART_PATH: &str = "/api/v1/vision/orientation/restart";
-pub const CONFIRM_PATH: &str = "/api/v1/vision/orientation/confirm";
 
 fn invalid(message: &str) -> ApiError {
     ArmError::Detailed {
@@ -26,6 +26,14 @@ fn invalid(message: &str) -> ApiError {
 
 fn enabled() -> Result<Arc<Service>, ApiError> {
     installed().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Camera image orientation is not enabled on this armd".into(), "NOT_FOUND".into()))
+}
+
+/// The operator session of a POST (route policy `InHandler`: checked after the 404 of a disabled service).
+fn operator(auth: &crate::auth::OperatorAuth, headers: &axum::http::HeaderMap, path: &str) -> Result<(), ApiError> {
+    if auth.is_enforced() && !auth.is_operator(crate::auth::OperatorAuth::extract_token(headers).as_deref()) {
+        return Err(ApiError::operator_required(path));
+    }
+    Ok(())
 }
 
 /// `{"<key>": 0 | 180}` with no other field.
@@ -64,8 +72,14 @@ pub async fn get_orientation() -> Result<Json<Value>, ApiError> {
 
 /// `POST /api/v1/vision/orientation` (operator): write camera.conf canonically and restart
 /// rebot-vision. 202 while restarting, 200 when already in effect.
-pub async fn post_orientation(State(supervisor): State<Arc<ArmSupervisor>>, body: axum::body::Bytes) -> Result<Response, ApiError> {
+pub async fn post_orientation(
+    State(supervisor): State<Arc<ArmSupervisor>>,
+    axum::Extension(auth): axum::Extension<crate::auth::OperatorAuth>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
     let s = enabled()?;
+    operator(&auth, &headers, PATH)?;
     let rotation = parse_body(&body)?;
     rescan(&s).await;
     Ok(match s.apply(&supervisor, rotation).await? {
@@ -75,18 +89,14 @@ pub async fn post_orientation(State(supervisor): State<Arc<ArmSupervisor>>, body
 }
 
 /// `POST /api/v1/vision/orientation/restart` (operator): restart rebot-vision for the saved setting.
-pub async fn post_restart(State(supervisor): State<Arc<ArmSupervisor>>) -> Result<Response, ApiError> {
+pub async fn post_restart(
+    State(supervisor): State<Arc<ArmSupervisor>>,
+    axum::Extension(auth): axum::Extension<crate::auth::OperatorAuth>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
     let s = enabled()?;
+    operator(&auth, &headers, RESTART_PATH)?;
     rescan(&s).await;
     let revision = s.restart(&supervisor).await?;
     Ok(accepted(&s, revision))
-}
-
-/// `POST /api/v1/vision/orientation/confirm {"calibration_rotation": 0|180}` (operator): the image
-/// rotation calibrations stored without a capture stamp were made in.
-pub async fn post_confirm(body: axum::body::Bytes) -> Result<Response, ApiError> {
-    let s = enabled()?;
-    let rotation = parse_rotation(&body, "calibration_rotation")?;
-    let revision = s.confirm(rotation).await?;
-    Ok(Json(json!({"revision": revision, "calibration_rotation": rotation})).into_response())
 }

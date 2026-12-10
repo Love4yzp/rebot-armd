@@ -28,9 +28,6 @@ pub const DEFAULT_RESTART_CMD: &str = "/etc/init.d/K92rebot-teleop restart-visio
 /// the device; `ARMD_VISION_RESTART_TIMEOUT_S`).
 pub const DEFAULT_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
 /// PATH of the restart command (its environment is otherwise empty: no operator PIN or token).
-/// Marker of the one-time legacy calibration check (`ARMD_CAMERA_ORIENTATION_MARKER`), next to
-/// calibration.json; its content is the confirmed rotation of unstamped calibrations.
-pub const DEFAULT_MARKER_PATH: &str = "/userdata/rebot-teleop/camera-orientation.migrated";
 pub const RESTART_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -41,9 +38,6 @@ pub trait VisionPort: Send + Sync {
     fn status(&self) -> BoxFut<'_, Result<Value, String>>;
     /// Restart rebot-vision within `budget` (the old camera holder exits before the new one starts).
     fn restart(&self, budget: Duration) -> BoxFut<'_, Result<(), String>>;
-    /// Stamp rebot-vision's stored ArUco intrinsics with the capture rotation `rotation` when
-    /// they carry none (confirmation of a legacy calibration); ArUco turns them from then on.
-    fn stamp_intrinsics(&self, rotation: u16) -> BoxFut<'_, Result<(), String>>;
 }
 
 /// What a status body says about the running vision process.
@@ -83,8 +77,6 @@ pub struct Settings {
     pub monitor_poll: Duration,
     /// Directory fsync of the camera.conf commit (tests inject failures and delays).
     pub dir_sync: conf::DirSync,
-    /// Marker of the one-time check of calibrations stored without a capture stamp.
-    pub marker_path: PathBuf,
 }
 
 impl Default for Settings {
@@ -96,7 +88,6 @@ impl Default for Settings {
             watch_poll: Duration::from_secs(2),
             monitor_poll: Duration::from_secs(1),
             dir_sync: conf::sync_dir,
-            marker_path: PathBuf::from(DEFAULT_MARKER_PATH),
         }
     }
 }
@@ -105,7 +96,6 @@ impl Settings {
     pub fn from_env() -> Self {
         let mut s = Self::default();
         if let Some(p) = std::env::var_os("ARMD_CAMERA_CONF") { s.conf_path = p.into(); }
-        if let Some(p) = std::env::var_os("ARMD_CAMERA_ORIENTATION_MARKER") { s.marker_path = p.into(); }
         if let Some(t) = std::env::var("ARMD_VISION_RESTART_TIMEOUT_S").ok().and_then(|v| v.parse::<f64>().ok()).filter(|t| *t > 0.0 && *t < 600.0) {
             s.restart_timeout = Duration::from_secs_f64(t);
         }
@@ -139,21 +129,6 @@ impl HttpVision {
 }
 
 impl VisionPort for HttpVision {
-    fn stamp_intrinsics(&self, rotation: u16) -> BoxFut<'_, Result<(), String>> {
-        Box::pin(async move {
-            let path = crate::calibration::VISION_INTRINSICS_PATH;
-            let t = Duration::from_secs(5);
-            let mut v = crate::api::proxy::request_json(&self.upstream, "GET", path, None, t).await?;
-            let o = v.as_object_mut().ok_or("intrinsics reply is not an object")?;
-            if rotation == 0 || o.contains_key(super::STAMP_KEY) { return Ok(()); }
-            let rev = o.get("revision").cloned().unwrap_or(Value::Null);
-            o.insert(super::STAMP_KEY.into(), json!(rotation));
-            o.insert("expected_revision".into(), rev);
-            let body = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
-            let (status, reply) = crate::api::proxy::request_status_json(&self.upstream, "PUT", path, Some(&body), t).await?;
-            if status.is_success() { Ok(()) } else { Err(format!("rebot-vision refused the intrinsics stamp ({status}): {reply}")) }
-        })
-    }
     fn status(&self) -> BoxFut<'_, Result<Value, String>> {
         Box::pin(async move {
             crate::api::proxy::request_json(&self.upstream, "GET", "/api/status", None, Duration::from_secs(2)).await
@@ -206,8 +181,6 @@ struct State {
     restart_pending: bool,
     /// The last commit renamed camera.conf but its directory sync failed.
     durability_unknown: bool,
-    /// Unstamped calibration at an effective 180° awaits the user's confirmation.
-    unconfirmed: bool,
 }
 
 /// What a status report did to the state.
@@ -229,6 +202,8 @@ pub struct Service {
     owns_gate: std::sync::atomic::AtomicBool,
     /// `camera_orientation.seq`: bumps on every published change.
     seq: std::sync::atomic::AtomicU64,
+    /// The supervisor whose stored calibration orientation the monitor follows ([`Self::start`]).
+    supervisor: Mutex<Option<std::sync::Weak<crate::supervisor::ArmSupervisor>>>,
 }
 
 fn unix_ms() -> u64 {
@@ -378,9 +353,10 @@ impl Service {
                 configured, raw, revision: 1, changed_at_ms: unix_ms(), source: Source::External,
                 phase: Phase::Restarting, code: None, applied: None, ready: None, seen: None, blocked: None,
                 closed_since: Instant::now(), job: 0, job_active: false, deadline_ms: None,
-                instances: std::collections::HashMap::new(), restart_pending: false, durability_unknown: false, unconfirmed: false,
+                instances: std::collections::HashMap::new(), restart_pending: false, durability_unknown: false,
             }),
             seq: std::sync::atomic::AtomicU64::new(0),
+            supervisor: Mutex::new(None),
         })
     }
 
@@ -400,11 +376,10 @@ impl Service {
         let refusal: Refusal = match unsupported {
             Some(Orientation::Mirrored) => super::REFUSE_MIRRORED,
             Some(Orientation::Flipped) => super::REFUSE_FLIPPED,
-            _ if st.unconfirmed && st.phase == Phase::Ready => super::REFUSE_UNCONFIRMED,
             _ => super::REFUSE_UNAVAILABLE,
         };
         let ready = match (&st.ready, st.applied.and_then(Orientation::rotation_deg)) {
-            (Some(g), Some(rot)) if st.phase == Phase::Ready && unsupported.is_none() && !st.unconfirmed => Some((g.0.clone(), rot)),
+            (Some(g), Some(rot)) if st.phase == Phase::Ready && unsupported.is_none() => Some((g.0.clone(), rot)),
             _ => None,
         };
         set_gate(ready, refusal);
@@ -412,43 +387,6 @@ impl Service {
 
     /// Rotation armd saw instance `id` deliver (ready), for calibration capture stamps.
     pub fn instance_rotation(&self, id: &str) -> Option<u16> { self.lock().instances.get(id).copied() }
-
-    /// `POST /api/v1/vision/orientation/confirm`: unstamped calibrations were made at `rotation`;
-    /// writes the marker (its content is the rotation) and opens the gate.
-    pub async fn confirm(&self, rotation: u16) -> Result<u64, ArmError> {
-        if rotation != 0 && rotation != 180 {
-            return Err(detailed(400, "INVALID_CAMERA_ORIENTATION", "calibration_rotation must be 0 or 180", "calibration_rotation 只能是 0 或 180", json!({})));
-        }
-        // rebot-vision's ArUco intrinsics come from the same legacy calibration: stamp them first
-        self.vision.stamp_intrinsics(rotation).await.map_err(|e| detailed(503, "VISION_UNAVAILABLE",
-            format!("rebot-vision's intrinsics could not be stamped ({e}); nothing was confirmed. Try again."),
-            format!("rebot-vision 的内参未能标记（{e}），确认未保存。请重试。"), json!({})))?;
-        write_marker(&self.settings.marker_path, rotation).map_err(|e| detailed(500, "CAMERA_CONFIG_WRITE_FAILED",
-            format!("The confirmation was not saved ({e}). Try again."), format!("确认没有保存（{e}），请重试。"), json!({})))?;
-        super::set_legacy_rotation(rotation);
-        let mut st = self.lock();
-        st.unconfirmed = false;
-        self.publish(&st);
-        Ok(st.revision)
-    }
-
-    /// One-time check at start: without the marker, an effective 180° image with a stored
-    /// calibration that has no capture stamp waits for [`Self::confirm`]; otherwise the marker is
-    /// written (legacy stamp 0). With the marker its rotation is the legacy stamp.
-    pub fn check_legacy_calibration(&self, has_unstamped_calibration: bool) {
-        if let Some(rot) = read_marker(&self.settings.marker_path) {
-            super::set_legacy_rotation(rot);
-            return;
-        }
-        let mut st = self.lock();
-        if has_unstamped_calibration && st.configured.effective() == Orientation::Deg180 {
-            tracing::warn!("camera orientation: calibration stored without an image orientation and the image is at 180°: waiting for confirmation");
-            st.unconfirmed = true;
-            self.publish(&st);
-        } else if let Err(e) = write_marker(&self.settings.marker_path, 0) {
-            tracing::warn!("camera orientation: marker {} not written ({e})", self.settings.marker_path.display());
-        }
-    }
 
     /// A bound source saw a frame of `instance`: when it is not the ready generation the gate
     /// closes now (no wait for the monitor).
@@ -466,13 +404,12 @@ impl Service {
             (Some(g), _) => (Some(g.0.clone()), Some(g.1)),
             _ => (None, None),
         };
-        let code = st.code
-            .or(st.unconfirmed.then_some(FailCode::CalibrationOrientationUnconfirmed))
-            .or(st.durability_unknown.then_some(FailCode::CameraConfigDurabilityUnknown));
+        let code = st.code.or(st.durability_unknown.then_some(FailCode::CameraConfigDurabilityUnknown));
         CameraOrientationObs {
             effective: st.configured.effective(), applied: st.applied, revision: st.revision, state: st.phase, code,
             generation: Generation { instance_id, frame_seq }, deadline_ms: st.deadline_ms,
             seq: self.seq.load(std::sync::atomic::Ordering::Acquire),
+            calibration_rotation: super::calibration_rotation(),
         }
     }
 
@@ -484,6 +421,7 @@ impl Service {
             "configured": {"mirror": u8::from(st.configured.mirror), "flip": u8::from(st.configured.flip), "rotation": st.configured.rotation},
             "effective": o.effective, "applied": o.applied, "revision": o.revision, "state": o.state, "code": o.code,
             "generation": o.generation, "deadline_ms": o.deadline_ms, "seq": o.seq,
+            "calibration_rotation": o.calibration_rotation,
             "changed_at_ms": st.changed_at_ms,
             "source": match st.source { Source::Armd => "armd", Source::External => "external" },
         })
@@ -701,7 +639,14 @@ impl Service {
     /// turns `failed` (VISION_UNAVAILABLE) after the restart budget.
     pub async fn monitor_once(self: &Arc<Self>) {
         if self.lock().job_active { return; }
-        if self.lock().restart_pending {
+        let sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(std::sync::Weak::upgrade);
+        if let Some(sup) = &sup {
+            if let Ok(c) = sup.published_config().await {
+                let rot = super::calibration_rotation_of(&c.config.camera_mount, c.grasp_setup().as_ref());
+                if super::set_calibration_rotation(rot) { self.publish(&self.lock()); }
+            }
+        }
+        if self.lock().restart_pending && self.actions_idle(sup.as_ref()).await {
             if let Ok(guard) = crate::vision_detector::try_begin_camera_restart() {
                 tracing::info!("camera orientation: camera.conf changed elsewhere; restarting rebot-vision");
                 self.lock().restart_pending = false;
@@ -718,17 +663,24 @@ impl Service {
         }
     }
 
-    /// Install as the process service, publish the gate, and start the watcher and the monitor.
-    /// The monitor first awaits `unstamped` (a calibration stored without capture stamps) for
-    /// [`Self::check_legacy_calibration`]; the gate stays closed until then.
-    pub fn start(self: &Arc<Self>, unstamped: BoxFut<'static, bool>) {
+    /// No action running or starting and no active policy (an external edit restarts rebot-vision
+    /// only then); without a supervisor (tests) true.
+    async fn actions_idle(&self, sup: Option<&Arc<crate::supervisor::ArmSupervisor>>) -> bool {
+        let Some(sup) = sup else { return true };
+        let Ok(svc) = sup.read_services(crate::rt_core::publish::ReadRequirements::default()).await else { return false };
+        !svc.snapshot.obs.action.as_ref().is_some_and(|a| a.is_running() || a.state.as_str() == "starting")
+            && !svc.snapshot.obs.policy.as_ref().is_some_and(|p| p.active)
+    }
+
+    /// Install as the process service, publish the gate, and start the watcher and the monitor;
+    /// the monitor also keeps the stored calibration's capture orientation from `supervisor`.
+    pub fn start(self: &Arc<Self>, supervisor: &Arc<crate::supervisor::ArmSupervisor>) {
+        *self.supervisor.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(supervisor));
         install(Arc::clone(self));
         spawn_watcher(Arc::downgrade(self), self.settings.conf_path.clone(), self.settings.watch_poll);
         let weak = Arc::downgrade(self);
         let (ready_period, poll) = (self.settings.monitor_poll, self.settings.poll.max(Duration::from_millis(500)));
         tokio::spawn(async move {
-            let unstamped = unstamped.await;
-            if let Some(s) = weak.upgrade() { s.check_legacy_calibration(unstamped); }
             loop {
                 let Some(s) = weak.upgrade() else { return };
                 s.monitor_once().await;
@@ -747,15 +699,6 @@ pub fn enabled_from_env() -> bool { std::env::var("ARMD_CAMERA_ORIENTATION").as_
 
 /// The orientation feature is on: the flag, or an installed service (tests).
 pub fn enabled() -> bool { enabled_from_env() || installed().is_some() }
-
-fn read_marker(path: &std::path::Path) -> Option<u16> {
-    let text = std::fs::read_to_string(path).ok()?;
-    Some(if text.trim() == "180" { 180 } else { 0 })
-}
-
-fn write_marker(path: &std::path::Path, rotation: u16) -> Result<(), String> {
-    conf::write_atomic(path, format!("{rotation}\n").as_bytes()).map_err(|e| e.to_string())
-}
 
 /// Rotation of instance `id` as the installed service recorded it.
 pub(super) fn rotation_of_instance(id: &str) -> Option<u16> { installed()?.instance_rotation(id) }

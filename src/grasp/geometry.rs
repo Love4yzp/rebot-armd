@@ -27,30 +27,19 @@ impl CamModel {
     /// Mount flip / rot from the config and tilt from the setup, or the calibrated `q_end_cam`;
     /// intrinsics (fx, fy, principal point, default the image centre) from the setup; optical
     /// centre at `camera_mount.offset_m` (end_link origin when unset). Lens distortion is not
-    /// modelled. Values captured in another image rotation than the view's (the mount's and the
-    /// setup's `capture_rotation_deg`; a preset mount is the sensor's 0) are turned once:
-    /// R_end_cam * diag(-1, -1, 1), cx' = W - cx, cy' = H - cy. There is no other constructor
-    /// from the live camera: a model always names its view.
+    /// modelled. Stored values are used as they are (CO-D3): a calibration captured in another
+    /// image orientation never reaches here ([`crate::camera_orientation::view`] refuses it). There
+    /// is no other constructor from the live camera: a model always names its view.
     pub fn resolved(arm: &crate::chain::ArmModel, setup: &GraspSetup, mount: &CameraMount, view: &crate::camera_orientation::CamView) -> Self {
-        use crate::camera_orientation::{resolve_stamp, turned};
-        let rec = crate::camera_orientation::image_r_end_cam(arm, mount, setup.camera_tilt_deg, view);
         let [w, h] = setup.image_size_px;
-        let (mut cx, mut cy) = (setup.cx_px.unwrap_or(w / 2.0), setup.cy_px.unwrap_or(h / 2.0));
-        if turned(resolve_stamp(setup.capture_rotation_deg), view.rotation_deg) { (cx, cy) = (w - cx, h - cy); }
         Self {
-            rec,
+            rec: arm.r_end_cam(mount, setup.camera_tilt_deg),
             offset: mount.offset_m.map(|o| o.map(f64::from)).unwrap_or([0.0; 3]),
-            fx: setup.fx_px, fy: setup.fy_px, cx, cy,
+            fx: setup.fx_px, fy: setup.fy_px,
+            cx: setup.cx_px.unwrap_or(w / 2.0), cy: setup.cy_px.unwrap_or(h / 2.0),
             size: setup.image_size_px,
             view: view.clone(),
         }
-    }
-
-    /// `setup.grip_pixel_norm` (stored in the setup's `capture_rotation_deg`) in this model's image.
-    pub fn grip_norm(&self, setup: &GraspSetup) -> [f64; 2] {
-        let g = setup.grip_pixel_norm;
-        let captured = crate::camera_orientation::resolve_stamp(setup.capture_rotation_deg);
-        if crate::camera_orientation::turned(captured, self.view.rotation_deg) { [1.0 - g[0], 1.0 - g[1]] } else { g }
     }
 
     pub fn origin(&self, pose: &Pose) -> Vec3 { pose.transform_point(&self.offset) }

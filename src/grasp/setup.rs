@@ -420,26 +420,8 @@ impl GraspSetup {
     /// (`{}` deletes all tasks).
     pub fn patched(&self, patch: &Value) -> Result<Self, String> {
         let Some(obj) = patch.as_object() else { return Err("grasp setup must be a JSON object".into()); };
-        let out = self.in_patch_basis(obj)?.apply_fields(obj)?;
+        let out = self.apply_fields(obj)?;
         out.validate()?;
-        Ok(out)
-    }
-
-    /// This setup with its image-space fields (`cx_px`, `cy_px`, `grip_pixel_norm`) expressed in
-    /// the patch's `capture_rotation_deg` (the image the client's values are in; absent = the
-    /// stored one): turning by 180° is exact (cx' = W - cx, grip' = 1 - grip), so the patch's own
-    /// image fields and the kept ones share one stamp.
-    fn in_patch_basis(&self, patch: &serde_json::Map<String, Value>) -> Result<Self, String> {
-        let Some(v) = patch.get("capture_rotation_deg") else { return Ok(self.clone()) };
-        let deg = v.as_u64().filter(|d| *d == 0 || *d == 180).ok_or("capture_rotation_deg must be 0 or 180")? as u16;
-        let mut out = self.clone();
-        if crate::camera_orientation::turned(crate::camera_orientation::resolve_stamp(self.capture_rotation_deg), deg) {
-            let [w, h] = out.image_size_px;
-            out.cx_px = out.cx_px.map(|c| w - c);
-            out.cy_px = out.cy_px.map(|c| h - c);
-            out.grip_pixel_norm = out.grip_pixel_norm.map(|g| 1.0 - g);
-        }
-        out.capture_rotation_deg = Some(deg);
         Ok(out)
     }
 
@@ -464,7 +446,7 @@ impl GraspSetup {
         let Some(obj) = patch.as_object() else {
             return Err(MotionError::InvalidCommand("grasp setup must be a JSON object".into()).into());
         };
-        let out = self.in_patch_basis(obj).and_then(|b| b.apply_fields(obj)).map_err(MotionError::InvalidCommand)?;
+        let out = self.apply_fields(obj).map_err(MotionError::InvalidCommand)?;
         out.validate().map_err(MotionError::InvalidCommand)?;
         if obj.contains_key("tasks") {
             for (name, task) in &out.tasks {

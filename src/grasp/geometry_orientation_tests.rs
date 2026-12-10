@@ -1,14 +1,10 @@
-//! The 0 <-> 180 image delta in the shared camera model ([`CamModel::resolved`], `crate::camera_orientation`).
+//! Camera model with the image orientation (CO-D3): stored calibration values are used as they
+//! are; a calibration captured in another orientation is refused before a model is built.
 
-use crate::camera_orientation::turned;
+use crate::camera_orientation::CamView;
 use crate::grasp::{CamModel, GraspSetup};
 use crate::kinematics::{self as k, Pose};
 use crate::model::CameraMount;
-
-fn v(deg: u16) -> crate::camera_orientation::CamView { crate::camera_orientation::CamView::capture_basis(deg) }
-fn close(a: [f64; 2], b: [f64; 2], tol: f64) -> bool { (a[0] - b[0]).abs() < tol && (a[1] - b[1]).abs() < tol }
-fn close3(a: [f64; 3], b: [f64; 3]) -> bool { a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9) }
-fn same_r(a: &k::Mat3, b: &k::Mat3) -> bool { (0..3).all(|r| (0..3).all(|c| (a[r][c] - b[r][c]).abs() < 1e-9)) }
 
 fn calibrated() -> (crate::chain::ArmModel, CameraMount, GraspSetup, Pose) {
     let mount = CameraMount {
@@ -22,57 +18,35 @@ fn calibrated() -> (crate::chain::ArmModel, CameraMount, GraspSetup, Pose) {
 }
 
 #[test]
-fn off_centre_box_ray_and_projection_agree_across_0_and_180() {
-    let (arm, mount, setup, pose) = calibrated();
-    let cam0 = CamModel::resolved(&arm, &setup, &mount, &v(0));
-    // an off-centre box centre in the 0° image and the table point under it
-    let px0 = [140.0, 95.0];
-    let table = cam0.plane_point(&pose, px0, 0.0).expect("ray meets the table");
-    // the camera turned 180°: the same point is at (W - x, H - y) of the new image
-    let cam180 = CamModel::resolved(&arm, &setup, &mount, &v(180));
-    let px180 = cam180.project(&pose, &table).unwrap();
-    assert!(close(px180, [640.0 - px0[0], 360.0 - px0[1]], 1e-6), "{px180:?}");
-    let back = cam180.plane_point(&pose, px180, 0.0).unwrap();
-    assert!(close3(back, table), "{back:?} vs {table:?}");
-    // the optical axis does not move, only the image axes turn
-    assert!(close3(k::column(&cam180.rec, 2), k::column(&cam0.rec, 2)));
-    assert!(close3(k::column(&cam180.rec, 0), k::column(&cam0.rec, 0).map(|v| -v)));
-    assert!(close([cam180.cx, cam180.cy], [640.0 - 331.0, 360.0 - 170.5], 1e-12));
-}
-
-#[test]
-fn calibration_captured_at_180_double_rotation_is_identity() {
-    let (arm, mount, setup, pose) = calibrated();
-    let cam0 = CamModel::resolved(&arm, &setup, &mount, &v(0));
-    let cam180 = CamModel::resolved(&arm, &setup, &mount, &v(180));
-    // the same calibration as measured in the 180° image, stamped 180
-    let r = k::quat_to_r(mount.q_end_cam.as_ref().unwrap());
-    let r180 = r.map(|row| [-row[0], -row[1], row[2]]);
-    let mount180 = CameraMount { q_end_cam: Some(k::r_to_quat(&r180)), capture_rotation_deg: Some(180), ..mount.clone() };
-    let setup180 = GraspSetup { cx_px: Some(640.0 - 331.0), cy_px: Some(360.0 - 170.5), capture_rotation_deg: Some(180), ..setup.clone() };
-    let at180 = CamModel::resolved(&arm, &setup180, &mount180, &v(180));
-    let at0 = CamModel::resolved(&arm, &setup180, &mount180, &v(0));
-    assert!(same_r(&at180.rec, &cam180.rec) && close([at180.cx, at180.cy], [cam180.cx, cam180.cy], 1e-9));
-    assert!(same_r(&at0.rec, &cam0.rec) && close([at0.cx, at0.cy], [cam0.cx, cam0.cy], 1e-9));
-    let p = cam0.plane_point(&pose, [500.0, 300.0], 0.0).unwrap();
-    assert!(close(at0.project(&pose, &p).unwrap(), [500.0, 300.0], 1e-6));
-    assert!(turned(0, 180) && turned(180, 0) && !turned(180, 180) && !turned(0, 0));
-}
-
-#[test]
-fn grip_pixel_follows_the_image_and_presets_are_sensor_frame() {
+fn stored_values_are_used_as_they_are_in_every_view() {
     let (arm, mount, setup, _) = calibrated();
-    let setup = GraspSetup { grip_pixel_norm: [0.42, 0.81], ..setup };
-    assert_eq!(CamModel::resolved(&arm, &setup, &mount, &v(0)).grip_norm(&setup), [0.42, 0.81]);
-    let g = CamModel::resolved(&arm, &setup, &mount, &v(180)).grip_norm(&setup);
-    assert!(close(g, [0.58, 0.19], 1e-12));
-    let s180 = GraspSetup { capture_rotation_deg: Some(180), ..setup.clone() };
-    assert_eq!(CamModel::resolved(&arm, &s180, &mount, &v(180)).grip_norm(&s180), [0.42, 0.81]);
-    // a preset mount (no q_end_cam) describes the sensor: a stamp does not apply to it
-    let preset = CameraMount { rot_deg: 180.0, capture_rotation_deg: Some(180), ..Default::default() };
-    let raw = arm.r_end_cam(&preset, 0.0);
-    assert!(same_r(&CamModel::resolved(&arm, &setup, &preset, &v(0)).rec, &raw));
-    assert!(!same_r(&CamModel::resolved(&arm, &setup, &preset, &v(180)).rec, &raw));
+    let at = |rot| CamModel::resolved(&arm, &setup, &mount, &CamView { epoch: 1, instance_id: Some("i".into()), rotation_deg: rot });
+    let (m0, m180) = (at(0), at(180));
+    assert_eq!((m0.rec, m0.cx, m0.cy), (m180.rec, m180.cx, m180.cy));
+    assert_eq!(m0.rec, arm.r_end_cam(&mount, setup.camera_tilt_deg));
+    assert_eq!((m0.cx, m0.cy), (331.0, 170.5));
+}
+
+#[test]
+fn a_calibration_captured_in_the_other_orientation_is_refused() {
+    crate::camera_orientation::set_gate_for_test(180);
+    crate::camera_orientation::set_calibration_rotation(Some(0));
+    let e = crate::camera_orientation::view().unwrap_err();
+    match e {
+        crate::supervisor::ArmError::Detailed { status, code, message, details } => {
+            assert_eq!((status, code.as_str()), (409, "CALIBRATION_ORIENTATION_MISMATCH"));
+            assert!(message.contains("0°") && message.contains("180°"), "{message}");
+            assert_eq!((details["calibration_rotation"].clone(), details["image_rotation"].clone()), (serde_json::json!(0), serde_json::json!(180)));
+        }
+        other => panic!("{other:?}"),
+    }
+    // calibration capture and apply stay possible: that is how the user recalibrates
+    assert_eq!(crate::camera_orientation::view_for_capture().unwrap().rotation_deg, 180);
+    crate::camera_orientation::set_calibration_rotation(Some(180));
+    assert!(crate::camera_orientation::view().is_ok());
+    crate::camera_orientation::set_calibration_rotation(None);
+    assert!(crate::camera_orientation::view().is_ok(), "no calibration: nothing to mismatch");
+    crate::camera_orientation::disable_gate();
 }
 
 #[test]
@@ -94,45 +68,4 @@ fn legacy_values_without_a_stamp_are_0_and_keep_their_fingerprint() {
     assert_eq!(crate::calibration::x_fingerprint(Some(&intr), &mount), format!("{h:016x}"));
     let m180 = CameraMount { capture_rotation_deg: Some(180), ..mount };
     assert_ne!(crate::calibration::x_fingerprint(Some(&intr), &m180), format!("{h:016x}"));
-}
-
-#[test]
-fn a_setup_write_in_another_image_rebases_the_kept_image_fields() {
-    let (arm, mount, setup, _) = calibrated();
-    let setup = GraspSetup { grip_pixel_norm: [0.42, 0.81], ..setup };
-    // the client works in the 180° image and moves only the grip pixel
-    let out = setup.patched(&serde_json::json!({"capture_rotation_deg": 180, "grip_pixel_norm": [0.5, 0.25]})).unwrap();
-    assert_eq!(out.capture_rotation_deg, Some(180));
-    assert_eq!(out.grip_pixel_norm, [0.5, 0.25]);
-    assert_eq!((out.cx_px, out.cy_px), (Some(640.0 - 331.0), Some(360.0 - 170.5)));
-    // the camera model of the stored values is unchanged by the rebase
-    let a = CamModel::resolved(&arm, &setup, &mount, &v(0));
-    let b = CamModel::resolved(&arm, &out, &mount, &v(0));
-    assert!(close([a.cx, a.cy], [b.cx, b.cy], 1e-9));
-    assert!(close(b.grip_norm(&out), [0.5, 0.75], 1e-12));
-    // without a stamp the stored basis stays; an invalid stamp is refused
-    assert_eq!(out.patched(&serde_json::json!({"grip_pixel_norm": [0.4, 0.4]})).unwrap().capture_rotation_deg, Some(180));
-    assert!(setup.patched(&serde_json::json!({"capture_rotation_deg": 90})).is_err());
-}
-
-#[test]
-fn depth_measure_rays_and_move_relative_camera_frame_follow_the_image() {
-    let (arm, mount, setup, pose) = calibrated();
-    let cam0 = CamModel::resolved(&arm, &setup, &mount, &v(0));
-    let cam180 = CamModel::resolved(&arm, &setup, &mount, &v(180));
-    // depth measurement: optical depth and ray through a box centre give the same base point
-    let px0 = [410.0, 120.0];
-    let px180 = [640.0 - px0[0], 360.0 - px0[1]];
-    let z0 = cam0.table_optical_depth(&pose, px0, 0.0).unwrap();
-    let z180 = cam180.table_optical_depth(&pose, px180, 0.0).unwrap();
-    assert!((z0 - z180).abs() < 1e-9);
-    let p0 = k::add(&cam0.origin(&pose), &cam0.ray_world_per_z(&pose, px0).map(|v| v * z0));
-    let p180 = k::add(&cam180.origin(&pose), &cam180.ray_world_per_z(&pose, px180).map(|v| v * z180));
-    assert!(close3(p0, p180), "{p0:?} vs {p180:?}");
-    // move_relative frame "camera": image right at 180° is sensor left
-    let r0 = crate::camera_orientation::image_r_end_cam(&arm, &mount, setup.camera_tilt_deg, &v(0));
-    let r180 = crate::camera_orientation::image_r_end_cam(&arm, &mount, setup.camera_tilt_deg, &v(180));
-    assert!(close3(k::column(&r180, 0), k::column(&r0, 0).map(|v| -v)));
-    assert!(close3(k::column(&r180, 2), k::column(&r0, 2)));
-    assert!(same_r(&r180, &cam180.rec));
 }

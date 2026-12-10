@@ -961,7 +961,7 @@ pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
         rms: o.get("rms").filter(|v| !v.is_null()).cloned(),
         solved_at,
         dry_run,
-        view: crate::camera_orientation::view().map_err(CalibError::from)?,
+        view: crate::camera_orientation::view_for_capture().map_err(CalibError::from)?,
         kinematics,
     })
 }
@@ -1022,7 +1022,7 @@ fn refresh_grasp_setup_camera_fields(
     if let Some(z) = table_z_m.filter(|z| z.is_finite()) {
         setup.table_z_m = z;
     }
-    let cam = CamModel::resolved(arm_model, setup, mount, &crate::camera_orientation::CamView::capture_basis(crate::camera_orientation::resolve_stamp(setup.capture_rotation_deg)));
+    let cam = CamModel::resolved(arm_model, setup, mount, &crate::camera_orientation::CamView::sensor());
     if let Some(p) = grip_pixel_norm_for_tcp(&cam, setup, tcp_offset)
         .filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v)))
     {
@@ -1054,7 +1054,7 @@ struct ArmdState {
 
 pub(crate) fn mount_summary(m: &CameraMount) -> Value {
     json!({"flip": m.flip, "rot_deg": m.rot_deg, "tilt_deg": m.tilt_deg, "offset_m": m.offset_m, "q_end_cam": m.q_end_cam,
-        "capture_rotation_deg": crate::camera_orientation::resolve_stamp(m.capture_rotation_deg)})
+        "capture_rotation_deg": m.capture_rotation_deg.unwrap_or(0)})
 }
 
 // ---- rebot-vision ----
@@ -1411,7 +1411,7 @@ fn after_state_from_published(
         capture_rotation_deg: mount.capture_rotation_deg,
         ..base
     };
-    let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::capture_basis(crate::camera_orientation::resolve_stamp(setup.capture_rotation_deg)));
+    let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
     if let Some(p) = grip_pixel_model.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))) {
         setup.grip_pixel_norm = p;

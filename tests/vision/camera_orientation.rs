@@ -30,8 +30,6 @@ struct FakeState {
     hold: bool,
     restart_delay: Duration,
     restarts: u32,
-    /// intrinsics stamped by a confirmation; Err makes the stamp fail
-    stamped: Result<Option<u16>, ()>,
 }
 
 struct FakeVision {
@@ -46,7 +44,7 @@ impl FakeVision {
         Arc::new(Self {
             conf: conf.to_path_buf(),
             st: Mutex::new(FakeState { instance: 1, latched, frame_seq: 10, frames: true, unreachable: false, healthy: true,
-                old: false, prelatch: false, hold: false, restart_delay: Duration::ZERO, restarts: 0, stamped: Ok(None) }),
+                old: false, prelatch: false, hold: false, restart_delay: Duration::ZERO, restarts: 0 }),
             release: tokio::sync::Semaphore::new(0),
         })
     }
@@ -69,11 +67,6 @@ impl VisionPort for FakeVision {
             Ok(json!({"instance_id": format!("i{}", st.instance),
                 "camera_orientation": {"effective": st.latched, "frame_seq": st.frame_seq}}))
         };
-        Box::pin(async move { r })
-    }
-    fn stamp_intrinsics(&self, rotation: u16) -> BoxFut<'_, Result<(), String>> {
-        let mut st = self.st.lock().unwrap();
-        let r = match st.stamped { Err(()) => Err("refused".to_string()), Ok(_) => { st.stamped = Ok(Some(rotation)); Ok(()) } };
         Box::pin(async move { r })
     }
     fn restart(&self, budget: Duration) -> BoxFut<'_, Result<(), String>> {
@@ -166,10 +159,6 @@ impl Rig {
             if v["state"] == "ready" { return v; }
         }
         panic!("never ready: {}", self.get().await);
-    }
-    /// Monitor steps until the service sees the generation (ready or not).
-    async fn settle_state(&self) {
-        for _ in 0..5 { self.svc.monitor_once().await; }
     }
     async fn until_state(&self, state: &str) -> Value {
         for _ in 0..300 {
@@ -506,61 +495,6 @@ async fn cockpit_bodies_with_generation_pass_the_real_parsers_and_a_closed_gate_
 }
 
 #[tokio::test]
-async fn an_unstamped_calibration_at_180_waits_for_confirmation() {
-    let _s = SERIAL.lock().await;
-    let marker = tempfile::tempdir().unwrap();
-    let marker_path = marker.path().join("camera-orientation.migrated");
-    let mp = marker_path.clone();
-    let r = rig_with(Some("CAM_ROTATION=180\n"), OperatorAuth::disabled(), move |s| s.marker_path = mp).await;
-    r.svc.check_legacy_calibration(true);
-    r.settle_state().await;
-    let g = r.get().await;
-    assert_eq!((g["state"].as_str(), g["code"].as_str(), g["applied"].as_str()), (Some("ready"), Some("CALIBRATION_ORIENTATION_UNCONFIRMED"), Some("deg180")));
-    assert_eq!(code(co::view().unwrap_err()), "CALIBRATION_ORIENTATION_UNCONFIRMED");
-    assert!(!marker_path.exists());
-    // rebot-vision refuses the stamp: nothing is confirmed
-    r.vision.set(|s| s.stamped = Err(()));
-    let (s, v) = r.post("/api/v1/vision/orientation/confirm", Some(json!({"calibration_rotation": 180})), None).await;
-    assert_eq!((s, v["code"].as_str()), (503, Some("VISION_UNAVAILABLE")), "{v}");
-    assert!(!marker_path.exists());
-    r.vision.set(|s| s.stamped = Ok(None));
-    // "the grip marker sits on the jaws": the calibration was made in this 180° image
-    let (s, v) = r.post("/api/v1/vision/orientation/confirm", Some(json!({"calibration_rotation": 180})), None).await;
-    assert!((200..300).contains(&s), "{s} {v}");
-    assert_eq!(std::fs::read_to_string(&marker_path).unwrap().trim(), "180");
-    assert_eq!(r.vision.st.lock().unwrap().stamped, Ok(Some(180)), "rebot-vision's ArUco intrinsics stamped 180");
-    let view = co::view().unwrap();
-    assert_eq!((view.rotation_deg, co::legacy_rotation()), (180, 180));
-    // an unstamped calibrated mount is not turned at 180: the model is the calibrated one
-    let mount = armd::model::CameraMount { q_end_cam: Some([std::f64::consts::FRAC_1_SQRT_2, 0.0, std::f64::consts::FRAC_1_SQRT_2, 0.0]), ..Default::default() };
-    let arm = armd::chain::ArmModel::REBOT_DEV_ARM;
-    let raw = arm.r_end_cam(&mount, 0.0);
-    assert_eq!(co::image_r_end_cam(&arm, &mount, 0.0, &view), raw);
-    assert!(r.get().await["code"].is_null());
-    co::disable_gate();
-}
-
-#[tokio::test]
-async fn without_the_flag_there_is_no_capability_and_the_routes_answer_404() {
-    let _s = SERIAL.lock().await;
-    // a process with no installed service (nextest runs every test in its own process)
-    assert!(co::installed().is_none());
-    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
-    let deps = GraspDeps { source: Arc::new(NoDetector), setup_path: None };
-    let router = armd::api::create_router_with(sup, armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), deps, OperatorAuth::disabled());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-    assert_eq!(reqwest::get(format!("http://{addr}/api/v1/vision/orientation")).await.unwrap().status().as_u16(), 404);
-    let post = reqwest::Client::new().post(format!("http://{addr}/api/v1/vision/orientation")).json(&json!({"rotation": 180})).send().await.unwrap();
-    assert_eq!(post.status().as_u16(), 404);
-    let schema: Value = reqwest::get(format!("http://{addr}/api/v1/observation/schema")).await.unwrap().json().await.unwrap();
-    assert!(schema["capabilities"]["camera_orientation"].is_null(), "{}", schema["capabilities"]);
-    // camera geometry keeps the static view (mock, sim)
-    assert_eq!(co::view().unwrap(), co::CamView::sensor());
-}
-
-#[tokio::test]
 async fn a_restart_command_outliving_the_budget_is_not_killed() {
     let dir = tempfile::tempdir().unwrap();
     let done = dir.path().join("done");
@@ -658,29 +592,6 @@ async fn a_calibration_apply_is_bound_to_the_camera_view_it_was_parsed_in() {
 }
 
 #[tokio::test]
-async fn confirming_180_stamps_rebot_visions_intrinsics_through_its_api() {
-    use axum::routing::get;
-    let put: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-    let p2 = put.clone();
-    let app = axum::Router::new().route("/api/calibration/intrinsics", get(|| async {
-        axum::Json(json!({"fx": 820.0, "fy": 818.0, "cx": 331.0, "cy": 170.5, "k1": 0.0, "k2": 0.0, "p1": 0.001, "p2": 0.0, "k3": 0.0,
-            "width": 640, "height": 360, "marker_size": 0.03, "revision": 4, "overridden_by_cli": false, "config_path": "/x", "api_version": 2}))
-    }).put(move |axum::Json(b): axum::Json<Value>| { let p = p2.clone(); async move { *p.lock().unwrap() = Some(b); axum::Json(json!({"revision": 5})) } }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let v = co::HttpVision { upstream: armd::api::proxy::DetectorUpstream::parse(&format!("http://{addr}")).unwrap(), restart_cmd: vec![] };
-    v.stamp_intrinsics(0).await.unwrap();
-    assert!(put.lock().unwrap().is_none(), "0 is the default stamp: nothing to write");
-    v.stamp_intrinsics(180).await.unwrap();
-    let body = put.lock().unwrap().clone().unwrap();
-    // the PUT rebot-vision validates (parse_intrinsics_put): all values, the stamp, expected_revision
-    assert_eq!((body["capture_rotation_deg"].clone(), body["expected_revision"].clone(), body["cx"].clone()), (json!(180), json!(4), json!(331.0)));
-}
-
-// ---- CO-D3 / review 3 ----
-
-#[tokio::test]
 async fn a_rebot_vision_before_its_first_frame_is_waiting_not_old() {
     let _s = SERIAL.lock().await;
     let r = rig_with(Some("CAM_ROTATION=0\n"), OperatorAuth::disabled(), |_| {}).await;
@@ -704,4 +615,78 @@ async fn requests_without_a_box_are_not_held_to_the_served_detection_rule() {
     assert!(co::bind_request(&json!({"label": "cup", "pipelines": ["yolo", "depth"]})).is_ok());
     assert_eq!(code(co::bind_request(&json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6]})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
     assert_eq!(code(co::bind_request(&json!({"label": "cup", "target": {"box_norm": [0.4, 0.4, 0.6, 0.6]}})).unwrap_err()), "CAMERA_GENERATION_CHANGED");
+}
+
+#[tokio::test]
+async fn a_calibration_of_the_other_orientation_refuses_geometry_until_recalibrated() {
+    let _s = SERIAL.lock().await;
+    let r = rig(None, OperatorAuth::disabled()).await;
+    co::set_calibration_rotation(Some(0));
+    assert_eq!(r.get().await["calibration_rotation"], 0);
+    assert!(co::view().is_ok());
+    assert_eq!(r.set(json!(180)).await.0, 202);
+    r.until_state("ready").await;
+    // the camera is ready at 180, the calibration was made at 0: every geometry use refuses
+    let (s, v) = r.post("/api/v1/grasp/measure", Some(json!({"label": "cup"})), None).await;
+    assert_eq!((s, v["code"].as_str(), v["calibration_rotation"].clone(), v["image_rotation"].clone()),
+        (409, Some("CALIBRATION_ORIENTATION_MISMATCH"), json!(0), json!(180)), "{v}");
+    assert!(v["message_zh"].as_str().is_some_and(|m| m.contains("180")), "{v}");
+    assert!(armd::motion::parse_move_relative(&json!({"frame": "camera", "d": [0.01, 0.0, 0.0]})).is_err());
+    // recalibration is allowed and stamps the current orientation
+    assert_eq!(co::view_for_capture().unwrap().rotation_deg, 180);
+    let g = |i: &Value| json!({"instance_id": i, "frame_seq": 9});
+    let inst = r.get().await["generation"]["instance_id"].clone();
+    assert_eq!(co::capture_rotation_of_samples(json!({"capture": {"rotation_deg": 180, "generations": [g(&inst)]}}).as_object().unwrap()).unwrap(), 180);
+    co::set_calibration_rotation(Some(180));
+    assert!(co::view().is_ok());
+    assert_eq!(r.get().await["calibration_rotation"], 180);
+    co::set_calibration_rotation(None);
+}
+
+/// Spawn the real armd binary (mock arm) and return its address and process.
+fn spawn_armd(flag: Option<&str>) -> (std::net::SocketAddr, std::process::Child) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap().keep();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_armd"));
+    cmd.args(["--follower", "mock", "--port", &port.to_string(), "--operator-pin", "1234", "--log-dir", &dir.display().to_string()])
+        .env_remove("ARMD_CAMERA_ORIENTATION").env("ARMD_CAMERA_CONF", dir.join("camera.conf"))
+        .env("ARMD_DETECTOR_URL", "http://127.0.0.1:9").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    if let Some(f) = flag { cmd.env("ARMD_CAMERA_ORIENTATION", f); }
+    let child = cmd.spawn().unwrap();
+    (std::net::SocketAddr::from(([127, 0, 0, 1], port)), child)
+}
+
+async fn wait_up(addr: std::net::SocketAddr) -> Value {
+    for _ in 0..200 {
+        if let Ok(r) = reqwest::get(format!("http://{addr}/api/v1/observation/schema")).await {
+            if r.status().is_success() { return r.json().await.unwrap(); }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("armd did not start");
+}
+
+#[tokio::test]
+async fn armd_without_the_flag_has_no_capability_and_404_before_the_operator_check() {
+    let (addr, mut child) = spawn_armd(None);
+    let schema = wait_up(addr).await;
+    assert!(schema["capabilities"]["camera_orientation"].is_null(), "{}", schema["capabilities"]);
+    let c = reqwest::Client::new();
+    assert_eq!(c.get(format!("http://{addr}/api/v1/vision/orientation")).send().await.unwrap().status().as_u16(), 404);
+    // no operator token: still 404, not OPERATOR_REQUIRED
+    for path in ["/api/v1/vision/orientation", "/api/v1/vision/orientation/restart"] {
+        let r = c.post(format!("http://{addr}{path}")).json(&json!({"rotation": 180})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "{path}");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    // with the flag: capability, GET answers, POST without the operator is refused
+    let (addr, mut child) = spawn_armd(Some("on"));
+    let schema = wait_up(addr).await;
+    assert_eq!(schema["capabilities"]["camera_orientation"]["version"], 1);
+    assert_eq!(c.get(format!("http://{addr}/api/v1/vision/orientation")).send().await.unwrap().status().as_u16(), 200);
+    let r = c.post(format!("http://{addr}/api/v1/vision/orientation")).json(&json!({"rotation": 180})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let _ = child.kill();
+    let _ = child.wait();
 }

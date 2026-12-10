@@ -1,43 +1,26 @@
-// Camera image orientation 180° end to end: the simulated camera delivers the turned image
-// (R_end_cam * diag(-1, -1, 1), principal point W - cx, H - cy) and armd's gate says 180; the
-// grip pixel and the camera calibration stay as measured at 0° (no recalibration).
-
-/// The simulated camera delivers a 180° image while set.
-static SIM_IMAGE_180: AtomicBool = AtomicBool::new(false);
-
-fn sim_image(mut c: CamModel) -> CamModel {
-    if SIM_IMAGE_180.load(Ordering::SeqCst) {
-        for row in &mut c.rec { row[0] = -row[0]; row[1] = -row[1]; }
-        (c.cx, c.cy) = (c.size[0] - c.cx, c.size[1] - c.cy);
-    }
-    c
-}
+// Camera image orientation (CO-D3): a calibration is valid only in the image orientation it was
+// captured in. A grasp with a 0° calibration works at 0° and is refused once the image is turned
+// to 180° (CALIBRATION_ORIENTATION_MISMATCH), before any motion.
 
 #[tokio::test]
-async fn grasp_at_180_reaches_the_same_target_with_a_0_degree_calibration() {
+async fn grasp_with_a_0_degree_calibration_runs_at_0_and_is_refused_at_180() {
     let setup = GraspSetup { camera_tilt_deg: -20.0, ..GraspSetup::default() };
-    // the grip pixel as recorded in the 0° image
-    SIM_IMAGE_180.store(false, Ordering::SeqCst);
-    let grip0 = {
-        let rig = rig(setup.clone(), Truth::same(), 0.0, [0.02, -0.015], false).await;
-        let start_r = start_pose(&rig).await.r;
-        calibrate_grip(&rig, &setup, &start_r)
-    };
-    let mut finals = Vec::new();
-    for image_180 in [false, true] {
-        SIM_IMAGE_180.store(image_180, Ordering::SeqCst);
-        let rig = rig(setup.clone(), Truth::same(), 0.0, [0.02, -0.015], false).await;
-        let s = GraspSetup { grip_pixel_norm: grip0, ..setup.clone() };
-        rig.sup.inner().write().await.set_grasp_setup(s.clone());
-        // the camera reports a ready generation with this rotation
-        armd::camera_orientation::set_gate_for_test(if image_180 { 180 } else { 0 });
-        let o = run_grasp(&rig).await;
-        println!("image 180 {image_180}: {} {:?}, final xy error {:.2} mm", o.status.state, o.status.code, xy_err(&o.final_pose.p, &rig.object) * 1000.0);
-        assert_holding_done(&o, &s, &rig.object, 0.004);
-        finals.push(o.final_pose.p);
-    }
+    let rig = rig(setup.clone(), Truth::same(), 0.0, [0.02, -0.015], false).await;
+    let start_r = start_pose(&rig).await.r;
+    let s = GraspSetup { grip_pixel_norm: calibrate_grip(&rig, &setup, &start_r), ..setup.clone() };
+    rig.sup.inner().write().await.set_grasp_setup(s.clone());
+    armd::camera_orientation::set_calibration_rotation(Some(0));
+    // the image turned to 180: refused at admission, the arm does not move
+    armd::camera_orientation::set_gate_for_test(180);
+    let before = start_pose(&rig).await.p;
+    let body = tap(&rig).await;
+    let err = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &body).await.expect_err("refused");
+    assert_eq!(err.code.as_deref(), Some("CALIBRATION_ORIENTATION_MISMATCH"), "{err:?}");
+    assert_eq!(start_pose(&rig).await.p, before);
+    // back at 0: the same calibration grasps
+    armd::camera_orientation::set_gate_for_test(0);
+    let o = run_grasp(&rig).await;
+    assert_holding_done(&o, &s, &rig.object, 0.004);
+    armd::camera_orientation::set_calibration_rotation(None);
     armd::camera_orientation::disable_gate();
-    SIM_IMAGE_180.store(false, Ordering::SeqCst);
-    let d = ((finals[0][0] - finals[1][0]).powi(2) + (finals[0][1] - finals[1][1]).powi(2)).sqrt();
-    assert!(d < 0.003, "grasp target in the base frame differs by {:.2} mm between 0° and 180°", d * 1000.0);
 }
