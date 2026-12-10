@@ -177,6 +177,8 @@ pub struct PublishedConfig {
     pub calibration_quarantined: bool,
     pub calibration_load_error: Option<String>,
     pub profile_camera_mount: CameraMount,
+    /// The profile's grasp setup (presets a retire resets the calibrated fields to).
+    pub profile_grasp: Option<GraspSetup>,
     pub profile_floor_z_m: Option<f32>,
     pub floor_source: &'static str,
     pub workspace_revision: u64,

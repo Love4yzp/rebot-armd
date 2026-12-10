@@ -93,9 +93,20 @@ async fn retiring_resets_only_the_camera_calibration_and_keeps_the_kinematic_cor
         assert_eq!((g("fx"), g("fy")), (831.5, 829.0));
     }
     // grasp setup: principal point and grip point reset, fx/fy kept
+    // grasp setup: every calibration-derived field is the profile's again (fix6 4), on disk and live
+    let prof = armd::ArmConfig::rebot_dm().grasp.unwrap_or_default();
     let gs: Value = serde_json::from_str(&std::fs::read_to_string(r.deps.setup_path.as_ref().unwrap()).unwrap()).unwrap();
-    assert!(gs["cx_px"].is_null() && gs["cy_px"].is_null(), "{gs}");
-    assert_eq!(gs["grip_pixel_norm"], json!([0.5, 0.5]), "{gs}");
+    let live = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    for g in [serde_json::to_value(&live).unwrap(), gs.clone()] {
+        assert_eq!((g["cx_px"].clone(), g["cy_px"].clone(), g["grip_pixel_norm"].clone()), (json!(prof.cx_px), json!(prof.cy_px), json!(prof.grip_pixel_norm)), "{g}");
+        assert_eq!((g["fx_px"].as_f64(), g["fy_px"].as_f64(), g["table_z_m"].as_f64()), (Some(prof.fx_px), Some(prof.fy_px), Some(prof.table_z_m)), "{g}");
+    }
+    assert_ne!(prof.fx_px, 831.5, "the test needs a profile focal length other than the solved one");
+    // the archive restores the calibrated values
+    let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": reply["backup_id"]})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    let live = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    assert_eq!((live.fx_px, live.fy_px, live.table_z_m), (831.5, 829.0, 0.012));
     armd::camera_orientation::disable_gate();
 }
 

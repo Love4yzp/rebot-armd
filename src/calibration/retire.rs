@@ -62,7 +62,11 @@ async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -
     target.camera_mount = pub_cfg.profile_camera_mount.clone();
     target.calibration = target.calibration.and_then(retire_camera_fields);
     if let Some(g) = target.grasp_setup.as_mut() {
-        (g.cx_px, g.cy_px, g.grip_pixel_norm) = (None, None, [0.5, 0.5]);
+        // every field the apply derived from the camera calibration goes back to the profile's
+        // presets (fix6 4): principal point, grip point, tilt, focal lengths, table height
+        let p = pub_cfg.profile_grasp.clone().unwrap_or_default();
+        (g.cx_px, g.cy_px, g.grip_pixel_norm) = (p.cx_px, p.cy_px, p.grip_pixel_norm);
+        (g.fx_px, g.fy_px, g.table_z_m, g.image_size_px) = (p.fx_px, p.fy_px, p.table_z_m, p.image_size_px);
         g.camera_tilt_deg = f64::from(pub_cfg.profile_camera_mount.tilt_deg);
     }
     let vision = retire_vision_intrinsics(vision_get(deps).await?);
