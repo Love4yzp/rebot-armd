@@ -1,0 +1,59 @@
+//! Retire the camera calibration (CO-D4, contract amendment 9): archive everything, reset only
+//! the camera calibration.
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use super::{armd_state_from_published, blocking, vision_get, CalibError, CalibrationDeps, CalibrationFile, IMAGE_SIZE_PX};
+use crate::model::CameraMount;
+use crate::supervisor::ArmSupervisor;
+
+/// Stage the "retired" camera calibration as a backup named in the returned restore body
+/// (`/api/v1/calibration/retire`, CO-D4, amendment 9). Restoring it runs the restore
+/// transaction, which first archives the current calibration as a backup. Only the camera
+/// calibration is reset ([`retire_camera_fields`], [`retire_vision_intrinsics`]); the kinematic
+/// correction, joint zero and MIT records stay.
+pub async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -> Result<Value, CalibError> {
+    let pub_cfg = sup.published_config().await.map_err(CalibError::from)?;
+    if !pub_cfg.camera_calibrated() { return Err(CalibError::new(409, "NO_CAMERA_CALIBRATION", "No camera calibration is stored.")); }
+    let mut target = armd_state_from_published(&pub_cfg);
+    target.camera_mount = pub_cfg.profile_camera_mount.clone();
+    target.calibration = target.calibration.and_then(retire_camera_fields);
+    if let Some(g) = target.grasp_setup.as_mut() {
+        (g.cx_px, g.cy_px, g.grip_pixel_norm) = (None, None, [0.5, 0.5]);
+        g.camera_tilt_deg = f64::from(pub_cfg.profile_camera_mount.tilt_deg);
+    }
+    let vision = retire_vision_intrinsics(vision_get(deps).await?);
+    let name = format!("retire-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"));
+    let dir = deps.backup_dir.join(&name);
+    let manifest = serde_json::to_string_pretty(&target).map_err(|e| CalibError::new(500, "INTERNAL", e.to_string()))?;
+    blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        crate::persist::write_atomic(&dir.join("manifest.json"), &manifest)?;
+        crate::persist::write_atomic(&dir.join("vision_intrinsics.json"), &serde_json::to_string_pretty(&vision).unwrap_or_default())
+    }).await.map_err(|e| CalibError::new(500, "PERSIST_FAILED", e))?;
+    Ok(json!({"backup": name}))
+}
+
+/// `calibration.json` without its camera calibration: hand-eye mount, the intrinsics copy and
+/// what is bound to the camera calibration (table height from the board / hovers, fingertip,
+/// hover acceptance, solve metadata, stale mark, orientation record). Kept: kinematic correction,
+/// joint zero, MIT qualification. None when nothing is left.
+pub fn retire_camera_fields(mut c: CalibrationFile) -> Option<CalibrationFile> {
+    (c.camera_mount, c.intrinsics, c.table_z_m, c.solved_at, c.rms) = (CameraMount::default(), None, None, None, None);
+    (c.tool, c.acceptance, c.table_z_source, c.orientation, c.stale) = (None, None, None, None, None);
+    (c.kinematics.is_some() || c.joint_zero.is_some() || c.mit_qualification.is_some()).then_some(c)
+}
+
+/// rebot-vision intrinsics after a retire: principal point at the image centre, no distortion,
+/// no orientation stamp; focal lengths, size and marker size kept.
+pub fn retire_vision_intrinsics(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        o.insert("cx".into(), json!(IMAGE_SIZE_PX[0] / 2.0));
+        o.insert("cy".into(), json!(IMAGE_SIZE_PX[1] / 2.0));
+        for k in ["k1", "k2", "p1", "p2", "k3"] { o.insert(k.into(), json!(0.0)); }
+        o.remove(crate::camera_orientation::STAMP_KEY);
+    }
+    v
+}

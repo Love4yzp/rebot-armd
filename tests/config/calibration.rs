@@ -1338,3 +1338,44 @@ async fn retiring_archives_the_calibration_and_its_backup_restores_with_the_reco
     assert_eq!(record(&r), json!(0));
     armd::camera_orientation::disable_gate();
 }
+
+#[tokio::test]
+async fn retiring_resets_only_the_camera_calibration_and_keeps_the_kinematic_correction() {
+    let mut r = rig().await;
+    armd::camera_orientation::set_gate_for_test(0);
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", with_kin(apply_at(0), kin_value())).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert_model(&r, Some(kin_correction())).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    // calibration.json stays with the correction; the camera part and what is bound to it are gone
+    let file: CalibrationFile = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
+    assert_eq!(file.kinematics.as_ref().map(|k| k.joints), Some(kin_correction()), "kinematics kept");
+    assert!(file.camera_mount.q_end_cam.is_none() && file.intrinsics.is_none() && file.orientation.is_none() && file.table_z_m.is_none(), "{file:?}");
+    assert_model(&r, Some(kin_correction())).await;
+    assert!(!r.sup.published_config().await.unwrap().camera_calibrated());
+    // rebot-vision: principal point at the centre, no distortion, focal lengths kept
+    {
+        let m = r.mock.lock().unwrap();
+        let g = |k: &str| m.values[k].as_f64().unwrap();
+        assert_eq!((g("cx"), g("cy"), g("k1"), g("k2"), g("p1"), g("p2"), g("k3")), (320.0, 180.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!((g("fx"), g("fy")), (831.5, 829.0));
+    }
+    // grasp setup: principal point and grip point reset, fx/fy kept
+    let gs: Value = serde_json::from_str(&std::fs::read_to_string(r.deps.setup_path.as_ref().unwrap()).unwrap()).unwrap();
+    assert!(gs["cx_px"].is_null() && gs["cy_px"].is_null(), "{gs}");
+    assert_eq!(gs["grip_pixel_norm"], json!([0.5, 0.5]), "{gs}");
+    armd::camera_orientation::disable_gate();
+}
+
+#[test]
+fn retire_camera_fields_keeps_every_non_camera_record() {
+    let mut f = calib_file(q_tilt(-15.0));
+    f.orientation = Some(180);
+    assert_eq!(calibration::retire_camera_fields(f.clone()), None, "a camera calibration only: nothing left");
+    f.kinematics = Some(serde_json::from_value(kin_value()).unwrap());
+    f.mit_qualification = Some(json!({"joints": []}));
+    let kept = calibration::retire_camera_fields(f.clone()).expect("non-camera records left");
+    assert_eq!((kept.kinematics, kept.mit_qualification), (f.kinematics, f.mit_qualification));
+    assert!(kept.camera_mount.q_end_cam.is_none() && kept.camera_mount.offset_m.is_none() && kept.orientation.is_none());
+}

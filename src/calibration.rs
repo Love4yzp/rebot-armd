@@ -44,8 +44,10 @@ use crate::supervisor::{ArmSupervisor, SupervisorInner};
 
 mod fingerprint;
 mod intrinsics;
+mod retire;
 pub use fingerprint::{fingerprint, legacy_fingerprint, x_fingerprint};
 pub use intrinsics::validate_intrinsics;
+pub use retire::{retire_camera_fields, retire_vision_intrinsics, stage_retire_target};
 
 pub const DEFAULT_PATH: &str = "/userdata/rebot-teleop/calibration.json";
 /// rebot-vision intrinsics route (GET and PUT).
@@ -386,8 +388,8 @@ impl CalibrationFile {
         if let Some(z) = &self.joint_zero { z.validate(None).map_err(|e| format!("calibration.json: {e}"))?; }
         let m = &self.camera_mount;
         if m.q_end_cam.is_none() && m.offset_m.is_none() && self.intrinsics.is_none()
-            && (self.joint_zero.is_some() || self.mit_qualification.is_some()) {
-            // joint zero and / or MIT qualification only
+            && (self.joint_zero.is_some() || self.mit_qualification.is_some() || self.kinematics.is_some()) {
+            // joint zero, MIT qualification and / or kinematic correction only (no camera calibration)
             if let Some(k) = &self.kinematics { k.validate().map_err(|e| format!("calibration.json: {e}"))?; }
             return Ok(());
         }
@@ -1054,39 +1056,6 @@ struct ArmdState {
     /// outside the image (then `grip_pixel_norm` is left as it was).
     #[serde(skip)]
     grip_pixel_model: Option<[f64; 2]>,
-}
-
-/// Stage the "retired" camera calibration as a backup named in the returned restore body
-/// (`/api/v1/calibration/retire`, CO-D4): the current state with the camera calibration removed
-/// (profile camera mount, no intrinsics, tool record, acceptance or orientation record; grasp
-/// setup principal point and grip point back to the image centre). Restoring it runs the restore
-/// transaction, which first archives the current calibration as a backup.
-pub async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -> Result<Value, CalibError> {
-    let pub_cfg = sup.published_config().await.map_err(CalibError::from)?;
-    if !pub_cfg.camera_calibrated() { return Err(CalibError::new(409, "NO_CAMERA_CALIBRATION", "No camera calibration is stored.")); }
-    let mut target = armd_state_from_published(&pub_cfg);
-    target.camera_mount = pub_cfg.profile_camera_mount.clone();
-    if let Some(c) = target.calibration.as_mut() {
-        (c.camera_mount, c.intrinsics, c.table_z_m, c.solved_at, c.rms) = (CameraMount::default(), None, None, None, None);
-        (c.tool, c.acceptance, c.table_z_source, c.orientation, c.stale) = (None, None, None, None, None);
-    }
-    // a file without a camera calibration holds only joint zero / MIT records (else none; the
-    // archive keeps everything, a kinematics correction included)
-    target.calibration = target.calibration.filter(|c| c.validate().is_ok());
-    if let Some(g) = target.grasp_setup.as_mut() {
-        (g.cx_px, g.cy_px, g.grip_pixel_norm) = (None, None, [0.5, 0.5]);
-        g.camera_tilt_deg = f64::from(pub_cfg.profile_camera_mount.tilt_deg);
-    }
-    let vision = vision_get(deps).await?;
-    let name = format!("retire-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"));
-    let dir = deps.backup_dir.join(&name);
-    let manifest = serde_json::to_string_pretty(&target).map_err(|e| CalibError::new(500, "INTERNAL", e.to_string()))?;
-    blocking(move || {
-        std::fs::create_dir_all(&dir)?;
-        crate::persist::write_atomic(&dir.join("manifest.json"), &manifest)?;
-        crate::persist::write_atomic(&dir.join("vision_intrinsics.json"), &serde_json::to_string_pretty(&vision).unwrap_or_default())
-    }).await.map_err(|e| CalibError::new(500, "PERSIST_FAILED", e))?;
-    Ok(json!({"backup": name}))
 }
 
 pub(crate) fn mount_summary(m: &CameraMount) -> Value {
