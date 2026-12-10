@@ -1670,8 +1670,8 @@ async fn vision_put_executor(deps: &CalibrationDeps, values: &Map<String, Value>
     let changed = |when: &str| CalibError::new(409, crate::camera_orientation::CODE_GENERATION_CHANGED, format!("rebot-vision restarted {when} the intrinsics write"));
     let p = match VISION_PRODUCER.try_with(Clone::clone) {
         Ok(Some(p)) => p,
-        // feature on: no producer identity (its status failed) means no write (fix7 3)
-        Ok(None) if crate::camera_orientation::gate_active() => return VisionPutOutcome::Refused(changed("or did not answer its status before")),
+        // with the service: no producer identity (its status failed) means no write (fix7 3)
+        Ok(None) if crate::camera_orientation::installed().is_some() => return VisionPutOutcome::Refused(changed("or did not answer its status before")),
         _ => return vision_put_inner(deps, values, expected_revision).await,
     };
     if crate::camera_orientation::producer_instance().await.as_deref() != Some(p.as_str()) { return VisionPutOutcome::Refused(changed("before")); }
