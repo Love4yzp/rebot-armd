@@ -188,7 +188,9 @@ function camoView(m, ctx) {
   const live = camoActionKind(ctx.action);
   if (live) return { ...base, state: 'busy', a: live, live: true };
   if (r && r.kind === 'busy') return { ...base, state: 'busy', a: r.a, why: r.why || null, live: false };
-  if (m.pending != null) return { ...base, state: 'pending', target: m.pending, retire: camoCal(s).present || !!m.retire };
+  // turning retires the calibration only when one exists and it was made at another (or an unknown) orientation than
+  // the target (fix 6, Fable M3); turning to the calibration's own orientation keeps it
+  if (m.pending != null) { const c = camoCal(s); return { ...base, state: 'pending', target: m.pending, retire: (c.present && c.orientation !== m.pending) || !!m.retire }; }
   if (mixed) return { ...base, state: 'mixed' };
   const cal = camoCal(s);
   if (cal.present && cur != null && s.state === 'ready' && cal.orientation !== cur) return { ...base, state: 'mismatch', cal: cal.orientation };
