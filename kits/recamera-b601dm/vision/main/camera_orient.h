@@ -53,7 +53,11 @@ uint64_t note_delivered_frame();
 /** Frames counted by note_delivered_frame. */
 uint64_t delivered_frames();
 
-/** ArUco pose is valid: intrinsics calibrated in `captured` (0 / 180) match the latched image; an
+/** The camera orientation feature is on (`ARMD_CAMERA_ORIENTATION=on`, set by the init script for
+ *  armd and rebot-vision alike). Off: no pose gate (as before 1.6.8). */
+bool orientation_feature_on();
+
+/** ArUco pose is valid (feature off: always): intrinsics calibrated in `captured` (0 / 180) match the latched image; an
  *  unstamped record (`captured` < 0: never calibrated or retired) is valid at 0 and 180. */
 bool pose_valid(int captured);
 

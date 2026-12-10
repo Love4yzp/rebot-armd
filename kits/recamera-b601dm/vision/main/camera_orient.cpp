@@ -1,6 +1,7 @@
 #include "camera_orient.h"
 
 #include <atomic>
+#include <string>
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -110,7 +111,13 @@ uint64_t note_delivered_frame() {
 
 uint64_t delivered_frames() { return g_frames.load(); }
 
+bool orientation_feature_on() {
+    const char* v = std::getenv("ARMD_CAMERA_ORIENTATION");  // set by the init script with armd's
+    return v != nullptr && std::string(v) == "on";
+}
+
 bool pose_valid(int captured) {
+    if (!orientation_feature_on()) return true;  // feature off: poses as before 1.6.8 (fix7 4)
     const int eff = effective_rotation(latched_camera_orientation());  // -1: mirrored / flipped
     return eff >= 0 && (captured < 0 || eff == captured);
 }

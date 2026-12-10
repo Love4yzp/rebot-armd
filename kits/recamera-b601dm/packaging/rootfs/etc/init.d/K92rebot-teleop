@@ -933,7 +933,7 @@ start_vision() {
     if [ -x "$MODELS_CHECK" ]; then
         "$MODELS_CHECK" || true
     fi
-    REBOT_VISION_CONF="$VISION_CONF" start-stop-daemon -S -b -m -p "$VISION_PIDFILE" -a /bin/sh -- "$VISION_RUNNER"
+    ARMD_CAMERA_ORIENTATION=on REBOT_VISION_CONF="$VISION_CONF" start-stop-daemon -S -b -m -p "$VISION_PIDFILE" -a /bin/sh -- "$VISION_RUNNER"
     sleep 0.5
     if VPID=$(vision_pid); then
         echo "[rebot-teleop] rebot-vision started (PID: $VPID, log /var/log/rebot-vision.log)"

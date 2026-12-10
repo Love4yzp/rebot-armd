@@ -68,6 +68,7 @@ int main() {
     latch_vi_orientation(true, false);
     CHECK(same(latched_camera_orientation(), true, false, 0) && delivered_frames() == 0);
     CHECK(std::string(effective_orientation(latched_camera_orientation())) == "mirrored");
+    setenv("ARMD_CAMERA_ORIENTATION", "on", 1);  // the pose gate below is the feature-on one
     CHECK(!pose_valid(0) && !pose_valid(180) && !pose_valid(-1));  // mirrored: no pose, also unstamped
     latch_vi_orientation(true, true);              // 180°
     CHECK(pose_valid(180) && !pose_valid(0) && pose_valid(kNoCaptureRotation));  // unstamped preset: any orientation
@@ -100,6 +101,17 @@ int main() {
     CHECK(merge_intrinsics_config(out, in, out, err) && nlohmann::json::parse(out)["capture_rotation_deg"] == 0);
     in.capture_rotation_deg = kNoCaptureRotation;  // retired
     CHECK(merge_intrinsics_config(out, in, out, err) && !nlohmann::json::parse(out).contains("capture_rotation_deg"));
+
+    // feature off (fix7 4): no pose gate, also for an unstamped legacy record at 180°
+    unsetenv("ARMD_CAMERA_ORIENTATION");
+    latch_vi_orientation(true, true);
+    {
+        Intrinsics legacy;
+        legacy.cam.cx = 318.2; legacy.cam.k1 = 0.05;
+        CHECK(!orientation_feature_on() && pose_valid(pose_rotation(legacy)) && pose_valid(0));
+    }
+    setenv("ARMD_CAMERA_ORIENTATION", "on", 1);
+    CHECK(orientation_feature_on());
 
     if (g_fail) {
         std::fprintf(stderr, "camera_orient_test: %d failure(s)\n", g_fail);
