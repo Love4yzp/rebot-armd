@@ -349,7 +349,7 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   const front = await startFront(armdPort, fake, imgs);
   const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
   const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
-  const ZH_ONLY = new Set(['confirm', 'failure', 'mixed', 'mismatch', 'retire', 'retire-postfail']);
+  const ZH_ONLY = new Set(['confirm', 'failure', 'mixed', 'mismatch', 'retire', 'retire-postfail', 'wizard-mm']);
   const snap = async (name) => { if (!zh || ZH_ONLY.has(name)) shots.push(await shot(page, name, width, lang)); };
   // first run: chip on the video, dot on Settings
   await waitFor(page, () => !document.getElementById('camo-chip').hidden);
@@ -493,6 +493,12 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     fake.cal = { o: null };
     await waitFor(page, () => !document.getElementById('camo-mm-back') && document.getElementById('camo-mm-recal'), null, 10000);
     assert.equal(await text(page, '#camo-banner-open'), want('mmBannerU'));
+    // the wizard opened during the mismatch says recalibration starts with removing the old calibration
+    await page.evaluate(() => { CWZ.mode = 'camera'; CWZ.modeChosen = true; CWZ.step = 'board'; cwOpen(true); });
+    await waitFor(page, () => document.getElementById('camo-cw-mm-btn'));
+    assert.equal(await text(page, '#camo-cw-mm-btn'), want('mmRecal'));
+    await snap('wizard-mm');
+    await page.evaluate(() => cwOpen(false));
     // Remove camera calibration and recalibrate: the WS command /api/v1/calibration/retire needs control of the arm: the
     // first tap opens the take-control dialog, the tap after taking control retires and opens the wizard
     await page.click('#camo-mm-recal');
@@ -638,11 +644,15 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
       assert.equal(await page.$('#camo-mm-back'), null, 'never "Turn image back" for an unknown legacy calibration');
       assert.equal(await text(page, '#camo-banner-open'), want('mmBannerU'));
       shots.push(await shot(page, 'real-mismatch-legacy', width, lang));
-      await page.click('#camo-mm-recal'); // without control: the take-control dialog first
+      // the wizard opened under the mismatch: recalibration starts with the retire, from the wizard itself
+      await page.evaluate(() => { ssetOpen(false); CWZ.mode = 'camera'; CWZ.modeChosen = true; CWZ.step = 'board'; cwOpen(true); });
+      await waitFor(page, () => document.getElementById('camo-cw-mm-btn'), null, 10000);
+      shots.push(await shot(page, 'real-wizard-mm', width, lang));
+      await page.click('#camo-cw-mm-btn'); // without control: the take-control dialog first
       await waitFor(page, () => !document.getElementById('take-modal').hidden, null, 10000);
       await page.click('#take-confirm');
       await waitFor(page, () => S.leaseGeneration != null, null, 10000);
-      await page.click('#camo-mm-recal');
+      await page.click('#camo-cw-mm-btn');
       await waitFor(page, () => !document.getElementById('cwiz').hidden && document.getElementById('camo-banner').hidden, null, 15000);
       const g = await fake.get();
       assert.deepEqual(g.calibration, { present: false, orientation: null }, 'retired through the real WS command: ' + JSON.stringify(g));
@@ -694,6 +704,35 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
     assert.equal(await page.evaluate(() => camoMismatch()), false, 'no mismatch after an armd-initiated change');
     await page.click('#camo-looks');
     await waitFor(page, () => camoViewReady() && Array.isArray(CFG.view.Rec), null, 10000);
+    // recalibration at 180°. Real: captures through armd's detection proxy (each trigger reply carries the vision
+    // instance and frame_seq, stamped into the views), the preview dry-run and the apply over WS through cwCaptureBody,
+    // armd's checks and writes (calibration.json record, grasp setup, rebot-vision intrinsics PUT). Faked: the marker
+    // detections (the fake vision returns no markers), so the solve is replaced by a fixed result like armd's own test
+    // body; hover acceptance needs motion over a real board and is skipped.
+    const recal = await page.evaluate(async () => {
+      const views = [];
+      for (let i = 0; i < 3; i++) { const d = await detTriggerReq(1500, ['aruco']); views.push({ markers: [], G: null, q: null, joints: S.obs.positions.slice(), frame_id: d.frame_id, generation: camoFrameGen(d) }); }
+      CWZ.views = views; CWZ.mode = 'camera';
+      CWZ.solve = { ok: true, apply: { intrinsics: { fx: 831.5, fy: 829.0, cx: 318.2, cy: 183.4, k1: 0.05, k2: -0.1, p1: 0, p2: 0, k3: 0, width: 640, height: 360, marker_size: 0.0495 },
+        camera_mount: { offset_m: [-0.0728, 0.0012, 0.0655], q_end_cam: [0.5, 0.5, 0.5, 0.5] }, table_z_m: 0.012, rms: { intrinsics_px: 0.21, hand_eye_mm: 1.4, hand_eye_deg: 0.3 } } };
+      const body = cwApplyBody();
+      const out = { capture: body.capture };
+      try { out.dry = await commandRPC('/api/v1/calibration/apply', { ...body, dry_run: true }, true, 15000); } catch (e) { out.dryErr = { code: e.code, msg: e.message }; }
+      try { out.apply = await commandRPC('/api/v1/calibration/apply', { ...cwApplyBody(), dry_run: false }, true, 30000); } catch (e) { out.applyErr = { code: e.code, msg: e.message }; }
+      return out;
+    });
+    const inst = (await fake.get()).generation.instance_id;
+    assert.equal(recal.capture.orientation, 180, 'capture orientation = the image now: ' + JSON.stringify(recal.capture));
+    assert.ok(recal.capture.generations.length === 3 && recal.capture.generations.every((g) => g.instance_id === inst && Number.isSafeInteger(g.frame_seq)), 'every view carries the ready instance and its frame_seq: ' + JSON.stringify(recal.capture));
+    assert.ok(!recal.dryErr, 'preview (dry run) accepted: ' + JSON.stringify(recal.dryErr));
+    assert.ok(!recal.applyErr, 'apply accepted: ' + JSON.stringify(recal.applyErr));
+    await waitFor(page, () => CAMO.srv.calibration && CAMO.srv.calibration.present && CAMO.srv.calibration.orientation === 180, null, 15000);
+    assert.deepEqual((await fake.get()).calibration, { present: true, orientation: 180 }, 'record written with the camera calibration');
+    assert.ok(await page.evaluate(() => !camoMismatch() && camoViewReady() && camoGateWhy() == null && Array.isArray(CFG.view.Rec)), 'geometry available at 180');
+    const m2 = await page.evaluate(async () => { const x = await fetch('/api/v1/grasp/measure', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ label: 'cup' }) }); return { status: x.status, body: await x.json().catch(() => null) }; });
+    assert.ok(!['CALIBRATION_ORIENTATION_MISMATCH', 'CAMERA_ORIENTATION_UNSUPPORTED', 'VISION_UNAVAILABLE'].includes(m2.body && m2.body.code), 'armd admits camera geometry after the recalibration: ' + JSON.stringify(m2));
+    console.log('note: measure after the recalibration (no object in the fake camera): ' + m2.status + ' ' + (m2.body && m2.body.code));
+    shots.push(await shot(page, 'real-recalibrated-180', width, lang));
     assert.deepEqual(errors, [], 'page errors');
     await context.close();
   } finally {
@@ -756,9 +795,9 @@ const REAL = process.env.CAMO_REAL === '1';
     if (REAL) {
       for (const [w, l] of [[1280, 'en'], [400, 'zh']]) {
         await realMismatchScenario(browser, imgs, w, l, true);
-        pass(`real armd, legacy calibration without a record (${w} px ${l}): console turn -> unknown orientation, only Remove and recalibrate (take control, WS retire) -> calibration absent`);
+        pass(`real armd, legacy calibration without a record (${w} px ${l}): console turn -> unknown orientation, only Remove and recalibrate, also from the wizard (take control, WS retire) -> calibration absent`);
         await realMismatchScenario(browser, imgs, w, l);
-        pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it (take control, WS retire, POST)`);
+        pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it (take control, WS retire, POST), recalibration at 180 (real captures + preview + apply, faked solve, no hover) -> {present, 180}, geometry available`);
       }
       return;
     }
