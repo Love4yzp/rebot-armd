@@ -709,6 +709,11 @@ async fn turning_away_from_the_calibration_orientation_is_refused_until_it_is_re
     // recorded 0, image at 0: turning to 180 would leave a mismatched calibration
     let r = rig_sup(calibrated(cdir.path(), Some(0)).await, Some("KEEP=1\n"), OperatorAuth::disabled(), |_| {}).await;
     r.settle().await;
+    // a busy camera answers first (fix5 J): retiring would not let the turn through
+    let measuring = armd::vision_detector::try_begin_measure().unwrap();
+    let (s, v) = r.set(json!(180)).await;
+    assert_eq!((s, v["code"].as_str(), v["action_kind"].as_str()), (409, Some("MOTION_BUSY"), Some("measure")), "{v}");
+    drop(measuring);
     let (s, v) = r.set(json!(180)).await;
     assert_eq!((s, v["code"].as_str(), v["retire_path"].as_str()), (409, Some("CALIBRATION_WOULD_BE_RETIRED"), Some("/api/v1/calibration/retire")), "{v}");
     assert_eq!((r.text(), r.vision.restarts()), ("KEEP=1\n".to_string(), 0), "nothing changed");

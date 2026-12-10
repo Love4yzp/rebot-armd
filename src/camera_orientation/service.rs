@@ -255,6 +255,17 @@ fn motion_busy(kind: &'static str) -> ArmError {
         json!({ "action_kind": kind }))
 }
 
+fn restart_busy(why: crate::vision_detector::CameraRestartBusy) -> ArmError {
+    match why {
+        crate::vision_detector::CameraRestartBusy::VisionAction => motion_busy("grasp"),
+        crate::vision_detector::CameraRestartBusy::Measure => motion_busy("measure"),
+        crate::vision_detector::CameraRestartBusy::Switching => detailed(409, "VISION_BUSY",
+            "The vision service is switching models. Change the image orientation when it has finished.",
+            "视觉服务正在切换模型，完成后再改画面方向。", json!({})),
+        crate::vision_detector::CameraRestartBusy::Restarting => orientation_busy(),
+    }
+}
+
 fn orientation_busy() -> ArmError {
     detailed(409, "CAMERA_ORIENTATION_BUSY",
         "The camera is already restarting for an image orientation change. Wait until it has finished.",
@@ -469,6 +480,17 @@ impl Service {
     /// Admission of an apply / restart: the vision reservation (excludes grasps, measurements,
     /// model switches), then no action running or starting and no torque transition. Stop and
     /// E-stop never pass here.
+    /// Every refusal of [`Self::admit`] without reserving anything: an orientation job, the
+    /// vision provider's users, a running action or policy, a torque transition.
+    async fn busy_check(&self, supervisor: &Arc<crate::supervisor::ArmSupervisor>) -> Result<(), ArmError> {
+        if self.lock().job_active {
+            return Err(orientation_busy());
+        }
+        if let Some(why) = crate::vision_detector::camera_restart_busy() { return Err(restart_busy(why)); }
+        self.busy_check_held(supervisor).await
+    }
+
+    /// [`Self::busy_check`], then the camera restart reservation (checked again with it held).
     async fn admit(
         &self,
         supervisor: &Arc<crate::supervisor::ArmSupervisor>,
@@ -476,14 +498,13 @@ impl Service {
         if self.lock().job_active {
             return Err(orientation_busy());
         }
-        let guard = crate::vision_detector::try_begin_camera_restart().map_err(|why| match why {
-            crate::vision_detector::CameraRestartBusy::VisionAction => motion_busy("grasp"),
-            crate::vision_detector::CameraRestartBusy::Measure => motion_busy("measure"),
-            crate::vision_detector::CameraRestartBusy::Switching => detailed(409, "VISION_BUSY",
-                "The vision service is switching models. Change the image orientation when it has finished.",
-                "视觉服务正在切换模型，完成后再改画面方向。", json!({})),
-            crate::vision_detector::CameraRestartBusy::Restarting => orientation_busy(),
-        })?;
+        let guard = crate::vision_detector::try_begin_camera_restart().map_err(restart_busy)?;
+        self.busy_check_held(supervisor).await?;
+        Ok(guard)
+    }
+
+    /// The action / policy / torque part of [`Self::busy_check`] (the vision reservation is held).
+    async fn busy_check_held(&self, supervisor: &Arc<crate::supervisor::ArmSupervisor>) -> Result<(), ArmError> {
         let svc = supervisor.read_services(crate::rt_core::publish::ReadRequirements::default()).await?;
         if let Some(a) = svc.snapshot.obs.action.as_ref().filter(|a| a.is_running() || a.state.as_str() == "starting") {
             return Err(motion_busy(busy_kind(a.kind.as_str())));
@@ -494,7 +515,7 @@ impl Service {
         if svc.snapshot.owner.torque_transition_pending {
             return Err(motion_busy("motion"));
         }
-        Ok(guard)
+        Ok(())
     }
 
     /// Commit the canonical rotation under the I/O lock: read the disk (an external edit seen
@@ -550,6 +571,9 @@ impl Service {
         // turning back to the recorded orientation needs no retirement (the calibration fits again)
         let fits = |c: &crate::rt_core::requests::config::PublishedConfig| c.calibration.as_ref().and_then(|f| f.orientation)
             .or_else(|| (st_rot(&self.lock()) == 0).then_some(0)) == Some(rotation);
+        // busy refusals first (fix5 J): a client that retires the calibration on this 409 must not
+        // then learn that the turn is refused anyway
+        self.busy_check(supervisor).await?;
         if supervisor.published_config().await.is_ok_and(|c| c.camera_calibrated() && !fits(&c)) {
             return Err(detailed(409, "CALIBRATION_WOULD_BE_RETIRED",
                 "Turning the image removes the camera calibration (a backup is kept). Retire it (/api/v1/calibration/retire), then turn the image and recalibrate.",

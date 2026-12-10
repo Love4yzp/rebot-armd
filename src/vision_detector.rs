@@ -564,6 +564,15 @@ impl Drop for CameraRestartGuard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraRestartBusy { VisionAction, Measure, Switching, Restarting }
 
+/// Why a camera restart would be refused now, without reserving anything.
+pub fn camera_restart_busy() -> Option<CameraRestartBusy> {
+    let st = VISION_USE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.vision_actions > 0 { return Some(CameraRestartBusy::VisionAction); }
+    if st.measures > 0 { return Some(CameraRestartBusy::Measure); }
+    if st.switching || st.pending_swap.is_some() { return Some(CameraRestartBusy::Switching); }
+    st.camera_restart.then_some(CameraRestartBusy::Restarting)
+}
+
 /// Reserve the vision provider for a camera restart: refused while a vision action, a depth
 /// measurement, a model switch or another restart holds it.
 pub fn try_begin_camera_restart() -> Result<CameraRestartGuard, CameraRestartBusy> {
