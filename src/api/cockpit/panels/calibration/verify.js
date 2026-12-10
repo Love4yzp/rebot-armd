@@ -193,7 +193,7 @@ async function cwvBoardNow() {
   const { K, X, kCand, ch } = cwvCand();
   const fit = CW.fitBoardPose(v.markers, cwBoard(), K);
   if (!fit || v.markers.length < 4) throw Object.assign(new Error(t('cw.hov.board', { n: v.markers.length })), { code: 'BOARD' });
-  return { Tbb: CW.mul(CW.mul(CW.kinPose(ch, cwModelQ(v.joints), kCand), X), fit.T), markers: v.markers.length, q: cwModelQ(v.joints) };
+  return { Tbb: CW.mul(CW.mul(CW.kinPose(ch, cwModelQ(v.joints), kCand), X), fit.T), markers: v.markers.length, q: cwModelQ(v.joints), generation: v.generation || null };
 }
 async function cwvPlan() {
   if (CWZ.busy) return;
@@ -211,8 +211,9 @@ async function cwvPlan() {
   } catch (e) { cwSetStatus(t('cw.err', { m: e.message }), 'warn'); }
   finally { CWZ.busy = false; cwRender(); }
 }
-function cwvBody(points) {
-  return { candidate_fingerprint: CWV.fp, rpy_rad: points[0].rpy_rad, approach_speed_mps: 0.04, descent_speed_mps: 0.01, settle_s: 2.5, frames: 3, discard: 2,
+// the hover body carries the camera generation of the board capture its plan came from (fix 7: 8)
+function cwvBody(points, gen = CWV.base && CWV.base.generation) {
+  return { ...(typeof camoGenBody === 'function' ? camoGenBody(gen) : {}), candidate_fingerprint: CWV.fp, rpy_rad: points[0].rpy_rad, approach_speed_mps: 0.04, descent_speed_mps: 0.01, settle_s: 2.5, frames: 3, discard: 2,
     points: points.map((p) => ({ id: p.id, approach_m: p.approach_m.map((v) => +v.toFixed(5)), hover_m: p.hover_m.map((v) => +v.toFixed(5)), rpy_rad: p.rpy_rad })) };
 }
 async function cwvStart(confirm = false, resume = null) {
@@ -249,7 +250,7 @@ async function cwvStart(confirm = false, resume = null) {
       if (!isControlSnapValid(snap)) throw cancelledError();
       const d = Math.hypot(...[0, 1, 2].map((k) => b.Tbb[k][3] - CWV.plan.Tbb[k][3]));
       if (d > 0.003) throw Object.assign(new Error(t('cw.hov.moved', { mm: (d * 1000).toFixed(1) })), { code: 'BOARD_MOVED' });
-      body = { resume, candidate_fingerprint: CWV.fp };
+      body = { resume, candidate_fingerprint: CWV.fp, ...(typeof camoGenBody === 'function' ? camoGenBody(b.generation) : {}) };
     } else if (confirm) {
       if (!Array.isArray(S.physicalContactEnd) || S.physicalContactEnd.length !== 3) {
         throw Object.assign(new Error(t('cw.hov.noedge')), { code: 'CONTACT_UNKNOWN' });
@@ -258,7 +259,7 @@ async function cwvStart(confirm = false, resume = null) {
       const cp = CWZ.CW.planHover({ Tbb: CWV.plan.Tbb, X, tipCam: CWV.tool.tip_cam_m, edgeToLow: CWV.edge, ch, kCand, kLive, q0: CWV.base.q, K, board: cwBoard(), lo, hi, tableZ: CWV.eval.table_z_m, physicalContactEnd: S.physicalContactEnd, thickness: CWZ.thickMm / 1000, plan: { ...CWZ.CW.HOVER_PLAN, count: 2, minCount: 1 } });
       if (!cp.points.length) throw Object.assign(new Error(t('cw.hov.why.reach')), { code: 'PLAN' });
       CWV.confirmPlan = cp;
-      body = cwvBody(cp.points);
+      body = cwvBody(cp.points, b.generation);
     } else body = cwvBody(CWV.plan.points);
     if (!isControlSnapValid(snap)) throw cancelledError();
     cwvGripCheck();

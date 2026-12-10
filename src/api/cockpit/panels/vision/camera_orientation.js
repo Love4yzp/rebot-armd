@@ -341,6 +341,7 @@ function camoHint() {
 function camoViewChanged() {
   if (typeof C !== 'undefined' && C.T) { C.Tg = C.T; C.wq = [0, 0]; C.tailUntil = 0; }
   if (typeof WJ !== 'undefined') { if (WJ.state === 'Active') wjEnd('stopped'); else if (WJ.tap) wjClearTap(); }
+  if (typeof CWV !== 'undefined' && CWV.plan) { CWV.plan = null; CWV.base = null; if (typeof CWZ !== 'undefined' && CWZ.open) cwRender(); } // hover plan of the old view
 }
 // the progress in words for screen readers (one announcement per phase, not per second)
 function camoProgressText(v) {
