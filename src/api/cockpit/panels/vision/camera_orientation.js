@@ -296,6 +296,12 @@ function camoHint() {
   }
   return null;
 }
+// the camera view changed (orientation, restart, readiness): a pending browser-IK goal or look queue and a running
+// WASM gesture or tap were computed for the old view; drop them (the arm holds where it is)
+function camoViewChanged() {
+  if (typeof C !== 'undefined' && C.T) { C.Tg = C.T; C.wq = [0, 0]; C.tailUntil = 0; }
+  if (typeof WJ !== 'undefined') { if (WJ.state === 'Active') wjEnd('stopped'); else if (WJ.tap) wjClearTap(); }
+}
 // the progress in words for screen readers (one announcement per phase, not per second)
 function camoProgressText(v) {
   return t('camo.applying', { d: camoDegText(v.target) }) + ' ' + t('camo.p.' + v.phase);
@@ -527,26 +533,31 @@ function camoWizardCue(body) {
 
 /* ---- camera generation (contract amendment 2): geometry is valid only for the vision instance and orientation
    that produced the frame. Box submissions and calibration samples carry it; armd refuses a stale one. ---- */
-// the generation of a detection frame or trigger reply (frame fields), else the one armd reports now
+// the generation of a detection frame / trigger reply (its own fields) or of a JPEG snapshot (armd's X-Vision-*
+// headers only). No fallback to the generation armd reports now: a frame without provenance has none (review 3).
 function camoFrameGen(raw, headers) {
   const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
   const h = (k) => (headers && typeof headers.get === 'function' ? headers.get(k) : null);
-  const inst = (r && (r.instance_id ?? (r.result && r.result.instance_id))) ?? h('x-vision-instance-id');
-  const seq = (r && (r.frame_seq ?? r.frame_id)) ?? h('x-vision-frame-seq');
-  const g = CAMO.srv && CAMO.srv.generation;
+  const inst = headers ? h('x-vision-instance-id') : r && (r.instance_id ?? (r.result && r.result.instance_id));
+  const seq = headers ? h('x-vision-frame-seq') : r && (r.frame_seq ?? r.frame_id);
   return {
-    instance_id: inst != null ? String(inst) : g ? g.instance_id : null,
-    frame_seq: seq != null && Number.isFinite(Number(seq)) ? Number(seq) : inst == null && g ? g.frame_seq : null,
+    instance_id: inst != null && inst !== '' ? String(inst) : null,
+    frame_seq: inst != null && seq != null && Number.isFinite(Number(seq)) ? Number(seq) : null,
     rotation_deg: camoImageDeg(), revision: CAMO.srv ? CAMO.srv.revision : null,
   };
+}
+// fingertip snapshots of one calibration: each must come from the same vision instance (a mixed set is dropped)
+function camoTipGen(prev, g) {
+  if (!g || g.instance_id == null) return { ...(g || {}), mixed: true };
+  if (prev && !prev.mixed && prev.instance_id != null && prev.instance_id !== g.instance_id) return { ...g, mixed: true };
+  return prev && prev.mixed ? prev : g;
 }
 // stamp a parsed detection list with its frame's generation (the selection keeps it)
 function camoStampGen(list, raw) { if (Array.isArray(list) && camoAvail()) list.gen = camoFrameGen(raw); return list; }
 // body field of a grasp / measure submission: the generation of the frame the box was picked in
 function camoGenBody(gen) {
-  if (!camoAvail()) return {};
-  const g = gen || camoFrameGen(null);
-  return { generation: { instance_id: g.instance_id, frame_seq: g.frame_seq } };
+  if (!camoAvail() || !gen || gen.instance_id == null) return {}; // no provenance: untagged (armd's rule decides)
+  return { generation: { instance_id: gen.instance_id, frame_seq: gen.frame_seq } };
 }
 // armd refused a box because the camera restarted since that frame: drop the selection, the user detects again
 function camoGenChanged() {
@@ -559,6 +570,7 @@ function camoGenChanged() {
 // (its instance is gone anyway, armd checks the stored stamps at apply).
 function camoSampleStale(g, cur, loaded) {
   if (!g) return false;
+  if (g.mixed) return true;
   if ((Number(g.rotation_deg) || 0) !== cur.rotation_deg) return true;
   if (loaded) return false;
   return cur.state !== 'ready' || (g.revision != null && cur.revision != null && g.revision !== cur.revision)
@@ -597,7 +609,7 @@ function camoSessionStale(s) {
 // informative only.
 function camoCaptureBody(body) {
   if (!camoAvail() || !body || typeof CWZ === 'undefined') return body;
-  const gens = camoCalibSamples().map(([g]) => g).filter(Boolean);
+  const gens = camoCalibSamples().map(([g]) => g).filter((g) => g && g.instance_id != null);
   if (!gens.length) return body;
   const uniq = [...new Map(gens.map((g) => [g.instance_id + ':' + g.frame_seq, { instance_id: g.instance_id, frame_seq: g.frame_seq }])).values()];
   return { ...body, capture: { rotation_deg: Number(gens[0].rotation_deg) || 0, generations: uniq } };
@@ -638,8 +650,9 @@ function camoFlush(force) {
     if (!$('sset').hidden) camoPreview();
     if (lastHint) videoHint(...lastHint); // the placeholder follows (camoHint)
   }
-  const img = camoImageDeg() + ':' + camoViewReady();
-  if (img !== CAMO.imgDeg) { CAMO.imgDeg = img; camMountNow(); }
+  const g = CAMO.srv && CAMO.srv.generation;
+  const img = [camoImageDeg(), camoViewReady(), CAMO.srv && CAMO.srv.revision, g && g.instance_id].join();
+  if (img !== CAMO.imgDeg) { const first = CAMO.imgDeg === 0; CAMO.imgDeg = img; camMountNow(); if (!first) camoViewChanged(); }
 }
 // frame loop (~16 Hz): observation field, apply progress, GET fallback when the observation lacks the field
 function renderCamo() {
