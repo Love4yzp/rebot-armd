@@ -1033,6 +1033,7 @@ async fn r7_m6_and_m7_startup_sync_atomicity_and_stock_legacy_hover_fingerprint(
             rms: None,
             solved_at: None,
             dry_run: true,
+            view: armd::camera_orientation::CamView::sensor(),
             kinematics: None,
             table_z_source: "camera".to_string(),
             tool: None,

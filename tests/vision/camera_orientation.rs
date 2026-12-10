@@ -616,3 +616,23 @@ async fn move_relative_in_the_camera_frame_refuses_with_the_camera_code() {
     assert_eq!((e.status.as_u16(), e.code.as_deref()), (409, Some("CAMERA_ORIENTATION_UNSUPPORTED")));
     assert!(armd::motion::parse_move_relative(&json!({"frame": "tool", "d": [0.01, 0.0, 0.0]})).is_ok());
 }
+
+#[tokio::test]
+async fn a_calibration_apply_is_bound_to_the_camera_view_it_was_parsed_in() {
+    let _s = SERIAL.lock().await;
+    let r = rig(None, OperatorAuth::disabled()).await;
+    let body = json!({"intrinsics": {"fx": 820.0, "fy": 818.0, "cx": 331.0, "cy": 170.5, "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0, "k3": 0.0,
+        "width": 640, "height": 360}, "camera_mount": {"offset_m": [-0.07, 0.0, 0.066], "q_end_cam": [1.0, 0.0, 0.0, 0.0]}, "table_z_m": 0.0,
+        "capture": {"rotation_deg": 0, "generations": [{"instance_id": "i1", "frame_seq": 3}]}});
+    let req = armd::calibration::parse_apply(&body).unwrap();
+    assert!(req.view.still_current().is_ok());
+    // the camera restarts between the parse and the write: the apply refuses before writing
+    r.vision.set(|s| s.hold = true);
+    assert_eq!(r.set(json!(180)).await.0, 202);
+    assert_eq!(code(req.view.still_current().unwrap_err()), "VISION_UNAVAILABLE");
+    // while closed, a new apply is refused at the parse
+    assert_eq!(armd::calibration::parse_apply(&body).unwrap_err().code, "VISION_UNAVAILABLE");
+    r.vision.release.add_permits(1);
+    r.until_state("ready").await;
+    assert_eq!(code(req.view.still_current().unwrap_err()), "CAMERA_GENERATION_CHANGED");
+}

@@ -838,6 +838,9 @@ pub struct ApplyRequest {
     pub rms: Option<Value>,
     pub solved_at: Option<String>,
     pub dry_run: bool,
+    /// Camera view at the apply: nothing is written when the camera changed since
+    /// (`still_current` right before the first write).
+    pub view: crate::camera_orientation::CamView,
     /// `kinematics`: None = absent (a stored correction stays), Some(None) = null (removes it),
     /// Some(Some(k)) = install `k`.
     pub kinematics: Option<Option<KinematicsCalibration>>,
@@ -958,6 +961,7 @@ pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
         rms: o.get("rms").filter(|v| !v.is_null()).cloned(),
         solved_at,
         dry_run,
+        view: crate::camera_orientation::view().map_err(CalibError::from)?,
         kinematics,
     })
 }
@@ -2403,6 +2407,10 @@ pub(crate) async fn apply_executor_with_guard(
                     return Err(e.at("vision"));
                 }
             };
+            if let Err(e) = req.view.still_current() {
+                guard.release().await;
+                return Err(CalibError::from(e).at("camera"));
+            }
             run_executor_calibration_txn(
                 sup_w,
                 deps_w,

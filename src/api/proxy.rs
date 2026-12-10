@@ -57,6 +57,8 @@ async fn bridge_readonly_websocket(client_ws: WebSocketUpgrade, upstream_url: St
                     while let Some(msg_res) = upstream_rx.next().await {
                         match msg_res {
                             Ok(TungMessage::Text(t)) => {
+                                // a detection served: untagged requests bind to this camera epoch
+                                crate::camera_orientation::note_detection_served();
                                 if client_tx.send(WsMessage::Text(t.as_str().into())).await.is_err() {
                                     break;
                                 }
