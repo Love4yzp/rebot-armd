@@ -293,7 +293,7 @@ async function opFlow(unlock) {
   `, g);
   const G = (c) => JSON.parse(JSON.stringify(vm.runInContext('(() => {' + c + '})()', g) ?? null));
   assert.deepEqual(G(`return camoFrameGen({ instance_id: 'i2', frame_seq: 75, boxes: [] })`), { instance_id: 'i2', frame_seq: 75, rotation_deg: 180, revision: 4 });
-  assert.deepEqual(G(`return camoFrameGen({ instance_id: 'i2', frame_id: 74 })`).frame_seq, 74, 'frame_id when frame_seq is absent');
+  assert.deepEqual(G(`return camoFrameGen({ instance_id: 'i2', frame_id: 74 })`).frame_seq, null, 'never frame_id for frame_seq (fix 7: 10)');
   assert.deepEqual(G(`return camoFrameGen([])`), { instance_id: null, frame_seq: null, rotation_deg: 180, revision: 4 }, 'frame without fields: no provenance (no cached fallback)');
   assert.deepEqual(G(`const h = { get: (k) => ({ 'x-vision-instance-id': 'i2', 'x-vision-frame-seq': '80' })[k] ?? null }; return camoFrameGen(null, h)`).frame_seq, 80);
   assert.deepEqual(G(`return camoFrameGen({ instance_id: 'x', frame_seq: 1 }, { get: () => null })`).instance_id, null, 'snapshot: armd headers only, body fields ignored');
@@ -366,6 +366,23 @@ async function opFlow(unlock) {
   assert.match(html, /const body = cwApplyBody\(\);/);
   assert.match(html, /const cwApplyBody = \(\) => cwCaptureBody\(/);
   assert.match(html, /function cwCaptureBody\(b\) \{ return typeof camoCaptureBody === 'function' \? camoCaptureBody\(b\) : b; \}/);
+  // fix 7 (8): hover bodies carry the board capture's generation at the root; a view change drops the pending plan
+  assert.match(html, /return \{ \.\.\.\(typeof camoGenBody === 'function' \? camoGenBody\(gen\) : \{\}\), candidate_fingerprint: CWV\.fp,/);
+  assert.match(html, /function cwvBody\(points, gen = CWV\.base && CWV\.base\.generation\)/);
+  assert.match(html, /body = \{ resume, candidate_fingerprint: CWV\.fp, \.\.\.\(typeof camoGenBody === 'function' \? camoGenBody\(b\.generation\) : \{\}\) \};/);
+  assert.match(html, /body = cwvBody\(cp\.points, b\.generation\);/);
+  assert.match(html, /q: cwModelQ\(v\.joints\), generation: v\.generation \|\| null \};/, 'board capture keeps its generation');
+  vm.runInContext(fnSource('camoViewChanged'), g);
+  assert.deepEqual(G(`CWV.plan = { points: [] }; CWV.base = { generation: {} }; camoViewChanged(); return [CWV.plan, CWV.base]`), [null, null], 'pending hover plan dropped on a view change');
+  // fix 7 (9): tracking moves box and generation together; an instance change drops the selection
+  const tr = vm.createContext({ console, performance });
+  vm.runInContext(`${fnSource('graspTrack')}
+    const graspIou = (a, b) => { const x0 = Math.max(a[0], b[0]), y0 = Math.max(a[1], b[1]), x1 = Math.min(a[2], b[2]), y1 = Math.min(a[3], b[3]); const i = Math.max(0, x1 - x0) * Math.max(0, y1 - y0); const u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i; return u > 0 ? i / u : 0; };
+    var GR = { sel: { label: 'cup', box: [0.4, 0.4, 0.5, 0.5], gen: { instance_id: 'i2', frame_seq: 5 } } };
+    var S = { detections: Object.assign([{ label: 'cup', x0: 0.41, y0: 0.4, x1: 0.51, y1: 0.5, cx: 0.46, cy: 0.45, score: 0.9 }], { gen: { instance_id: 'i2', frame_seq: 9 } }) };`, tr);
+  assert.deepEqual(JSON.parse(vm.runInContext('graspTrack(); JSON.stringify([GR.sel.box, GR.sel.gen])', tr)), [[0.41, 0.4, 0.51, 0.5], { instance_id: 'i2', frame_seq: 9 }], 'box and generation updated together');
+  assert.equal(vm.runInContext("S.detections.gen = { instance_id: 'i3', frame_seq: 1 }; graspTrack(); GR.sel", tr), null, 'another vision instance: selection dropped');
+  assert.match(html, /MS\.sel = \{ \.\.\.GR\.sel \}/, 'multiview confirmation copies box and generation');
   pass('calibration: samples carry generation, a change drops views, stale device sessions refused, apply sends the samples\' stamp');
 
   // grip write stamp, jog paths, texts
@@ -446,10 +463,17 @@ async function opFlow(unlock) {
   run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: false, orientation: null } }); assert.equal(view().state, 'idle');`);
   run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: 0 } }); ev({ type: 'select', deg: 0 }); assert.equal(view().state, 'pending', 'the user can still choose');`);
   // R4: a calibration exists -> the confirm says turning retires it and Apply sends retire_calibration
-  run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: true, orientation: 0 } }); ev({ type: 'select', deg: 180 }); const v = view(); assert.equal(v.state, 'pending'); assert.equal(v.retire, true);`);
-  // fix 6 (Fable M3): retire only when the calibration's orientation differs from the target
-  run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: 0 } }); ev({ type: 'select', deg: 0 }); assert.equal(view().retire, false, 'segment back to the calibration orientation: no retire');`);
-  run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: null } }); ev({ type: 'select', deg: 0 }); assert.equal(view().retire, true, 'unknown orientation: retire');`);
+  // fix 7 (11): the POST goes first; the confirm asks to retire only after armd's 409 CALIBRATION_WOULD_BE_RETIRED
+  run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: true, orientation: 0 } }); ev({ type: 'select', deg: 180 }); const v = view(); assert.equal(v.state, 'pending'); assert.equal(v.retire, false, 'no prediction: POST first');`);
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: null } }); ev({ type: 'select', deg: 0 }); assert.equal(view().retire, false);
+    ev({ type: 'post', target: 0 }); ev({ type: 'postErr', code: 'CALIBRATION_WOULD_BE_RETIRED', status: 409 }); assert.equal(view().retire, true, 'after the 409');`);
+  // committed but uncertain after a retire: the backup id stays and is shown
+  run(`reset(); ev({ type: 'post', target: 180, retire: true }); ev({ type: 'retired', backup: 'b4' }); ev({ type: 'postErr', code: 'CAMERA_CONFIG_DURABILITY_UNKNOWN', status: 500, target: 180, retiredBackup: 'b4' });
+    let v = view(); assert.equal(v.state, 'durability'); assert.equal(v.backup, 'b4');
+    reset(); ev({ type: 'post', target: 180, retire: true }); ev({ type: 'retired', backup: 'b5' }); ev({ type: 'postOk', revision: 2, state: 'restarting', deadline_ms: ${NOW} + 1000 });
+    snap('deg180', 2, { applied: null, state: 'failed', code: 'VISION_RESTART_TIMEOUT' }); tick(${NOW} + 10, false);
+    v = view(); assert.equal(v.state, 'failed'); assert.equal(v.backup, 'b5', 'restart failed after a retire: backup kept');`);
+  assert.match(html, /if \(v\.backup\) w\.append\(camoEl\('span', 'camo-rs-err', ' ' \+ t\('camo\.retired\.after', \{ b: v\.backup \}\)\)\);/);
   run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: false, orientation: null } }); ev({ type: 'select', deg: 180 }); assert.equal(view().retire, false, 'no calibration: no retire');
     ev({ type: 'post', target: 180 }); ev({ type: 'postErr', code: 'CALIBRATION_WOULD_BE_RETIRED', status: 409 });
     const v = view(); assert.equal(v.state, 'pending'); assert.equal(v.target, 180); assert.equal(v.retire, true, '409 CALIBRATION_WOULD_BE_RETIRED shows the retire confirm');

@@ -544,6 +544,9 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     fake.cal = { o: 180 };
     await waitFor(page, () => CAMO.srv.calibration && CAMO.srv.calibration.present);
     await page.evaluate(() => { camoOpen(); camoSelect(0, true); });
+    await waitFor(page, () => document.getElementById('camo-apply'));
+    assert.equal(await page.$('.camo-retire'), null, 'POST first: no retire line before armd answers (fix 7: 11)');
+    await page.click('#camo-apply'); // POST -> 409 CALIBRATION_WOULD_BE_RETIRED -> the retire confirm
     await waitFor(page, () => document.querySelector('.camo-retire'));
     fake.forced.push({ status: 409, body: { code: 'MOTION_BUSY', action_kind: 'grasp', message: 'busy' } });
     await page.click('#camo-apply');
@@ -694,7 +697,10 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
     // turning from the cockpit with a calibration (amendment 9): the confirm says it is removed; Apply = WS
     // /api/v1/calibration/retire (needs control: the first Apply opens the take-control dialog), then the POST
     await page.evaluate(() => camoSelect(180, true));
-    await waitFor(page, () => document.querySelector('.camo-retire'));
+    await waitFor(page, () => document.getElementById('camo-apply'));
+    assert.equal(await page.$('.camo-retire'), null, 'POST first (fix 7: 11)');
+    await page.click('#camo-apply'); // the real POST -> 409 CALIBRATION_WOULD_BE_RETIRED
+    await waitFor(page, () => document.querySelector('.camo-retire'), null, 10000);
     assert.equal(await text(page, '.camo-retire'), want('retire'));
     await page.click('#camo-apply');
     await waitFor(page, () => !document.getElementById('take-modal').hidden || document.getElementById('camo-looks'), null, 10000);
