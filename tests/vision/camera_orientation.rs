@@ -594,3 +594,25 @@ async fn an_edit_by_the_console_restarts_vision_only_when_no_camera_work_runs() 
     assert_eq!(r.vision.restarts(), 1);
     assert!(g["seq"].as_u64().unwrap() > 0);
 }
+
+#[tokio::test]
+async fn move_relative_in_the_camera_frame_refuses_with_the_camera_code() {
+    let _s = SERIAL.lock().await;
+    let r = rig(Some("CAM_ROTATION=0\n"), OperatorAuth::disabled()).await;
+    let body = json!({"frame": "camera", "d": [0.01, 0.0, 0.0]});
+    assert!(armd::motion::parse_move_relative(&body).is_ok());
+    let api = |e: armd::motion::MotionError| armd::api::rest::ApiError::from(armd::supervisor::ArmError::from(e));
+    // restarting: 503 VISION_UNAVAILABLE
+    r.vision.set(|s| s.hold = true);
+    assert_eq!(r.set(json!(180)).await.0, 202);
+    let e = api(armd::motion::parse_move_relative(&body).unwrap_err());
+    assert_eq!((e.status.as_u16(), e.code.as_deref()), (503, Some("VISION_UNAVAILABLE")));
+    r.vision.release.add_permits(1);
+    r.until_state("ready").await;
+    // mirrored: 409 CAMERA_ORIENTATION_UNSUPPORTED
+    std::fs::write(&r.conf, "CAM_MIRROR=1\n").unwrap();
+    r.get().await;
+    let e = api(armd::motion::parse_move_relative(&body).unwrap_err());
+    assert_eq!((e.status.as_u16(), e.code.as_deref()), (409, Some("CAMERA_ORIENTATION_UNSUPPORTED")));
+    assert!(armd::motion::parse_move_relative(&json!({"frame": "tool", "d": [0.01, 0.0, 0.0]})).is_ok());
+}

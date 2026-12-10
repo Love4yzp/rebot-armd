@@ -60,6 +60,8 @@ pub enum MotionError {
     /// Predicted static holding current exceeds the configured static admission cap (`src/power.rs`).
     #[error("Estimated holding current too high. Fold the arm back along a clear path.")]
     StaticLoadLimit,
+    /// The image camera frame needs a ready camera view (`crate::camera_orientation::Refusal`).
+    #[error("{}", .0.2)] CameraView(crate::camera_orientation::Refusal),
 }
 
 fn format_motion_workspace_violation(s: f64, point: usize, limit: &str, value: f64, bound: f64, detail: &kinematics::WorkspaceViolationDetail) -> String {
@@ -80,6 +82,7 @@ impl MotionError {
             Self::Unsupported(_) => "UNSUPPORTED",
             Self::PowerBudget(_) => "POWER_BUDGET",
             Self::StaticLoadLimit => "STATIC_LOAD_LIMIT",
+            Self::CameraView(r) => r.1,
         }
     }
 }
@@ -87,13 +90,9 @@ impl MotionError {
 fn planning_limit_message(joint: &str, value: f64, min: f64, max: f64, s: Option<f64>) -> String {
     let at_s = s.map_or_else(String::new, |sv| format!(" at s={sv:.3}"));
     if !min.is_finite() || !max.is_finite() || min >= max {
-        format!(
-            "Target exceeds planning limit on joint '{joint}'{at_s}: effective planning range [{min:.4}, {max:.4}] rad is empty"
-        )
+        format!("Target exceeds planning limit on joint '{joint}'{at_s}: effective planning range [{min:.4}, {max:.4}] rad is empty")
     } else {
-        format!(
-            "Target exceeds planning limit on joint '{joint}' ({value:.4} rad outside planning limit [{min:.4}, {max:.4}] rad){at_s}"
-        )
+        format!("Target exceeds planning limit on joint '{joint}' ({value:.4} rad outside planning limit [{min:.4}, {max:.4}] rad){at_s}")
     }
 }
 
@@ -1363,7 +1362,7 @@ pub fn parse_move_relative(body: &Value) -> Result<(GoalSpec, Speed, Option<Stri
         Some("base") => RelFrame::Base,
         Some("tool") => RelFrame::Tool,
         // the image frame needs a ready camera generation (closed, mirrored or unconfirmed: refused)
-        Some("camera") => { crate::camera_orientation::current_view().map_err(|r| MotionError::Unsupported(format!("{}: {}", r.1, r.2)))?; RelFrame::Camera }
+        Some("camera") => { crate::camera_orientation::current_view().map_err(MotionError::CameraView)?; RelFrame::Camera }
         _ => return Err(MotionError::InvalidCommand("frame must be \"base\", \"tool\" or \"camera\"".into())),
     };
     let d = match body.get("d") { None | Some(Value::Null) => [0.0; 3], Some(v) => vec_n::<3>(v, "d")? };

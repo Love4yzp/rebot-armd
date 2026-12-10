@@ -445,6 +445,7 @@ impl From<ArmError> for ApiError {
                 let status = match motion_err {
                     M::MotionBusy(_) | M::PlanStale(_) => StatusCode::CONFLICT,
                     M::InvalidCommand(_) => StatusCode::BAD_REQUEST,
+                    M::CameraView(r) => StatusCode::from_u16(r.0).unwrap_or(StatusCode::CONFLICT),
                     _ => StatusCode::UNPROCESSABLE_ENTITY,
                 };
                 let mut api = ApiError(status, motion_err.to_string(), motion_err.code().to_string());
