@@ -38,7 +38,7 @@ bool parse_intrinsics_put(const std::string& body, const Intrinsics& current, In
     if (j.is_discarded() || !j.is_object()) return fail(field, message, "", "body must be a JSON object");
 
     static const char* kKnown[] = {"fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3", "width", "height",
-                                   "marker_size", "expected_revision",
+                                   "marker_size", "expected_revision", "capture_rotation_deg",
                                    // read-only fields of the GET body, ignored
                                    "revision", "overridden_by_cli", "config_path", "api_version"};
     for (auto it = j.begin(); it != j.end(); ++it) {
@@ -88,6 +88,12 @@ bool parse_intrinsics_put(const std::string& body, const Intrinsics& current, In
             return fail(field, message, "marker_size", "\"marker_size\" must be in (0, 1] m");
     }
 
+    if (const auto ir = j.find("capture_rotation_deg"); ir != j.end()) {
+        if (!ir->is_number_integer() || (ir->get<int64_t>() != 0 && ir->get<int64_t>() != 180))
+            return fail(field, message, "capture_rotation_deg", "\"capture_rotation_deg\" must be 0 or 180");
+        r.capture_rotation_deg = static_cast<int>(ir->get<int64_t>());
+    }
+
     const auto er = j.find("expected_revision");
     if (er == j.end()) return fail(field, message, "expected_revision", "\"expected_revision\" is required");
     if (!er->is_number_unsigned())
@@ -120,6 +126,9 @@ bool merge_intrinsics_config(const std::string& existing, const Intrinsics& in, 
     j["p2"] = c.p2;
     j["k3"] = c.k3;
     j["marker_size"] = in.marker_size;
+    // written only for 180: a file calibrated at 0° keeps its keys
+    if (in.capture_rotation_deg != 0) j["capture_rotation_deg"] = in.capture_rotation_deg;
+    else j.erase("capture_rotation_deg");
     out = j.dump(2) + "\n";
     return true;
 }

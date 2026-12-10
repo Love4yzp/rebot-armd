@@ -2,6 +2,7 @@
 // (commit 9af8118, Apache-2.0): modes, per-request pipelines, subscriptions, combined result
 // envelope.
 #include "vision_control.h"
+#include "camera_orient.h"
 
 #include <algorithm>
 #include <chrono>
@@ -956,7 +957,7 @@ static nlohmann::json intrinsics_json(const IntrinsicsState& s) {
     const aruco::CameraModel& c = s.in.cam;
     return {{"fx", c.fx}, {"fy", c.fy}, {"cx", c.cx}, {"cy", c.cy}, {"k1", c.k1}, {"k2", c.k2},
             {"p1", c.p1}, {"p2", c.p2}, {"k3", c.k3}, {"width", kIntrinsicsWidth}, {"height", kIntrinsicsHeight},
-            {"marker_size", s.in.marker_size}, {"revision", s.revision},
+            {"marker_size", s.in.marker_size}, {"capture_rotation_deg", s.in.capture_rotation_deg}, {"revision", s.revision},
             {"overridden_by_cli", s.overridden_by_cli}, {"config_path", s.config_path}};
 }
 
@@ -1054,13 +1055,12 @@ static std::string status_json(const VisionControl& ctl, uint64_t now_ms = 0, Re
         {"mask_focus", ctl.get_mask_focus(now, mf) ? mask_focus_json(mf, now) : nullptr},
     };
     put_models(j, ctl, ms);
+    put_camera_orientation(j);
     j["intrinsics"] = intrinsics_json(ctl.intrinsics());
     return j.dump();
 }
 
-static std::string mode_body(const VisionControl& ctl, uint64_t now_ms = 0, RequestPeer peer = {}) {
-    return status_json(ctl, now_ms, peer);
-}
+static std::string mode_body(const VisionControl& ctl, uint64_t now_ms, RequestPeer peer) { return status_json(ctl, now_ms, peer); }
 
 static bool query_param(const std::string& query, const std::string& key, std::string& value) {
     size_t pos = 0;

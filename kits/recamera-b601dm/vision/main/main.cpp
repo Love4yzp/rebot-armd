@@ -33,6 +33,7 @@
 #include <sscma.h>
 
 #include "aruco_stage.h"
+#include "camera_orient.h"
 #include "capture_time.h"
 #include "depth_geom.h"
 #include "depth_stage.h"
@@ -77,6 +78,7 @@ struct Config {
     std::string model_kind_str = "auto";    // "auto", "detect", "segment", "obb"
     rv::Catalogue catalogue;  // vision.json "models" and "ion_*_mb", plus the startup models
     std::vector<rv::ManifestEntry> manifest;  // models.tsv (or compiled-in mirror)
+    int intrinsics_rotation = 0;  // vision.json capture_rotation_deg: image rotation the intrinsics were calibrated in
     bool intrinsics_cli = false;  // --fx..--k3 or --marker-size given: PUT /api/calibration/intrinsics refused
     bool verbose = false;
 } g_cfg;
@@ -164,6 +166,7 @@ void load_config_file(const std::string& path) {
     num("p1", g_cfg.aruco.cam.p1);
     num("p2", g_cfg.aruco.cam.p2);
     num("k3", g_cfg.aruco.cam.k3);
+    num("capture_rotation_deg", g_cfg.intrinsics_rotation);
     num("min_margin", g_cfg.aruco.filter.min_margin);
     num("min_side", g_cfg.aruco.filter.min_side_px);
     num("aruco_stats_every", g_cfg.aruco_stats_every);
@@ -540,8 +543,12 @@ int main(int argc, char** argv) {
         MA_LOGE(TAG, "YOLO model %s failed to load; yolo/both unavailable", model.c_str());
     }
 
+    // camera.conf as the VI layer applies it at this camera start (reported in /api/status)
+    rv::latch_camera_orientation();
+    rv::ArucoConfig aruco_cfg = g_cfg.aruco;
+    aruco_cfg.cam = rv::cam_for_latched_image(g_cfg.aruco.cam, g_cfg.intrinsics_rotation);
     rv::ArucoStage aruco_stage;
-    if (!aruco_stage.init(g_cfg.aruco)) return 1;
+    if (!aruco_stage.init(aruco_cfg)) return 1;
     MA_LOGI(TAG, "ArUco %s, marker %.3f m, fx=%.1f fy=%.1f cx=%.1f cy=%.1f, undistort %s, filter margin>=%.1f side>=%.1fpx ids=%s",
             g_cfg.aruco.family.c_str(), g_cfg.aruco.marker_size, g_cfg.aruco.cam.fx, g_cfg.aruco.cam.fy,
             g_cfg.aruco.cam.cx, g_cfg.aruco.cam.cy, aruco_stage.undistorted() ? "on" : "off",
@@ -627,6 +634,7 @@ int main(int argc, char** argv) {
     vo.catalogue = g_cfg.catalogue;
     vo.intrinsics.cam = g_cfg.aruco.cam;
     vo.intrinsics.marker_size = g_cfg.aruco.marker_size;
+    vo.intrinsics.capture_rotation_deg = g_cfg.intrinsics_rotation;
     vo.intrinsics_cli_override = g_cfg.intrinsics_cli;
     vo.config_path = g_cfg.config_path;
     vo.gray_available = gray_geom_ok;
@@ -726,7 +734,7 @@ int main(int argc, char** argv) {
         rv::Intrinsics intr;
         uint64_t intr_rev = 0;
         if (ctl.take_intrinsics(intr, intr_rev)) {
-            aruco_stage.set_camera(intr.cam, intr.marker_size);
+            aruco_stage.set_camera(rv::cam_for_latched_image(intr.cam, intr.capture_rotation_deg), intr.marker_size);
             ctl.finish_intrinsics(intr_rev);
             MA_LOGI(TAG, "Intrinsics revision %llu applied: fx=%.2f fy=%.2f cx=%.2f cy=%.2f k=%g,%g,%g p=%g,%g marker %.4f m",
                     static_cast<unsigned long long>(intr_rev), intr.cam.fx, intr.cam.fy, intr.cam.cx, intr.cam.cy,
