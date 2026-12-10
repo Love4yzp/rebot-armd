@@ -87,6 +87,6 @@ pub async fn post_restart(State(supervisor): State<Arc<ArmSupervisor>>) -> Resul
 pub async fn post_confirm(body: axum::body::Bytes) -> Result<Response, ApiError> {
     let s = enabled()?;
     let rotation = parse_rotation(&body, "calibration_rotation")?;
-    let revision = s.confirm(rotation)?;
+    let revision = s.confirm(rotation).await?;
     Ok(Json(json!({"revision": revision, "calibration_rotation": rotation})).into_response())
 }

@@ -28,6 +28,8 @@ struct FakeState {
     hold: bool,
     restart_delay: Duration,
     restarts: u32,
+    /// intrinsics stamped by a confirmation; Err makes the stamp fail
+    stamped: Result<Option<u16>, ()>,
 }
 
 struct FakeVision {
@@ -42,7 +44,7 @@ impl FakeVision {
         Arc::new(Self {
             conf: conf.to_path_buf(),
             st: Mutex::new(FakeState { instance: 1, latched, frame_seq: 10, frames: true, unreachable: false, healthy: true,
-                old: false, hold: false, restart_delay: Duration::ZERO, restarts: 0 }),
+                old: false, hold: false, restart_delay: Duration::ZERO, restarts: 0, stamped: Ok(None) }),
             release: tokio::sync::Semaphore::new(0),
         })
     }
@@ -62,6 +64,11 @@ impl VisionPort for FakeVision {
             Ok(json!({"instance_id": format!("i{}", st.instance),
                 "camera_orientation": {"effective": st.latched, "frame_seq": st.frame_seq}}))
         };
+        Box::pin(async move { r })
+    }
+    fn stamp_intrinsics(&self, rotation: u16) -> BoxFut<'_, Result<(), String>> {
+        let mut st = self.st.lock().unwrap();
+        let r = match st.stamped { Err(()) => Err("refused".to_string()), Ok(_) => { st.stamped = Ok(Some(rotation)); Ok(()) } };
         Box::pin(async move { r })
     }
     fn restart(&self, budget: Duration) -> BoxFut<'_, Result<(), String>> {
@@ -505,10 +512,17 @@ async fn an_unstamped_calibration_at_180_waits_for_confirmation() {
     assert_eq!((g["state"].as_str(), g["code"].as_str(), g["applied"].as_str()), (Some("ready"), Some("CALIBRATION_ORIENTATION_UNCONFIRMED"), Some("deg180")));
     assert_eq!(code(co::view().unwrap_err()), "CALIBRATION_ORIENTATION_UNCONFIRMED");
     assert!(!marker_path.exists());
+    // rebot-vision refuses the stamp: nothing is confirmed
+    r.vision.set(|s| s.stamped = Err(()));
+    let (s, v) = r.post("/api/v1/vision/orientation/confirm", Some(json!({"calibration_rotation": 180})), None).await;
+    assert_eq!((s, v["code"].as_str()), (503, Some("VISION_UNAVAILABLE")), "{v}");
+    assert!(!marker_path.exists());
+    r.vision.set(|s| s.stamped = Ok(None));
     // "the grip marker sits on the jaws": the calibration was made in this 180° image
     let (s, v) = r.post("/api/v1/vision/orientation/confirm", Some(json!({"calibration_rotation": 180})), None).await;
     assert!((200..300).contains(&s), "{s} {v}");
     assert_eq!(std::fs::read_to_string(&marker_path).unwrap().trim(), "180");
+    assert_eq!(r.vision.st.lock().unwrap().stamped, Ok(Some(180)), "rebot-vision's ArUco intrinsics stamped 180");
     let view = co::view().unwrap();
     assert_eq!((view.rotation_deg, co::legacy_rotation()), (180, 180));
     // an unstamped calibrated mount is not turned at 180: the model is the calibrated one
@@ -635,4 +649,25 @@ async fn a_calibration_apply_is_bound_to_the_camera_view_it_was_parsed_in() {
     r.vision.release.add_permits(1);
     r.until_state("ready").await;
     assert_eq!(code(req.view.still_current().unwrap_err()), "CAMERA_GENERATION_CHANGED");
+}
+
+#[tokio::test]
+async fn confirming_180_stamps_rebot_visions_intrinsics_through_its_api() {
+    use axum::routing::get;
+    let put: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let p2 = put.clone();
+    let app = axum::Router::new().route("/api/calibration/intrinsics", get(|| async {
+        axum::Json(json!({"fx": 820.0, "fy": 818.0, "cx": 331.0, "cy": 170.5, "k1": 0.0, "k2": 0.0, "p1": 0.001, "p2": 0.0, "k3": 0.0,
+            "width": 640, "height": 360, "marker_size": 0.03, "revision": 4, "overridden_by_cli": false, "config_path": "/x", "api_version": 2}))
+    }).put(move |axum::Json(b): axum::Json<Value>| { let p = p2.clone(); async move { *p.lock().unwrap() = Some(b); axum::Json(json!({"revision": 5})) } }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let v = co::HttpVision { upstream: armd::api::proxy::DetectorUpstream::parse(&format!("http://{addr}")).unwrap(), restart_cmd: vec![] };
+    v.stamp_intrinsics(0).await.unwrap();
+    assert!(put.lock().unwrap().is_none(), "0 is the default stamp: nothing to write");
+    v.stamp_intrinsics(180).await.unwrap();
+    let body = put.lock().unwrap().clone().unwrap();
+    // the PUT rebot-vision validates (parse_intrinsics_put): all values, the stamp, expected_revision
+    assert_eq!((body["capture_rotation_deg"].clone(), body["expected_revision"].clone(), body["cx"].clone()), (json!(180), json!(4), json!(331.0)));
 }

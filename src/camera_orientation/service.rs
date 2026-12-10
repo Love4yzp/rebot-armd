@@ -41,6 +41,9 @@ pub trait VisionPort: Send + Sync {
     fn status(&self) -> BoxFut<'_, Result<Value, String>>;
     /// Restart rebot-vision within `budget` (the old camera holder exits before the new one starts).
     fn restart(&self, budget: Duration) -> BoxFut<'_, Result<(), String>>;
+    /// Stamp rebot-vision's stored ArUco intrinsics with the capture rotation `rotation` when
+    /// they carry none (confirmation of a legacy calibration); ArUco turns them from then on.
+    fn stamp_intrinsics(&self, rotation: u16) -> BoxFut<'_, Result<(), String>>;
 }
 
 /// What a status body says about the running vision process.
@@ -132,6 +135,21 @@ impl HttpVision {
 }
 
 impl VisionPort for HttpVision {
+    fn stamp_intrinsics(&self, rotation: u16) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            let path = crate::calibration::VISION_INTRINSICS_PATH;
+            let t = Duration::from_secs(5);
+            let mut v = crate::api::proxy::request_json(&self.upstream, "GET", path, None, t).await?;
+            let o = v.as_object_mut().ok_or("intrinsics reply is not an object")?;
+            if rotation == 0 || o.contains_key(super::STAMP_KEY) { return Ok(()); }
+            let rev = o.get("revision").cloned().unwrap_or(Value::Null);
+            o.insert(super::STAMP_KEY.into(), json!(rotation));
+            o.insert("expected_revision".into(), rev);
+            let body = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
+            let (status, reply) = crate::api::proxy::request_status_json(&self.upstream, "PUT", path, Some(&body), t).await?;
+            if status.is_success() { Ok(()) } else { Err(format!("rebot-vision refused the intrinsics stamp ({status}): {reply}")) }
+        })
+    }
     fn status(&self) -> BoxFut<'_, Result<Value, String>> {
         Box::pin(async move {
             crate::api::proxy::request_json(&self.upstream, "GET", "/api/status", None, Duration::from_secs(2)).await
@@ -391,10 +409,14 @@ impl Service {
 
     /// `POST /api/v1/vision/orientation/confirm`: unstamped calibrations were made at `rotation`;
     /// writes the marker (its content is the rotation) and opens the gate.
-    pub fn confirm(&self, rotation: u16) -> Result<u64, ArmError> {
+    pub async fn confirm(&self, rotation: u16) -> Result<u64, ArmError> {
         if rotation != 0 && rotation != 180 {
             return Err(detailed(400, "INVALID_CAMERA_ORIENTATION", "calibration_rotation must be 0 or 180", "calibration_rotation 只能是 0 或 180", json!({})));
         }
+        // rebot-vision's ArUco intrinsics come from the same legacy calibration: stamp them first
+        self.vision.stamp_intrinsics(rotation).await.map_err(|e| detailed(503, "VISION_UNAVAILABLE",
+            format!("rebot-vision's intrinsics could not be stamped ({e}); nothing was confirmed. Try again."),
+            format!("rebot-vision 的内参未能标记（{e}），确认未保存。请重试。"), json!({})))?;
         write_marker(&self.settings.marker_path, rotation).map_err(|e| detailed(500, "CAMERA_CONFIG_WRITE_FAILED",
             format!("The confirmation was not saved ({e}). Try again."), format!("确认没有保存（{e}），请重试。"), json!({})))?;
         super::set_legacy_rotation(rotation);
