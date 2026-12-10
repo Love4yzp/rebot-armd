@@ -43,12 +43,12 @@ async function freePort() {
   throw new Error('no free port');
 }
 
-async function startArmd(port) {
+async function startArmd(port, extraEnv = {}) {
   assert(fs.existsSync(ARMD_BIN), `armd binary not found at ${ARMD_BIN} (cargo build --bin armd)`);
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-camo-state-'));
   const args = ['--follower', 'mock', '--config', B601_CONFIG, '--port', String(port), '--log-dir', 'off', '--blackbox-dir', 'off', '--episodes-dir', 'off'];
   const logs = [];
-  const child = spawn(ARMD_BIN, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, RUST_LOG: 'warn', ARMD_APP_CONFIG: 'off', ARMD_POSES: path.join(state, 'poses.json'), ARMD_SEQUENCES: path.join(state, 'sequences.json') } });
+  const child = spawn(ARMD_BIN, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, RUST_LOG: 'warn', ARMD_APP_CONFIG: 'off', ARMD_POSES: path.join(state, 'poses.json'), ARMD_SEQUENCES: path.join(state, 'sequences.json'), ...extraEnv } });
   child.stdout.on('data', (c) => logs.push(String(c)));
   child.stderr.on('data', (c) => logs.push(String(c)));
   const stop = () => new Promise((resolve) => {
@@ -87,6 +87,7 @@ function makeFake() {
   };
   f.restart = () => { f.state = 'restarting'; f.code = null; f.applied = null; f.deadline = Date.now() + 40000; clearTimeout(f.timer); if (!f.hold) f.timer = setTimeout(f.finish, f.restartMs); };
   f.release = () => { f.hold = false; f.finish(); };
+  f.rev = async () => f.revision;
   // a change in the reCamera console (supervisor): the app restarts
   f.external = (patch) => { Object.assign(f, patch); f.revision++; f.source = 'external'; f.changed_at_ms = Date.now(); f.restart(); };
   f.post = (p, body) => {
@@ -123,6 +124,64 @@ async function sceneImages(browser) {
   return out;
 }
 
+/* ---- CAMO_REAL=1: the real armd orientation service (ARMD_CAMERA_ORIENTATION=on, camera.conf in a temp dir) with a
+   fake rebot-vision (ARMD_DETECTOR_URL /api/status: instance_id + the orientation it latched from camera.conf at its
+   start + frame_seq) restarted by ARMD_VISION_RESTART_CMD (a script that calls it). ---- */
+const CONF_KEYS = { mirror: 'CAM_MIRROR', flip: 'CAM_FLIP', rotation: 'CAM_ROTATION' };
+function readConf(file) {
+  const b = { mirror: 0, flip: 0, rotation: 0 };
+  for (const l of fs.readFileSync(file, 'utf8').split('\n')) for (const [k, key] of Object.entries(CONF_KEYS)) { const m = l.match(new RegExp('^' + key + '=(\\d+)')); if (m) b[k] = Number(m[1]); }
+  return b;
+}
+const confEff = (b) => { const r = b.rotation === 180 ? 1 : 0, h = b.mirror ^ r, v = b.flip ^ r; return h && v ? 'deg180' : h ? 'mirrored' : v ? 'flipped' : 'deg0'; };
+async function startVision(confPath) {
+  const http = require('node:http');
+  const v = { inst: 1, seq: 0, up: true, hold: false, failNext: false, restartMs: 900, latched: confEff(readConf(confPath)), timer: null, restarts: 0 };
+  v.come = () => { v.inst++; v.seq = 0; v.latched = confEff(readConf(confPath)); v.up = true; };
+  v.restart = () => {
+    v.restarts++; v.up = false; clearTimeout(v.timer);
+    if (v.failNext) { v.failNext = false; return; } // never comes back: armd's budget runs out
+    if (!v.hold) v.timer = setTimeout(v.come, v.restartMs);
+  };
+  v.release = () => { v.hold = false; if (!v.up) v.come(); };
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/restart' && req.method === 'POST') { v.restart(); res.end('ok\n'); return; }
+    if (req.url === '/api/status') {
+      if (!v.up) { res.writeHead(503); res.end(); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ instance_id: 'i' + v.inst, camera_orientation: { effective: v.latched, frame_seq: v.seq++ } }));
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' }); res.end('{}');
+  });
+  v.port = await freePort();
+  await new Promise((r) => srv.listen(v.port, '127.0.0.1', r));
+  v.close = () => new Promise((r) => { srv.closeAllConnections(); srv.close(r); });
+  return v;
+}
+// the scenario's handle on the real backend (same shape as makeFake)
+function makeReal(armdPort, vision, confPath) {
+  const http = require('node:http');
+  const get = () => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: armdPort, path: '/api/v1/vision/orientation' }, (r) => { const b = []; r.on('data', (c) => b.push(c)); r.on('end', () => { try { resolve(JSON.parse(String(Buffer.concat(b)))); } catch (e) { reject(e); } }); }).on('error', reject));
+  const f = { real: true, posts: [], forced: [], action: null, getDelay: 0, applied: null };
+  Object.defineProperty(f, 'hold', { get: () => vision.hold, set: (x) => { vision.hold = x; } });
+  Object.defineProperty(f, 'failNext', { get: () => vision.failNext, set: (x) => { vision.failNext = x; } });
+  f.release = () => vision.release();
+  f.restart = () => vision.restart(); // the camera process restarts (new instance, same camera.conf)
+  // a change in the reCamera console: camera.conf rewritten, the supervisor restarts the camera app
+  f.external = (patch) => { const b = { ...readConf(confPath), ...patch }; fs.writeFileSync(confPath, `# edited ${Date.now()}\n` + Object.entries(CONF_KEYS).map(([k, key]) => `${key}=${b[k]}`).join('\n') + '\n'); setTimeout(() => vision.restart(), 150); }; // the content always changes (revision bump)
+  f.rev = async () => (await get()).revision;
+  f.get = get;
+  // every scenario starts at 0°, ready
+  f.reset = async () => {
+    vision.hold = false; vision.failNext = false;
+    if (confEff(readConf(confPath)) !== 'deg0') f.external({ mirror: 0, flip: 0, rotation: 0 });
+    for (let i = 0; i < 100; i++) { const g = await get(); if (g.state === 'ready' && g.applied === 'deg0') return; if (g.state === 'failed') vision.restart(); await sleep(200); }
+    throw new Error('real armd did not reach deg0 ready: ' + JSON.stringify(await get()));
+  };
+  return f;
+}
+
 /* A local HTTP server in front of armd: the page, the fake orientation contract, the fake camera and the schema with
    (or without) the capability; every other request and the WebSocket upgrade go to armd unchanged. (Playwright's
    page.route breaks the page's WebSocket handshake in this Playwright build, so no page routes are used.) */
@@ -138,11 +197,25 @@ async function startFront(armdPort, fake, imgs) {
     req.on('end', () => {
       const body = Buffer.concat(chunks);
       if (u.pathname === '/' || u.pathname === '/index.html') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(PAGE); return; }
+      if (u.pathname === '/fake-cam.png' && fake.real) {
+        fake.get().then((g) => { if (!g.applied) { res.writeHead(503); res.end(); return; } res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(imgs[g.applied]); }, () => { res.writeHead(502); res.end(); });
+        return;
+      }
       if (u.pathname === '/fake-cam.png') {
         if (!fake.applied) { res.writeHead(503); res.end(); return; }
         res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(imgs[fake.applied]); return;
       }
       if (u.pathname === '/api/v1/calibration' && req.method === 'GET') return json(res, 200, { calibrated: false });
+      if (u.pathname.startsWith('/api/v1/vision/orientation') && fake.real) {
+        if (req.method === 'POST') { fake.posts.push([u.pathname, JSON.parse(String(body) || '{}')]); if (fake.forced.length) { const r = fake.forced.shift(); return json(res, r.status, r.body); } }
+        const delay = req.method === 'GET' ? fake.getDelay : 0;
+        const up = http.request({ host: '127.0.0.1', port: armdPort, method: req.method, path: req.url, headers: req.headers }, (ur) => {
+          const b = []; ur.on('data', (c) => b.push(c));
+          ur.on('end', () => { const send = () => { res.writeHead(ur.statusCode, ur.headers); res.end(Buffer.concat(b)); }; if (delay) setTimeout(send, delay); else send(); });
+        });
+        up.on('error', () => { try { res.writeHead(502); res.end(); } catch (_) {} });
+        up.end(body); return;
+      }
       if (u.pathname.startsWith('/api/v1/vision/orientation')) {
         if (!st.cap) return json(res, 404, { code: 'NOT_FOUND' });
         if (req.method === 'GET') { const v = fake.view(); if (fake.getDelay) { setTimeout(() => json(res, 200, v), fake.getDelay); return; } return json(res, 200, v); }
@@ -151,7 +224,7 @@ async function startFront(armdPort, fake, imgs) {
       }
       if (u.pathname.startsWith('/api/v1/detection/') || u.pathname.startsWith('/api/v1/vision/')) return json(res, 200, { enabled: false, mode: 'off', available: {} });
       const up = http.request({ host: '127.0.0.1', port: armdPort, method: req.method, path: req.url, headers: req.headers }, (ur) => {
-        if (u.pathname === '/api/v1/observation/schema' && ur.statusCode === 200) {
+        if (u.pathname === '/api/v1/observation/schema' && ur.statusCode === 200 && !fake.real) {
           const b = []; ur.on('data', (c) => b.push(c));
           ur.on('end', () => { const sc = JSON.parse(String(Buffer.concat(b))); sc.capabilities = sc.capabilities || {}; if (st.cap) sc.capabilities.camera_orientation = { version: 1 }; else delete sc.capabilities.camera_orientation; json(res, 200, sc); });
           return;
@@ -206,7 +279,7 @@ async function openCockpit(browser, front, fake, { width = 1280, lang = 'en', ca
   await page.addInitScript(OBS_PATCH);
   await page.goto(`http://127.0.0.1:${front.port}/?video=/fake-cam.png`);
   // the fake's state goes to the page at 10 Hz (the observation patch reads it)
-  const sync = setInterval(() => { page.evaluate((v) => { window.__camo = v; }, { obs: cap ? fake.ws() : null, action: fake.action }).catch(() => {}); }, 100);
+  const sync = setInterval(() => { page.evaluate((v) => { window.__camo = v; }, { obs: cap && !fake.real ? fake.ws() : null, action: fake.action }).catch(() => {}); }, 100);
   context.on('close', () => clearInterval(sync));
   await page.waitForFunction(() => typeof S !== 'undefined' && S.obs && S.caps, null, { timeout: 15000 }).catch(async (e) => { console.log(errors); throw e; });
   return { page, context, errors };
@@ -222,8 +295,9 @@ const text = (page, sel) => page.$eval(sel, (e) => e.textContent.trim()).catch((
 const visible = (page, sel) => page.$eval(sel, (e) => !e.hidden && !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length)).catch(() => false);
 async function waitFor(page, fn, arg, ms = 8000) { await page.waitForFunction(fn, arg, { timeout: ms }); }
 
-async function scenario(browser, armdPort, imgs, width, lang) {
-  const fake = makeFake();
+async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
+  const fake = mk();
+  if (fake.reset) await fake.reset();
   const front = await startFront(armdPort, fake, imgs);
   const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
   const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
@@ -284,7 +358,7 @@ async function scenario(browser, armdPort, imgs, width, lang) {
   fake.failNext = true;
   await page.click('#camo-seg button[data-v="0"]');
   await page.click('#camo-apply');
-  await waitFor(page, () => document.getElementById('camo-restart'));
+  await waitFor(page, () => document.getElementById('camo-restart'), null, 20000);
   assert.equal(await page.$eval('#camo-extra .tools-warn', (e) => e.getAttribute('role')), 'alert');
   assert.ok(await visible(page, '#vhint-camo'));
   await snap('failure');
@@ -330,10 +404,10 @@ async function scenario(browser, armdPort, imgs, width, lang) {
   fake.getDelay = 1500;
   await page.evaluate(() => camoGet());
   await sleep(100);
-  fake.external({});
-  await waitFor(page, (r) => CAMO.srv.revision === r, fake.revision, 10000);
+  fake.external({ mirror: 0 });
+  await waitFor(page, (r) => CAMO.srv.revision >= r, await fake.rev(), 10000);
   await sleep(1800);
-  assert.equal(await page.evaluate(() => CAMO.srv.revision), fake.revision, 'late GET reply ignored');
+  assert.equal(await page.evaluate(() => CAMO.srv.revision), await fake.rev(), 'late GET reply ignored');
   fake.getDelay = 0;
   await waitFor(page, () => CAMO.srv.state === 'ready' && V.playing, null, 10000);
   // VISION_BUSY: own message, not a write failure
@@ -405,16 +479,35 @@ const ZH = {
 };
 const shots = [];
 
+const REAL = process.env.CAMO_REAL === '1';
 (async () => {
   const port = await freePort();
-  const armd = await startArmd(port);
+  let vision = null, confPath = null, mk = makeFake, env = {};
+  if (REAL) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-camo-conf-'));
+    confPath = path.join(dir, 'camera.conf');
+    fs.writeFileSync(confPath, 'CAM_MIRROR=0\nCAM_FLIP=0\nCAM_ROTATION=0\n');
+    vision = await startVision(confPath);
+    const cmd = path.join(dir, 'restart-vision.sh');
+    fs.writeFileSync(cmd, `#!/bin/sh\nexec curl -s -X POST http://127.0.0.1:${vision.port}/restart\n`, { mode: 0o755 });
+    env = { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_VISION_RESTART_TIMEOUT_S: '4' };
+    mk = () => makeReal(port, vision, confPath);
+    console.log(`real armd: ${ARMD_BIN}, camera.conf ${confPath}, fake vision :${vision.port}`);
+  }
+  const armd = await startArmd(port, env);
   const browser = await chromium.launch();
   try {
     const imgs = await sceneImages(browser);
+    if (REAL) {
+      const sc = await (await fetch(`http://127.0.0.1:${port}/api/v1/observation/schema`)).json();
+      assert.ok(sc.capabilities && sc.capabilities.camera_orientation, 'real armd advertises camera_orientation');
+      pass('real armd advertises capabilities.camera_orientation ' + JSON.stringify(sc.capabilities.camera_orientation));
+    }
     for (const [w, l] of [[1280, 'en'], [400, 'en'], [1280, 'zh'], [400, 'zh']]) {
-      await scenario(browser, port, imgs, w, l);
+      await scenario(browser, port, imgs, w, l, mk);
       pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, VISION_BUSY, gset, wizard (+ restart drops views), operator`);
     }
+    if (REAL) return;
     // older armd: no capability -> nothing of the feature shows
     const fake = makeFake();
     const front = await startFront(port, fake, imgs);
@@ -429,6 +522,7 @@ const shots = [];
   } finally {
     await browser.close();
     await armd.stop();
+    if (vision) await vision.close();
   }
   console.log(`screenshots (${shots.length}) in ${SHOT_DIR}`);
   for (const s of shots) console.log('  ' + path.basename(s));
