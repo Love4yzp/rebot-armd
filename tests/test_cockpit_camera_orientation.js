@@ -36,7 +36,7 @@ function constSource(name) {
 const ctx = vm.createContext({ console, assert });
 vm.runInContext(`
   ${['CAMO_GRACE_MS', 'CAMO_SAFETY_MS', 'CAMO_RACE_MS'].map(constSource).join('')}
-  ${['camoDeg', 'camoMixedOf', 'camoFixKeep', 'camoActionKind', 'camoCalRot', 'camoOlder', 'camoGenReady', 'camoReduce', 'camoView'].map(fnSource).join('\n')}
+  ${['camoDeg', 'camoMixedOf', 'camoFixKeep', 'camoActionKind', 'camoCal', 'camoOlder', 'camoGenReady', 'camoReduce', 'camoView'].map(fnSource).join('\n')}
   const fresh = () => ({ srv: null, epoch: 0, pending: null, apply: null, result: null, note: null, out: [] });
 `, ctx);
 const run = (code) => vm.runInContext('{' + code + '\n}', ctx); // a block per case: its let/const stay local
@@ -319,29 +319,37 @@ async function opFlow(unlock) {
   assert.equal(G(`CAMO.srv.generation = { instance_id: 'i2', frame_seq: 90 }; CAMO.srv.revision = 5; CWZ.views = [{ generation: ${JSON.stringify(v1)} }]; camoCalibGuard(); return CWZ.views.length`), 0, 'revision change: dropped');
   assert.equal(G(`CAMO.srv.revision = 4; CAMO.srv.state = 'restarting'; CWZ.views = [{ generation: ${JSON.stringify(v1)} }]; camoCalibGuard(); CAMO.srv.state = 'ready'; return CWZ.views.length`), 0, 'camera restarting: dropped');
   assert.equal(G(`CWZ.running = true; CWZ.views = [{ generation: ${JSON.stringify({ ...v1, rotation_deg: 0 })} }]; camoCalibGuard(); CWZ.running = false; return [CWZ.views.length, stopped]`).join(), '0,1', 'orientation change during a run stops it');
-  assert.equal(G(`CWV.tip = { ok: true }; CWV.generation = ${JSON.stringify({ ...v1, instance_id: 'old' })}; camoCalibGuard(); return [CWV.generation, vreset]`)[0], null, 'fingertip sample of another instance: reset');
+  assert.equal(G(`CWV.tip = { ok: true }; CWV.tipGens = [${JSON.stringify({ ...v1, instance_id: 'old' })}]; camoCalibGuard(); return [CWV.tipGens, vreset]`)[0], null, 'fingertip sample of another instance: reset');
   assert.equal(G(`CWZ.views = [{ generation: ${JSON.stringify({ ...v1, instance_id: 'gone', revision: 1 })}, loaded: true }]; camoCalibGuard(); return CWZ.views.length`), 1, 'loaded session: checked by orientation only');
   // Load from device: a session captured in the other orientation is refused (no stamp = 0°)
-  assert.equal(G(`return camoSessionStale({ views: [{ generation: { rotation_deg: 0 } }] })`), true);
+  assert.equal(G(`return camoSessionStale({ orientation: 0, views: [{}] })`), true);
   assert.equal(G(`return camoSessionStale({ views: [{}] })`), true, 'legacy session (0°) while the image is 180°');
-  assert.equal(G(`return camoSessionStale({ views: [{ generation: { rotation_deg: 180 } }] })`), false);
+  assert.equal(G(`return camoSessionStale({ orientation: 180, views: [{}] })`), false, 'orientation armd persisted in the session');
   assert.match(html, /if \(typeof camoSessionStale === 'function' && camoSessionStale\(s\)\) throw new Error\(t\('ec\.capture_stale'\)\)/);
   // apply body: the samples' orientation, never the current one
   assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify({ ...v1, rotation_deg: 0 })} }, { generation: ${JSON.stringify({ ...v1, rotation_deg: 0, frame_seq: 71 })} }]; CWV.tip = null; return camoCaptureBody({ K: 1 })`),
-    { K: 1, capture: { rotation_deg: 0, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', frame_seq: 71 }] } });
+    { K: 1, capture: { orientation: 0, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', frame_seq: 71 }] } });
   // CO-D2: every sample's generation is listed (loaded views + live fingertip: mixed instances at one orientation are
   // valid, armd derives the stamp from its instance record)
-  assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify({ ...v1, instance_id: 'old', rotation_deg: 0 })}, loaded: true }]; CWV.tip = { ok: true }; CWV.generation = ${JSON.stringify({ ...v1, rotation_deg: 0 })}; return camoCaptureBody({}).capture.generations`),
+  assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify({ ...v1, instance_id: 'old', rotation_deg: 0 })}, loaded: true }]; CWV.tip = { ok: true }; CWV.tipGens = [${JSON.stringify({ ...v1, rotation_deg: 0 })}]; return camoCaptureBody({}).capture.generations`),
     [{ instance_id: 'old', frame_seq: 70 }, { instance_id: 'i2', frame_seq: 70 }]);
   assert.match(html, /return \{ markers, G: calGripper\(pos\), [^\n]*generation: camoFrameGen\(data\)/, 'views carry their generation');
-  assert.match(html, /CWV\.generation = camoTipGen\(CWV\.tip \? CWV\.generation : null, camoFrameGen\(null, r\.headers\)\)/, 'fingertip snapshots carry their generation');
-  // fingertip snapshots of one set must come from one vision instance; a mixed or unstamped set is dropped
-  vm.runInContext(fnSource('camoTipGen'), g);
-  assert.equal(G(`return camoTipGen({ instance_id: 'i2', frame_seq: 1 }, { instance_id: 'i3', frame_seq: 2 }).mixed`), true);
-  assert.equal(G(`return camoTipGen(null, { instance_id: null, frame_seq: null }).mixed`), true, 'snapshot without headers');
-  assert.equal(G(`return !!camoTipGen({ instance_id: 'i2', frame_seq: 1 }, { instance_id: 'i2', frame_seq: 3 }).mixed`), false);
-  assert.equal(G(`CWV.tip = { ok: true }; CWV.generation = { instance_id: 'i2', revision: 4, rotation_deg: 180, mixed: true }; CWZ.views = []; camoCalibGuard(); return CWV.generation`), null, 'mixed fingertip set: reset');
-  assert.deepEqual(G(`CWZ.views = [{ generation: { instance_id: null, frame_seq: null, rotation_deg: 180 } }, { generation: ${JSON.stringify({ ...v1 })} }]; CWV.tip = null; return camoCaptureBody({}).capture.generations`), [{ instance_id: 'i2', frame_seq: 70 }], 'samples without provenance are not listed');
+  // fingertip (CO-D4 R6, codex review 4 C2): every contributing frame carries its JPEG's producer provenance and the set
+  // is validated before the tip is solved
+  assert.match(html, /const gen = typeof camoFrameGen === 'function' && camoAvail\(\) \? camoFrameGen\(null, r\.headers\) : null;/);
+  assert.match(html, /frames\.push\(\{ key: f\.key, points: d\.points, gen: f\.gen \}\)/, 'each frame keeps its own generation');
+  assert.match(html, /if \(typeof camoTipFramesOk === 'function' && !camoTipFramesOk\(frames\.map\(\(f\) => f\.gen\)\)\) \{ CWV\.tip = \{ ok: false, why: 'gen' \}/, 'validated before measureTip');
+  vm.runInContext(fnSource('camoTipFramesOk'), g);
+  const fg = (i, s) => ({ instance_id: i, frame_seq: s, rotation_deg: 180 });
+  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i2', 2), fg('i2', 3)])})`), true);
+  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i3', 1)])})`), false, 'two vision instances (restart mid-collection)');
+  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg(null, null)])})`), false, 'a frame without provenance');
+  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([{ ...fg('i2', 1), rotation_deg: 0 }])})`), false, 'another orientation');
+  assert.equal(G(`return camoTipFramesOk([])`), false);
+  // apply: every fingertip frame's generation is listed with the views
+  assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify(v1)} }]; CWV.tip = { ok: true }; CWV.tipGens = ${JSON.stringify([fg('i2', 5), fg('i2', 6)])}; const b = camoCaptureBody({}); CWV.tip = null; return b.capture`),
+    { orientation: 180, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', frame_seq: 5 }, { instance_id: 'i2', frame_seq: 6 }] });
+  assert.deepEqual(G(`CWZ.views = [{ generation: { instance_id: null, frame_seq: null, rotation_deg: 180 } }, { generation: ${JSON.stringify({ ...v1 })} }]; CWV.tip = null; return camoCaptureBody({}).capture.generations`), [{ instance_id: null, frame_seq: null }, { instance_id: 'i2', frame_seq: 70 }], 'a sample without provenance is listed as such (armd refuses; no silent filtering)');
   pass('calibration: samples carry generation, a change drops views, stale device sessions refused, apply sends the samples\' stamp');
 
   // grip write stamp, jog paths, texts
@@ -357,7 +365,8 @@ async function opFlow(unlock) {
   const r5 = vm.createContext({ console, assert, JSON, Promise });
   vm.runInContext(`
     ${['camoDeg', 'camoViewReady', 'camoMismatch', 'camoViewChanged'].map(fnSource).join('\n')}
-    ${lineFn('camoCalRot')}${lineFn('camoJogWhy')}
+    ${fnSource('camoCal')}
+    ${lineFn('camoJogWhy')}
     ${constSource('CAMO_PATH')}
     var avail = true; const camoAvail = () => avail;
     var CAMO = { srv: { state: 'ready', applied: 'deg180', effective: 'deg180', code: null, generation: { instance_id: 'i2', frame_seq: 5 } }, apply: null };
@@ -373,14 +382,14 @@ async function opFlow(unlock) {
   assert.equal(R5(`return camoViewReady()`), true, 'ready generation at 180');
   for (const [c, why] of [
     [`CAMO.srv.state = 'restarting'`, 'restarting'], [`CAMO.srv.applied = null`, 'applied null'], [`CAMO.srv.applied = 'mirrored'`, 'mirrored'],
-    [`CAMO.apply = { target: 0 }`, 'apply in progress'], [`CAMO.srv.calibration_rotation = 0`, 'calibration made at 0, image at 180'],
+    [`CAMO.apply = { target: 0 }`, 'apply in progress'], [`CAMO.srv.calibration = { present: true, orientation: 0 }`, 'calibration made at 0, image at 180'], [`CAMO.srv.calibration = { present: true, orientation: null }`, 'legacy calibration, orientation unknown'],
     [`CAMO.srv.generation = { instance_id: null, frame_seq: null }`, 'no generation yet']]) {
     assert.equal(R5(`const keep = JSON.stringify([CAMO.srv, CAMO.apply]); ${c}; const r = camoViewReady(); [CAMO.srv, CAMO.apply] = JSON.parse(keep); return r`), false, why);
   }
   assert.equal(R5(`avail = false; CAMO.srv.state = 'failed'; const r = camoViewReady(); avail = true; CAMO.srv.state = 'ready'; return r`), true, 'no capability: camera-view jog as before');
-  assert.equal(R5(`CAMO.srv.calibration_rotation = 180; const r = camoViewReady(); CAMO.srv.calibration_rotation = undefined; return r`), true, 'calibration at the image orientation');
-  assert.equal(R5(`CAMO.srv.calibration_rotation = null; const r = camoViewReady(); CAMO.srv.calibration_rotation = undefined; return r`), true, 'no calibration');
-  assert.equal(R5(`CAMO.srv.calibration_rotation = 0; const r = camoJogWhy(); CAMO.srv.calibration_rotation = undefined; return r`), 'camo.mm.jog');
+  assert.equal(R5(`CAMO.srv.calibration = { present: true, orientation: 180 }; const r = camoViewReady(); CAMO.srv.calibration = undefined; return r`), true, 'calibration at the image orientation');
+  assert.equal(R5(`CAMO.srv.calibration = { present: false, orientation: null }; const r = camoViewReady(); CAMO.srv.calibration = undefined; return r`), true, 'no calibration');
+  assert.equal(R5(`CAMO.srv.calibration = { present: true, orientation: 0 }; const r = camoJogWhy(); CAMO.srv.calibration = undefined; return r`), 'camo.mm.jog');
   assert.equal(R5(`CAMO.srv.state = 'restarting'; const r = camoJogWhy(); CAMO.srv.state = 'ready'; return r`), 'camo.jog.off');
   // camMountNow: Rec null unless ready, else the mount as is (no turn)
   const cm = vm.createContext({ console });
@@ -415,20 +424,43 @@ async function opFlow(unlock) {
   pass('jog fence: camoViewReady (incl. calibration mismatch), Rec null unless ready, both jog paths refuse with the reason, view change drops goals/gestures');
 
   // CO-D3 mismatch: state, gate text, banner, actions, 409 mapping
-  run(`reset('deg180', 1); snap('deg180', 1, { calibration_rotation: 0 }); const v = view(); assert.equal(v.state, 'mismatch'); assert.equal(v.cal, 0); assert.equal(v.cur, 180);`);
-  run(`reset('deg180', 1); snap('deg180', 1, { calibration_rotation: 180 }); assert.equal(view().state, 'idle');`);
-  run(`reset('deg0', 1); snap('deg0', 1, { calibration_rotation: null }); assert.equal(view().state, 'idle');`);
-  run(`reset('deg180', 1); snap('deg180', 1, { calibration_rotation: 0 }); ev({ type: 'select', deg: 0 }); assert.equal(view().state, 'pending', 'the user can still choose');`);
-  assert.match(html, /if \(camoMismatch\(\)\) return t\('camo\.mm\.gate'/);
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: 0 } }); const v = view(); assert.equal(v.state, 'mismatch'); assert.equal(v.cal, 0); assert.equal(v.cur, 180);`);
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: null } }); const v = view(); assert.equal(v.state, 'mismatch'); assert.equal(v.cal, null, 'legacy unknown');`);
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: 180 } }); assert.equal(view().state, 'idle');`);
+  run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: false, orientation: null } }); assert.equal(view().state, 'idle');`);
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration: { present: true, orientation: 0 } }); ev({ type: 'select', deg: 0 }); assert.equal(view().state, 'pending', 'the user can still choose');`);
+  // R4: a calibration exists -> the confirm says turning retires it and Apply sends retire_calibration
+  run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: true, orientation: 0 } }); ev({ type: 'select', deg: 180 }); const v = view(); assert.equal(v.state, 'pending'); assert.equal(v.retire, true);`);
+  run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: false, orientation: null } }); ev({ type: 'select', deg: 180 }); assert.equal(view().retire, false, 'no calibration: no retire');
+    ev({ type: 'post', target: 180 }); ev({ type: 'postErr', code: 'CALIBRATION_WOULD_BE_RETIRED', status: 409 });
+    const v = view(); assert.equal(v.state, 'pending'); assert.equal(v.target, 180); assert.equal(v.retire, true, '409 CALIBRATION_WOULD_BE_RETIRED shows the retire confirm');
+    ev({ type: 'post', target: 180, retire: true }); assert.equal(m.apply.retired, true); assert.equal(m.retire, false);`);
+  assert.match(html, /const body = restart \? \{\} : \{ rotation: deg, \.\.\.\(opts\.retire \? \{ retire_calibration: true \} : \{\}\) \};/);
+  assert.match(html, /camoBtn\(t\('camo\.apply'\), \(\) => camoApply\(v\.target, \{ retire: v\.retire \}\)/);
+  assert.match(html, /if \(camoMismatch\(\)\) return camoMismatchWhy\(\);/);
   assert.match(html, /CALIBRATION_ORIENTATION_MISMATCH: 'camo\.mm\.gate'/);
   assert.match(html, /code === 'CALIBRATION_ORIENTATION_MISMATCH' && typeof camoMismatchWhy === 'function' \? camoMismatchWhy\(\)/, 'refusal toast explains with both orientations (no raw {a}/{b})');
-  assert.match(html, /camoBtn\(t\('camo\.mm\.back', \{ a \}\), \(\) => camoApply\(v\.cal\), 'btn', 'camo-mm-back'\)/, 'Turn image back to {a}');
-  assert.match(html, /camoBtn\(t\('camo\.mm\.recal'\)[^\n]*cwOpen\(true\)/, 'Recalibrate camera opens the wizard');
-  pass('calibration mismatch: state from calibration_rotation vs the image, gate, 409 mapping, Recalibrate / Turn image back');
+  assert.match(html, /if \(known\) \{ \/\/ a legacy calibration of unknown orientation: never offer turning back/, 'unknown legacy: only Recalibrate');
+  assert.match(html, /const back = camoBtn\(t\('camo\.mm\.back', \{ a \}\), \(\) => camoApply\(v\.cal\), 'btn', 'camo-mm-back'\);/);
+  assert.match(html, /const recal = camoBtn\(t\('camo\.mm\.recal'\), \(\) => camoRetire\(\), 'btn btn-primary', 'camo-mm-recal'\);/);
+  // retire: POST .../retire_calibration, sent again once after an unlock, then the wizard opens
+  const rt = vm.createContext({ console, assert, JSON, Promise });
+  vm.runInContext(`
+    ${['camoPost', 'camoRetire'].map(fnSource).join('\n')} ${constSource('CAMO_PATH')}
+    var CAMO = {}; var calls = [], replies = [], dialogs = 0, unlock = true, opened = 0, toasts = [], gets = 0, flushes = 0;
+    const fetch = async (path, init) => { calls.push([path, JSON.parse(init.body)]); const r = replies.shift(); return { ok: r.status < 300, status: r.status, json: async () => r.body }; };
+    const opRequire = async () => { dialogs++; return unlock; }; const toast = (m) => toasts.push(m); const t = (k) => k;
+    const camoGet = () => { gets++; }; const camoFlush = () => { flushes++; }; const ssetOpen = () => {}; const cwOpen = () => { opened++; };
+  `, rt);
+  await vm.runInContext(`replies.push({ status: 403, body: { code: 'OPERATOR_REQUIRED' } }, { status: 200, body: { backup_id: 'b1' } }); camoRetire()`, rt);
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([calls, dialogs, opened, toasts])', rt)), [[['/api/v1/vision/orientation/retire_calibration', {}], ['/api/v1/vision/orientation/retire_calibration', {}]], 1, 1, ['camo.mm.retired']]);
+  await vm.runInContext(`unlock = false; calls.length = 0; replies.push({ status: 403, body: { code: 'OPERATOR_REQUIRED' } }); camoRetire()`, rt);
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([calls.length, CAMO.retireErr, opened])', rt)), [1, 'OPERATOR_REQUIRED', 1], 'Cancel: not sent again, the wizard does not open');
+  pass('CO-D4: mismatch from calibration {present, orientation} (unknown legacy: Recalibrate only), retire confirm + retire_calibration flag, 409 WOULD_BE_RETIRED, retire with operator retry');
 
   // every contract code has words in both languages (restart and write errors are never shown as raw codes)
   for (const c of ['INVALID_CAMERA_ORIENTATION', 'OPERATOR_REQUIRED', 'MOTION_BUSY', 'CAMERA_ORIENTATION_BUSY', 'VISION_UNAVAILABLE', 'CAMERA_CONFIG_WRITE_FAILED',
-    'CAMERA_CONFIG_DURABILITY_UNKNOWN', 'VISION_BUSY', 'VISION_RESTART_TIMEOUT', 'CONNECTION', 'VISION_TOO_OLD', 'CALIBRATION_ORIENTATION_MISMATCH', 'other']) {
+    'CAMERA_CONFIG_DURABILITY_UNKNOWN', 'VISION_BUSY', 'VISION_RESTART_TIMEOUT', 'CONNECTION', 'VISION_TOO_OLD', 'CALIBRATION_ORIENTATION_MISMATCH', 'CALIBRATION_WOULD_BE_RETIRED', 'other']) {
     assert.equal((html.match(new RegExp(`'camo\\.e\\.${c}': '`, 'g')) || []).length, 2, 'EN + ZH camo.e.' + c);
   }
   assert.match(html, /function camoErrText\(code\) \{ const k = 'camo\.e\.' \+ code; return I18N\.zh\[k\] !== undefined \? t\(k\) : t\('camo\.e\.other', \{ c: code \}\); \}/);
