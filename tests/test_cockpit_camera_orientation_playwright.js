@@ -73,16 +73,16 @@ function makeFake() {
   const f = {
     mirror: 0, flip: 0, rotation: 0, revision: 1, state: 'ready', code: null, applied: 'deg0', changed_at_ms: Date.now(), source: 'armd',
     hold: false, failNext: false, restartMs: 900, forced: [], posts: [], action: null, timer: null,
-    inst: 1, seq: 100, deadline: null, getDelay: 0, unconfirmed: false, pub: 1, pubKey: '', hits: 0,
+    inst: 1, seq: 100, deadline: null, getDelay: 0, calRot: null, pub: 1, pubKey: '', hits: 0,
   };
   f.effective = () => { const r = f.rotation === 180 ? 1 : 0, h = f.mirror ^ r, v = f.flip ^ r; return h && v ? 'deg180' : h ? 'mirrored' : v ? 'flipped' : 'deg0'; };
   // generation: a new vision instance per restart, frame_seq advancing while it delivers frames (contract amendment 2)
   f.gen = () => (f.state === 'ready' ? { instance_id: 'v' + f.inst, frame_seq: f.seq++ } : { instance_id: null, frame_seq: null });
   // amendment 5: seq = publication counter, bumps when the published state changes
-  f.seqNow = () => { const k = [f.mirror, f.flip, f.rotation, f.revision, f.state, f.code, f.applied, f.inst, f.unconfirmed].join(); if (k !== f.pubKey) { f.pubKey = k; f.pub++; } return f.pub; };
-  f.codeNow = () => f.code || (f.unconfirmed ? 'CALIBRATION_ORIENTATION_UNCONFIRMED' : null);
-  f.view = () => ({ seq: f.seqNow(), configured: { mirror: f.mirror, flip: f.flip, rotation: f.rotation }, effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.codeNow(), changed_at_ms: f.changed_at_ms, source: f.source, generation: f.gen(), deadline_ms: f.deadline });
-  f.ws = () => ({ seq: f.seqNow(), effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.codeNow(), generation: f.gen(), deadline_ms: f.deadline });
+  f.seqNow = () => { const k = [f.mirror, f.flip, f.rotation, f.revision, f.state, f.code, f.applied, f.inst, f.calRot].join(); if (k !== f.pubKey) { f.pubKey = k; f.pub++; } return f.pub; };
+  f.codeNow = () => f.code;
+  f.view = () => ({ seq: f.seqNow(), configured: { mirror: f.mirror, flip: f.flip, rotation: f.rotation }, effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.codeNow(), changed_at_ms: f.changed_at_ms, source: f.source, generation: f.gen(), deadline_ms: f.deadline, calibration_rotation: f.calRot });
+  f.ws = () => ({ seq: f.seqNow(), effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.codeNow(), generation: f.gen(), deadline_ms: f.deadline, calibration_rotation: f.calRot });
   f.finish = () => {
     clearTimeout(f.timer); f.timer = null; f.deadline = null;
     if (f.failNext) { f.failNext = false; f.state = 'failed'; f.code = 'VISION_RESTART_TIMEOUT'; f.applied = null; return; }
@@ -96,7 +96,6 @@ function makeFake() {
   f.post = (p, body) => {
     f.posts.push([p, body]);
     if (f.forced.length) return f.forced.shift();
-    if (p.endsWith('/confirm')) { if (body.calibration_rotation !== 0 && body.calibration_rotation !== 180) return { status: 400, body: { code: 'INVALID_CAMERA_ORIENTATION' } }; f.unconfirmed = false; return { status: 200, body: {} }; }
     if (p.endsWith('/restart')) { f.restart(); return { status: 202, body: { revision: f.revision, state: 'restarting', deadline_ms: f.deadline } }; }
     if (body.rotation !== 0 && body.rotation !== 180) return { status: 400, body: { code: 'INVALID_CAMERA_ORIENTATION', message: 'rotation 0 or 180' } };
     if (f.action) return { status: 409, body: { code: 'MOTION_BUSY', kind: f.action.kind, message: 'an action is running' } };
@@ -319,7 +318,7 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   const front = await startFront(armdPort, fake, imgs);
   const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
   const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
-  const ZH_ONLY = new Set(['confirm', 'failure', 'mixed', 'unconfirmed']);
+  const ZH_ONLY = new Set(['confirm', 'failure', 'mixed', 'mismatch']);
   const snap = async (name) => { if (!zh || ZH_ONLY.has(name)) shots.push(await shot(page, name, width, lang)); };
   // first run: chip on the video, dot on Settings
   await waitFor(page, () => !document.getElementById('camo-chip').hidden);
@@ -340,6 +339,7 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   assert.ok(await page.$eval('#camo-seg button[data-v="0"]', (e) => e.classList.contains('on')));
   assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'camo-apply');
   assert.match(await text(page, '.camo-confirm'), zh ? /把画面转到 180°？/ : /Turn the image to 180°\?/);
+  assert.match(await text(page, '.camo-confirm'), zh ? /转动画面后需要重新标定相机，或把画面转回来。/ : /Camera calibration must be redone after turning the image, or turn it back\./, 'CO-D3 copy: no conversion');
   await snap('confirm');
   // Escape cancels the pending choice, the drawer stays open
   await page.keyboard.press('Escape');
@@ -441,18 +441,25 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   assert.ok(toasts.some((x) => x.includes(want('ext'))), JSON.stringify(toasts));
   await snap('external');
   if (!fake.real) {
-    // CO-D2 C6: an unconfirmed calibration at 180: two candidate grip markers on the live image, confirm or recalibrate
-    fake.unconfirmed = true;
-    await waitFor(page, () => document.getElementById('camo-unc-recal'));
+    // CO-D3: the camera calibration was made with the image at 0°, the image is now 180°: no conversion; grasp,
+    // measure and camera-view jog are off, two ways out
+    fake.calRot = 0;
+    await waitFor(page, () => document.getElementById('camo-mm-back'));
     assert.equal(await page.$eval('#camo-banner', (e) => !e.hidden && e.getAttribute('role')), 'alert');
-    assert.equal(await page.evaluate(() => [camoViewReady(), CFG.view.Rec]).then((x) => x.join()), 'false,', 'jog fenced while unconfirmed');
-    await page.evaluate(() => { GR.setup = { ...(GR.setup || {}), grip_pixel_norm: [0.36, 0.78] }; camoFlush(true); });
-    await waitFor(page, () => document.getElementById('camo-unc-1') && document.getElementById('camo-unc-2'));
-    await snap('unconfirmed');
-    await page.click('#camo-unc-1');
-    await waitFor(page, () => !document.getElementById('camo-unc-recal') && document.getElementById('camo-banner').hidden, null, 10000);
-    assert.deepEqual(fake.posts.at(-1), ['/api/v1/vision/orientation/confirm', { calibration_rotation: 180 }], 'marker 1 = calibrated at the current orientation');
-    assert.ok(await page.evaluate(() => camoViewReady()), 'confirmed: jog available');
+    assert.equal(await text(page, '#camo-banner-open'), want('mmBanner'));
+    assert.equal(await text(page, '#camo-mm-back'), want('mmBack'));
+    assert.equal(await page.evaluate(() => camoGateWhy()), want('mmGate'));
+    assert.deepEqual(await page.evaluate(() => [camoViewReady(), CFG.view.Rec, camoJogWhy()]), [false, null, 'camo.mm.jog'], 'camera-view jog refuses with the reason');
+    await snap('mismatch');
+    // Turn image back to 0°: a normal apply (refused here as busy, the request is what counts)
+    fake.forced.push({ status: 409, body: { code: 'MOTION_BUSY', action_kind: 'grasp', message: 'busy' } });
+    await page.click('#camo-mm-back');
+    await waitFor(page, () => document.getElementById('camo-status').classList.contains('warn'));
+    assert.deepEqual(fake.posts.at(-1), ['/api/v1/vision/orientation', { rotation: 0 }]);
+    // recalibrated at 180 (armd stamps the current orientation): the mismatch ends
+    fake.calRot = 180;
+    await waitFor(page, () => document.getElementById('camo-banner').hidden && camoViewReady(), null, 10000);
+    assert.ok(await page.evaluate(() => Array.isArray(CFG.view.Rec)), 'jog available again');
   }
   // out of order: a GET answered late with the state from before an external save must not win
   fake.getDelay = 1500;
@@ -521,14 +528,16 @@ const EN = {
   fixkeep: 'Set 0° (keeps top and bottom as now)', banner: 'Camera image is mirrored: grasp and measure are off. Fix in Settings › Camera image',
   graspoff: 'Grasp off: the camera image is mirrored. Fix in Settings › Camera image.',
   drop: 'Your change to 180° was not applied: the orientation was changed elsewhere.', ext: 'Image orientation changed to 180° in the reCamera console.',
-  cwbtn0: 'Turn image to 0°', mirroredLabel: 'Mirrored left–right', visionBusy: 'The camera is switching its detection model. Change the orientation when it has finished.',
+  cwbtn0: 'Turn image to 0°', mmBack: 'Turn image back to 0°', mmBanner: 'Camera calibration was made with the image at 0°: grasp and measure are off. Fix in Settings › Camera image',
+  mmGate: 'Grasp off: the camera calibration was made with the image at 0°; the image is now 180°. Recalibrate, or turn the image back in Settings › Camera image.', mirroredLabel: 'Mirrored left–right', visionBusy: 'The camera is switching its detection model. Change the orientation when it has finished.',
   cwDropped: 'The camera image changed (orientation or camera restart): the captured views were removed. Capture them again.',
 };
 const ZH = {
   chip: '检查画面方向', idle0: '当前：0°', idle180: '当前：180°', vrestart: '相机重启中', busy: '正在执行抓取。结束后或按「停止」后再改方向。',
   fixkeep: '设为 0°（上下方向不变）', banner: '相机画面被镜像：抓取和测量已停用。到「设置 › 相机画面方向」修正',
   graspoff: '抓取不可用：相机画面被镜像。到「设置 › 相机画面方向」修正。',
-  drop: '你选择的 180° 没有应用：方向已在别处修改。', ext: '画面方向已在 reCamera 控制台改为 180°。', cwbtn0: '画面转到 0°', mirroredLabel: '左右镜像', visionBusy: '相机正在切换识别模型。切换完成后再改方向。',
+  drop: '你选择的 180° 没有应用：方向已在别处修改。', ext: '画面方向已在 reCamera 控制台改为 180°。', cwbtn0: '画面转到 0°', mmBack: '画面转回 0°', mmBanner: '相机标定是在画面为 0° 时做的：抓取和测量已停用。到「设置 › 相机画面方向」修正',
+  mmGate: '抓取不可用：相机标定是在画面为 0° 时做的，现在画面是 180°。请重新标定，或在「设置 › 相机画面方向」把画面转回来。', mirroredLabel: '左右镜像', visionBusy: '相机正在切换识别模型。切换完成后再改方向。',
   cwDropped: '相机画面变了（方向改变或相机重启）：已采集的视图已删除，请重新采集。',
 };
 const shots = [];
@@ -559,7 +568,7 @@ const REAL = process.env.CAMO_REAL === '1';
     }
     for (const [w, l] of [[1280, 'en'], [400, 'en'], [1280, 'zh'], [400, 'zh']]) {
       await scenario(browser, port, imgs, w, l, mk);
-      pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, unconfirmed, VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
+      pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, mismatch, VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
     }
     if (REAL) return;
     // older armd: no capability -> nothing of the feature shows
