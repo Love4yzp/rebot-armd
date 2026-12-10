@@ -559,7 +559,8 @@ function cartTick() {
 // zero_reference), all 0 before the schema arrives (B601-DM official convention)
 function restJoints() { return Array.isArray(S.home) && S.home.length >= 6 ? S.home : [0, 0, 0, 0, 0, 0, 0]; }
 // camera mount at the rest pose, recomputed when the schema brings the joint map and home
-const camMountNow = () => { CFG.view.Rec = VIK.camMount(CFG.view.camFlip, CFG.view.camRotDeg, toModel6(restJoints()), CFG.view.qEndCam); };
+// + the camera image's 180° turn (camera_orientation.js): without it camera-view jog directions invert
+const camMountNow = () => { const R = VIK.camMount(CFG.view.camFlip, CFG.view.camRotDeg, toModel6(restJoints()), CFG.view.qEndCam); CFG.view.Rec = typeof camoRec === 'function' ? camoRec(R, camoViewDeg()) : R; };
 camMountNow();
 // model-space limits for J1..J6: motor soft limits minus the margin, through sign / offset
 function modelLimits6() {

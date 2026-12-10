@@ -193,7 +193,7 @@ function graspDraw(g, rect, fresh) {
   }
   placeObjCard(rect);
   // grip point marker while selecting, grasping or picking it
-  const gp = GR.camDown !== true && GR.setup && GR.setup.grip_pixel_norm;
+  const gp = GR.camDown !== true && GR.setup && (typeof camoGripView === 'function' ? camoGripView(GR.setup.grip_pixel_norm) : GR.setup.grip_pixel_norm); // image-space, follows a 180° turn
   if (gp && (s || GR.pickGrip || graspRunningAction() || !$('gset').hidden)) {
     const x = rect.x + gp[0] * rect.w, y = rect.y + gp[1] * rect.h;
     g.save();
@@ -440,7 +440,7 @@ function gsetRender(status) {
   setText($('gset-table'), s ? (mm(s.table_z_m) + ' mm') : '--');
   // camera-down acquisition centres on the image centre: the grip pixel is not used, so it is not shown
   const cd = !!s && GR.camDown === true;
-  setText($('gset-grip'), !s ? '--' : cd ? t('gset.grip.cd') : s.grip_pixel_norm.map((v) => Math.round(v * 100) + '%').join(' , '));
+  setText($('gset-grip'), !s ? '--' : cd ? t('gset.grip.cd') : (typeof camoGripView === 'function' ? camoGripView(s.grip_pixel_norm) : s.grip_pixel_norm).map((v) => Math.round(v * 100) + '%').join(' , '));
   $('gset-grip').classList.toggle('na', cd);
   setText($('gset-grip-hint'), t(cd ? 'gset.grip.cd.hint' : 'gset.grip.hint'));
   $('gset-grip-pick').hidden = cd;
@@ -498,7 +498,7 @@ function gsetOpen(open) {
 function graspSetGrip(pt) {
   GR.pickGrip = false;
   renderGrasp();
-  gsetWrite({ grip_pixel_norm: pt.map((v) => Math.round(v * 10000) / 10000) }).finally(() => gsetOpen(true));
+  gsetWrite({ grip_pixel_norm: (typeof camoGripStore === 'function' ? camoGripStore(pt) : pt).map((v) => Math.round(v * 10000) / 10000) }).finally(() => gsetOpen(true));
 }
 $('btn-gset').addEventListener('click', () => gsetOpen(true));
 $('gset-close').addEventListener('click', () => gsetOpen(false));

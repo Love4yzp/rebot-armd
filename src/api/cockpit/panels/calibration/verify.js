@@ -1251,6 +1251,7 @@ async function loadSchema() {
           : (sc.physical_contact_end_m === null || (sc.active_tool && sc.active_tool.is_stock === false) ? null : [0, 0, 0]));
       // calibrated mount (camera calibration wizard): q_end_cam replaces camFlip / camRotDeg
       const qEnd = sc.camera_mount && Array.isArray(sc.camera_mount.q_end_cam) ? sc.camera_mount.q_end_cam : null;
+      CFG.view.qEndCamRot = Number(sc.camera_mount && sc.camera_mount.capture_rotation_deg) || 0; // image rotation it was calibrated at
       if (JSON.stringify(qEnd) !== JSON.stringify(CFG.view.qEndCam || null)) { CFG.view.qEndCam = qEnd; camMountNow(); V3.key = ''; }
       // kinematic correction (fine calibration): CALM.fk / VIK.frames use the same model as armd
       if (CALM.setCorrection(sc.kinematics_correction || null)) { camMountNow(); V3.key = ''; PCARD.key = ''; }
