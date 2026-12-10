@@ -1322,6 +1322,7 @@ async fn a_recalibration_clears_the_mismatch_end_to_end() {
 
 #[tokio::test]
 async fn retiring_archives_the_calibration_and_its_backup_restores_with_the_record() {
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
     let mut r = rig().await;
     armd::camera_orientation::set_gate_for_test(0);
     assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
@@ -1342,6 +1343,7 @@ async fn retiring_archives_the_calibration_and_its_backup_restores_with_the_reco
 
 #[tokio::test]
 async fn retiring_resets_only_the_camera_calibration_and_keeps_the_kinematic_correction() {
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
     let mut r = rig().await;
     armd::camera_orientation::set_gate_for_test(0);
     let reply = cmd(&mut r, "/api/v1/calibration/apply", with_kin(apply_at(0), kin_value())).await;
@@ -1388,6 +1390,7 @@ fn staging_dirs(r: &Rig) -> Vec<String> {
 
 #[tokio::test]
 async fn a_retire_leaves_no_staging_and_the_backup_list_names_only_real_backups() {
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
     let mut r = rig().await;
     armd::camera_orientation::set_gate_for_test(0);
     assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
@@ -1449,4 +1452,40 @@ async fn an_apply_whose_camera_cannot_place_the_grip_point_resets_it() {
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body_q(false, v8_q())).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     assert_eq!(reply["grasp"]["grip_pixel_norm"], json!([0.5, 0.5]), "{reply}");
+}
+
+#[tokio::test]
+async fn retire_is_unknown_without_the_camera_orientation_feature() {
+    let mut r = rig().await;
+    armd::camera_orientation::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    assert_eq!((reply["type"].as_str(), reply["status"].as_u64(), reply["code"].as_str()), (Some("command_reject"), Some(404), Some("UNSUPPORTED")), "{reply}");
+    assert!(r.sup.published_config().await.unwrap().camera_calibrated(), "nothing retired");
+    armd::camera_orientation::disable_gate();
+}
+
+#[test]
+fn calibration_apply_retire_and_restore_run_on_a_1_mib_worker_stack() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(1 << 20).enable_all().build().unwrap();
+    rt.block_on(async {
+        tokio::spawn(async {
+            std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+            let mut r = rig().await;
+            armd::camera_orientation::set_gate_for_test(0);
+            assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+            let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+            assert_eq!(reply["type"], "command_ack", "{reply}");
+            let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": reply["backup_id"]})).await;
+            assert_eq!(reply["type"], "command_ack", "{reply}");
+            armd::camera_orientation::disable_gate();
+        }).await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn an_apply_without_the_orientation_service_records_no_orientation() {
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await["type"], "command_ack");
+    assert!(record(&r).is_null(), "the image orientation is unknown without the service");
 }

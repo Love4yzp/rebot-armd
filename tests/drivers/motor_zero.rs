@@ -449,3 +449,17 @@ async fn software_zero_backup_failure_keeps_the_mit_record() {
     let pub_cfg = r.sup.published_config().await.unwrap();
     assert!(pub_cfg.calibration.as_ref().unwrap().mit_record().unwrap().unwrap().invalidated.is_none(), "record invalidated although the zero failed");
 }
+
+/// Debug-build stack guard (fix5 K): the motor zero with MIT commissioning (its config dispatch
+/// futures once took ~2 MiB of one worker stack) runs on 1 MiB tokio workers.
+#[test]
+fn motor_zero_runs_on_a_1_mib_worker_stack() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(1 << 20).enable_all().build().unwrap();
+    rt.block_on(async {
+        tokio::spawn(async {
+            let mut r = rig_q(None, Some(Q), |_| {}).await;
+            let ok = cmd(&mut r, PATH, json!({"joints": [5, 6], "force": true})).await;
+            assert_eq!(ok["type"], "command_ack", "{ok}");
+        }).await.unwrap();
+    });
+}

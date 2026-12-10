@@ -131,6 +131,11 @@ pub(super) async fn handle_executor_calibration_ws(
     ack_tx: &mpsc::Sender<Value>,
     worker_tasks: &ConnectionTasks,
 ) -> Option<Value> {
+    // retire belongs to the camera orientation feature: unknown without it, like its REST routes
+    if path == RETIRE_PATH && !crate::camera_orientation::enabled() {
+        return Some(calibration_reject(&request_id, &crate::calibration::CalibError::new(404, "UNSUPPORTED",
+            "/api/v1/calibration/retire needs the camera orientation feature (ARMD_CAMERA_ORIENTATION=on)")));
+    }
     // Preserve `stamp.stop_gen` captured once at WS ingress (`ws.rs:2462`) so a Stop arriving
     // while this command was queued is never overtaken.
     stamp.connection_id = conn_id;

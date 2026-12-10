@@ -207,6 +207,9 @@ pub fn current_view() -> Result<CamView, Refusal> {
     }
 }
 
+/// The orientation service drives the gate (feature on); false for the static view.
+pub fn gate_active() -> bool { !matches!(gate(), Gate::Disabled) }
+
 /// The ready view (a running rebot-vision instance with its orientation); None while the gate is
 /// closed or without the service.
 pub fn ready_view() -> Option<CamView> {

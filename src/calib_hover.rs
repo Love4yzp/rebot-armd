@@ -256,7 +256,9 @@ pub fn prepare_from_snapshot(
                 Value::Null,
             ));
         }
-        if job.camera_instance.is_some() && view.instance_id.is_some() && job.camera_instance != view.instance_id {
+        // with the service a job resumes only in the camera start it began in; a job without a
+        // recorded instance (older armd) cannot prove that (fix5 K)
+        if view.instance_id.is_some() && job.camera_instance != view.instance_id {
             return Err(crate::camera_orientation::generation_changed());
         }
         for p in job.points.iter_mut().filter(|p| p.state != "done") {

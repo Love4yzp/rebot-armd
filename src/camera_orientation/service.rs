@@ -635,11 +635,16 @@ impl Service {
         revision
     }
 
-    async fn poll_status(&self) -> Seen {
+    async fn poll_status(&self) -> Seen { self.poll_status_until(None).await }
+
+    /// [`Self::poll_status`] for a restart job: a status that arrives after `deadline` is not
+    /// observed (the budget is re-checked under the lock before anything is published, fix5 K).
+    async fn poll_status_until(&self, deadline: Option<Instant>) -> Seen {
         match self.vision.status().await {
             Ok(v) => {
                 let r = VisionReport::parse(&v);
                 let mut st = self.lock();
+                if deadline.is_some_and(|d| Instant::now() >= d) { return Seen::Waiting; }
                 let seen = st.observe(&r);
                 self.publish(&st);
                 seen
@@ -663,7 +668,7 @@ impl Service {
             loop {
                 // readiness inside the budget only (the monitor takes a later generation)
                 if Instant::now() >= deadline { break 'attempts; }
-                let seen = self.poll_status().await;
+                let seen = self.poll_status_until(Some(deadline)).await;
                 if seen == Seen::Ready { ready = true; break 'attempts; }
                 let (blocked_new_rev, superseded) = {
                     let st = self.lock();

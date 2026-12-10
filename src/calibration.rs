@@ -1500,7 +1500,8 @@ fn after_state_from_published(
         table_z_source: Some(req.table_z_source.clone()),
         tool,
         acceptance: None,
-        orientation: Some(crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())))),
+        // without the service the image orientation is unknown: no record (fix5 K)
+        orientation: crate::camera_orientation::gate_active().then(|| crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())))),
         mit_qualification: pub_cfg
             .calibration
             .as_ref()
