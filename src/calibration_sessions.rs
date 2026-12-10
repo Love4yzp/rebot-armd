@@ -116,9 +116,9 @@ pub fn default_dir() -> PathBuf {
 }
 
 /// The orientation the views of a session body were captured in: the ready view's when every view
-/// carries `generation.instance_id` of the ready instance (static view without the service: its
-/// rotation); None otherwise.
+/// carries `generation.instance_id` of the ready instance; None otherwise and without the service.
 fn capture_orientation(body: &Map<String, Value>) -> Option<u16> {
+    if !crate::camera_orientation::gate_active() { return None; } // feature off: no record (fix6 6)
     let v = crate::camera_orientation::view().ok()?;
     let views = body.get("views")?.as_array()?;
     let all_ready = views.iter().all(|w| match &v.instance_id {

@@ -1419,8 +1419,12 @@ fn after_state_from_published(
     let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
     // a grip point the new camera model cannot place in the image is reset (never the old
-    // calibration's, fix5 G): the image centre, as a retire leaves it
-    setup.grip_pixel_norm = grip_pixel_model.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))).unwrap_or([0.5, 0.5]);
+    // calibration's, fix5 G): the image centre, as a retire leaves it. Feature off: kept (fix6 6)
+    match grip_pixel_model.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))) {
+        Some(p) => setup.grip_pixel_norm = p,
+        None if crate::camera_orientation::gate_active() => setup.grip_pixel_norm = [0.5, 0.5],
+        None => {}
+    }
     setup
         .validate()
         .map_err(|e| CalibError::invalid(format!("grasp setup after the calibration: {e}")))?;
@@ -1659,6 +1663,9 @@ async fn vision_put_executor(
     expected_revision: u64,
 ) -> VisionPutOutcome {
     let mut body = values.clone();
+    // without the orientation feature the PUT is origin/main's: no stamp (fix6 6; rebot-sim
+    // refuses unknown fields)
+    if !crate::camera_orientation::gate_active() { body.remove(crate::camera_orientation::STAMP_KEY); }
     body.insert("expected_revision".into(), json!(expected_revision));
     let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_default();
     match crate::api::proxy::request_status_json(
