@@ -1,8 +1,8 @@
-// Camera image orientation (/userdata/local/camera.conf) as rebot-vision sees it: the value the
-// VI layer applied at this process's camera start (latched once, reported in /api/status
-// "camera_orientation"), and the ArUco intrinsics turned into that image when they were
-// calibrated in the other 180° orientation. Portable (no SDK); host tests in
-// tests/camera_orient_test.cpp.
+// Camera image orientation as rebot-vision sees it: the VI's mirror / flip bits latched at this
+// process's first frame (reported in /api/status "camera_orientation" with frame_seq), the
+// camera.conf parser (parity tests with the VI loader), and the ArUco intrinsics turned into the
+// latched image when they were calibrated in the other 180° orientation. Portable (no SDK);
+// host tests in tests/camera_orient_test.cpp.
 #ifndef REBOT_VISION_CAMERA_ORIENT_H_
 #define REBOT_VISION_CAMERA_ORIENT_H_
 
@@ -34,24 +34,26 @@ const char* effective_orientation(const CameraOrientation& c);
 /** 0 or 180 for a rotation, -1 for a mirrored or flipped image. */
 int effective_rotation(const CameraOrientation& c);
 
-/** Read camera.conf before the camera starts (the VI layer reads it at its start). */
-void latch_camera_orientation(const std::string& path = kCameraConfPath);
-
 /**
- * Count one delivered camera frame (frame_seq in /api/status). On the first frame camera.conf is
- * read again: the VI consumed it between the two reads, so equal reads are what the VI applied.
- * Returns false (once) when the second read differs: the reported orientation may be wrong and
- * the process must exit nonzero so it is started again.
+ * Latch the orientation the VI consumed (the mirror / flip bits the video component set from its
+ * one camera.conf read before VI init: getVideoMirror() / getVideoFlip() after the camera
+ * started). Called on the first frame, before the frame is delivered; until then no frame counts.
  */
-bool note_delivered_frame();
+void latch_vi_orientation(bool mirror, bool flip);
+
+/** latch_vi_orientation ran. */
+bool camera_latched();
+
+/** Count one delivered frame (after the latch); returns its frame_seq (1, 2, ...). */
+uint64_t note_delivered_frame();
 
 /** Frames counted by note_delivered_frame. */
 uint64_t delivered_frames();
 
-/** What latch_camera_orientation read (defaults before it ran). */
+/** The latched orientation (rotation 0: the VI bits are final). */
 CameraOrientation latched_camera_orientation();
 
-/** /api/status "camera_orientation": {mirror, flip, rotation, effective, frame_seq} of the latched value. */
+/** /api/status "camera_orientation": {mirror, flip, effective, frame_seq}; effective null before the latch. */
 void put_camera_orientation(nlohmann::json& j);
 
 /**

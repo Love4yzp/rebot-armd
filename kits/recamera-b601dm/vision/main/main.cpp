@@ -36,6 +36,12 @@
 
 #include "aruco_stage.h"
 #include "camera_orient.h"
+
+// sscma video component (C): the mirror / flip bits it applied at VI init
+extern "C" {
+int getVideoMirror();
+int getVideoFlip();
+}
 #include "capture_time.h"
 #include "depth_geom.h"
 #include "depth_stage.h"
@@ -546,11 +552,9 @@ int main(int argc, char** argv) {
     }
 
     // camera.conf as the VI layer applies it at this camera start (reported in /api/status)
-    rv::latch_camera_orientation();
-    rv::ArucoConfig aruco_cfg = g_cfg.aruco;
-    aruco_cfg.cam = rv::cam_for_latched_image(g_cfg.aruco.cam, g_cfg.intrinsics_rotation);
+    // intrinsics are turned into the image once the VI orientation is latched (first frame)
     rv::ArucoStage aruco_stage;
-    if (!aruco_stage.init(aruco_cfg)) return 1;
+    if (!aruco_stage.init(g_cfg.aruco)) return 1;
     MA_LOGI(TAG, "ArUco %s, marker %.3f m, fx=%.1f fy=%.1f cx=%.1f cy=%.1f, undistort %s, filter margin>=%.1f side>=%.1fpx ids=%s",
             g_cfg.aruco.family.c_str(), g_cfg.aruco.marker_size, g_cfg.aruco.cam.fx, g_cfg.aruco.cam.fy,
             g_cfg.aruco.cam.cx, g_cfg.aruco.cam.cy, aruco_stage.undistorted() ? "on" : "off",
@@ -966,13 +970,17 @@ int main(int argc, char** argv) {
         }, [&](const char* what) { MA_LOGE(TAG, "Frame dropped: %s", what); });
         if (!frame_ok) r.publish = false;
     };
-    static std::atomic<bool> conf_changed_at_start{false};
     app.on_frame([&](const af::VideoFrame& frame, af::Result& r) {
-        // frame_seq; the first frame re-reads camera.conf: a change around the camera start exits 3
-        if (!rv::note_delivered_frame() && !conf_changed_at_start.exchange(true)) {
-            MA_LOGE(TAG, "camera.conf changed while the camera started; exiting so the runner starts again");
-            std::raise(SIGTERM);
+        // The VI applied camera.conf once at its init; its bits are the orientation of every frame of
+        // this process. Latched before the first frame is delivered; frame_seq counts from there.
+        if (!rv::camera_latched()) {
+            rv::latch_vi_orientation(getVideoMirror() != 0, getVideoFlip() != 0);
+            const rv::IntrinsicsState is = ctl.intrinsics();
+            aruco_stage.set_camera(rv::cam_for_latched_image(is.in.cam, is.in.capture_rotation_deg), is.in.marker_size);
+            MA_LOGI(TAG, "VI orientation %s (mirror %d, flip %d)", rv::effective_orientation(rv::latched_camera_orientation()),
+                    getVideoMirror(), getVideoFlip());
         }
+        rv::note_delivered_frame();
         // Contain anything process_frame lets through (frame plan, intrinsics, ...): no publication.
         if (!rv::contain_frame([&] { process_frame(frame, r); },
                                [&](const char* what) { MA_LOGE(TAG, "Frame callback failed: %s", what); })) {
@@ -983,5 +991,5 @@ int main(int argc, char** argv) {
     const int rc = app.run();
     http.stop();
     MA_LOGI(TAG, "rebot-vision terminated");
-    return conf_changed_at_start ? 3 : rc;
+    return rc;
 }

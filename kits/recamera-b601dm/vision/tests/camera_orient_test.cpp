@@ -52,32 +52,22 @@ int main() {
     CHECK(std::string(effective_orientation({true, false, 180})) == "flipped");
     CHECK(effective_rotation({false, true, 0}) == -1);
 
-    // latch + status JSON; a missing file is 0°
-    char path[] = "/tmp/camera_orient_testXXXXXX";
-    const int fd = mkstemp(path);
-    CHECK(fd >= 0);
-    close(fd);
-    {
-        std::ofstream(path) << "CAM_ROTATION=180\n";
-    }
-    latch_camera_orientation(path);
+    // before the latch: no orientation, no frames counted
     nlohmann::json j;
     put_camera_orientation(j);
-    CHECK(j["camera_orientation"]["effective"] == "deg180");
-    CHECK(j["camera_orientation"]["rotation"] == 180);
-    // frame_seq counts delivered frames; the first frame re-reads the file
-    CHECK(note_delivered_frame() && note_delivered_frame() && delivered_frames() == 2);
+    CHECK(!camera_latched() && j["camera_orientation"]["effective"].is_null() && j["camera_orientation"]["frame_seq"] == 0);
+    // the VI's bits are the orientation: mirror + flip = 180°, no file read
+    latch_vi_orientation(true, true);
+    j = nlohmann::json();
+    put_camera_orientation(j);
+    CHECK(camera_latched() && j["camera_orientation"]["effective"] == "deg180");
+    CHECK(note_delivered_frame() == 1 && note_delivered_frame() == 2 && delivered_frames() == 2);
     j = nlohmann::json();
     put_camera_orientation(j);
     CHECK(j["camera_orientation"]["frame_seq"] == 2);
-    latch_camera_orientation(path);
-    {
-        std::ofstream(path) << "CAM_ROTATION=0\n";
-    }
-    CHECK(!note_delivered_frame());  // changed between the camera start and its first frame
-    unlink(path);
-    latch_camera_orientation(path);
-    CHECK(same(latched_camera_orientation(), false, false, 0));
+    latch_vi_orientation(true, false);
+    CHECK(same(latched_camera_orientation(), true, false, 0) && delivered_frames() == 0);
+    CHECK(std::string(effective_orientation(latched_camera_orientation())) == "mirrored");
 
     // intrinsics turned between images: zero-based centre, tangential terms negated
     aruco::CameraModel c;
