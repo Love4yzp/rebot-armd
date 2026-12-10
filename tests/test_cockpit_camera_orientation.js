@@ -1,13 +1,16 @@
 // Run with node; unit-checks the cockpit's camera image orientation module (cockpit/panels/vision/camera_orientation.js)
-// against the API contract with amendments 1 and 2 (GET/POST /api/v1/vision/orientation, observation.camera_orientation):
+// against the API contract (amendments 1-6; CO-D3: no 0 <-> 180 conversion):
 // 1. state machine: idle, pending, applying (save -> restart -> new generation ready -> first image), success, deadline
-//    from armd's deadline_ms (no fixed 30 s), write failed / durability unknown, busy (live action, MOTION_BUSY race,
-//    CAMERA_ORIENTATION_BUSY, VISION_BUSY), mixed, changed elsewhere, a newer revision superseding ours, Restart camera
-//    correlated by the reply revision and a new vision instance; negatives: out-of-order snapshots;
+//    from armd's deadline_ms, write failed / durability unknown, busy (live action, MOTION_BUSY race,
+//    CAMERA_ORIENTATION_BUSY, VISION_BUSY), mixed, changed elsewhere, a newer revision superseding ours, Restart camera;
+//    negatives: out-of-order snapshots (seq, revision, frame_seq);
 // 2. OPERATOR_REQUIRED -> operator dialog -> the POST is sent again after the unlock (once), not after Cancel;
-// 3. compensation math: grip_pixel_norm 0 <-> 180 (x' = 1 - x, y' = 1 - y) and the camera-view jog frame R * Rz(180);
-// 4. camera generation: box submissions, CAMERA_GENERATION_CHANGED, calibration samples (a change mid-calibration drops
-//    the views, device sessions of another orientation refused, apply carries the samples' stamp), one conversion per jog path.
+// 3. CO-D3: no conversion code left (grip marker, browser-IK and WASM camera-frame jog as armd sends them);
+// 4. camera generation: box submissions (frame provenance only, no cached fallback), CAMERA_GENERATION_CHANGED,
+//    calibration samples (a change drops the views, fingertip set from one instance, device sessions of another
+//    orientation refused, apply lists the samples' generations);
+// 5. camera-view jog fence (restart, mirrored, calibration mismatch) on both jog paths, view change drops goals and
+//    gestures, the mismatch state with Recalibrate / Turn image back, error codes worded.
 'use strict';
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
@@ -33,7 +36,7 @@ function constSource(name) {
 const ctx = vm.createContext({ console, assert });
 vm.runInContext(`
   ${['CAMO_GRACE_MS', 'CAMO_SAFETY_MS', 'CAMO_RACE_MS'].map(constSource).join('')}
-  ${['camoDeg', 'camoMixedOf', 'camoFixKeep', 'camoActionKind', 'camoGripMap', 'camoRec', 'camoOlder', 'camoGenReady', 'camoReduce', 'camoView'].map(fnSource).join('\n')}
+  ${['camoDeg', 'camoMixedOf', 'camoFixKeep', 'camoActionKind', 'camoCalRot', 'camoOlder', 'camoGenReady', 'camoReduce', 'camoView'].map(fnSource).join('\n')}
   const fresh = () => ({ srv: null, epoch: 0, pending: null, apply: null, result: null, note: null, out: [] });
 `, ctx);
 const run = (code) => vm.runInContext('{' + code + '\n}', ctx); // a block per case: its let/const stay local
@@ -261,34 +264,14 @@ async function opFlow(unlock) {
   assert.equal(r.CAMO.apply, null);
   pass('OPERATOR_REQUIRED -> Cancel keeps the pending choice');
 
-  // --- 3. compensation math ---
-  const map = (p, a, b) => run(`camoGripMap(${JSON.stringify(p)}, ${a}, ${b})`);
-  const close = (a, b) => assert.ok(a.every((x, i) => Math.abs(x - b[i]) < 1e-12), JSON.stringify([a, b]));
-  close(map([0.3, 0.8], 0, 180), [0.7, 0.2]);
-  close(map([0.3, 0.8], 180, 0), [0.7, 0.2]);
-  close(map([0.3, 0.8], 180, 180), [0.3, 0.8]);
-  close(map([0.3, 0.8], 0, 0), [0.3, 0.8]);
-  close(run(`camoGripMap(camoGripMap([0.12, 0.9], 0, 180), 180, 0)`), [0.12, 0.9]);
-  close(map([0.5, 0.5], 0, 180), [0.5, 0.5]);
-  pass('grip_pixel_norm: x\' = 1 - x, y\' = 1 - y across 0 <-> 180, identity otherwise');
-
-  // R_end_cam: columns are the camera x (image right), y (image down), z (optical axis) in the end frame
-  const J = (x) => JSON.parse(JSON.stringify(x)); // same realm, -0 -> 0
-  const R = [[0, -1, 0], [0, 0, -1], [1, 0, 0]];
-  const R180 = J(run(`camoRec(${JSON.stringify(R)}, 180)`));
-  const col = (M, c) => M.map((r) => r[c]);
-  assert.deepEqual(col(R180, 2), col(R, 2), 'optical axis unchanged');
-  assert.deepEqual(col(R180, 0), J(col(R, 0).map((x) => -x)), 'image right flips');
-  assert.deepEqual(col(R180, 1), J(col(R, 1).map((x) => -x)), 'image down flips');
-  assert.deepEqual(J(run(`camoRec(camoRec(${JSON.stringify(R)}, 180), 180)`)), R, 'two turns = identity');
-  assert.deepEqual(J(run(`camoRec(${JSON.stringify(R)}, 0)`)), R);
-  assert.deepEqual(J(run(`camoRec(${JSON.stringify(R)}, 360)`)), R);
-  assert.deepEqual(J(run(`camoRec(${JSON.stringify(R)}, -180)`)), R180);
-  // a jog "right in the image" maps to the opposite end-frame direction after the turn, so the arm still moves image-right
-  const dirEnd = (M, cam) => J(M.map((r) => r[0] * cam[0] + r[1] * cam[1] + r[2] * cam[2]));
-  assert.deepEqual(dirEnd(R180, [1, 0, 0]), dirEnd(R, [-1, 0, 0]));
-  assert.deepEqual(dirEnd(R180, [0, 1, 0]), dirEnd(R, [0, -1, 0]));
-  pass('camera-view jog frame: R * Rz(180) flips image x/y, keeps the optical axis');
+  // --- 3. CO-D3: no 0 <-> 180 conversion anywhere in the page ---
+  for (const name of ['camoGripMap', 'camoRec', 'camoViewDeg', 'camoViewSign', 'camoTwistToMount', 'camoGripView', 'camoGripStore', 'camoConfirm', 'camoCandidates'])
+    assert.doesNotMatch(html, new RegExp('function ' + name + '\\(|const ' + name + ' ='), name + ' removed');
+  assert.doesNotMatch(html, /orientation\/confirm|qEndCamRot|CALIBRATION_ORIENTATION_UNCONFIRMED/, 'no confirm call, no mount stamp conversion, no unconfirmed state');
+  assert.match(html, /const gp = GR\.camDown !== true && GR\.setup && GR\.setup\.grip_pixel_norm;/, 'grip marker shows the stored point as is');
+  assert.match(html, /gsetWrite\(\{ grip_pixel_norm: pt\.map\(\(v\) => Math\.round\(v \* 10000\) \/ 10000\) \}\)/, 'grip write unconverted');
+  assert.match(html, /return R\.map\(\(row\) => \[0, 1, 2\]\.map\(\(j\) => row\[0\] \* rec\[0\]\[j\] \+ row\[1\] \* rec\[1\]\[j\] \+ row\[2\] \* rec\[2\]\[j\]\)\);/, 'WASM r_end_cam as armd sends it');
+  pass('CO-D3: grip marker, browser-IK and WASM camera-frame jog unconverted; no confirm / unconfirmed');
 
   // --- 4. camera generation: box submissions, CAMERA_GENERATION_CHANGED, calibration samples ---
   const g = vm.createContext({ console, assert });
@@ -305,11 +288,14 @@ async function opFlow(unlock) {
   const G = (c) => JSON.parse(JSON.stringify(vm.runInContext('(() => {' + c + '})()', g) ?? null));
   assert.deepEqual(G(`return camoFrameGen({ instance_id: 'i2', frame_seq: 75, boxes: [] })`), { instance_id: 'i2', frame_seq: 75, rotation_deg: 180, revision: 4 });
   assert.deepEqual(G(`return camoFrameGen({ instance_id: 'i2', frame_id: 74 })`).frame_seq, 74, 'frame_id when frame_seq is absent');
-  assert.deepEqual(G(`return camoFrameGen([])`), { instance_id: 'i2', frame_seq: 77, rotation_deg: 180, revision: 4 }, 'frame without fields: the generation armd reports');
+  assert.deepEqual(G(`return camoFrameGen([])`), { instance_id: null, frame_seq: null, rotation_deg: 180, revision: 4 }, 'frame without fields: no provenance (no cached fallback)');
   assert.deepEqual(G(`const h = { get: (k) => ({ 'x-vision-instance-id': 'i2', 'x-vision-frame-seq': '80' })[k] ?? null }; return camoFrameGen(null, h)`).frame_seq, 80);
+  assert.deepEqual(G(`return camoFrameGen({ instance_id: 'x', frame_seq: 1 }, { get: () => null })`).instance_id, null, 'snapshot: armd headers only, body fields ignored');
+  assert.deepEqual(G(`return camoFrameGen(null, { get: () => null })`).instance_id, null, 'snapshot without headers: none');
   assert.deepEqual(G(`const l = camoStampGen([{ label: 'cup' }], { instance_id: 'i2', frame_seq: 70 }); return l.gen`), { instance_id: 'i2', frame_seq: 70, rotation_deg: 180, revision: 4 });
   assert.deepEqual(G(`return camoGenBody({ instance_id: 'i2', frame_seq: 70, rotation_deg: 180 })`), { generation: { instance_id: 'i2', frame_seq: 70 } }, 'body carries {instance_id, frame_seq}');
-  assert.deepEqual(G(`return camoGenBody(null)`), { generation: { instance_id: 'i2', frame_seq: 77 } });
+  assert.deepEqual(G(`return camoGenBody(null)`), {}, 'no frame provenance: untagged');
+  assert.deepEqual(G(`return camoGenBody({ instance_id: null, frame_seq: null })`), {}, 'frame without instance: untagged');
   assert.deepEqual(G(`avail = false; const b = camoGenBody(null); avail = true; return b`), {}, 'older armd: no field');
   assert.deepEqual(G(`camoGenChanged(); return [GR.sel, closed, gr]`), [null, 1, 1], 'CAMERA_GENERATION_CHANGED drops the selection: detect again');
   // the grasp and measure submissions use it (source check: the call sites)
@@ -342,56 +328,30 @@ async function opFlow(unlock) {
   assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify({ ...v1, instance_id: 'old', rotation_deg: 0 })}, loaded: true }]; CWV.tip = { ok: true }; CWV.generation = ${JSON.stringify({ ...v1, rotation_deg: 0 })}; return camoCaptureBody({}).capture.generations`),
     [{ instance_id: 'old', frame_seq: 70 }, { instance_id: 'i2', frame_seq: 70 }]);
   assert.match(html, /return \{ markers, G: calGripper\(pos\), [^\n]*generation: camoFrameGen\(data\)/, 'views carry their generation');
-  assert.match(html, /CWV\.generation = camoFrameGen\(null, r\.headers\)/, 'fingertip snapshots carry their generation');
+  assert.match(html, /CWV\.generation = camoTipGen\(CWV\.tip \? CWV\.generation : null, camoFrameGen\(null, r\.headers\)\)/, 'fingertip snapshots carry their generation');
+  // fingertip snapshots of one set must come from one vision instance; a mixed or unstamped set is dropped
+  vm.runInContext(fnSource('camoTipGen'), g);
+  assert.equal(G(`return camoTipGen({ instance_id: 'i2', frame_seq: 1 }, { instance_id: 'i3', frame_seq: 2 }).mixed`), true);
+  assert.equal(G(`return camoTipGen(null, { instance_id: null, frame_seq: null }).mixed`), true, 'snapshot without headers');
+  assert.equal(G(`return !!camoTipGen({ instance_id: 'i2', frame_seq: 1 }, { instance_id: 'i2', frame_seq: 3 }).mixed`), false);
+  assert.equal(G(`CWV.tip = { ok: true }; CWV.generation = { instance_id: 'i2', revision: 4, rotation_deg: 180, mixed: true }; CWZ.views = []; camoCalibGuard(); return CWV.generation`), null, 'mixed fingertip set: reset');
+  assert.deepEqual(G(`CWZ.views = [{ generation: { instance_id: null, frame_seq: null, rotation_deg: 180 } }, { generation: ${JSON.stringify({ ...v1 })} }]; CWV.tip = null; return camoCaptureBody({}).capture.generations`), [{ instance_id: 'i2', frame_seq: 70 }], 'samples without provenance are not listed');
   pass('calibration: samples carry generation, a change drops views, stale device sessions refused, apply sends the samples\' stamp');
 
   // grip write stamp, jog paths, texts
-  assert.match(html, /grip_pixel_norm: \(st \? camoGripStore\(pt\) : pt\)[^\n]*capture_rotation_deg: camoGripStamp\(\)/, 'graspSetGrip sends capture_rotation_deg');
-  // WASM camera-frame jog (amendment 4: armd's r_end_cam and frame-2 twists stay in the mount frame): exactly one turn
-  const w = vm.createContext({ console });
-  vm.runInContext(`
-    ${['camoRec', 'wjRpyR', 'wjCamR', 'wjHorizFwd', 'wjTwist'].map(fnSource).join('\n')}
-    ${lineFn('camoViewSign')}${lineFn('camoTwistToMount')}
-    var deg = 0; const camoViewDeg = () => deg;
-    var WJ = { caps: { linear_mps: 0.1, angular_rps: 0.5 }, body: { snapshot: { r_end_cam: [[0, -1, 0], [0, 0, -1], [1, 0, 0]] } } };
-    const viewActive = () => true, wjSimpleTurn = () => false, wjBaseAxis = () => ({ x: 0, y: 0, zSign: 1 });
-    // what the page sends: wjTwist, then the frame-2 conversion at the call site
-    var send = (v, tcp, d, rec) => { deg = d; WJ.body.snapshot.r_end_cam = rec; let { frame, tw } = wjTwist(v, tcp); if (frame === 2) tw = camoTwistToMount(tw); return { frame, tw: tw.map((x) => x + 0) }; };
-  `, w);
-  const W = (c) => JSON.parse(JSON.stringify(vm.runInContext(c, w)));
-  const rec = [[0, -1, 0], [0, 0, -1], [1, 0, 0]], tcp = [0.25, 0, 0.2, 0, Math.PI / 2, 0];
-  const near = (a, b, msg) => assert.ok(a.every((x, i) => Math.abs(x - b[i]) < 1e-12), msg + ' ' + JSON.stringify([a, b]));
-  // no r_end_cam: the twist is in camera-frame terms; image-left at 180 = mount-right (one turn), at 0 unchanged
-  const left0 = W(`send({ x: 0, y: 1, z: 0, p: 0, r: 0 }, null, 0, null)`), left180 = W(`send({ x: 0, y: 1, z: 0, p: 0, r: 0 }, null, 180, null)`);
-  assert.equal(left0.frame, 2);
-  near(left180.tw, [-left0.tw[0], -left0.tw[1], left0.tw[2], -left0.tw[3], -left0.tw[4], left0.tw[5]], 'image-left at 180 = turned once');
-  const look0 = W(`send({ x: 0, y: 0, z: 0, p: 1, r: 1 }, null, 0, null)`), look180 = W(`send({ x: 0, y: 0, z: 0, p: 1, r: 1 }, null, 180, null)`);
-  near(look180.tw, [0, 0, 0, -look0.tw[3], -look0.tw[4], 0], 'look rates turned once');
-  // with r_end_cam: lift is world up (no turn), forward along the optical axis (no turn), image-left turned once
-  const lift0 = W(`send({ x: 0, y: 0, z: 1, p: 0, r: 0 }, ${JSON.stringify(tcp)}, 0, ${JSON.stringify(rec)})`);
-  const lift180 = W(`send({ x: 0, y: 0, z: 1, p: 0, r: 0 }, ${JSON.stringify(tcp)}, 180, ${JSON.stringify(rec)})`);
-  near(lift180.tw, lift0.tw, 'world-up lift: same mount twist at 0 and 180');
-  const fl0 = W(`send({ x: 1, y: 1, z: 0, p: 0, r: 0 }, ${JSON.stringify(tcp)}, 0, ${JSON.stringify(rec)})`);
-  const fl180 = W(`send({ x: 1, y: 1, z: 0, p: 0, r: 0 }, ${JSON.stringify(tcp)}, 180, ${JSON.stringify(rec)})`);
-  near(fl180.tw, [-fl0.tw[0], -fl0.tw[1], fl0.tw[2], 0, 0, 0], 'image-left turned once, forward kept');
-  // a second turn would cancel: with deg 360 nothing turns
-  near(W(`send({ x: 0, y: 1, z: 0, p: 0, r: 0 }, null, 360, null)`).tw, left0.tw, '360 = none');
-  assert.match(html, /if \(frame === 2 && typeof camoTwistToMount === 'function'\) tw = camoTwistToMount\(tw\)/);
-  assert.match(html, /rem: s \* rad \* ls/, 'look taps steer in the image frame');
-  assert.match(html, /let wp = inp\.v\.p \* ls, wr = inp\.v\.r \* ls/, 'continuous look steers in the image frame');
-  assert.doesNotMatch(html, /frame: 'camera'/, 'the page sends no move_relative(frame="camera") (armd converts that one)');
-  assert.match(html, /CFG\.view\.Rec = typeof camoRec !== 'function' \? R : camoViewReady\(\) \? camoRec\(R, camoViewDeg\(\)\) : null/, 'browser-IK view jog: one conversion (imageDeg - mount stamp), null unless ready');
+  assert.doesNotMatch(html, /frame: 'camera'/, 'the page sends no move_relative(frame="camera")');
   assert.match(html, /const errWhy = \(code\) => \(code === 'CAMERA_ORIENTATION_UNSUPPORTED' && typeof camoUnsupportedWhy === 'function' \? camoUnsupportedWhy\(\)/);
   assert.match(html, /id="camo-banner" role="alert"/);
   const enGrp = html.slice(html.indexOf('/* Camera image orientation (ux-spec'));
   assert.doesNotMatch(enGrp.slice(0, enGrp.indexOf('});')), /'camo\.state\.(mirrored|flipped)': '(mirrored|flipped)'/, 'no enum spellings as labels');
   assert.match(html, /st\.className = 'calib-live vh'; txt = camoProgressText\(v\)/, 'progress stays in the live region while applying');
-  pass('grip write stamp, WASM jog: one turn at 180 / none at 0 (amendment 4), browser jog one conversion, flipped UNSUPPORTED text, alert banner, labels, progress live region');
+  pass('flipped UNSUPPORTED text, alert banner, labels, progress live region');
 
   // --- 5. CO-D2: camera-view jog fence, unconfirmed calibration, translated errors ---
   const r5 = vm.createContext({ console, assert, JSON, Promise });
   vm.runInContext(`
-    ${['camoDeg', 'camoGripMap', 'camoViewReady', 'camoCandidates', 'camoCandidatesSame', 'camoPost', 'camoConfirm'].map(fnSource).join('\n')}
+    ${['camoDeg', 'camoViewReady', 'camoMismatch', 'camoViewChanged'].map(fnSource).join('\n')}
+    ${lineFn('camoCalRot')}${lineFn('camoJogWhy')}
     ${constSource('CAMO_PATH')}
     var avail = true; const camoAvail = () => avail;
     var CAMO = { srv: { state: 'ready', applied: 'deg180', effective: 'deg180', code: null, generation: { instance_id: 'i2', frame_seq: 5 } }, apply: null };
@@ -407,58 +367,61 @@ async function opFlow(unlock) {
   assert.equal(R5(`return camoViewReady()`), true, 'ready generation at 180');
   for (const [c, why] of [
     [`CAMO.srv.state = 'restarting'`, 'restarting'], [`CAMO.srv.applied = null`, 'applied null'], [`CAMO.srv.applied = 'mirrored'`, 'mirrored'],
-    [`CAMO.apply = { target: 0 }`, 'apply in progress'], [`CAMO.srv.code = 'CALIBRATION_ORIENTATION_UNCONFIRMED'`, 'unconfirmed'],
+    [`CAMO.apply = { target: 0 }`, 'apply in progress'], [`CAMO.srv.calibration_rotation = 0`, 'calibration made at 0, image at 180'],
     [`CAMO.srv.generation = { instance_id: null, frame_seq: null }`, 'no generation yet']]) {
     assert.equal(R5(`const keep = JSON.stringify([CAMO.srv, CAMO.apply]); ${c}; const r = camoViewReady(); [CAMO.srv, CAMO.apply] = JSON.parse(keep); return r`), false, why);
   }
   assert.equal(R5(`avail = false; CAMO.srv.state = 'failed'; const r = camoViewReady(); avail = true; CAMO.srv.state = 'ready'; return r`), true, 'no capability: camera-view jog as before');
-  // camMountNow: Rec null unless ready, else turned once
+  assert.equal(R5(`CAMO.srv.calibration_rotation = 180; const r = camoViewReady(); CAMO.srv.calibration_rotation = undefined; return r`), true, 'calibration at the image orientation');
+  assert.equal(R5(`CAMO.srv.calibration_rotation = null; const r = camoViewReady(); CAMO.srv.calibration_rotation = undefined; return r`), true, 'no calibration');
+  assert.equal(R5(`CAMO.srv.calibration_rotation = 0; const r = camoJogWhy(); CAMO.srv.calibration_rotation = undefined; return r`), 'camo.mm.jog');
+  assert.equal(R5(`CAMO.srv.state = 'restarting'; const r = camoJogWhy(); CAMO.srv.state = 'ready'; return r`), 'camo.jog.off');
+  // camMountNow: Rec null unless ready, else the mount as is (no turn)
   const cm = vm.createContext({ console });
   vm.runInContext(`
     var CFG = { view: { camFlip: false, camRotDeg: 0, qEndCam: null, Rec: 'x' } }; var ready = true;
     const VIK = { camMount: () => [[1, 0, 0], [0, 1, 0], [0, 0, 1]] }; const toModel6 = (q) => q; const restJoints = () => [];
-    const camoViewReady = () => ready; const camoViewDeg = () => 180;
-    ${fnSource('camoRec')}
+    const camoViewReady = () => ready;
     ${constSource('camMountNow')}
   `, cm);
-  assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext('camMountNow(); CFG.view.Rec', cm))).map((r) => r.map((x) => x + 0)), [[-1, 0, 0], [0, -1, 0], [0, 0, 1]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext('camMountNow(); CFG.view.Rec', cm))), [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 'ready: the mount as is');
   assert.equal(vm.runInContext('ready = false; camMountNow(); CFG.view.Rec', cm), null, 'not ready: Rec null');
-  // browser-IK path refuses on null (tap and stick), WASM guard and active gesture refuse
-  assert.match(html, /if \(!CFG\.view\.Rec\) \{ toast\(t\('camo\.jog\.off'\), 'warn'\); return; \}/, 'browser IK tap refuses');
-  assert.match(html, /if \(!CFG\.view\.Rec\) \{ C\.wq = \[0, 0\]; if \(motion\) \{ cartSync\(pos\); C\.tailUntil = 0; C\.status = 'blocked'; C\.msg = 'camo\.jog\.off'; return; \} \}/, 'browser IK stick refuses');
-  assert.match(html, /if \(viewActive\(\) && typeof camoViewReady === 'function' && !camoViewReady\(\)\) \{ wjEnd\('stopped'\); wjReason\('camo\.jog\.off'\); return; \}/, 'WASM active gesture ends');
+  // both jog paths refuse with the reason
+  assert.match(html, /if \(!CFG\.view\.Rec\) \{ toast\(t\(typeof camoJogWhy === 'function' \? camoJogWhy\(\) : 'camo\.jog\.off'\), 'warn'\); return; \}/, 'browser IK tap refuses');
+  assert.match(html, /if \(!CFG\.view\.Rec\) \{ C\.wq = \[0, 0\]; if \(motion\) \{ cartSync\(pos\); C\.tailUntil = 0; C\.status = 'blocked'; C\.msg = typeof camoJogWhy === 'function' \? camoJogWhy\(\) : 'camo\.jog\.off'; return; \} \}/, 'browser IK stick refuses');
+  assert.match(html, /if \(viewActive\(\) && typeof camoViewReady === 'function' && !camoViewReady\(\)\) \{ wjEnd\('stopped'\); wjReason\(camoJogWhy\(\)\); return; \}/, 'WASM active gesture ends');
   const wg = vm.createContext({ console });
   vm.runInContext(`
     ${fnSource('wjGuard')}
     var WJ = { load: 'ready', endedAt: null, modelRev: 1 }; var S = { leaseGeneration: 1, epoch: 1, ws: { readyState: 1 }, presetRunning: false };
     const leaseModalOrPending = () => false, isLive = () => true, obsFresh = () => true, canMove = () => true, gcOn = () => false, wjStopOutstanding = () => false;
-    var view = true, ready = false; const viewActive = () => view; const camoViewReady = () => ready;
+    var view = true, ready = false, why = 'camo.mm.jog'; const viewActive = () => view; const camoViewReady = () => ready; const camoJogWhy = () => why;
     var o = { model_rev: 1, jog_gen: 1, stop_generation: 1 };
   `, wg);
-  assert.equal(vm.runInContext('wjGuard(o)', wg), 'camo.jog.off', 'WASM view jog refuses while not ready');
+  assert.equal(vm.runInContext('wjGuard(o)', wg), 'camo.mm.jog', 'WASM view jog refuses with the reason');
   assert.equal(vm.runInContext('ready = true; wjGuard(o)', wg), '');
   assert.equal(vm.runInContext('ready = false; view = false; wjGuard(o)', wg), '', 'base frame (Expert) still moves');
-  assert.match(html, /const ls = typeof camoViewSign === 'function' \? camoViewSign\(\) : 1; \/\/ look in the image frame\n  let wp = v\.p \* ls, wr = v\.r \* ls;/, 'browser-IK look stick in the image frame');
-  assert.match(html, /C\.wq\[ax === 'p' \? 0 : 1\] \+= ls \* s \* n \/ DEG/, 'browser-IK look taps in the image frame');
-  pass('CO-D2 jog fence: camoViewReady, camMountNow null unless ready, both jog paths refuse; browser-IK look in the image frame');
+  // a view change drops pending browser-IK goals / look queue and running WASM gestures / taps (review 3)
+  assert.deepEqual(R5(`globalThis.C = { T: 'T', Tg: 'goal', wq: [0.1, 0.2], tailUntil: 9 }; const ended = []; globalThis.WJ = { state: 'Active', tap: null }; globalThis.wjEnd = (c) => ended.push(c); globalThis.wjClearTap = () => ended.push('tap');
+    camoViewChanged(); const a = [C.Tg, C.wq, C.tailUntil, ended.slice()]; WJ.state = 'Idle'; WJ.tap = {}; camoViewChanged(); return [a, ended]`),
+    [['T', [0, 0], 0, ['stopped']], ['stopped', 'tap']]);
+  assert.match(html, /if \(img !== CAMO\.imgDeg\) \{ const first = CAMO\.imgDeg === 0; CAMO\.imgDeg = img; camMountNow\(\); if \(!first\) camoViewChanged\(\); \}/);
+  pass('jog fence: camoViewReady (incl. calibration mismatch), Rec null unless ready, both jog paths refuse with the reason, view change drops goals/gestures');
 
-  // unconfirmed calibration: the two candidate grip points, confirm with operator retry
-  assert.deepEqual(R5(`return camoCandidates()`).map((c) => [c.n, c.rot, c.p.map((x) => +x.toFixed(6))]), [[1, 180, [0.3, 0.8]], [2, 0, [0.7, 0.2]]]);
-  assert.equal(R5(`return camoCandidatesSame(camoCandidates())`), false);
-  assert.equal(R5(`GR.setup.grip_pixel_norm = [0.5, 0.5]; const r = camoCandidatesSame(camoCandidates()); GR.setup.grip_pixel_norm = [0.3, 0.8]; return r`), true, 'centre: undecidable, recalibrate only');
-  await vm.runInContext(`replies.push({ status: 403, body: { code: 'OPERATOR_REQUIRED' } }, { status: 200, body: {} }); camoConfirm(0)`, r5);
-  assert.deepEqual(R5(`return [calls, dialogs, gets, toasts]`), [[['/api/v1/vision/orientation/confirm', { calibration_rotation: 0 }], ['/api/v1/vision/orientation/confirm', { calibration_rotation: 0 }]], 1, 1, ['camo.unc.ok']]);
-  await vm.runInContext(`unlock = false; calls.length = 0; replies.push({ status: 403, body: { code: 'OPERATOR_REQUIRED' } }); camoConfirm(180)`, r5);
-  assert.deepEqual(R5(`return [calls.length, CAMO.uncErr]`), [1, 'OPERATOR_REQUIRED'], 'Cancel: not sent again, reason shown');
-  // view + gate + banner wiring
-  run(`reset('deg180', 1); snap('deg180', 1, { code: 'CALIBRATION_ORIENTATION_UNCONFIRMED' }); assert.equal(view().state, 'unconfirmed');`);
-  assert.match(html, /if \(CAMO\.srv\.code === 'CALIBRATION_ORIENTATION_UNCONFIRMED'\) return t\('camo\.unc\.gate'\)/);
-  assert.match(html, /CALIBRATION_ORIENTATION_UNCONFIRMED: 'camo\.unc\.gate'/);
-  pass('unconfirmed calibration: state, two candidate markers (or recalibrate only), confirm {calibration_rotation} with operator retry, gate');
+  // CO-D3 mismatch: state, gate text, banner, actions, 409 mapping
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration_rotation: 0 }); const v = view(); assert.equal(v.state, 'mismatch'); assert.equal(v.cal, 0); assert.equal(v.cur, 180);`);
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration_rotation: 180 }); assert.equal(view().state, 'idle');`);
+  run(`reset('deg0', 1); snap('deg0', 1, { calibration_rotation: null }); assert.equal(view().state, 'idle');`);
+  run(`reset('deg180', 1); snap('deg180', 1, { calibration_rotation: 0 }); ev({ type: 'select', deg: 0 }); assert.equal(view().state, 'pending', 'the user can still choose');`);
+  assert.match(html, /if \(camoMismatch\(\)\) return t\('camo\.mm\.gate'/);
+  assert.match(html, /CALIBRATION_ORIENTATION_MISMATCH: 'camo\.mm\.gate'/);
+  assert.match(html, /camoBtn\(t\('camo\.mm\.back', \{ a \}\), \(\) => camoApply\(v\.cal\), 'btn', 'camo-mm-back'\)/, 'Turn image back to {a}');
+  assert.match(html, /camoBtn\(t\('camo\.mm\.recal'\)[^\n]*cwOpen\(true\)/, 'Recalibrate camera opens the wizard');
+  pass('calibration mismatch: state from calibration_rotation vs the image, gate, 409 mapping, Recalibrate / Turn image back');
 
   // every contract code has words in both languages (restart and write errors are never shown as raw codes)
   for (const c of ['INVALID_CAMERA_ORIENTATION', 'OPERATOR_REQUIRED', 'MOTION_BUSY', 'CAMERA_ORIENTATION_BUSY', 'VISION_UNAVAILABLE', 'CAMERA_CONFIG_WRITE_FAILED',
-    'CAMERA_CONFIG_DURABILITY_UNKNOWN', 'VISION_BUSY', 'VISION_RESTART_TIMEOUT', 'CONNECTION', 'VISION_TOO_OLD', 'CALIBRATION_ORIENTATION_UNCONFIRMED', 'other']) {
+    'CAMERA_CONFIG_DURABILITY_UNKNOWN', 'VISION_BUSY', 'VISION_RESTART_TIMEOUT', 'CONNECTION', 'VISION_TOO_OLD', 'CALIBRATION_ORIENTATION_MISMATCH', 'other']) {
     assert.equal((html.match(new RegExp(`'camo\\.e\\.${c}': '`, 'g')) || []).length, 2, 'EN + ZH camo.e.' + c);
   }
   assert.match(html, /function camoErrText\(code\) \{ const k = 'camo\.e\.' \+ code; return I18N\.zh\[k\] !== undefined \? t\(k\) : t\('camo\.e\.other', \{ c: code \}\); \}/);
