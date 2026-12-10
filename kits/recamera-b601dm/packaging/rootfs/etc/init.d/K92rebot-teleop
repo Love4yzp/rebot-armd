@@ -949,9 +949,8 @@ start_vision() {
 # (`armd camera-conf set-rotation`: mirror 0, flip 0, other lines kept, atomic). armd's cockpit
 # and the console's Device page change camera.conf directly, so the console value is written
 # only when it changed since it was last written (CAMERA_ROTATION_MARK); a first-seen 0 (the
-# default every console save stores) is only recorded. Sets CAMERA_CONF_CHANGED=1 on a write.
+# default every console save stores) is only recorded.
 apply_console_camera_rotation() {
-    CAMERA_CONF_CHANGED=0
     if [ "$CAMERA_ROTATION_INVALID" = 1 ]; then
         echo "[rebot-teleop] camera.rotation must be 0 or 180; $CAMERA_CONF unchanged"
         return 0
@@ -966,7 +965,6 @@ apply_console_camera_rotation() {
     fi
     if "$DAEMON" camera-conf set-rotation "$CAMERA_ROTATION" --path "$CAMERA_CONF"; then
         echo "$CAMERA_ROTATION" > "$CAMERA_ROTATION_MARK.tmp" && mv -f "$CAMERA_ROTATION_MARK.tmp" "$CAMERA_ROTATION_MARK"
-        CAMERA_CONF_CHANGED=1
         echo "[rebot-teleop] camera image rotation set to $CAMERA_ROTATION (console setting)"
         logger -t "$NAME" "camera image rotation set to $CAMERA_ROTATION (console setting)" 2>/dev/null || true
     else
@@ -1029,7 +1027,7 @@ launch_armd() {
         else
             unset ARMD_OPERATOR_PIN
         fi
-        ARMD_APP_CONFIG="$CONFIG_JSON" start-stop-daemon -S -b -m -p "$PIDFILE" -a /bin/sh -- -c 'log=$1; shift; exec "$@" >>"$log" 2>&1' sh "$LOGFILE" "$DAEMON" "$@"
+        ARMD_CAMERA_ORIENTATION=on ARMD_APP_CONFIG="$CONFIG_JSON" start-stop-daemon -S -b -m -p "$PIDFILE" -a /bin/sh -- -c 'log=$1; shift; exec "$@" >>"$log" 2>&1' sh "$LOGFILE" "$DAEMON" "$@"
     )
 }
 
@@ -1097,7 +1095,9 @@ start() {
                 logger -t "$NAME" "hotspot off takes effect after reboot" 2>/dev/null || true
             fi
             apply_console_camera_rotation
-            if [ "$CAMERA_CONF_CHANGED" = 1 ]; then restart_vision || true; else start_vision; fi
+            # armd is alive: it sees the camera.conf edit and restarts rebot-vision when no camera
+            # work runs (never under a running grasp)
+            start_vision
             apply_rt_priorities
             if [ "$APP_ENABLED" = 1 ] && [ -n "$APP_NAME" ] && ! app_pid >/dev/null; then start_app || true; fi
             register_active_app || true
