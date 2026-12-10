@@ -32,6 +32,14 @@ std::string fmt(double v) {
 
 }  // namespace
 
+int pose_rotation(const Intrinsics& in) {
+    if (in.capture_rotation_deg != kNoCaptureRotation) return in.capture_rotation_deg;
+    const auto& c = in.cam;
+    const bool centred = std::fabs(c.cx - kIntrinsicsWidth / 2.0) <= 1.0 && std::fabs(c.cy - kIntrinsicsHeight / 2.0) <= 1.0;
+    const bool undistorted = c.k1 == 0 && c.k2 == 0 && c.k3 == 0 && c.p1 == 0 && c.p2 == 0;
+    return centred && undistorted ? kNoCaptureRotation : 0;
+}
+
 bool parse_intrinsics_put(const std::string& body, const Intrinsics& current, Intrinsics& out,
                           uint64_t& expected_revision, std::string& field, std::string& message) {
     const nlohmann::json j = nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false);

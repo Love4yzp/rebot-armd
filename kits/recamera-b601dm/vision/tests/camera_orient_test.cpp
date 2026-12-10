@@ -70,7 +70,17 @@ int main() {
     CHECK(std::string(effective_orientation(latched_camera_orientation())) == "mirrored");
     CHECK(!pose_valid(0) && !pose_valid(180) && !pose_valid(-1));  // mirrored: no pose, also unstamped
     latch_vi_orientation(true, true);              // 180°
-    CHECK(pose_valid(180) && !pose_valid(0) && pose_valid(kNoCaptureRotation));  // unstamped: any orientation
+    CHECK(pose_valid(180) && !pose_valid(0) && pose_valid(kNoCaptureRotation));  // unstamped preset: any orientation
+    {   // fix6 5: an unstamped record is orientation-free only when it is preset / retired
+        Intrinsics preset;
+        preset.cam.cx = 320.4; preset.cam.cy = 179.7;  // centre within 1 px, no distortion
+        CHECK(pose_rotation(preset) == kNoCaptureRotation && pose_valid(pose_rotation(preset)));
+        Intrinsics legacy = preset;  // a calibration from before the stamp: off-centre, distorted
+        legacy.cam.cx = 318.2; legacy.cam.k1 = 0.05;
+        CHECK(pose_rotation(legacy) == 0 && !pose_valid(pose_rotation(legacy)));
+        legacy.capture_rotation_deg = 180;
+        CHECK(pose_rotation(legacy) == 180 && pose_valid(pose_rotation(legacy)));
+    }
     latch_vi_orientation(false, false);
     CHECK(pose_valid(0) && !pose_valid(180) && pose_valid(kNoCaptureRotation));
 

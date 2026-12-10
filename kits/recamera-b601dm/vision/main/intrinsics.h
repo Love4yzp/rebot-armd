@@ -38,6 +38,11 @@ struct Intrinsics {
  * On error: false, `field` = the offending key ("" for a body that is not a JSON object),
  * `message` = a sentence naming it.
  */
+/** The rotation `pose_valid` checks for `in`: its stamp; unstamped preset / retired intrinsics
+ *  (principal point at the image centre within 1 px, no distortion) kNoCaptureRotation (poses at
+ *  0 and 180); an unstamped calibrated record (from before the stamp) 0. */
+int pose_rotation(const Intrinsics& in);
+
 bool parse_intrinsics_put(const std::string& body, const Intrinsics& current, Intrinsics& out,
                           uint64_t& expected_revision, std::string& field, std::string& message);
 
