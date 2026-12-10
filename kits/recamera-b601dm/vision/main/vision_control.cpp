@@ -957,7 +957,7 @@ static nlohmann::json intrinsics_json(const IntrinsicsState& s) {
     const aruco::CameraModel& c = s.in.cam;
     return {{"fx", c.fx}, {"fy", c.fy}, {"cx", c.cx}, {"cy", c.cy}, {"k1", c.k1}, {"k2", c.k2},
             {"p1", c.p1}, {"p2", c.p2}, {"k3", c.k3}, {"width", kIntrinsicsWidth}, {"height", kIntrinsicsHeight},
-            {"marker_size", s.in.marker_size}, {"capture_rotation_deg", s.in.capture_rotation_deg}, {"revision", s.revision},
+            {"marker_size", s.in.marker_size}, {"capture_rotation_deg", s.in.capture_rotation_deg < 0 ? nlohmann::json() : nlohmann::json(s.in.capture_rotation_deg)}, {"revision", s.revision},
             {"overridden_by_cli", s.overridden_by_cli}, {"config_path", s.config_path}};
 }
 

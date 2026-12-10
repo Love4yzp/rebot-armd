@@ -15,13 +15,17 @@ namespace rv {
 constexpr int kIntrinsicsWidth = 640;
 constexpr int kIntrinsicsHeight = 360;
 
+/** `Intrinsics::capture_rotation_deg` without a stamp. */
+constexpr int kNoCaptureRotation = -1;
+
 /** Intrinsics at kIntrinsicsWidth x kIntrinsicsHeight and the marker side (m). */
 struct Intrinsics {
     aruco::CameraModel cam;
     double marker_size = 0.05;
     /** Image rotation (0 / 180, camera.conf) the intrinsics were calibrated in, written by armd's
-     *  calibration transaction; ArUco poses are reported only while it equals the image. */
-    int capture_rotation_deg = 0;
+     *  calibration transaction; ArUco poses are reported only while it equals the image.
+     *  kNoCaptureRotation: no stamp (never calibrated, or retired): poses at any orientation. */
+    int capture_rotation_deg = -1;
 };
 
 /**

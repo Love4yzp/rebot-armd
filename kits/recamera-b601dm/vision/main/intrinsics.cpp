@@ -126,8 +126,8 @@ bool merge_intrinsics_config(const std::string& existing, const Intrinsics& in, 
     j["p2"] = c.p2;
     j["k3"] = c.k3;
     j["marker_size"] = in.marker_size;
-    // written only for 180: a file calibrated at 0° keeps its keys
-    if (in.capture_rotation_deg != 0) j["capture_rotation_deg"] = in.capture_rotation_deg;
+    // the stamp as armd wrote it (0 or 180); no stamp: no key
+    if (in.capture_rotation_deg != kNoCaptureRotation) j["capture_rotation_deg"] = in.capture_rotation_deg;
     else j.erase("capture_rotation_deg");
     out = j.dump(2) + "\n";
     return true;

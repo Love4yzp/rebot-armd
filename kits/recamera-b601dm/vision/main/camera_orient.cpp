@@ -110,7 +110,10 @@ uint64_t note_delivered_frame() {
 
 uint64_t delivered_frames() { return g_frames.load(); }
 
-bool pose_valid(int captured) { return effective_rotation(latched_camera_orientation()) == (captured == 180 ? 180 : 0); }
+bool pose_valid(int captured) {
+    const int eff = effective_rotation(latched_camera_orientation());  // -1: mirrored / flipped
+    return eff >= 0 && (captured < 0 || eff == captured);
+}
 
 CameraOrientation latched_camera_orientation() {
     std::lock_guard<std::mutex> lock(g_mu);

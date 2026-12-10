@@ -86,7 +86,7 @@ struct Config {
     std::string model_kind_str = "auto";    // "auto", "detect", "segment", "obb"
     rv::Catalogue catalogue;  // vision.json "models" and "ion_*_mb", plus the startup models
     std::vector<rv::ManifestEntry> manifest;  // models.tsv (or compiled-in mirror)
-    int intrinsics_rotation = 0;  // vision.json capture_rotation_deg: image rotation the intrinsics were calibrated in
+    int intrinsics_rotation = -1;  // vision.json capture_rotation_deg (0 / 180); -1: no stamp
     bool intrinsics_cli = false;  // --fx..--k3 or --marker-size given: PUT /api/calibration/intrinsics refused
     bool verbose = false;
 } g_cfg;

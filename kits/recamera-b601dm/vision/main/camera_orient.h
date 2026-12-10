@@ -53,7 +53,8 @@ uint64_t note_delivered_frame();
 /** Frames counted by note_delivered_frame. */
 uint64_t delivered_frames();
 
-/** ArUco pose is valid: intrinsics calibrated in `captured` (0 / 180) match the latched image. */
+/** ArUco pose is valid: intrinsics calibrated in `captured` (0 / 180) match the latched image; an
+ *  unstamped record (`captured` < 0: never calibrated or retired) is valid at 0 and 180. */
 bool pose_valid(int captured);
 
 /** The latched orientation (rotation 0: the VI bits are final). */

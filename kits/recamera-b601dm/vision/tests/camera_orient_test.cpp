@@ -68,23 +68,27 @@ int main() {
     latch_vi_orientation(true, false);
     CHECK(same(latched_camera_orientation(), true, false, 0) && delivered_frames() == 0);
     CHECK(std::string(effective_orientation(latched_camera_orientation())) == "mirrored");
-    CHECK(!pose_valid(0) && !pose_valid(180));  // mirrored: no pose
+    CHECK(!pose_valid(0) && !pose_valid(180) && !pose_valid(-1));  // mirrored: no pose, also unstamped
     latch_vi_orientation(true, true);              // 180°
-    CHECK(pose_valid(180) && !pose_valid(0));
+    CHECK(pose_valid(180) && !pose_valid(0) && pose_valid(kNoCaptureRotation));  // unstamped: any orientation
     latch_vi_orientation(false, false);
-    CHECK(pose_valid(0) && !pose_valid(180));
+    CHECK(pose_valid(0) && !pose_valid(180) && pose_valid(kNoCaptureRotation));
 
-    // PUT /api/calibration/intrinsics carries the capture rotation; vision.json keeps it only for 180
+    // PUT /api/calibration/intrinsics carries the capture rotation (armd: 0 or 180; a retire sends
+    // none); vision.json keeps the stamp as written, no key without one
     const std::string put = R"({"fx":820,"fy":818,"cx":331,"cy":170.5,"k1":0,"k2":0,"p1":0,"p2":0,"k3":0,)"
                             R"("width":640,"height":360,"expected_revision":0)";
     Intrinsics cur, in;
     uint64_t rev = 0;
     std::string field, msg, out, err;
-    CHECK(parse_intrinsics_put(put + "}", cur, in, rev, field, msg) && in.capture_rotation_deg == 0);
+    CHECK(parse_intrinsics_put(put + "}", cur, in, rev, field, msg) && in.capture_rotation_deg == kNoCaptureRotation);
+    CHECK(parse_intrinsics_put(put + R"(,"capture_rotation_deg":0})", cur, in, rev, field, msg) && in.capture_rotation_deg == 0);
     CHECK(parse_intrinsics_put(put + R"(,"capture_rotation_deg":180})", cur, in, rev, field, msg) && in.capture_rotation_deg == 180);
     CHECK(!parse_intrinsics_put(put + R"(,"capture_rotation_deg":90})", cur, in, rev, field, msg) && field == "capture_rotation_deg");
     CHECK(merge_intrinsics_config("{}", in, out, err) && nlohmann::json::parse(out)["capture_rotation_deg"] == 180);
     in.capture_rotation_deg = 0;
+    CHECK(merge_intrinsics_config(out, in, out, err) && nlohmann::json::parse(out)["capture_rotation_deg"] == 0);
+    in.capture_rotation_deg = kNoCaptureRotation;  // retired
     CHECK(merge_intrinsics_config(out, in, out, err) && !nlohmann::json::parse(out).contains("capture_rotation_deg"));
 
     if (g_fail) {
