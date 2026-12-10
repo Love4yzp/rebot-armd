@@ -191,11 +191,12 @@ async fn a_camera_frame_move_is_refused_when_the_camera_view_changes_during_plan
 async fn an_apply_whose_camera_cannot_place_the_grip_point_resets_it() {
     let mut r = rig().await;
     armd::camera_orientation::set_gate_for_test(0);
-    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
+    let cap = json!({"orientation": 0, "generations": [{"instance_id": "sim", "frame_seq": 1}]});
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", { let mut b = apply_body(false); b["capture"] = cap.clone(); b }).await;
     let placed = reply["grasp"]["grip_pixel_norm"].clone();
     assert_ne!(placed, json!([0.5, 0.5]), "the -15° mount places the grip point: {reply}");
     // v8 (-38°): the point under the jaws is outside the image; the old calibration's point is not kept (fix5 G)
-    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body_q(false, v8_q())).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", { let mut b = apply_body_q(false, v8_q()); b["capture"] = cap; b }).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     assert_eq!(reply["grasp"]["grip_pixel_norm"], json!([0.5, 0.5]), "{reply}");
 }

@@ -558,6 +558,11 @@ async fn calibration_samples_must_be_of_the_ready_camera_or_a_session_stored_in_
     r.settle().await;
     // the stamped session admits its views after the restart; the unstamped ones do not
     assert_eq!(cap(json!({"orientation": 0, "generations": [g("i1"), g("i2")]})).unwrap(), 0);
+    // the exact stored sample only (fix6 2): another frame of that camera start, or none, is refused
+    assert_eq!(code(cap(json!({"orientation": 0, "generations": [{"instance_id": "i1", "frame_seq": 99}]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
+    assert_eq!(code(cap(json!({"orientation": 0, "generations": [{"instance_id": "i1"}]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
+    // no capture at all: refused at 0° too
+    assert_eq!(code(co::capture_rotation_of_samples(json!({}).as_object().unwrap(), &co::view().unwrap()).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(code(cap(json!({"orientation": 0, "generations": [g("i7"), g("i2")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(code(cap(json!({"orientation": 0, "generations": [g("i5")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
 }

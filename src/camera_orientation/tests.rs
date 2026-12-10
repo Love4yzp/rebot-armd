@@ -152,8 +152,10 @@ fn calibration_capture_without_a_recorded_instance_is_stale() {
     assert_eq!(refused(serde_json::json!({"rotation_deg": 180, "generations": [g("a")]})), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(refused(serde_json::json!({"rotation_deg": 0, "generations": []})), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(refused(serde_json::json!({"rotation_deg": 0, "generations": [{"frame_seq": 1}]})), "CALIBRATION_CAPTURE_STALE");
-    // an older client without `capture`: accepted only while the camera is at 0°
+    // an older client without `capture`: accepted only without the service (fix6 2)
     assert_eq!(capture_rotation_of_samples(&serde_json::Map::new(), &view().unwrap()).unwrap(), 0);
+    set_gate_for_test(0);
+    assert!(capture_rotation_of_samples(&serde_json::Map::new(), &view().unwrap()).is_err());
     set_gate_for_test(180);
     assert!(capture_rotation_of_samples(&serde_json::Map::new(), &view().unwrap()).is_err());
     disable_gate();

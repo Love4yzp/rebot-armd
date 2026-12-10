@@ -128,13 +128,15 @@ fn capture_orientation(body: &Map<String, Value>) -> Option<u16> {
     (all_ready && !views.is_empty()).then_some(v.rotation_deg)
 }
 
-/// The armd-persisted image orientation of the stored session whose views name `instance`; None
-/// when the session has no record (unknown: stored without provenance or before the record).
-pub fn orientation_of_instance(dir: &Path, instance: &str) -> Option<u16> {
+/// The armd-persisted image orientation of the stored session with a view of exactly this sample
+/// (`generation.instance_id` and `generation.frame_seq`); None when no session has it or the
+/// session has no record (unknown: stored without provenance or before the record).
+pub fn orientation_of_sample(dir: &Path, instance: &str, frame_seq: u64) -> Option<u16> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     read_metas(dir).iter().filter_map(|m| m.get("id").and_then(Value::as_str)).find_map(|id| {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(data_path(dir, id)).ok()?).ok()?;
-        let names = v.get("views")?.as_array()?.iter().any(|w| w.pointer("/generation/instance_id").and_then(Value::as_str) == Some(instance));
+        let names = v.get("views")?.as_array()?.iter().any(|w| w.pointer("/generation/instance_id").and_then(Value::as_str) == Some(instance)
+            && w.pointer("/generation/frame_seq").and_then(Value::as_u64) == Some(frame_seq));
         names.then(|| v.get("orientation").and_then(Value::as_u64).and_then(|r| u16::try_from(r).ok())).flatten()
     })
 }

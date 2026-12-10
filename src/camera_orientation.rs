@@ -421,9 +421,10 @@ pub fn stamp_capture(
 /// Capture orientation of a calibration apply (its record): `capture`
 /// `{orientation, generations: [{instance_id, frame_seq}]}` lists every contributing sample. The
 /// orientation must be the current image's; a sample of the ready instance is of it, a sample of
-/// another instance must come from a stored session whose armd-persisted orientation is the same
-/// (`crate::calibration_sessions::orientation_of_instance`); anything else is 409
-/// `CALIBRATION_CAPTURE_STALE`. Without `capture` (older clients) only a 0° image is accepted.
+/// another instance must be that exact sample (instance, frame_seq) in a stored session whose
+/// armd-persisted orientation is the same (`crate::calibration_sessions::orientation_of_sample`);
+/// anything else is 409 `CALIBRATION_CAPTURE_STALE`. With the service, an apply without `capture`
+/// is refused at any orientation; without it (feature off) the static view's rotation is used.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Value>, v: &CamView) -> Result<u16, crate::supervisor::ArmError> {
     let stale = |en: &str, zh: &str| crate::supervisor::ArmError::Detailed {
@@ -431,7 +432,8 @@ pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Va
         details: Box::new(serde_json::json!({ "message_zh": zh })),
     };
     let Some(cap) = body.get("capture") else {
-        return if v.rotation_deg == 0 { Ok(0) } else {
+        // feature on: every apply names its samples, at any orientation (fix6 2)
+        return if !gate_active() { Ok(v.rotation_deg) } else {
             Err(stale("The views do not say which camera image orientation they were captured in. Capture them again.",
                 "这些视图没有记录采集时的画面方向，请重新采集。"))
         };
@@ -446,7 +448,10 @@ pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Va
         let inst = g.get("instance_id").and_then(serde_json::Value::as_str);
         let ok = match inst {
             Some(i) if v.instance_id.as_deref() == Some(i) || v.instance_id.is_none() => true,
-            Some(i) => crate::calibration_sessions::orientation_of_instance(&crate::calibration_sessions::default_dir(), i) == Some(v.rotation_deg),
+            // a sample of an earlier camera start: that exact sample (instance and frame_seq) must be
+            // in a stored session whose armd record is this orientation
+            Some(i) => g.get("frame_seq").and_then(serde_json::Value::as_u64).is_some_and(|seq|
+                crate::calibration_sessions::orientation_of_sample(&crate::calibration_sessions::default_dir(), i, seq) == Some(v.rotation_deg)),
             None => false,
         };
         if !ok {
