@@ -716,6 +716,7 @@ function cwRender() {
     body.appendChild(md);
     p(t(cwFine() ? 'cw.mode.fine.hint' : 'cw.mode.camera.hint'), 'cwiz-mode-hint');
     p(t('cw.board.hint'));
+    if (typeof camoWizardCue === 'function') camoWizardCue(body);
     const box = cwEl('div', 'cwiz-board'); box.innerHTML = CW.boardSvg(cwBoard()); body.appendChild(box);
     const field = (label, id, val, step) => {
       const d = cwEl('label', 'cwiz-field'); d.appendChild(cwEl('span', '', label));
@@ -748,6 +749,7 @@ function cwRender() {
   } else if (CWZ.step === 'place' || CWZ.step === 'move') {
     if (CWZ.step === 'move') p(t('cw.f.move.hint', { n: cwFinePoses(0), v: cwFineAccepted(0) }), 'cwiz-lead');
     p(t(CWZ.step === 'move' ? 'cw.f.move.do' : cwFine() ? 'cw.f.place.hint' : 'cw.place.hint'));
+    if (CWZ.step === 'place' && typeof camoWizardCue === 'function') camoWizardCue(body);
     const n = cwLiveCount(), why = cwBootWhy(n), se = CWZ.search, searching = !!(se && se.running), gc = cwGcBusy();
     body.appendChild(cwEl('div', 'calib-live mono' + (n >= CW.GATES.minMarkers ? ' ok' : ''), t('cw.place.live', { n })));
     // three ways to bring the camera onto the board

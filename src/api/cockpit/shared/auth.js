@@ -26,6 +26,7 @@ function opReasonKey(path, body) {
   if (p === 'op.renew') return 'op.why.renew';
   if (p === '/api/v1/vision/models' || p === '/api/v1/vision/detector') return 'op.why.models';
   if (p === '/api/v1/vision/mode' || p === '/api/v1/vision/subscribe') return 'op.why.vision';
+  if (p === '/api/v1/vision/orientation' || p === '/api/v1/vision/orientation/restart') return 'op.why.camo';
   if (p === '/api/v1/mode/gravity_comp') return 'op.why.gc';
   if (p === '/api/v1/safety/clear_fault') return S.state === 'EStop' ? 'op.why.estop' : hasCarriedOverMotorErrors() ? 'op.why.motor_err' : 'op.why.fault';
   if (/^\/api\/v1\/(detection|vision)\//.test(p) || p === '/api/v1/grasp/measure') return 'op.why.det';
@@ -41,7 +42,8 @@ function opReasonKey(path, body) {
 // Run again after the unlock: only these user-initiated, repeatable requests; never a motion.
 function opCanRetry(path, body) {
   return (path === '/api/v1/mode/gravity_comp' && !!body && body.enable === true)
-    || path === '/api/v1/detection/trigger' || path === '/api/v1/vision/depth' || path === '/api/v1/vision/models' || path === '/api/v1/vision/detector' || path === '/api/v1/safety/clear_fault' || path === '/api/v1/calibration/apply';
+    || path === '/api/v1/detection/trigger' || path === '/api/v1/vision/depth' || path === '/api/v1/vision/models' || path === '/api/v1/vision/detector' || path === '/api/v1/safety/clear_fault' || path === '/api/v1/calibration/apply'
+    || path === '/api/v1/vision/orientation' || path === '/api/v1/vision/orientation/restart';
 }
 /* Ask for the operator PIN because `path` was refused (or is about to be: a [data-op] control). Resolves true
    after an unlock, false on cancel. opt.retry: the dialog says the action continues after the unlock (default:

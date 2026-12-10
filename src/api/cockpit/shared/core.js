@@ -256,10 +256,12 @@ const EC_KEYS = {
   VISION_DOWN: 'ec.vision_down', VISION_TIMEOUT: 'ec.vision_timeout', MODEL_NOT_LOADED: 'vm.noyolo', COMMAND_TIMEOUT: 'err.cmdtimeout',
   VISION_BUSY: 'ec.vision_busy', ION_BUDGET: 'ec.ion_budget', MODEL_NOT_FOUND: 'ec.model_nf',
   MODEL_SWITCH_FAILED: 'ec.model_switch_failed', MODEL_SWITCH_REFUSED: 'ec.model_switch_refused', UNSUPPORTED: 'ec.unsupported',
+  CAMERA_ORIENTATION_UNSUPPORTED: 'camo.grasp.off',
 };
 const errWhy = (code) => (EC_KEYS[code] ? t(EC_KEYS[code]) : '');
 function toast(msg, kind = '', code = '', opts = null) {
   const op = code === 'OPERATOR_REQUIRED';
+  if (code === 'CAMERA_ORIENTATION_UNSUPPORTED' && !(opts && opts.act) && typeof camoOpen === 'function') opts = { ...(opts || {}), act: { label: t('camo.open'), fn: () => camoOpen() } };
   // the operator dialog is open and already says why
   if (op && typeof opIsOpen === 'function' && opIsOpen()) return null;
   const box = $('toasts');

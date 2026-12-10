@@ -210,6 +210,7 @@ async function graspGo() {
   if (!s || GR.sending) return;
   const inv = graspSelectedInvalid();
   if (inv) { toast(inv.reason, 'err'); renderGrasp(); return; }
+  if (typeof camoRefuse === 'function' && camoRefuse()) return;
   if (!armUi.allows('grasp')) { armRefusal('grasp', armUi.why('grasp')); renderGrasp(); return; } // the button is hidden too
   if (isLocked()) { toast(lockReason(), 'err'); flashLock(); return; }
   if (leaseModalOrPending()) return;
@@ -267,6 +268,7 @@ function renderGrasp() {
   const mg = $('meas-go');
   mg.hidden = !!run || !measOk;
   mg.disabled = GR.sending || !GR.sel || MS.state === 'running' || MS.state === 'starting';
+  if (typeof camoGateGrasp === 'function') camoGateGrasp(); // mirrored image or camera restarting: grasp and measure off
   if (run) {
     const ph = run.phase || 'start';
     const txt = ph === 'centring' && run.iteration != null && run.error_px != null
@@ -384,7 +386,7 @@ function msOpen() {
   msRender();
 }
 async function msStart() {
-  if (MS.state !== 'confirm' || !MS.sel) return;
+  if (MS.state !== 'confirm' || !MS.sel || (typeof camoRefuse === 'function' && camoRefuse())) return;
   MS.state = 'starting'; msRender();
   const b = MS.sel.box.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000);
   try {

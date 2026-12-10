@@ -452,7 +452,7 @@ function renderDetToggle() {
   // A disabled button gets no hover events, so the tooltip lives on the wrapper.
   wrap.title = t('det.tip.' + key);
   btn.setAttribute('aria-label', t('det.tip.' + key));
-  btn.disabled = btn.disabled || DET.snap;
+  btn.disabled = btn.disabled || DET.snap || (typeof camoApplying === 'function' && camoApplying());
   // simple mode: the HUD chip mirrors the Detect state and opens the recognition popover
   const vis = $('btn-vis');
   if (vis) {
@@ -467,7 +467,7 @@ function renderDetToggle() {
   const trig = $('btn-trigger');
   if (trig) {
     setText(trig, t(DET.snap ? 'det.trig.busy' : 'det.trig'));
-    trig.disabled = !DET.avail || DET.busy || DET.snap;
+    trig.disabled = !DET.avail || DET.busy || DET.snap || (typeof camoApplying === 'function' && camoApplying());
     trig.classList.toggle('busy', DET.snap);
     trig.title = t('det.trig.tip');
   }
