@@ -152,8 +152,9 @@ function graspIou(a, b) {
 }
 // Follow the selected box across frames: same label, best IoU, or nearest centre within 8 % of the image.
 function graspTrack() {
-  const s = GR.sel;
+  const s = GR.sel, g = S.detections && S.detections.gen; // box and camera generation move together (fix 7: 9)
   if (!s || !S.detections) return;
+  if (g && s.gen && g.instance_id != null && s.gen.instance_id != null && g.instance_id !== s.gen.instance_id) { GR.sel = null; return; } // camera restarted
   const c = [(s.box[0] + s.box[2]) / 2, (s.box[1] + s.box[3]) / 2];
   let best = null, score = 0;
   for (const d of S.detections) {
@@ -163,7 +164,7 @@ function graspTrack() {
     const sc = iou > 0.3 ? 1 + iou : dist < 0.08 ? 1 - dist : 0;
     if (sc > score) { score = sc; best = { b, d }; }
   }
-  if (best) { s.box = best.b; s.score = best.d.score; s.seenAt = performance.now(); }
+  if (best) { s.box = best.b; s.score = best.d.score; s.seenAt = performance.now(); s.gen = g || null; }
 }
 function graspDraw(g, rect, fresh) {
   if (fresh) graspTrack();
