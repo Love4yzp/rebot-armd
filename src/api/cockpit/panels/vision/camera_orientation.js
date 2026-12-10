@@ -517,10 +517,12 @@ function camoSessionStale(s) {
   const rot = (v) => Number(v.generation ? v.generation.rotation_deg : s.capture_rotation_deg) || 0;
   return s.views.some((v) => rot(v) !== camoImageDeg());
 }
-// calibration apply: the samples' orientation (never the page's current one) and their generations
+// calibration apply: the views' orientation (never the page's current one) and their generations. armd requires one
+// vision instance across the listed generations; the fingertip snapshot is not a view (a session loaded from the device
+// has an older instance than a live fingertip capture), so it is checked here by orientation only (camoCalibGuard).
 function camoCaptureBody(body) {
   if (!camoAvail() || !body || typeof CWZ === 'undefined') return body;
-  const gens = camoCalibSamples().map(([g]) => g).filter(Boolean);
+  const gens = CWZ.views.map((v) => v.generation).filter(Boolean);
   if (!gens.length) return body;
   const uniq = [...new Map(gens.map((g) => [g.instance_id + ':' + g.frame_seq, { instance_id: g.instance_id, frame_seq: g.frame_seq }])).values()];
   return { ...body, capture: { rotation_deg: Number(gens[0].rotation_deg) || 0, generations: uniq } };

@@ -331,6 +331,10 @@ async function opFlow(unlock) {
   // apply body: the samples' orientation, never the current one
   assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify({ ...v1, rotation_deg: 0 })} }, { generation: ${JSON.stringify({ ...v1, rotation_deg: 0, frame_seq: 71 })} }]; CWV.tip = null; return camoCaptureBody({ K: 1 })`),
     { K: 1, capture: { rotation_deg: 0, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', frame_seq: 71 }] } });
+  // a session loaded from the device (old instance) + a live fingertip capture: only the views' generations are listed
+  // (armd refuses generations of more than one instance)
+  assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify({ ...v1, instance_id: 'old', rotation_deg: 0 })}, loaded: true }]; CWV.tip = { ok: true }; CWV.generation = ${JSON.stringify({ ...v1, rotation_deg: 0 })}; return camoCaptureBody({}).capture.generations`),
+    [{ instance_id: 'old', frame_seq: 70 }]);
   assert.match(html, /return \{ markers, G: calGripper\(pos\), [^\n]*generation: camoFrameGen\(data\)/, 'views carry their generation');
   assert.match(html, /CWV\.generation = camoFrameGen\(null, r\.headers\)/, 'fingertip snapshots carry their generation');
   pass('calibration: samples carry generation, a change drops views, stale device sessions refused, apply sends the samples\' stamp');
