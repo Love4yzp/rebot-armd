@@ -92,6 +92,11 @@ OPERATOR_PIN=""
 TOOL_PATH=""
 TOOL_URL=""
 CONFIG_JSON="/userdata/local/apps/$NAME.config.json"
+# Camera image orientation, shared with the reCamera console and armd (CAM_MIRROR/CAM_FLIP/CAM_ROTATION)
+CAMERA_CONF=/userdata/local/camera.conf
+# Last console setting camera.rotation written to CAMERA_CONF (see apply_console_camera_rotation)
+CAMERA_ROTATION_MARK=/userdata/rebot-teleop/camera_rotation.console
+CAMERA_ROTATION=""
 
 # config_shell_vars <config.json>: shell assignments for the settings in the file, each value
 # quoted with shlex.quote (the output is eval'ed; a value cannot run commands). python3 >= 3.3.
@@ -138,6 +143,10 @@ try:
     pin = str(sec.get('operator_pin', '') or '').strip()
     if re.fullmatch(r'[0-9]{4,12}', pin): put('OPERATOR_PIN', pin)
     elif pin: put('OPERATOR_PIN_INVALID', '1')
+    cam = cfg.get('camera', {}) if isinstance(cfg.get('camera'), dict) else {}
+    rot = str(cam.get('rotation', '') if cam.get('rotation') is not None else '').strip()
+    if rot in ('0', '180'): put('CAMERA_ROTATION', rot)
+    elif rot: put('CAMERA_ROTATION_INVALID', '1')
 except Exception:
     pass
 " "$1"
@@ -936,6 +945,75 @@ start_vision() {
     return 0
 }
 
+# Console setting camera.rotation (0 | 180) -> CAMERA_CONF, written by armd's canonical writer
+# (`armd camera-conf set-rotation`: mirror 0, flip 0, other lines kept, atomic). armd's cockpit
+# and the console's Device page change camera.conf directly, so the console value is written
+# only when it changed since it was last written (CAMERA_ROTATION_MARK); a first-seen 0 (the
+# default every console save stores) is only recorded. Sets CAMERA_CONF_CHANGED=1 on a write.
+apply_console_camera_rotation() {
+    CAMERA_CONF_CHANGED=0
+    if [ "$CAMERA_ROTATION_INVALID" = 1 ]; then
+        echo "[rebot-teleop] camera.rotation must be 0 or 180; $CAMERA_CONF unchanged"
+        return 0
+    fi
+    [ -n "$CAMERA_ROTATION" ] || return 0
+    LAST=$(cat "$CAMERA_ROTATION_MARK" 2>/dev/null)
+    [ "$LAST" = "$CAMERA_ROTATION" ] && return 0
+    mkdir -p "$(dirname "$CAMERA_ROTATION_MARK")" 2>/dev/null
+    if [ -z "$LAST" ] && [ "$CAMERA_ROTATION" = 0 ]; then
+        echo 0 > "$CAMERA_ROTATION_MARK.tmp" && mv -f "$CAMERA_ROTATION_MARK.tmp" "$CAMERA_ROTATION_MARK"
+        return 0
+    fi
+    if "$DAEMON" camera-conf set-rotation "$CAMERA_ROTATION" --path "$CAMERA_CONF"; then
+        echo "$CAMERA_ROTATION" > "$CAMERA_ROTATION_MARK.tmp" && mv -f "$CAMERA_ROTATION_MARK.tmp" "$CAMERA_ROTATION_MARK"
+        CAMERA_CONF_CHANGED=1
+        echo "[rebot-teleop] camera image rotation set to $CAMERA_ROTATION (console setting)"
+        logger -t "$NAME" "camera image rotation set to $CAMERA_ROTATION (console setting)" 2>/dev/null || true
+    else
+        echo "[rebot-teleop] could not write $CAMERA_CONF; camera image orientation unchanged"
+    fi
+    return 0
+}
+
+# PIDs of running rebot-vision processes (the camera holders), from /proc.
+vision_holder_pids() {
+    for d in /proc/[0-9]*; do
+        [ "$(readlink "$d/exe" 2>/dev/null | sed 's/ (deleted)$//')" = "$VISION_DAEMON" ] || continue
+        proc_alive "${d#/proc/}" && echo "${d#/proc/}"
+    done
+    return 0
+}
+
+# Restart rebot-vision so the camera re-reads camera.conf (armd runs this after an image
+# orientation change; ARMD_VISION_RESTART_CMD). The old camera holder must have exited before
+# the new one starts: start_vision returns early while a loop runs, and stop_vision can return
+# while rebot-vision still releases the camera. Exit 1 when it does not exit in time (armd then
+# reports the restart as failed).
+restart_vision() {
+    stop_rt_settle
+    stop_vision
+    if VPID=$(vision_pid); then
+        echo "[rebot-teleop] rebot-vision loop (PID: $VPID) did not stop; rebot-vision not restarted"
+        return 1
+    fi
+    w=0
+    while [ "$w" -lt "${VISION_STOP_TICKS:-40}" ] && [ -n "$(vision_holder_pids)" ]; do sleep 0.25; w=$((w + 1)); done
+    HOLDERS=$(vision_holder_pids)
+    if [ -n "$HOLDERS" ]; then
+        echo "[rebot-teleop] rebot-vision (PID $HOLDERS) did not exit; not restarted"
+        logger -t "$NAME" "restart-vision: rebot-vision $HOLDERS did not exit" 2>/dev/null || true
+        return 1
+    fi
+    # VPSS needs a moment to release the camera, as the console waits between apps
+    sleep 2
+    start_vision
+    if VPID=$(vision_pid); then
+        echo "[rebot-teleop] rebot-vision restarted (PID: $VPID)"
+        return 0
+    fi
+    return 1
+}
+
 # Start armd in the background. A configured operator PIN reaches armd only as ARMD_OPERATOR_PIN in
 # its environment (the subshell keeps it away from vision and the user program), never on the
 # command line, which every process can read in /proc/<pid>/cmdline.
@@ -1016,7 +1094,8 @@ start() {
                 echo "[rebot-teleop] hotspot off takes effect after reboot"
                 logger -t "$NAME" "hotspot off takes effect after reboot" 2>/dev/null || true
             fi
-            start_vision
+            apply_console_camera_rotation
+            if [ "$CAMERA_CONF_CHANGED" = 1 ]; then restart_vision || true; else start_vision; fi
             apply_rt_priorities
             if [ "$APP_ENABLED" = 1 ] && [ -n "$APP_NAME" ] && ! app_pid >/dev/null; then start_app || true; fi
             register_active_app || true
@@ -1127,6 +1206,7 @@ start() {
     # 停止旧版本遗留的 go2rtc（视频已改由摄像头 WebSocket 直出）
     stop_video
 
+    apply_console_camera_rotation
     start_vision
     apply_rt_priorities
     if [ "$APP_ENABLED" = 1 ] && [ -n "$APP_NAME" ]; then start_app || true; fi
@@ -1308,6 +1388,7 @@ case "$1" in
     register) register_active_app; exit $? ;;
     start-vision) start_vision; exit $? ;;
     stop-vision) stop_rt_settle; stop_vision; exit $? ;;
+    restart-vision) lock || exit 1; restart_vision; exit $? ;;
     rt-priorities) apply_rt_priorities; [ "$2" = "--settle" ] && start_rt_settle; exit 0 ;;
     rt-priorities-settle) rt_priorities_settle; exit 0 ;;
     app-start) start_app "$2"; exit $? ;;
@@ -1315,7 +1396,7 @@ case "$1" in
     app-status) app_status; exit $? ;;
     app-logs) app_logs "$2"; exit $? ;;
     ap-guard) ap_guard "$2" "$3"; exit 0 ;;
-    *) echo "Usage: $0 {start|stop|restart|status|register|start-vision|stop-vision|rt-priorities [--settle]|ap-guard|app-start [name]|app-stop|app-status|app-logs [n]}"; exit 1 ;;
+    *) echo "Usage: $0 {start|stop|restart|status|register|start-vision|stop-vision|restart-vision|rt-priorities [--settle]|ap-guard|app-start [name]|app-stop|app-status|app-logs [n]}"; exit 1 ;;
 esac
 
 exit 0
