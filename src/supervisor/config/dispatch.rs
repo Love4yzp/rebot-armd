@@ -3,10 +3,31 @@
 #[allow(unused_imports)]
 use super::super::*;
 
+/// Heap-allocated future of a config dispatch (see [`ArmSupervisor::dispatch_config_request`]).
+pub type ConfigDispatch<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    crate::rt_core::requests::config::ConfigReply,
+                    crate::rt_core::requests::config::ConfigError,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
 impl ArmSupervisor {
     /// Routes one [`ConfigRequest`] through the active single owner (`Legacy` write lock or
     /// `Executor` `MaintenanceOp::Config`) using the identical owner-side handler.
-    pub async fn dispatch_config_request(
+    ///
+    /// The returned future is boxed: the unboxed state machine holds several `ConfigRequest`
+    /// copies (~18 KiB unoptimized) and a long caller (motor zero, MIT, calibration) awaiting it
+    /// at many sites kept one stack temporary per site, ~2 MiB in one debug poll frame.
+    pub fn dispatch_config_request(&self, req: crate::rt_core::requests::config::ConfigRequest) -> ConfigDispatch<'_> {
+        Box::pin(self.dispatch_config_request_unboxed(req))
+    }
+
+    async fn dispatch_config_request_unboxed(
         &self,
         req: crate::rt_core::requests::config::ConfigRequest,
     ) -> Result<
@@ -66,7 +87,15 @@ impl ArmSupervisor {
     ///
     /// Retries `ConfigError::OwnerQueueFull` with short bounded backoff while the owner is
     /// still alive; returns immediately on any non-backpressure outcome or `OwnerStopped`.
-    pub async fn dispatch_config_request_reliable(
+    /// Boxed like [`Self::dispatch_config_request`].
+    pub fn dispatch_config_request_reliable<'a>(
+        &'a self,
+        build_req: impl FnMut() -> crate::rt_core::requests::config::ConfigRequest + Send + 'a,
+    ) -> ConfigDispatch<'a> {
+        Box::pin(self.dispatch_config_request_reliable_unboxed(build_req))
+    }
+
+    async fn dispatch_config_request_reliable_unboxed(
         &self,
         mut build_req: impl FnMut() -> crate::rt_core::requests::config::ConfigRequest,
     ) -> Result<
@@ -95,7 +124,12 @@ impl ArmSupervisor {
     /// token or `ConfigCandidate`) with guaranteed retry across transient `OwnerQueueFull`.
     /// When the executor queue is full, `MaintClient::call_config_retryable_async` returns the
     /// exact untouched `ConfigRequest` so ownership is never lost.
-    pub async fn dispatch_config_request_owned_reliable(
+    /// Boxed like [`Self::dispatch_config_request`].
+    pub fn dispatch_config_request_owned_reliable(&self, req: crate::rt_core::requests::config::ConfigRequest) -> ConfigDispatch<'_> {
+        Box::pin(self.dispatch_config_request_owned_reliable_unboxed(req))
+    }
+
+    async fn dispatch_config_request_owned_reliable_unboxed(
         &self,
         mut req: crate::rt_core::requests::config::ConfigRequest,
     ) -> Result<
