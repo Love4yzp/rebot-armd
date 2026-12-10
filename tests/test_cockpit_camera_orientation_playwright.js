@@ -91,18 +91,18 @@ function makeFake() {
   f.restart = () => { f.state = 'restarting'; f.code = null; f.applied = null; f.deadline = Date.now() + 40000; clearTimeout(f.timer); if (!f.hold) f.timer = setTimeout(f.finish, f.restartMs); };
   f.release = () => { f.hold = false; f.finish(); };
   f.rev = async () => f.revision;
+  f.retires = 0;
+  f.retire = () => { f.retires++; f.cal = null; return 'b' + f.retires; }; // WS /api/v1/calibration/retire (amendment 9)
   // a change in the reCamera console (supervisor): the app restarts
   f.external = (patch) => { Object.assign(f, patch); f.revision++; f.source = 'external'; f.changed_at_ms = Date.now(); f.restart(); };
   f.post = (p, body) => {
     f.posts.push([p, body]);
     if (f.forced.length) return f.forced.shift();
-    if (p.endsWith('/retire_calibration')) { f.cal = null; return { status: 200, body: { backup_id: 'b' + Date.now() } }; }
     if (p.endsWith('/restart')) { f.restart(); return { status: 202, body: { revision: f.revision, state: 'restarting', deadline_ms: f.deadline } }; }
     if (body.rotation !== 0 && body.rotation !== 180) return { status: 400, body: { code: 'INVALID_CAMERA_ORIENTATION', message: 'rotation 0 or 180' } };
     if (f.action) return { status: 409, body: { code: 'MOTION_BUSY', kind: f.action.kind, message: 'an action is running' } };
     // CO-D4 R4: a calibration exists -> turning retires it (flag required); turning back to its orientation does not
-    if (f.cal && body.rotation !== f.cal.o && body.retire_calibration !== true) return { status: 409, body: { code: 'CALIBRATION_WOULD_BE_RETIRED', message: 'turning removes the camera calibration' } };
-    if (f.cal && body.retire_calibration === true) f.cal = null;
+    if (f.cal && body.rotation !== f.cal.o) return { status: 409, body: { code: 'CALIBRATION_WOULD_BE_RETIRED', message: 'turning removes the camera calibration' } };
     if (f.state === 'restarting') return { status: 409, body: { code: 'CAMERA_ORIENTATION_BUSY', message: 'apply in progress' } };
     if (!f.mirror && !f.flip && f.rotation === body.rotation && f.state === 'ready') return { status: 200, body: { revision: f.revision, state: 'ready' } };
     f.mirror = 0; f.flip = 0; f.rotation = body.rotation; f.revision++; f.source = 'armd'; f.changed_at_ms = Date.now(); f.restart();
@@ -291,6 +291,16 @@ const OBS_PATCH = () => {
     get onmessage() { return super.onmessage; }
   }
   window.WebSocket = W;
+  // fake mode: the WS command /api/v1/calibration/retire is answered here (the mock armd does not have it)
+  const send = N.prototype.send;
+  W.prototype.send = function (data) {
+    let j = null; try { j = JSON.parse(data); } catch (_) {}
+    if (j && j.type === 'command' && j.path === '/api/v1/calibration/retire' && window.__camoFakeRetire) {
+      window.__camoFakeRetire().then((id) => { const ev = new MessageEvent('message', { data: JSON.stringify({ type: 'command_ack', request_id: j.request_id, epoch_id: j.epoch_id, backup_id: id }) }); if (this.onmessage) this.onmessage(ev); });
+      return;
+    }
+    return send.call(this, data);
+  };
 };
 
 async function openCockpit(browser, front, fake, { width = 1280, lang = 'en', cap = true } = {}) {
@@ -300,6 +310,7 @@ async function openCockpit(browser, front, fake, { width = 1280, lang = 'en', ca
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message || String(e)));
   await page.addInitScript(OBS_PATCH);
+  if (!fake.real) await page.exposeFunction('__camoFakeRetire', async () => fake.retire());
   await page.goto(`http://127.0.0.1:${front.port}/?video=/fake-cam.png`);
   // the fake's state goes to the page at 10 Hz (the observation patch reads it)
   const sync = setInterval(() => { page.evaluate((v) => { window.__camo = v; }, { obs: cap && !fake.real ? fake.ws() : null, action: fake.action }).catch(() => {}); }, 100);
@@ -468,10 +479,17 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     fake.cal = { o: null };
     await waitFor(page, () => !document.getElementById('camo-mm-back') && document.getElementById('camo-mm-recal'), null, 10000);
     assert.equal(await text(page, '#camo-banner-open'), want('mmBannerU'));
-    // Remove camera calibration and recalibrate: POST retire_calibration, then the wizard opens
+    // Remove camera calibration and recalibrate: the WS command /api/v1/calibration/retire needs control of the arm: the
+    // first tap opens the take-control dialog, the tap after taking control retires and opens the wizard
+    await page.click('#camo-mm-recal');
+    await waitFor(page, () => !document.getElementById('take-modal').hidden);
+    assert.equal(fake.retires, 0, 'nothing retired before taking control');
+    assert.equal(await page.$('#camo-extra .calib-live.err'), null, 'no error text for the take-control dialog');
+    await page.click('#take-confirm');
+    await waitFor(page, () => S.leaseGeneration != null, null, 10000);
     await page.click('#camo-mm-recal');
     await waitFor(page, () => !document.getElementById('cwiz').hidden && document.getElementById('camo-banner').hidden, null, 10000);
-    assert.deepEqual(fake.posts.at(-1), ['/api/v1/vision/orientation/retire_calibration', {}]);
+    assert.equal(fake.retires, 1, 'retired through the WS command');
     assert.ok(await page.evaluate(() => camoViewReady() && Array.isArray(CFG.view.Rec)), 'no calibration: jog available');
     await page.evaluate(() => cwOpen(false));
     // CO-D4 R4: with a calibration, turning the image says it removes the calibration; armd's 409 shows that confirm
@@ -480,12 +498,21 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     await page.evaluate(() => { camoOpen(); camoApply(0); });
     await waitFor(page, () => document.querySelector('.camo-retire'));
     assert.equal(await text(page, '.camo-retire'), want('retire'));
-    assert.deepEqual(fake.posts.at(-1), ['/api/v1/vision/orientation', { rotation: 0 }], 'sent without the flag first');
+    assert.deepEqual(fake.posts.at(-1), ['/api/v1/vision/orientation', { rotation: 0 }], '409 CALIBRATION_WOULD_BE_RETIRED shows the retire confirm');
     await snap('retire');
-    await page.keyboard.press('Escape');
-    await waitFor(page, () => !document.querySelector('.camo-retire'));
-    fake.cal = null;
-    await waitFor(page, () => CAMO.srv.calibration && !CAMO.srv.calibration.present);
+    // Apply: the WS retire first, then the POST (no flag); the image turns to 0° and no mismatch follows
+    const n = fake.posts.length;
+    await page.click('#camo-apply');
+    await waitFor(page, () => document.getElementById('camo-looks'), null, 15000);
+    assert.equal(fake.retires, 2);
+    assert.deepEqual(fake.posts.slice(n), [['/api/v1/vision/orientation', { rotation: 0 }]], 'POST after the retire, no flag');
+    assert.match(await text(page, '#camo-extra'), zh ? /相机标定已删除/ : /camera calibration was removed/);
+    await page.click('#camo-looks');
+    // back to 180° for the rest of the walk (no calibration now: a plain apply)
+    await page.click('#camo-seg button[data-v="180"]');
+    await page.click('#camo-apply');
+    await waitFor(page, () => document.getElementById('camo-looks'), null, 15000);
+    await page.click('#camo-looks');
   }
   // out of order: a GET answered late with the state from before an external save must not win
   fake.getDelay = 1500;
@@ -597,13 +624,20 @@ async function realMismatchScenario(browser, imgs, width, lang) {
     await waitFor(page, () => CAMO.srv.state === 'ready' && CAMO.srv.applied === 'deg0' && !document.getElementById('camo-mm-back'), null, 20000);
     assert.equal(await page.evaluate(() => camoMismatch()), false);
     assert.deepEqual((await fake.get()).calibration, { present: true, orientation: 0 }, 'turning back keeps the calibration');
-    // turning from the cockpit with a calibration: the confirm says it is removed, Apply sends retire_calibration (R4)
+    // turning from the cockpit with a calibration (amendment 9): the confirm says it is removed; Apply = WS
+    // /api/v1/calibration/retire (needs control: the first Apply opens the take-control dialog), then the POST
     await page.evaluate(() => camoSelect(180, true));
     await waitFor(page, () => document.querySelector('.camo-retire'));
     assert.equal(await text(page, '.camo-retire'), want('retire'));
     await page.click('#camo-apply');
+    await waitFor(page, () => !document.getElementById('take-modal').hidden || document.getElementById('camo-looks'), null, 10000);
+    if (!(await page.evaluate(() => document.getElementById('take-modal').hidden))) {
+      await page.click('#take-confirm');
+      await waitFor(page, () => S.leaseGeneration != null && document.getElementById('camo-apply'), null, 10000);
+      await page.click('#camo-apply');
+    }
     await waitFor(page, () => document.getElementById('camo-looks'), null, 20000);
-    assert.deepEqual(fake.posts.at(-1), ['/api/v1/vision/orientation', { rotation: 180, retire_calibration: true }]);
+    assert.deepEqual(fake.posts.at(-1), ['/api/v1/vision/orientation', { rotation: 180 }], 'POST without a flag after the WS retire');
     const g1 = await fake.get();
     assert.deepEqual(g1.calibration, { present: false, orientation: null }, 'calibration retired: ' + JSON.stringify(g1));
     assert.equal(await page.evaluate(() => camoMismatch()), false, 'no mismatch after an armd-initiated change');
@@ -666,12 +700,12 @@ const REAL = process.env.CAMO_REAL === '1';
     }
     for (const [w, l] of process.env.CAMO_MM_ONLY ? [] : [[1280, 'en'], [400, 'en'], [1280, 'zh'], [400, 'zh']]) { // CAMO_MM_ONLY=1: only the real mismatch scenario
       await scenario(browser, port, imgs, w, l, mk);
-      pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, mismatch (+ unknown legacy, retire), retire confirm, VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
+      pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, mismatch (+ unknown legacy, take control + WS retire), retire confirm -> WS retire -> POST, VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
     }
     if (REAL) {
       for (const [w, l] of [[1280, 'en'], [400, 'zh']]) {
         await realMismatchScenario(browser, imgs, w, l);
-        pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it`);
+        pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it (take control, WS retire, POST)`);
       }
       return;
     }
