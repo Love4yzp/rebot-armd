@@ -185,15 +185,18 @@ pass('mixed: mirrored / flipped, fix keeps top and bottom; VISION_TOO_OLD noted'
 run(`reset();
   ev({ type: 'select', deg: 180 });
   snap('deg180', 2, { applied: null, state: 'restarting', changed_at_ms: 1700000000000, source: 'external' });
-  assert.equal(m.pending, null, 'pending dropped');
-  assert.deepEqual(m.out.map((e) => e.toast), ['drop', 'ext']);
+  assert.equal(m.pending, null, 'pending cleared');
+  assert.deepEqual(m.out.map((e) => e.toast), ['ext'], 'the console set the value the user chose: no "not applied"');
   assert.equal(view().state, 'applying', 'external restart shows the camera restarting');
   snap('deg180', 2, { applied: 'deg180', state: 'ready', generation: gen('i2', 1) });
-  let v = view(); assert.equal(v.state, 'ext'); assert.equal(v.dropped, 180);
+  let v = view(); assert.equal(v.state, 'ext'); assert.equal(v.dropped, undefined);
+  // a pending 180 and the console sets a mirrored image: that choice was not applied
+  reset(); ev({ type: 'select', deg: 180 }); snap('mirrored', 2);
+  assert.deepEqual(m.out.map((e) => e.toast), ['drop', 'ext']); assert.equal(m.result.d, 180);
   reset(); snap('deg180', 2); v = view(); assert.equal(v.state, 'ext'); assert.equal(v.cur, 180);
   assert.deepEqual(m.out.map((e) => e.toast), ['ext']);
   reset(); snap('deg0', 2); assert.equal(view().state, 'idle'); assert.equal(m.out.length, 0, 'same orientation: no visible change');`);
-pass('changed elsewhere: segment follows, note, pending dropped (ext.drop), toast');
+pass('changed elsewhere: segment follows, note, ext.drop only when the choice differs from the new value, toast');
 
 run(`applied();
   snap('deg0', 3, { applied: null, state: 'restarting' });
@@ -201,7 +204,10 @@ run(`applied();
   assert.deepEqual(m.out.map((e) => e.toast), ['drop']);
   reset(); ev({ type: 'post', target: 180 }); snap('deg0', 5); ev({ type: 'postOk', revision: 2, state: 'restarting' });
   assert.equal(m.apply, null); assert.equal(m.result.kind, 'drop');
-  reset(); ev({ type: 'post', target: 0 }); ev({ type: 'postOk', revision: 1, state: 'ready' }); assert.equal(view().state, 'idle');`);
+  reset(); ev({ type: 'post', target: 0 }); ev({ type: 'postOk', revision: 1, state: 'ready' }); assert.equal(view().state, 'idle');
+  // our apply superseded by another writer that set the same value: no loss
+  applied(); snap('deg180', 3, { applied: null, state: 'restarting' });
+  assert.equal(m.apply, null); assert.equal(m.result, null); assert.deepEqual(m.out.map((e) => e.toast), ['ext']);`);
 pass('newer revision supersedes ours; 200 already');
 
 // negatives: out-of-order snapshots

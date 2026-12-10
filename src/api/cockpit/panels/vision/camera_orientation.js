@@ -78,10 +78,16 @@ function camoReduce(m, ev) {
       if (s.revision === prev.revision) return m;
       if (a && a.posting) return m; // our POST is in flight: its reply says which revision is ours
       if (a && a.rev != null && s.revision === a.rev) return m;
-      // armd restarted (revision reset) or another writer: a newer revision supersedes ours
-      if (a && a.rev != null) { m.result = { kind: 'drop', d: a.target, at: now }; m.apply = null; m.out.push({ toast: 'drop', d: a.target }); }
+      // armd restarted (revision reset) or another writer: a newer revision supersedes ours. "Not applied" only when
+      // the orientation now differs from what the user chose; the same value set elsewhere is no loss.
+      const lost = (d) => d != null && camoDeg(s.effective) !== d;
+      if (a && a.rev != null) {
+        if (lost(a.target)) { m.result = { kind: 'drop', d: a.target, at: now }; m.out.push({ toast: 'drop', d: a.target }); }
+        m.apply = null;
+      }
       if (s.effective && s.effective !== prev.effective) {
-        if (m.pending != null) { m.out.push({ toast: 'drop', d: m.pending }); m.result = { kind: 'drop', d: m.pending, at: now }; m.pending = null; }
+        if (lost(m.pending)) { m.out.push({ toast: 'drop', d: m.pending }); m.result = { kind: 'drop', d: m.pending, at: now }; }
+        m.pending = null;
         m.note = { d: s.effective, at: s.changed_at_ms || null };
         m.out.push({ toast: 'ext', eff: s.effective, checked: true });
       }
@@ -108,7 +114,10 @@ function camoReduce(m, ev) {
       a.rev = ev.revision != null ? ev.revision : a.restart && m.srv ? m.srv.revision : null; // the restart reply names its revision
       if (ev.deadline_ms != null) a.deadline = ev.deadline_ms;
       if (!a.restart && ev.state === 'ready') { m.apply = null; return m; } // already set: nothing restarts
-      if (m.srv && m.srv.revision != null && a.rev != null && m.srv.revision > a.rev) { m.result = { kind: 'drop', d: a.target, at: now }; m.apply = null; m.out.push({ toast: 'drop', d: a.target }); }
+      if (m.srv && m.srv.revision != null && a.rev != null && m.srv.revision > a.rev) {
+        if (camoDeg(m.srv.effective) !== a.target) { m.result = { kind: 'drop', d: a.target, at: now }; m.out.push({ toast: 'drop', d: a.target }); }
+        m.apply = null;
+      }
       return m;
     }
     case 'postErr': {

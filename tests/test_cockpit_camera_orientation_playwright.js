@@ -436,9 +436,10 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   fake.external({ rotation: 180 });
   await waitFor(page, () => !document.getElementById('camo-apply') && document.querySelector('#toasts .toast'), null, 10000);
   await waitFor(page, () => /180/.test(document.getElementById('camo-now').textContent) && document.getElementById('camo-status').classList.contains('warn'), null, 10000);
-  assert.equal(await text(page, '#camo-status'), want('drop'));
+  assert.ok((await text(page, '#camo-status')).startsWith(want('ext')), 'note: changed elsewhere (the same value the user chose, no "not applied")');
   const toasts = await page.$$eval('#toasts .toast', (xs) => xs.map((x) => x.textContent));
   assert.ok(toasts.some((x) => x.includes(want('ext'))), JSON.stringify(toasts));
+  assert.ok(!toasts.some((x) => x.includes(want('drop'))), 'no "not applied" toast: ' + JSON.stringify(toasts));
   await snap('external');
   if (!fake.real) {
     // CO-D3: the camera calibration was made with the image at 0°, the image is now 180°: no conversion; grasp,
