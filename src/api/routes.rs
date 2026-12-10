@@ -636,7 +636,9 @@ fn matches_template(template: &str, path: &str) -> bool {
 pub(super) fn build_rest_router() -> Router<Arc<ArmSupervisor>> {
     prewarm_registry();
     let mut by_template: BTreeMap<&'static str, MethodRouter<Arc<ArmSupervisor>>> = BTreeMap::new();
-    for entry in REST_ROUTES {
+    // the camera orientation routes exist only with the service (ARMD_CAMERA_ORIENTATION=on)
+    let camera = crate::camera_orientation::enabled();
+    for entry in REST_ROUTES.iter().filter(|e| camera || !e.template.starts_with(crate::camera_orientation::api::PATH)) {
         let mr = (entry.build_method)();
         match by_template.entry(entry.template) {
             std::collections::btree_map::Entry::Vacant(v) => {
