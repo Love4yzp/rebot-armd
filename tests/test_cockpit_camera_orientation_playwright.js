@@ -176,7 +176,7 @@ function makeReal(armdPort, vision, confPath) {
   f.reset = async () => {
     vision.hold = false; vision.failNext = false;
     if (confEff(readConf(confPath)) !== 'deg0') f.external({ mirror: 0, flip: 0, rotation: 0 });
-    for (let i = 0; i < 100; i++) { const g = await get(); if (g.state === 'ready' && g.applied === 'deg0') return; if (g.state === 'failed') vision.restart(); await sleep(200); }
+    for (let i = 0; i < 100; i++) { const g = await get(); if (g.state === 'ready' && g.applied === 'deg0') return; await sleep(200); }
     throw new Error('real armd did not reach deg0 ready: ' + JSON.stringify(await get()));
   };
   return f;
