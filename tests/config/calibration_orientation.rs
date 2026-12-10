@@ -144,6 +144,12 @@ async fn a_retire_leaves_no_staging_and_the_backup_list_names_only_real_backups(
     std::fs::write(r.deps.backup_dir.join("retire-20260101T000000000Z/manifest.json"), "{}").unwrap();
     let v: Value = reqwest::get(format!("http://{}/api/v1/calibration", r.addr)).await.unwrap().json().await.unwrap();
     assert!(v["backups"].as_array().unwrap().iter().all(|b| !b["name"].as_str().unwrap().starts_with("retire-")), "{v}");
+    // never restorable (fix6 8), and removed at the next start
+    let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": "retire-20260101T000000000Z"})).await;
+    assert_eq!((reply["type"].as_str(), reply["code"].as_str()), (Some("command_reject"), Some("BACKUP_NOT_FOUND")), "{reply}");
+    std::env::set_var("ARMD_CALIBRATION_BACKUPS", &r.deps.backup_dir); // own process (nextest)
+    let _ = CalibrationDeps::from_env(None, armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap());
+    assert!(staging_dirs(&r).is_empty(), "{:?}", staging_dirs(&r));
     armd::camera_orientation::disable_gate();
 }
 

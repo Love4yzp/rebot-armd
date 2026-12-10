@@ -48,7 +48,7 @@ mod retire;
 pub use fingerprint::{fingerprint, legacy_fingerprint, x_fingerprint};
 pub use intrinsics::validate_intrinsics;
 pub use retire::{retire_camera_fields, retire_vision_intrinsics};
-pub(crate) use retire::retire_executor_with_guard;
+pub(crate) use retire::{refuse_retire_staging, retire_executor_with_guard};
 
 pub const DEFAULT_PATH: &str = "/userdata/rebot-teleop/calibration.json";
 /// rebot-vision intrinsics route (GET and PUT).
@@ -463,6 +463,7 @@ impl CalibrationDeps {
         let mut d = Self::new(path_from_env(), setup_path, upstream);
         if let Some(b) = std::env::var_os("ARMD_CALIBRATION_BACKUPS") { d.backup_dir = PathBuf::from(b); }
         if let Some(b) = std::env::var_os("ARMD_CALIBRATION_SESSIONS") { d.sessions_dir = PathBuf::from(b); }
+        retire::remove_leftover_staging(&d.backup_dir);
         d
     }
 }
@@ -2474,6 +2475,7 @@ pub async fn restore_executor(
     body: &Value,
     auth: ExecutorCalibAuth,
 ) -> Result<Value, CalibError> {
+    refuse_retire_staging(body)?;
     restore_executor_with_guard(sup, deps, body, auth, None).await
 }
 

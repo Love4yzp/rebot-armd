@@ -13,6 +13,23 @@ use crate::supervisor::ArmSupervisor;
 /// removed when the retire ends).
 pub const STAGING_PREFIX: &str = "retire-";
 
+/// A client restore of a retire staging directory is refused: staging is never a backup
+/// (fix6 8; a crash can leave one until the next start).
+pub(crate) fn refuse_retire_staging(body: &Value) -> Result<(), CalibError> {
+    match body.get("backup").and_then(Value::as_str) {
+        Some(n) if n.starts_with(STAGING_PREFIX) => Err(CalibError::new(404, "BACKUP_NOT_FOUND", format!("{n} is not a backup (GET /api/v1/calibration lists them)"))),
+        _ => Ok(()),
+    }
+}
+
+/// Remove retire staging directories a crash left behind (at startup, before any retire runs).
+pub(crate) fn remove_leftover_staging(backup_dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(backup_dir) else { return };
+    for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_PREFIX)) {
+        if let Err(err) = std::fs::remove_dir_all(e.path()) { tracing::warn!("calibration: leftover retire staging {} not removed: {err}", e.path().display()); }
+    }
+}
+
 /// `/api/v1/calibration/retire`: stage the target ([`stage_retire_target`]), restore it through
 /// the restore transaction (which archives the current calibration: reply `backup_id`), and
 /// remove the staging directory on every outcome (fix5 I).
