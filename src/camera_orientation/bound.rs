@@ -47,7 +47,7 @@ impl Drop for ViewBinding {
 /// A frame of `instance` combined with `view`: Err (`CAMERA_GENERATION_CHANGED: ...`) and the
 /// gate closes when it is another instance's.
 pub fn check_frame(view: &CamView, instance: Option<&str>) -> Result<(), String> {
-    if view.accepts(instance) { Ok(()) } else { Err(foreign(instance)) }
+    if view.accepts(instance) { Ok(()) } else { Err(foreign(view, instance)) }
 }
 
 /// `MacroCtx` check of action `id`: Err `(code, message)` when its view is no longer current.
@@ -67,8 +67,10 @@ pub struct BoundSource {
     inner: Arc<dyn DetectionSource>,
 }
 
-fn foreign(instance: Option<&str>) -> String {
-    super::service::foreign_instance(instance);
+/// A frame of `instance` reached a model bound to `view`: the gate closes only while `view` is
+/// still the ready one (late evidence from an older view never blocks its replacement).
+fn foreign(view: &CamView, instance: Option<&str>) -> String {
+    super::service::foreign_instance(view, instance);
     format!("{}: a frame of another camera start ({}) reached a camera model of this one", super::CODE_GENERATION_CHANGED, instance.unwrap_or("unknown"))
 }
 
@@ -77,7 +79,7 @@ impl BoundSource {
 
     fn frame(&self, f: Option<DetectionFrame>) -> Result<Option<DetectionFrame>, String> {
         match f {
-            Some(fr) if !self.view.accepts(fr.instance_id.as_deref()) => Err(foreign(fr.instance_id.as_deref())),
+            Some(fr) if !self.view.accepts(fr.instance_id.as_deref()) => Err(foreign(&self.view, fr.instance_id.as_deref())),
             other => Ok(other),
         }
     }
@@ -94,7 +96,7 @@ impl DetectionSource for BoundSource {
     fn trigger_markers(&self, pipelines: &'static [&'static str], wait_ms: u64) -> BoxFuture<'_, Result<Option<(DetectionFrame, Vec<crate::mview_stereo::Marker>)>, String>> {
         Box::pin(async move {
             match self.inner.trigger_markers(pipelines, wait_ms).await? {
-                Some((f, _)) if !self.view.accepts(f.instance_id.as_deref()) => Err(foreign(f.instance_id.as_deref())),
+                Some((f, _)) if !self.view.accepts(f.instance_id.as_deref()) => Err(foreign(&self.view, f.instance_id.as_deref())),
                 other => Ok(other),
             }
         })
@@ -103,14 +105,14 @@ impl DetectionSource for BoundSource {
         Box::pin(async move {
             match self.inner.trigger_gray(pipelines, wait_ms).await? {
                 Some(r) if !self.view.accepts(r.frame.instance_id.as_deref().or(r.instance_id.as_deref())) =>
-                    Err(foreign(r.frame.instance_id.as_deref().or(r.instance_id.as_deref()))),
+                    Err(foreign(&self.view, r.frame.instance_id.as_deref().or(r.instance_id.as_deref()))),
                 other => Ok(other),
             }
         })
     }
     fn gray_frame(&self, instance_id: &str, frame_id: u64) -> BoxFuture<'_, Result<GrayFrame, GrayFrameError>> {
         if !self.view.accepts(Some(instance_id)) {
-            let msg = foreign(Some(instance_id));
+            let msg = foreign(&self.view, Some(instance_id));
             return Box::pin(async move { Err(GrayFrameError::Protocol(msg)) });
         }
         self.inner.gray_frame(instance_id, frame_id)

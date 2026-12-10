@@ -467,6 +467,15 @@ async fn a_frame_of_another_instance_never_reaches_a_bound_model_and_stops_the_a
     assert!(co::action_check(4242).is_ok(), "binding ends with the source");
     r.vision.set(|s| s.instance += 1);
     r.settle().await;
+    // late evidence (fix5 H): a model bound to the old view sees a foreign frame after the
+    // replacement became ready; the replacement stays ready
+    let ready = co::view().unwrap();
+    assert_ne!(ready.instance_id, view.instance_id);
+    *src.instance.lock().unwrap() = Some("i77".into());
+    let late = co::bind_action(4243, view.clone(), src.clone());
+    assert!(late.next_frame(None, 0).await.is_err(), "the old model still refuses the frame");
+    assert_eq!(co::view().unwrap(), ready, "the gate did not move");
+    assert_eq!(r.get().await["state"], "ready");
 }
 
 #[tokio::test]

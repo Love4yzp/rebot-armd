@@ -398,9 +398,14 @@ impl Service {
 
     /// A bound source saw a frame of `instance`: when it is not the ready generation the gate
     /// closes now (no wait for the monitor).
-    pub fn foreign(&self, instance: Option<&str>) {
+    /// A frame of `instance` reached a camera model of `view`. The gate closes only while the
+    /// instance of `view` is still the ready one: delayed evidence from an older view never blocks
+    /// the instance that replaced it.
+    pub fn foreign(&self, view: &super::CamView, instance: Option<&str>) {
         let mut st = self.lock();
         if st.ready.as_ref().map(|g| g.0.as_str()) == instance && instance.is_some() { return; }
+        let ready = st.ready.as_ref().map(|g| g.0.as_str());
+        if ready.is_none() || ready != view.instance_id.as_deref() { return; }
         tracing::warn!("camera orientation: frame of instance {instance:?} outside the ready generation; camera geometry closed");
         let was_ready = st.ready.as_ref().map(|g| g.0.clone());
         st.close(Phase::Restarting);
@@ -720,8 +725,8 @@ pub fn enabled_from_env() -> bool { std::env::var("ARMD_CAMERA_ORIENTATION").as_
 pub fn enabled() -> bool { enabled_from_env() || installed().is_some() }
 
 /// [`Service::foreign`] on the installed service.
-pub(super) fn foreign_instance(instance: Option<&str>) {
-    if let Some(s) = installed() { s.foreign(instance); }
+pub(super) fn foreign_instance(view: &super::CamView, instance: Option<&str>) {
+    if let Some(s) = installed() { s.foreign(view, instance); }
 }
 
 // ---- process-wide service ----
