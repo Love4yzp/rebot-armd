@@ -150,6 +150,14 @@ async function startVision(confPath) {
   v.release = () => { v.hold = false; if (!v.up) v.come(); };
   const srv = http.createServer((req, res) => {
     if (req.url === '/restart' && req.method === 'POST') { v.restart(); res.end('ok\n'); return; }
+    // detection frames (armd proxies /api/v1/detection/trigger and /latest here): stamped per delivered frame
+    if (req.url.startsWith('/api/trigger') || req.url.startsWith('/api/results/latest')) {
+      if (!v.up) { res.writeHead(503); res.end(); return; }
+      const seq = v.seq++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: true, instance_id: 'i' + v.inst, frame_seq: seq, frame_id: seq + 1, ts_ms: Date.now(), age_ms: 0, width: 640, height: 360, mode: 'yolo', boxes: [], detections: [] }));
+      return;
+    }
     if (req.url === '/api/status') {
       if (!v.up) { res.writeHead(503); res.end(); return; }
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -231,7 +239,8 @@ async function startFront(armdPort, fake, imgs) {
         const r = fake.post(u.pathname, JSON.parse(String(body) || '{}'));
         return json(res, r.status, r.body);
       }
-      if (u.pathname.startsWith('/api/v1/detection/') || u.pathname.startsWith('/api/v1/vision/')) return json(res, 200, { enabled: false, mode: 'off', available: {} });
+      const realDet = fake.real && (u.pathname === '/api/v1/detection/trigger' || u.pathname === '/api/v1/detection/latest'); // through armd to the fake vision
+      if (!realDet && (u.pathname.startsWith('/api/v1/detection/') || u.pathname.startsWith('/api/v1/vision/'))) return json(res, 200, { enabled: false, mode: 'off', available: {} });
       const up = http.request({ host: '127.0.0.1', port: armdPort, method: req.method, path: req.url, headers: req.headers }, (ur) => {
         if (u.pathname === '/api/v1/observation/schema' && ur.statusCode === 200 && !fake.real) {
           const b = []; ur.on('data', (c) => b.push(c));
@@ -372,6 +381,12 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     const o = await page.evaluate(() => S.obs.camera_orientation);
     for (const k of ['effective', 'applied', 'revision', 'state', 'code', 'generation', 'deadline_ms']) assert.ok(o && k in o, 'observation field ' + k + ': ' + JSON.stringify(o));
     assert.ok(o.generation.instance_id && Number.isSafeInteger(o.generation.frame_seq) && o.applied === 'deg180', 'new generation reported: ' + JSON.stringify(o));
+    assert.ok(Number.isSafeInteger(o.seq), 'observation carries seq (amendment 5): ' + JSON.stringify(o));
+    // a detection frame through armd's proxy carries the vision instance and frame_seq; the box body sends them
+    const det = await page.evaluate(async () => { const d = await detTriggerReq(1500, ['yolo']); return { gen: camoFrameGen(d), body: camoGenBody(camoFrameGen(d)), cur: CAMO.srv.generation }; });
+    assert.equal(det.gen.instance_id, det.cur.instance_id, 'frame instance = current generation: ' + JSON.stringify(det));
+    assert.ok(Number.isSafeInteger(det.gen.frame_seq) && det.gen.frame_seq > 0, 'frame_seq per frame: ' + JSON.stringify(det));
+    assert.deepEqual(det.body, { generation: { instance_id: det.gen.instance_id, frame_seq: det.gen.frame_seq } });
   }
   await page.click('#camo-looks');
   await waitFor(page, () => !document.getElementById('camo-looks'));
