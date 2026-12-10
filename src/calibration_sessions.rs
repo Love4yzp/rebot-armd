@@ -85,11 +85,11 @@ pub fn store(dir: &Path, mut body: Map<String, Value>, size: usize) -> Result<Va
     body.insert("created_at".into(), json!(created_at));
     body.insert("stored_at".into(), json!(stored_at));
     // armd's record of the image orientation the views were captured in (the client cannot set
-    // it): a later apply accepts these views' camera starts only with this orientation
+    // it): a later apply accepts these views' camera starts only with this orientation. Stamped
+    // only from the samples' provenance: every view names the ready instance (an instance's
+    // orientation never changes); otherwise none (unknown, fix5 B)
     body.remove("orientation");
-    if let Ok(v) = crate::camera_orientation::view() {
-        body.insert("orientation".into(), json!(v.rotation_deg));
-    }
+    if let Some(rot) = capture_orientation(&body) { body.insert("orientation".into(), json!(rot)); }
     let text = serde_json::to_string(&Value::Object(body.clone())).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string()))?;
     let summary = body.get("summary").cloned().unwrap_or(Value::Null);
     let meta = json!({"id": id, "kind": kind, "created_at": created_at, "stored_at": stored_at, "stored_seq": seq,
@@ -115,14 +115,27 @@ pub fn default_dir() -> PathBuf {
     )
 }
 
-/// The armd-persisted image orientation of the stored session whose views name `instance`.
+/// The orientation the views of a session body were captured in: the ready view's when every view
+/// carries `generation.instance_id` of the ready instance (static view without the service: its
+/// rotation); None otherwise.
+fn capture_orientation(body: &Map<String, Value>) -> Option<u16> {
+    let v = crate::camera_orientation::view().ok()?;
+    let views = body.get("views")?.as_array()?;
+    let all_ready = views.iter().all(|w| match &v.instance_id {
+        Some(i) => w.pointer("/generation/instance_id").and_then(Value::as_str) == Some(i.as_str()),
+        None => true,
+    });
+    (all_ready && !views.is_empty()).then_some(v.rotation_deg)
+}
+
+/// The armd-persisted image orientation of the stored session whose views name `instance`; None
+/// when the session has no record (unknown: stored without provenance or before the record).
 pub fn orientation_of_instance(dir: &Path, instance: &str) -> Option<u16> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     read_metas(dir).iter().filter_map(|m| m.get("id").and_then(Value::as_str)).find_map(|id| {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(data_path(dir, id)).ok()?).ok()?;
         let names = v.get("views")?.as_array()?.iter().any(|w| w.pointer("/generation/instance_id").and_then(Value::as_str) == Some(instance));
-        // `orientation` missing = 0 (sessions stored before armd recorded it)
-        names.then(|| v.get("orientation").and_then(Value::as_u64).map_or(Some(0), |r| u16::try_from(r).ok())).flatten()
+        names.then(|| v.get("orientation").and_then(Value::as_u64).and_then(|r| u16::try_from(r).ok())).flatten()
     })
 }
 

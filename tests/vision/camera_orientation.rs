@@ -530,14 +530,24 @@ async fn calibration_samples_must_be_of_the_ready_camera_or_a_session_stored_in_
     assert_eq!(cap(json!({"orientation": 0, "generations": [g("i1")]})).unwrap(), 0);
     assert_eq!(code(cap(json!({"orientation": 180, "generations": [g("i1")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(code(cap(json!({"orientation": 0, "generations": [g("i7")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
-    // a session stored by armd (orientation persisted at 0) admits its views after a restart
-    let stored = armd::calibration_sessions::store(dir.path(), json!({"kind": "camera", "views": [{"generation": g("i7")}], "orientation": 180})
-        .as_object().unwrap().clone(), 10).unwrap();
-    let body: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(format!("{}.json", stored["id"].as_str().unwrap()))).unwrap()).unwrap();
-    assert_eq!(body["orientation"], 0, "armd writes the orientation, not the client");
+    let store = |views: Value| {
+        let m = armd::calibration_sessions::store(dir.path(), json!({"kind": "camera", "views": views, "orientation": 180}).as_object().unwrap().clone(), 10).unwrap();
+        serde_json::from_str::<Value>(&std::fs::read_to_string(dir.path().join(format!("{}.json", m["id"].as_str().unwrap()))).unwrap()).unwrap()
+    };
+    // views of the ready instance: armd stamps their orientation (not the client's)
+    assert_eq!(store(json!([{"generation": g("i1")}, {"generation": g("i1")}]))["orientation"], 0, "armd writes the orientation, not the client");
+    // views of another camera start saved now (fix5 B): no stamp, the record is unknown
+    assert!(store(json!([{"generation": g("i7")}]))["orientation"].is_null());
+    assert!(store(json!([{"generation": g("i1")}, {"no_generation": true}]))["orientation"].is_null());
+    // a session stored before the record, views with a generation: unknown, not 0
+    std::fs::write(dir.path().join("legacy.json"), json!({"id": "legacy", "kind": "camera", "views": [{"generation": g("i5")}]}).to_string()).unwrap();
+    std::fs::write(dir.path().join("legacy.meta.json"), json!({"id": "legacy", "kind": "camera", "stored_seq": 1}).to_string()).unwrap();
     r.vision.set(|s| s.instance += 1);
     r.settle().await;
-    assert_eq!(cap(json!({"orientation": 0, "generations": [g("i7"), g("i2")]})).unwrap(), 0);
+    // the stamped session admits its views after the restart; the unstamped ones do not
+    assert_eq!(cap(json!({"orientation": 0, "generations": [g("i1"), g("i2")]})).unwrap(), 0);
+    assert_eq!(code(cap(json!({"orientation": 0, "generations": [g("i7"), g("i2")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
+    assert_eq!(code(cap(json!({"orientation": 0, "generations": [g("i5")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
 }
 #[tokio::test]
 async fn an_edit_by_the_console_restarts_vision_only_when_no_camera_work_runs() {
