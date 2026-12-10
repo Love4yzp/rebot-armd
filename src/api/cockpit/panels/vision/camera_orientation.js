@@ -247,6 +247,7 @@ async function camoApply(deg, opts = {}) {
     if (!rr.ok) { camoDispatch({ type: 'postErr', code: rr.code, target: deg, retireFail: true, cancelled: rr.cancelled }); return rr; }
     backup = rr.data.backup_id || '?';
     camoDispatch({ type: 'retired', backup });
+    toast(t('camo.mm.retired', { b: backup }), 'ok'); // the backup id, whatever the turn does next (fix 6)
   }
   const r = await camoPost(path, body);
   if (r.ok) {
