@@ -439,12 +439,11 @@ pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Va
         status: 409, code: "CALIBRATION_CAPTURE_STALE".into(), message: en.into(),
         details: Box::new(serde_json::json!({ "message_zh": zh })),
     };
+    if !gate_active() { return Ok(v.rotation_deg); } // feature off: `capture` is not validated (fix7 4)
     let Some(cap) = body.get("capture") else {
         // feature on: every apply names its samples, at any orientation (fix6 2)
-        return if !gate_active() { Ok(v.rotation_deg) } else {
-            Err(stale("The views do not say which camera image orientation they were captured in. Capture them again.",
-                "这些视图没有记录采集时的画面方向，请重新采集。"))
-        };
+        return Err(stale("The views do not say which camera image orientation they were captured in. Capture them again.",
+            "这些视图没有记录采集时的画面方向，请重新采集。"));
     };
     if cap.get("orientation").and_then(serde_json::Value::as_u64) != Some(u64::from(v.rotation_deg)) {
         return Err(stale("The views were captured in another image orientation than the camera's now. Capture them again.",

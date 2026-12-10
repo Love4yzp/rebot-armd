@@ -910,7 +910,8 @@ pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
     // stamped with the orientation the samples were captured in, never the current one
     let view = crate::camera_orientation::view().map_err(CalibError::from)?;
     let rot = crate::camera_orientation::capture_rotation_of_samples(o, &view).map_err(CalibError::from)?;
-    let intrinsics = crate::camera_orientation::stamp_capture(intrinsics, rot);
+    // feature off: no stamp anywhere (calibration.json, preview, PUT), as origin/main (fix7 4)
+    let intrinsics = if crate::camera_orientation::gate_active() { crate::camera_orientation::stamp_capture(intrinsics, rot) } else { let mut i = intrinsics; i.remove(crate::camera_orientation::STAMP_KEY); i };
     let cm = o.get("camera_mount").and_then(Value::as_object).ok_or_else(|| CalibError::invalid("camera_mount must be {offset_m, q_end_cam}"))?;
     let arr = |k: &str, n: usize| -> Result<Vec<f64>, CalibError> {
         let a = cm.get(k).and_then(Value::as_array).filter(|a| a.len() == n)

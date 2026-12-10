@@ -244,6 +244,15 @@ async fn without_the_orientation_feature_apply_and_sessions_behave_as_before() {
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     assert_eq!(reply["type"], "command_ack", "no capture_rotation_deg in the PUT: {reply}");
     assert!(r.mock.lock().unwrap().values.get("capture_rotation_deg").is_none_or(|v| v == 0), "stamp not written");
+    // calibration.json and the preview carry no stamp either; a `capture` is not validated (fix7 4)
+    assert!(reply["calibration"]["intrinsics"].get("capture_rotation_deg").is_none(), "{reply}");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
+    assert!(file["intrinsics"].get("capture_rotation_deg").is_none() && file["orientation"].is_null(), "{file}");
+    let mut preview = apply_body(true);
+    preview["capture"] = json!({"orientation": 180, "generations": [{"instance_id": "x"}]});
+    let p = cmd(&mut r, "/api/v1/calibration/apply", preview).await;
+    assert_eq!(p["type"], "command_ack", "{p}");
+    assert!(p["after"]["calibration"]["intrinsics"].get("capture_rotation_deg").is_none(), "{p}");
     let placed = reply["grasp"]["grip_pixel_norm"].clone();
     // an unplaceable grip point is kept (origin/main), not reset
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body_q(false, v8_q())).await;

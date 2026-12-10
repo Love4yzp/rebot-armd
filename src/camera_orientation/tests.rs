@@ -148,11 +148,15 @@ fn calibration_capture_without_a_recorded_instance_is_stale() {
         Err(crate::supervisor::ArmError::Detailed { code, .. }) => code,
         other => panic!("{other:?}"),
     };
-    // no service: armd recorded no instance, whatever rotation the client claims
+    // no service (feature off): `capture` is not validated (fix7 4)
+    assert_eq!(capture_rotation_of_samples(&apply_body(serde_json::json!({"rotation_deg": 180, "generations": [g("a")]})), &view().unwrap()).unwrap(), 0);
+    // with the service: wrong or incomplete capture is stale
+    set_gate_for_test(0);
     assert_eq!(refused(serde_json::json!({"rotation_deg": 180, "generations": [g("a")]})), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(refused(serde_json::json!({"rotation_deg": 0, "generations": []})), "CALIBRATION_CAPTURE_STALE");
     assert_eq!(refused(serde_json::json!({"rotation_deg": 0, "generations": [{"frame_seq": 1}]})), "CALIBRATION_CAPTURE_STALE");
     // an older client without `capture`: accepted only without the service (fix6 2)
+    disable_gate();
     assert_eq!(capture_rotation_of_samples(&serde_json::Map::new(), &view().unwrap()).unwrap(), 0);
     set_gate_for_test(0);
     assert!(capture_rotation_of_samples(&serde_json::Map::new(), &view().unwrap()).is_err());
