@@ -47,7 +47,8 @@ mod intrinsics;
 mod retire;
 pub use fingerprint::{fingerprint, legacy_fingerprint, x_fingerprint};
 pub use intrinsics::validate_intrinsics;
-pub use retire::{retire_camera_fields, retire_vision_intrinsics, stage_retire_target};
+pub use retire::{retire_camera_fields, retire_vision_intrinsics};
+pub(crate) use retire::retire_executor_with_guard;
 
 pub const DEFAULT_PATH: &str = "/userdata/rebot-teleop/calibration.json";
 /// rebot-vision intrinsics route (GET and PUT).
@@ -1156,6 +1157,7 @@ pub fn list_backups(deps: &CalibrationDeps) -> Vec<Value> {
     let Ok(rd) = std::fs::read_dir(&deps.backup_dir) else { return Vec::new(); };
     let mut out: Vec<Value> = rd.flatten().filter(|e| e.path().is_dir()).filter_map(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(retire::STAGING_PREFIX) { return None; } // a retire target, not a backup
         let m: Value = serde_json::from_str(&std::fs::read_to_string(e.path().join("manifest.json")).ok()?).ok()?;
         Some(json!({"name": name, "created_at": m.get("created_at"), "reason": m.get("reason"), "files": m.get("files")}))
     }).collect();
@@ -2257,10 +2259,14 @@ async fn run_executor_calibration_txn(
                     backup.display()
                 );
             } else if let Some(restored_name) = extra_restored {
-                // retire: the archive of the removed calibration is the backup to restore it from
-                if restored_name.starts_with("retire-") { out["backup_id"] = json!(backup.file_name().map(|n| n.to_string_lossy().into_owned())); }
-                out["restored"] = json!(restored_name);
-                tracing::info!("Camera calibration restored from backup {restored_name} via executor worker");
+                if restored_name.starts_with(retire::STAGING_PREFIX) {
+                    // retire: the archive of the removed calibration is the backup to restore it from
+                    out["backup_id"] = json!(backup.file_name().map(|n| n.to_string_lossy().into_owned()));
+                    tracing::info!("Camera calibration retired via executor worker (archive {})", backup.display());
+                } else {
+                    out["restored"] = json!(restored_name);
+                    tracing::info!("Camera calibration restored from backup {restored_name} via executor worker");
+                }
             }
             Ok(out)
         }

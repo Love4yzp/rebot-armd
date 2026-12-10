@@ -526,20 +526,12 @@ pub(super) async fn handle_executor_calibration_ws(
     let (sup, calib, tx) = (recv_supervisor.clone(), recv_calib.clone(), ack_tx.clone());
     let req_id_job = request_id.clone();
     let job = tokio::spawn(async move {
-        let body = if retire {
-            match Box::pin(crate::calibration::stage_retire_target(&sup, &calib)).await {
-                Ok(b) => b,
-                Err(e) => { pre_guard.release().await; return calibration_reject(&req_id_job, &e); }
-            }
-        } else { body };
-        match crate::calibration::restore_executor_with_guard(
-            &sup,
-            &calib,
-            &body,
-            auth,
-            Some(pre_guard),
-        )
-        .await
+        let r = if retire {
+            Box::pin(crate::calibration::retire_executor_with_guard(&sup, &calib, auth, pre_guard)).await
+        } else {
+            crate::calibration::restore_executor_with_guard(&sup, &calib, &body, auth, Some(pre_guard)).await
+        };
+        match r
         {
             Ok(v) => fields_ack(&req_id_job, v),
             Err(e) => calibration_reject(&req_id_job, &e),

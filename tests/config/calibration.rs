@@ -1380,3 +1380,38 @@ fn retire_camera_fields_keeps_every_non_camera_record() {
     assert_eq!((kept.kinematics, kept.mit_qualification), (f.kinematics, f.mit_qualification));
     assert!(kept.camera_mount.q_end_cam.is_none() && kept.camera_mount.offset_m.is_none() && kept.orientation.is_none());
 }
+
+fn staging_dirs(r: &Rig) -> Vec<String> {
+    std::fs::read_dir(&r.deps.backup_dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("retire-")).collect()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_retire_leaves_no_staging_and_the_backup_list_names_only_real_backups() {
+    let mut r = rig().await;
+    armd::camera_orientation::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    // the restore transaction fails at the vision write: nothing changes, the staging is gone
+    { let mut m = r.mock.lock().unwrap(); m.fail_put = Some(m.puts + 1); }
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    assert_eq!(reply["type"], "command_reject", "{reply}");
+    assert!(staging_dirs(&r).is_empty(), "{:?}", staging_dirs(&r));
+    // success (a fresh rig: the failed vision write leaves the first one reconciling): the archive
+    // is listed, the staged target is neither on disk nor in the list
+    drop(r);
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert!(staging_dirs(&r).is_empty(), "{:?}", staging_dirs(&r));
+    let v: Value = reqwest::get(format!("http://{}/api/v1/calibration", r.addr)).await.unwrap().json().await.unwrap();
+    let names: Vec<&str> = v["backups"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
+    assert!(names.contains(&reply["backup_id"].as_str().unwrap()), "{names:?} {reply}");
+    assert!(names.iter().all(|n| !n.starts_with("retire-")), "{names:?}");
+    // a leftover staging directory (crash) is never listed
+    std::fs::create_dir_all(r.deps.backup_dir.join("retire-20260101T000000000Z")).unwrap();
+    std::fs::write(r.deps.backup_dir.join("retire-20260101T000000000Z/manifest.json"), "{}").unwrap();
+    let v: Value = reqwest::get(format!("http://{}/api/v1/calibration", r.addr)).await.unwrap().json().await.unwrap();
+    assert!(v["backups"].as_array().unwrap().iter().all(|b| !b["name"].as_str().unwrap().starts_with("retire-")), "{v}");
+    armd::camera_orientation::disable_gate();
+}

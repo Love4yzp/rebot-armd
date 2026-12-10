@@ -9,12 +9,36 @@ use super::{armd_state_from_published, blocking, vision_get, CalibError, Calibra
 use crate::model::CameraMount;
 use crate::supervisor::ArmSupervisor;
 
+/// Name prefix of a staged retire target in the backup directory (never listed as a backup;
+/// removed when the retire ends).
+pub const STAGING_PREFIX: &str = "retire-";
+
+/// `/api/v1/calibration/retire`: stage the target ([`stage_retire_target`]), restore it through
+/// the restore transaction (which archives the current calibration: reply `backup_id`), and
+/// remove the staging directory on every outcome (fix5 I).
+pub(crate) async fn retire_executor_with_guard(
+    sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps, auth: super::ExecutorCalibAuth, guard: super::ExecutorTxnGuard,
+) -> Result<Value, CalibError> {
+    let body = match stage_retire_target(sup, deps).await {
+        Ok(b) => b,
+        Err(e) => { guard.release().await; return Err(e); }
+    };
+    let r = super::restore_executor_with_guard(sup, deps, &body, auth, Some(guard)).await;
+    if let Some(name) = body["backup"].as_str() {
+        let dir = deps.backup_dir.join(name);
+        if let Err(e) = blocking(move || std::fs::remove_dir_all(&dir)).await {
+            tracing::warn!("calibration retire: staging {name} not removed: {e}");
+        }
+    }
+    r
+}
+
 /// Stage the "retired" camera calibration as a backup named in the returned restore body
 /// (`/api/v1/calibration/retire`, CO-D4, amendment 9). Restoring it runs the restore
 /// transaction, which first archives the current calibration as a backup. Only the camera
 /// calibration is reset ([`retire_camera_fields`], [`retire_vision_intrinsics`]); the kinematic
 /// correction, joint zero and MIT records stay.
-pub async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -> Result<Value, CalibError> {
+async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -> Result<Value, CalibError> {
     let pub_cfg = sup.published_config().await.map_err(CalibError::from)?;
     if !pub_cfg.camera_calibrated() { return Err(CalibError::new(409, "NO_CAMERA_CALIBRATION", "No camera calibration is stored.")); }
     let mut target = armd_state_from_published(&pub_cfg);
@@ -25,7 +49,7 @@ pub async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDep
         g.camera_tilt_deg = f64::from(pub_cfg.profile_camera_mount.tilt_deg);
     }
     let vision = retire_vision_intrinsics(vision_get(deps).await?);
-    let name = format!("retire-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"));
+    let name = format!("{STAGING_PREFIX}{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"));
     let dir = deps.backup_dir.join(&name);
     let manifest = serde_json::to_string_pretty(&target).map_err(|e| CalibError::new(500, "INTERNAL", e.to_string()))?;
     blocking(move || {
