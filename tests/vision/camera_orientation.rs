@@ -785,3 +785,20 @@ async fn a_snapshot_names_the_ready_instance_only_when_rebot_vision_reports_it_a
     r.until_state("ready").await;
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn a_calibrated_principal_point_alone_counts_as_a_camera_calibration() {
+    let _s = SERIAL.lock().await;
+    let cdir = tempfile::tempdir().unwrap();
+    let setup = cdir.path().join("grasp_setup.json");
+    std::fs::write(&setup, r#"{"cx_px": 318.0, "cy_px": 181.0}"#).unwrap();
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    armd::grasp::load_into(&sup, &setup).await;
+    let c = sup.published_config().await.unwrap();
+    assert!(!c.camera_calibrated() && c.camera_calibration_present(), "no mount, a principal point (fix5 G)");
+    let r = rig_sup(sup, None, OperatorAuth::disabled(), |_| {}).await;
+    r.settle().await;
+    let (s, v) = r.set(json!(180)).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("CALIBRATION_WOULD_BE_RETIRED")), "{v}");
+    co::disable_gate();
+}

@@ -326,6 +326,12 @@ impl PublishedConfig {
             .map(|p| crate::model::check_grasp_width(p, max_grasp_width_m, self.gripper_calib_invalid))
     }
 
+    /// Any part of the camera calibration is stored (mount, intrinsics copy, grasp-setup principal
+    /// point): the orientation record applies to it (fix5 G).
+    pub fn camera_calibration_present(&self) -> bool {
+        crate::camera_orientation::calibration_present(self.calibration.as_ref(), self.config.grasp.as_ref())
+    }
+
     pub fn camera_calibrated(&self) -> bool {
         self.calibration
             .as_ref()

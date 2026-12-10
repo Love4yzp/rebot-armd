@@ -40,7 +40,7 @@ pub(crate) async fn retire_executor_with_guard(
 /// correction, joint zero and MIT records stay.
 async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -> Result<Value, CalibError> {
     let pub_cfg = sup.published_config().await.map_err(CalibError::from)?;
-    if !pub_cfg.camera_calibrated() { return Err(CalibError::new(409, "NO_CAMERA_CALIBRATION", "No camera calibration is stored.")); }
+    if !pub_cfg.camera_calibration_present() { return Err(CalibError::new(409, "NO_CAMERA_CALIBRATION", "No camera calibration is stored.")); }
     let mut target = armd_state_from_published(&pub_cfg);
     target.camera_mount = pub_cfg.profile_camera_mount.clone();
     target.calibration = target.calibration.and_then(retire_camera_fields);

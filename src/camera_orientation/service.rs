@@ -402,7 +402,7 @@ impl Service {
     fn calibration_info(&self, rotation_deg: u16) -> super::CalibrationInfo {
         let sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(std::sync::Weak::upgrade);
         match sup.and_then(|s| s.published_config_hub().latest()) {
-            Some(c) => super::calibration_info(c.calibration.as_ref().and_then(|f| f.orientation), c.camera_calibrated(), rotation_deg),
+            Some(c) => super::calibration_info(c.calibration.as_ref().and_then(|f| f.orientation), c.camera_calibration_present(), rotation_deg),
             None => super::calibration_info(None, false, rotation_deg),
         }
     }
@@ -574,7 +574,7 @@ impl Service {
         // busy refusals first (fix5 J): a client that retires the calibration on this 409 must not
         // then learn that the turn is refused anyway
         self.busy_check(supervisor).await?;
-        if supervisor.published_config().await.is_ok_and(|c| c.camera_calibrated() && !fits(&c)) {
+        if supervisor.published_config().await.is_ok_and(|c| c.camera_calibration_present() && !fits(&c)) {
             return Err(detailed(409, "CALIBRATION_WOULD_BE_RETIRED",
                 "Turning the image removes the camera calibration (a backup is kept). Retire it (/api/v1/calibration/retire), then turn the image and recalibrate.",
                 "转动画面会移除相机标定（保留备份）。请先移除标定（/api/v1/calibration/retire），再转动画面并重新标定。",

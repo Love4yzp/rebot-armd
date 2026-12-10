@@ -1055,7 +1055,7 @@ struct ArmdState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_config_digest: Option<String>,
     /// Apply: the grip pixel of the new camera model ([`grip_pixel_norm`]), also when it is
-    /// outside the image (then `grip_pixel_norm` is left as it was).
+    /// outside the image (then `grip_pixel_norm` is reset to the image centre).
     #[serde(skip)]
     grip_pixel_model: Option<[f64; 2]>,
 }
@@ -1418,9 +1418,9 @@ fn after_state_from_published(
     };
     let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
-    if let Some(p) = grip_pixel_model.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))) {
-        setup.grip_pixel_norm = p;
-    }
+    // a grip point the new camera model cannot place in the image is reset (never the old
+    // calibration's, fix5 G): the image centre, as a retire leaves it
+    setup.grip_pixel_norm = grip_pixel_model.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))).unwrap_or([0.5, 0.5]);
     setup
         .validate()
         .map_err(|e| CalibError::invalid(format!("grasp setup after the calibration: {e}")))?;

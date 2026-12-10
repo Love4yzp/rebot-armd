@@ -238,6 +238,14 @@ pub struct CalibrationInfo {
     pub orientation: Option<u16>,
 }
 
+/// Any part of the camera calibration set is stored: the hand-eye mount, the intrinsics copy
+/// (rebot-vision's intrinsics are written with it) or a calibrated principal point in the grasp
+/// setup (fix5 G: an orientation check covers all of them, not the mount alone).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn calibration_present(cal: Option<&crate::calibration::CalibrationFile>, grasp: Option<&crate::grasp::GraspSetup>) -> bool {
+    cal.is_some_and(|c| c.camera_mount.q_end_cam.is_some() || c.intrinsics.is_some()) || grasp.is_some_and(|g| g.cx_px.is_some() || g.cy_px.is_some())
+}
+
 /// [`CalibrationInfo`] of a stored calibration (`calibrated`: the snapshot's camera calibration
 /// flag) for an image at `rotation_deg`. A calibration without a record is from before the record
 /// existed: valid at 0, unknown at 180 (it may have been made in a turned image).
