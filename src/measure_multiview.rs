@@ -688,10 +688,7 @@ pub async fn begin_executor(
     source: Arc<dyn DetectionSource>,
 ) -> Result<(u64, f64), ArmError> {
     let (started, guard) = begin_executor_inner(
-        sup,
-        stamp,
-        plan,
-        source,
+        sup, stamp, plan, source,
         crate::rt_core::reply_router::ExternalDestinationPolicy::ConnectionOrGlobal,
         false,
         None,
@@ -759,6 +756,7 @@ async fn begin_executor_inner(
         deadline: now + DEFAULT_ACTION_DEADLINE,
     };
     let vision_guard = crate::vision_detector::begin_vision_action(source.as_ref()).await?;
+    crate::camera_orientation::revalidate(plan.cam.generation)?;
     let (id, _req_id, ack_guard) = crate::macro_action::begin_macro_executor_with_barrier(
         sup,
         &action_stamp,

@@ -20,6 +20,8 @@ pub struct CamModel {
     pub size: [f64; 2],
     /// Image rotation (0 / 180) the model is expressed in: the camera's current image.
     pub rotation_deg: u16,
+    /// Camera generation token when resolved ([`crate::camera_orientation::revalidate`] at commit).
+    pub generation: u64,
 }
 
 impl CamModel {
@@ -37,11 +39,7 @@ impl CamModel {
     /// R_end_cam * diag(-1, -1, 1), cx' = W - cx, cy' = H - cy.
     pub fn resolved(arm: &crate::chain::ArmModel, setup: &GraspSetup, mount: &CameraMount, rotation_deg: u16) -> Self {
         use crate::camera_orientation::turned;
-        let mut rec = arm.r_end_cam(mount, setup.camera_tilt_deg);
-        let mount_basis = if mount.q_end_cam.is_some() { mount.capture_rotation_deg } else { 0 };
-        if turned(mount_basis, rotation_deg) {
-            for row in &mut rec { row[0] = -row[0]; row[1] = -row[1]; }
-        }
+        let rec = crate::camera_orientation::image_r_end_cam(arm, mount, setup.camera_tilt_deg, rotation_deg);
         let [w, h] = setup.image_size_px;
         let (mut cx, mut cy) = (setup.cx_px.unwrap_or(w / 2.0), setup.cy_px.unwrap_or(h / 2.0));
         if turned(setup.capture_rotation_deg, rotation_deg) { (cx, cy) = (w - cx, h - cy); }
@@ -51,6 +49,7 @@ impl CamModel {
             fx: setup.fx_px, fy: setup.fy_px, cx, cy,
             size: setup.image_size_px,
             rotation_deg,
+            generation: crate::camera_orientation::generation_token(),
         }
     }
 

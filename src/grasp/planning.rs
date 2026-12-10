@@ -39,6 +39,9 @@ pub struct GraspRequest {
     pub approach: crate::backlash::Request,
     /// Optional server-issued `measurement_ref` from `/api/v1/action/measure_multiview`.
     pub measurement_ref: Option<String>,
+    /// Camera generation token at parse and the request's `generation.instance_id`
+    /// (`crate::camera_orientation::revalidate_request` at motion commit).
+    pub camera: (u64, Option<String>),
 }
 
 /// Body of `/api/v1/action/grasp`: `{label, box_norm, frame_id?, ts_ms?, task?, overrides?, tag?}`.
@@ -101,6 +104,7 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         planner_source: resolved.source,
         approach,
         measurement_ref,
+        camera: (crate::camera_orientation::generation_token(), body.pointer("/generation/instance_id").and_then(Value::as_str).map(str::to_string)),
     })
 }
 
@@ -1274,7 +1278,7 @@ async fn dry_run_plan(
     // camera image orientation (mirrored / restarting refuses like a live grasp).
     let refusal = match body.is_object().then(|| parse_explicit_strategy(body)) {
         Some(Err(e)) => Some(e.into()),
-        _ => crate::camera_orientation::admit_geometry().err(),
+        _ => crate::camera_orientation::admit_geometry().and_then(|()| crate::camera_orientation::check_request_generation(body)).err(),
     };
     if let Some(e) = refusal {
         let (reachable, code, message) = rejected(e);

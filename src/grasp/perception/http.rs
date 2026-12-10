@@ -732,7 +732,7 @@ mod tests {
             cx: 480.0,
             cy: 270.0,
             size: [960.0, 540.0],
-            rotation_deg: 0,
+            rotation_deg: 0, generation: 0,
         };
         rescale_frame_to_cam(&mut frame, &cam_iso);
         assert_eq!(frame.image_size_px, [960.0, 540.0]);
@@ -789,7 +789,7 @@ mod tests {
             cx: 640.0,
             cy: 540.0,
             size: [1280.0, 1080.0],
-            rotation_deg: 0,
+            rotation_deg: 0, generation: 0,
         };
         rescale_frame_to_cam(&mut frame_aniso, &cam_aniso);
         assert_eq!(frame_aniso.image_size_px, [1280.0, 1080.0]);

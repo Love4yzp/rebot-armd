@@ -390,6 +390,7 @@ pub async fn measure(supervisor: &Arc<ArmSupervisor>, source: &dyn DetectionSour
     // `POST /api/v1/vision/models`, and grasp preflight) for the full capture,
     // including any unsettled provider-accepted async model swap.
     let _in_flight = crate::vision_detector::begin_measure(source).await?;
+    crate::camera_orientation::check_request_generation(body)?;
     let svc0 = supervisor
         .read_services(ReadRequirements {
             require_within_valid_until: true,

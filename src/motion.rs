@@ -1221,7 +1221,7 @@ fn resolve_goal_base(input: &PlanInput, spec: &GoalSpec) -> (Pose, bool) {
                     Pose::new(kinematics::mat_mul(&start.r, &local), p)
                 }
                 RelFrame::Camera => {
-                    let rec = input.arm.r_end_cam(&input.cam, f64::from(input.cam.tilt_deg));
+                    let rec = crate::camera_orientation::image_r_end_cam(&input.arm, &input.cam, f64::from(input.cam.tilt_deg), crate::camera_orientation::geometry_rotation_deg());
                     let rc = kinematics::cam_rotation(&start_end, &rec);
                     let p = kinematics::add(&start.p, &kinematics::mat_vec(&rc, d));
                     let mut r = start_end.r;

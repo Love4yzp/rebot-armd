@@ -194,6 +194,7 @@ pub fn begin_with_stamp(
     } else {
         crate::vision_detector::try_begin_vision_action()?
     };
+    crate::camera_orientation::revalidate_request(planned.request.camera.0, planned.request.camera.1.as_deref())?;
     let owner_ctx = OwnerCheckCtx::for_legacy(inner);
     let id = crate::rt_core::requests::actions::install_begin_macro_with_measurement(
         inner,
@@ -342,6 +343,7 @@ async fn begin_executor_inner(
     } else {
         crate::vision_detector::begin_vision_action(source.as_ref()).await?
     };
+    crate::camera_orientation::revalidate_request(planned.request.camera.0, planned.request.camera.1.as_deref())?;
     let (id, _req_id, ack_guard) = crate::macro_action::begin_macro_executor_with_barrier(
         supervisor,
         &action_stamp,

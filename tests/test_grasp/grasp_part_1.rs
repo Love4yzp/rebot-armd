@@ -396,12 +396,12 @@ struct Truth { tilt_deg: f64, rot_deg: f64, fx: f64, fy: f64, cx_off: f64, cy_of
 impl Truth {
     fn same() -> Self { Self { tilt_deg: 0.0, rot_deg: 0.0, fx: 600.0, fy: 600.0, cx_off: 0.0, cy_off: 0.0, offset: [-0.06, 0.0, 0.04], known_offset: true } }
     fn cam(&self, setup: &GraspSetup) -> CamModel {
-        CamModel {
+        sim_image(CamModel {
             rec: kinematics::cam_mount(false, self.rot_deg, setup.camera_tilt_deg + self.tilt_deg),
             offset: self.offset, fx: self.fx, fy: self.fy,
             cx: setup.image_size_px[0] / 2.0 + self.cx_off, cy: setup.image_size_px[1] / 2.0 + self.cy_off,
-            size: setup.image_size_px, rotation_deg: 0,
-        }
+            size: setup.image_size_px, rotation_deg: 0, generation: 0,
+        })
     }
 }
 

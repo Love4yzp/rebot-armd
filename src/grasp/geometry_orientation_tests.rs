@@ -113,3 +113,25 @@ fn a_setup_write_in_another_image_rebases_the_kept_image_fields() {
     assert_eq!(out.patched(&serde_json::json!({"grip_pixel_norm": [0.4, 0.4]})).unwrap().capture_rotation_deg, 180);
     assert!(setup.patched(&serde_json::json!({"capture_rotation_deg": 90})).is_err());
 }
+
+#[test]
+fn depth_measure_rays_and_move_relative_camera_frame_follow_the_image() {
+    let (arm, mount, setup, pose) = calibrated();
+    let cam0 = CamModel::resolved(&arm, &setup, &mount, 0);
+    let cam180 = CamModel::resolved(&arm, &setup, &mount, 180);
+    // depth measurement: optical depth and ray through a box centre give the same base point
+    let px0 = [410.0, 120.0];
+    let px180 = [640.0 - px0[0], 360.0 - px0[1]];
+    let z0 = cam0.table_optical_depth(&pose, px0, 0.0).unwrap();
+    let z180 = cam180.table_optical_depth(&pose, px180, 0.0).unwrap();
+    assert!((z0 - z180).abs() < 1e-9);
+    let p0 = k::add(&cam0.origin(&pose), &cam0.ray_world_per_z(&pose, px0).map(|v| v * z0));
+    let p180 = k::add(&cam180.origin(&pose), &cam180.ray_world_per_z(&pose, px180).map(|v| v * z180));
+    assert!(close3(p0, p180), "{p0:?} vs {p180:?}");
+    // move_relative frame "camera": image right at 180° is sensor left
+    let r0 = crate::camera_orientation::image_r_end_cam(&arm, &mount, setup.camera_tilt_deg, 0);
+    let r180 = crate::camera_orientation::image_r_end_cam(&arm, &mount, setup.camera_tilt_deg, 180);
+    assert!(close3(k::column(&r180, 0), k::column(&r0, 0).map(|v| -v)));
+    assert!(close3(k::column(&r180, 2), k::column(&r0, 2)));
+    assert!(same_r(&r180, &cam180.rec));
+}
