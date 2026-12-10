@@ -258,7 +258,8 @@ const EC_KEYS = {
   MODEL_SWITCH_FAILED: 'ec.model_switch_failed', MODEL_SWITCH_REFUSED: 'ec.model_switch_refused', UNSUPPORTED: 'ec.unsupported',
   CAMERA_GENERATION_CHANGED: 'ec.gen_changed', CALIBRATION_CAPTURE_STALE: 'ec.capture_stale', CALIBRATION_ORIENTATION_MISMATCH: 'camo.mm.gate',
 };
-const errWhy = (code) => (code === 'CAMERA_ORIENTATION_UNSUPPORTED' && typeof camoUnsupportedWhy === 'function' ? camoUnsupportedWhy() : EC_KEYS[code] ? t(EC_KEYS[code]) : '');
+const errWhy = (code) => (code === 'CAMERA_ORIENTATION_UNSUPPORTED' && typeof camoUnsupportedWhy === 'function' ? camoUnsupportedWhy()
+  : code === 'CALIBRATION_ORIENTATION_MISMATCH' && typeof camoMismatchWhy === 'function' ? camoMismatchWhy() : EC_KEYS[code] ? t(EC_KEYS[code]) : '');
 function toast(msg, kind = '', code = '', opts = null) {
   const op = code === 'OPERATOR_REQUIRED';
   if (code === 'CAMERA_GENERATION_CHANGED' && typeof camoGenChanged === 'function') camoGenChanged(); // detect again

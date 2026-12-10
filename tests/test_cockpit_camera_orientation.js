@@ -421,6 +421,7 @@ async function opFlow(unlock) {
   run(`reset('deg180', 1); snap('deg180', 1, { calibration_rotation: 0 }); ev({ type: 'select', deg: 0 }); assert.equal(view().state, 'pending', 'the user can still choose');`);
   assert.match(html, /if \(camoMismatch\(\)\) return t\('camo\.mm\.gate'/);
   assert.match(html, /CALIBRATION_ORIENTATION_MISMATCH: 'camo\.mm\.gate'/);
+  assert.match(html, /code === 'CALIBRATION_ORIENTATION_MISMATCH' && typeof camoMismatchWhy === 'function' \? camoMismatchWhy\(\)/, 'refusal toast explains with both orientations (no raw {a}/{b})');
   assert.match(html, /camoBtn\(t\('camo\.mm\.back', \{ a \}\), \(\) => camoApply\(v\.cal\), 'btn', 'camo-mm-back'\)/, 'Turn image back to {a}');
   assert.match(html, /camoBtn\(t\('camo\.mm\.recal'\)[^\n]*cwOpen\(true\)/, 'Recalibrate camera opens the wizard');
   pass('calibration mismatch: state from calibration_rotation vs the image, gate, 409 mapping, Recalibrate / Turn image back');

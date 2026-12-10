@@ -268,6 +268,12 @@ function camoMismatch() {
   const s = CAMO.srv, cal = camoCalRot(s), cur = s ? camoDeg(s.effective) : null;
   return !!(camoAvail() && cal != null && cur != null && cal !== cur);
 }
+// armd's CALIBRATION_ORIENTATION_MISMATCH explained with both orientations (generic words when not known here)
+function camoMismatchWhy() {
+  const cal = camoCalRot(CAMO.srv), cur = CAMO.srv ? camoDeg(CAMO.srv.effective) : null;
+  if (cal == null || cur == null || cal === cur) return t('camo.mm.gate0');
+  return t('camo.mm.gate', { a: camoDegText(cal), b: camoDegText(cur) });
+}
 // why camera-view jog refuses (camo.jog.off while the camera restarts; the mismatch says what to do)
 function camoJogWhy() { return camoMismatch() ? 'camo.mm.jog' : 'camo.jog.off'; }
 // armd's CAMERA_ORIENTATION_UNSUPPORTED explained for the image as it is now (mirrored or flipped)

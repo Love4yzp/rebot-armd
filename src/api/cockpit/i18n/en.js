@@ -970,6 +970,7 @@ Object.assign(I18N.en, {
   'camo.e.other': 'unexpected reply {c}',
   'camo.mm.t': 'Camera calibration does not match the image',
   'camo.mm.d': 'Camera calibration was made with the image at {a}; the image is now {b}. Grasp, measure and camera-view jog are off until you recalibrate or turn the image back to {a}.',
+  'camo.mm.gate0': 'Grasp off: the camera calibration was made at the other image orientation. Recalibrate, or turn the image back in Settings › Camera image.',
   'camo.mm.recal': 'Recalibrate camera', 'camo.mm.back': 'Turn image back to {a}',
   'camo.mm.gate': 'Grasp off: the camera calibration was made with the image at {a}; the image is now {b}. Recalibrate, or turn the image back in Settings › Camera image.',
   'camo.mm.jog': 'Camera-view jog is off: the camera calibration was made with the image turned the other way. Recalibrate or turn the image back (Settings › Camera image); the base frame (Expert) still moves the arm.',
