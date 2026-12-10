@@ -275,6 +275,23 @@ pub fn bind_checked(body: &serde_json::Value, calibration: Option<&crate::calibr
     Ok(v)
 }
 
+/// A `move_relative` body in the image camera frame: the view now must be usable and the stored
+/// calibration (record of the planning snapshot) must fit it. Ok(true) for `frame: "camera"`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_camera_move(body: &serde_json::Value, record: Option<u16>, calibrated: bool) -> Result<bool, crate::supervisor::ArmError> {
+    if body.get("frame").and_then(serde_json::Value::as_str) != Some("camera") { return Ok(false); }
+    check_calibration(&view()?, record, calibrated)?;
+    Ok(true)
+}
+
+/// The view a camera-frame `move_relative` is admitted with (taken before planning; the commit
+/// requires it to be still current, fix5 A). None for other bodies or a closed gate (planning
+/// then refuses).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn camera_move_view(body: &serde_json::Value) -> Option<CamView> {
+    (body.get("frame").and_then(serde_json::Value::as_str) == Some("camera")).then(|| view().ok()).flatten()
+}
+
 /// The stored calibration changed (apply, restore, retire): running geometry actions stop (the
 /// epoch moves and the ready view is re-issued with it under the gate lock).
 pub fn calibration_changed() {

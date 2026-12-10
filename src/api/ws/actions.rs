@@ -1038,6 +1038,8 @@ pub(super) async fn handle_executor_ws_action(
         let is_replay = kind == PendingPlanKind::Replay;
         let retryable = matches!(kind, PendingPlanKind::MoveTo | PendingPlanKind::MoveRelative | PendingPlanKind::MoveToPose);
         let original_boot = snap.stamp.boot;
+        // camera-frame move_relative: the view admitted now must still be current at commit (fix5 A)
+        let camera_view = matches!(kind, PendingPlanKind::MoveRelative).then(|| crate::camera_orientation::camera_move_view(body)).flatten();
         let mut snap = snap;
         let mut original_submit_deadline = None;
         let mut attempt = 0;
@@ -1101,10 +1103,7 @@ pub(super) async fn handle_executor_ws_action(
             if worker_closing.load(Ordering::SeqCst) {
                 return Some(ExecutorActionDispatch::Closed);
             }
-            let cur_epoch = recv_supervisor
-                .hub()
-                .latest()
-                .map_or(epoch, |s| s.obs.epoch_id);
+            let cur_epoch = recv_supervisor.hub().latest().map_or(epoch, |s| s.obs.epoch_id);
             if recv_supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR {
                 return immediate(off_lock_action_reject(
                     &request_id_val,
@@ -1157,11 +1156,10 @@ pub(super) async fn handle_executor_ws_action(
                 }));
             }
 
-            let gate = CommandReplyGateGuard::enter_with_tracker(
-                command_reply_pending,
-                recv_supervisor.hub(),
-                wire_ack_tracker,
-            );
+            if let Some(Err(e)) = camera_view.as_ref().map(crate::camera_orientation::CamView::still_current) {
+                return immediate(off_lock_action_reject(&request_id_val, cur_epoch, e.into()));
+            }
+            let gate = CommandReplyGateGuard::enter_with_tracker(command_reply_pending, recv_supervisor.hub(), wire_ack_tracker);
             if retryable && original_submit_deadline.is_none() {
                 original_submit_deadline = Some(Instant::now() + req::DEFAULT_ACTION_DEADLINE);
             }
@@ -1198,10 +1196,7 @@ pub(super) async fn handle_executor_ws_action(
                 }
                 Err(error) => {
                     drop(gate);
-                    let post_ep = recv_supervisor
-                        .hub()
-                        .latest()
-                        .map_or(cur_epoch, |s| s.obs.epoch_id);
+                    let post_ep = recv_supervisor.hub().latest().map_or(cur_epoch, |s| s.obs.epoch_id);
                     return immediate(off_lock_action_reject(&request_id_val, post_ep, error.into()));
                 }
             }

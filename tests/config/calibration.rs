@@ -1415,3 +1415,26 @@ async fn a_retire_leaves_no_staging_and_the_backup_list_names_only_real_backups(
     assert!(v["backups"].as_array().unwrap().iter().all(|b| !b["name"].as_str().unwrap().starts_with("retire-")), "{v}");
     armd::camera_orientation::disable_gate();
 }
+
+#[tokio::test]
+async fn a_camera_frame_move_is_refused_when_the_camera_view_changes_during_planning() {
+    use armd::api::ws::{set_test_ws_blocking_plan_paused, test_ws_blocking_plan_blocked_count, test_ws_connection_id_for_supervisor};
+    let mut r = rig().await;
+    armd::camera_orientation::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    let conn = test_ws_connection_id_for_supervisor(&r.sup).unwrap();
+    set_test_ws_blocking_plan_paused(&conn, true);
+    let id = send_cmd(&mut r, "/api/v1/action/move_relative", json!({"frame": "camera", "d": [0.0, 0.0, 0.005]})).await;
+    for _ in 0..200 { if test_ws_blocking_plan_blocked_count(&conn) > 0 { break; } tokio::time::sleep(Duration::from_millis(5)).await; }
+    assert_eq!(test_ws_blocking_plan_blocked_count(&conn), 1, "the planner is paused");
+    // the camera calibration changes while the move is planned (fix5 A): the admitted view is stale
+    armd::camera_orientation::calibration_changed();
+    set_test_ws_blocking_plan_paused(&conn, false);
+    let reply = reply_for(&mut r, id).await;
+    assert_eq!((reply["type"].as_str(), reply["code"].as_str()), (Some("command_reject"), Some("CAMERA_GENERATION_CHANGED")), "{reply}");
+    // unchanged view: the same move is admitted
+    let reply = cmd(&mut r, "/api/v1/action/move_relative", json!({"frame": "camera", "d": [0.0, 0.0, 0.005]})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    armd::camera_orientation::disable_gate();
+}

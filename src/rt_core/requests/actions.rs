@@ -2838,9 +2838,9 @@ fn prepare_move_common(
         ));
     }
     let kind_name = if relative { "move_relative" } else { "move_to" };
+    // image camera frame: calibration fits the view (same snapshot); its revision is checked at commit
+    let camera_frame = relative && crate::camera_orientation::check_camera_move(body, snap.env.calibration.as_ref().and_then(|c| c.orientation), snap.env.camera_calibrated).map_err(no_hint)?;
     let (spec, mut speed, tag) = if relative {
-        // the image camera frame: the stored calibration must fit the camera view (same snapshot)
-        if body.get("frame").and_then(Value::as_str) == Some("camera") { crate::camera_orientation::view().and_then(|v| crate::camera_orientation::check_calibration(&v, snap.env.calibration.as_ref().and_then(|c| c.orientation), snap.env.camera_calibrated)).map_err(no_hint)?; }
         motion::parse_move_relative(body).map_err(ArmError::from).map_err(no_hint)?
     } else {
         motion::parse_move_to(body)
@@ -2891,7 +2891,7 @@ fn prepare_move_common(
     stamp.sequences_revision = None;
     stamp.grasp_setup_revision = None;
     stamp.gripper_calib_revision = None;
-    stamp.calibration_revision = None;
+    if !camera_frame { stamp.calibration_revision = None; }
 
     match path_mode {
         PathMode::Linear => {
