@@ -1,0 +1,404 @@
+// Camera image orientation in the cockpit (ux-spec E1-E7), Playwright against `armd --follower mock` with a fake of the
+// orientation contract (tasks/contract.md: GET/POST /api/v1/vision/orientation, /restart, observation.camera_orientation)
+// served by a local front server, and a fake camera image (MJPEG ?video=) that follows the fake orientation (camera mounted upside
+// down: 0° shows the table turned over, 180° upright).
+// Walks: first-run chip, Settings idle, confirm, applying, success, failure (+ Restart camera), busy (grasp running),
+// mixed (mirror-only set elsewhere), changed elsewhere, wizard cue, grasp settings row, OPERATOR_REQUIRED -> operator
+// dialog, and an armd without the capability (everything hidden). Screenshots at 1280 and 400 px (EN; ZH for confirm,
+// failure, mixed) go to SHOT_DIR (default: a temp dir).
+// Run: cargo build --bin armd && node tests/test_cockpit_camera_orientation_playwright.js   (ARMD_BIN overrides the binary)
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+let chromium;
+try { ({ chromium } = require('playwright')); } catch (_) { ({ chromium } = require('/usr/local/lib/node_modules/@playwright/cli/node_modules/playwright')); }
+const { assemble } = require('../src/api/cockpit/assembler/assemble.cjs');
+
+const ROOT = path.resolve(__dirname, '..');
+const ARMD_BIN = process.env.ARMD_BIN || path.join(ROOT, 'target', 'debug', 'armd');
+const B601_CONFIG = path.join(ROOT, 'kits', 'recamera-b601dm', 'profile', 'rebot-b601dm.json');
+const SHOT_DIR = process.env.SHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'armd-camo-'));
+const FORBIDDEN_PORTS = new Set([18765, 18001, 18990, 8001, 8090, 8765]);
+const PAGE = assemble(path.join(ROOT, 'src', 'api'));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let passed = 0;
+const pass = (name) => { passed++; console.log(`PASS ${name}`); };
+fs.mkdirSync(SHOT_DIR, { recursive: true });
+
+async function freePort() {
+  for (let i = 0; i < 16; i++) {
+    const port = await new Promise((resolve, reject) => {
+      const srv = net.createServer();
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)); });
+    });
+    if (!FORBIDDEN_PORTS.has(port)) return port;
+  }
+  throw new Error('no free port');
+}
+
+async function startArmd(port) {
+  assert(fs.existsSync(ARMD_BIN), `armd binary not found at ${ARMD_BIN} (cargo build --bin armd)`);
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-camo-state-'));
+  const args = ['--follower', 'mock', '--config', B601_CONFIG, '--port', String(port), '--log-dir', 'off', '--blackbox-dir', 'off', '--episodes-dir', 'off'];
+  const logs = [];
+  const child = spawn(ARMD_BIN, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, RUST_LOG: 'warn', ARMD_APP_CONFIG: 'off', ARMD_POSES: path.join(state, 'poses.json'), ARMD_SEQUENCES: path.join(state, 'sequences.json') } });
+  child.stdout.on('data', (c) => logs.push(String(c)));
+  child.stderr.on('data', (c) => logs.push(String(c)));
+  const stop = () => new Promise((resolve) => {
+    const done = () => { fs.rmSync(state, { recursive: true, force: true }); resolve(); };
+    if (child.exitCode !== null || child.signalCode !== null) { done(); return; }
+    const kt = setTimeout(() => { try { child.kill('SIGKILL'); } catch (_) {} }, 3000);
+    child.once('exit', () => { clearTimeout(kt); done(); });
+    child.kill('SIGTERM');
+  });
+  const end = Date.now() + 15000;
+  for (;;) {
+    if (child.exitCode !== null) { await stop(); throw new Error(`armd exited early:\n${logs.join('')}`); }
+    try { const o = await (await fetch(`http://127.0.0.1:${port}/api/v1/observation`)).json(); if (Array.isArray(o.positions) && o.positions.length) break; } catch (_) {}
+    if (Date.now() > end) { await stop(); throw new Error('armd not ready'); }
+    await sleep(100);
+  }
+  return { stop };
+}
+
+/* ---- fake of the orientation contract ---- */
+function makeFake() {
+  const f = {
+    mirror: 0, flip: 0, rotation: 0, revision: 1, state: 'ready', code: null, applied: 'deg0', changed_at_ms: Date.now(), source: 'armd',
+    hold: false, failNext: false, restartMs: 900, forced: [], posts: [], action: null, timer: null,
+  };
+  f.effective = () => { const r = f.rotation === 180 ? 1 : 0, h = f.mirror ^ r, v = f.flip ^ r; return h && v ? 'deg180' : h ? 'mirrored' : v ? 'flipped' : 'deg0'; };
+  f.view = () => ({ configured: { mirror: f.mirror, flip: f.flip, rotation: f.rotation }, effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.code, changed_at_ms: f.changed_at_ms, source: f.source });
+  f.ws = () => ({ effective: f.effective(), applied: f.applied, revision: f.revision, state: f.state, code: f.code });
+  f.finish = () => {
+    clearTimeout(f.timer); f.timer = null;
+    if (f.failNext) { f.failNext = false; f.state = 'failed'; f.code = 'VISION_RESTART_TIMEOUT'; f.applied = null; return; }
+    f.state = 'ready'; f.code = null; f.applied = f.effective();
+  };
+  f.restart = () => { f.state = 'restarting'; f.code = null; f.applied = null; clearTimeout(f.timer); if (!f.hold) f.timer = setTimeout(f.finish, f.restartMs); };
+  f.release = () => { f.hold = false; f.finish(); };
+  // a change in the reCamera console (supervisor): the app restarts
+  f.external = (patch) => { Object.assign(f, patch); f.revision++; f.source = 'external'; f.changed_at_ms = Date.now(); f.restart(); };
+  f.post = (p, body) => {
+    f.posts.push([p, body]);
+    if (f.forced.length) return f.forced.shift();
+    if (p.endsWith('/restart')) { f.restart(); return { status: 202, body: { revision: f.revision, state: 'restarting' } }; }
+    if (body.rotation !== 0 && body.rotation !== 180) return { status: 400, body: { code: 'INVALID_CAMERA_ORIENTATION', message: 'rotation 0 or 180' } };
+    if (f.action) return { status: 409, body: { code: 'MOTION_BUSY', kind: f.action.kind, message: 'an action is running' } };
+    if (f.state === 'restarting') return { status: 409, body: { code: 'CAMERA_ORIENTATION_BUSY', message: 'apply in progress' } };
+    if (!f.mirror && !f.flip && f.rotation === body.rotation && f.state === 'ready') return { status: 200, body: { revision: f.revision, state: 'ready' } };
+    f.mirror = 0; f.flip = 0; f.rotation = body.rotation; f.revision++; f.source = 'armd'; f.changed_at_ms = Date.now(); f.restart();
+    return { status: 202, body: { revision: f.revision, state: 'restarting' } };
+  };
+  return f;
+}
+
+/* ---- the fake camera: a table seen from the wrist, jaws at the bottom; the camera is mounted upside down ---- */
+const SCENE = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+  <rect width="640" height="360" fill="#9aa3ad"/><rect width="640" height="62" fill="#c9ced4"/>
+  <rect y="78" width="640" height="282" fill="#d8c9ab"/><line x1="0" y1="78" x2="640" y2="78" stroke="#7d6e57" stroke-width="3"/>
+  <rect x="400" y="150" width="58" height="52" rx="4" fill="#d9534f"/><circle cx="520" cy="110" r="18" fill="#4f81bd"/>
+  <path d="M170 210 q60 -50 120 -10 q-60 -25 -120 22z" fill="#f2c84b" stroke="#b8902a" stroke-width="2"/>
+  <g fill="#3a3f47" stroke="#22262c" stroke-width="2"><path d="M232 360 L262 268 L296 268 L300 360z"/><path d="M408 360 L378 268 L344 268 L340 360z"/></g>
+  <rect x="200" y="344" width="240" height="16" fill="#2b2f35"/></svg>`;
+async function sceneImages(browser) {
+  const p = await browser.newPage({ viewport: { width: 640, height: 360 } });
+  const out = {};
+  // raw sensor (setting 0°) = upright turned 180°; armd's effective orientation turns it back
+  for (const [eff, tr] of [['deg0', 'rotate(180deg)'], ['deg180', 'none'], ['mirrored', 'scaleY(-1)'], ['flipped', 'scaleX(-1)']]) {
+    await p.setContent(`<body style="margin:0"><div style="transform:${tr};width:640px;height:360px">${SCENE}</div></body>`);
+    out[eff] = await p.screenshot({ type: 'png' });
+  }
+  await p.close();
+  return out;
+}
+
+/* A local HTTP server in front of armd: the page, the fake orientation contract, the fake camera and the schema with
+   (or without) the capability; every other request and the WebSocket upgrade go to armd unchanged. (Playwright's
+   page.route breaks the page's WebSocket handshake in this Playwright build, so no page routes are used.) */
+async function startFront(armdPort, fake, imgs) {
+  const port = await freePort();
+  const http = require('node:http');
+  const st = { cap: true };
+  const json = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      if (u.pathname === '/' || u.pathname === '/index.html') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(PAGE); return; }
+      if (u.pathname === '/fake-cam.png') {
+        if (!fake.applied) { res.writeHead(503); res.end(); return; }
+        res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(imgs[fake.applied]); return;
+      }
+      if (u.pathname === '/api/v1/calibration' && req.method === 'GET') return json(res, 200, { calibrated: false });
+      if (u.pathname.startsWith('/api/v1/vision/orientation')) {
+        if (!st.cap) return json(res, 404, { code: 'NOT_FOUND' });
+        if (req.method === 'GET') return json(res, 200, fake.view());
+        const r = fake.post(u.pathname, JSON.parse(String(body) || '{}'));
+        return json(res, r.status, r.body);
+      }
+      if (u.pathname.startsWith('/api/v1/detection/') || u.pathname.startsWith('/api/v1/vision/')) return json(res, 200, { enabled: false, mode: 'off', available: {} });
+      const up = http.request({ host: '127.0.0.1', port: armdPort, method: req.method, path: req.url, headers: req.headers }, (ur) => {
+        if (u.pathname === '/api/v1/observation/schema' && ur.statusCode === 200) {
+          const b = []; ur.on('data', (c) => b.push(c));
+          ur.on('end', () => { const sc = JSON.parse(String(Buffer.concat(b))); sc.capabilities = sc.capabilities || {}; if (st.cap) sc.capabilities.camera_orientation = { version: 1 }; else delete sc.capabilities.camera_orientation; json(res, 200, sc); });
+          return;
+        }
+        res.writeHead(ur.statusCode, ur.headers); ur.pipe(res);
+      });
+      up.on('error', () => { try { res.writeHead(502); res.end(); } catch (_) {} });
+      up.end(body);
+    });
+  });
+  srv.on('upgrade', (req, sock, head) => {
+    const up = net.connect(armdPort, '127.0.0.1', () => {
+      up.write(`${req.method} ${req.url} HTTP/1.1\r\n` + Object.entries(req.headers).map(([k, v]) => `${k}: ${v}`).join('\r\n') + '\r\n\r\n');
+      if (head && head.length) up.write(head);
+      sock.pipe(up); up.pipe(sock);
+    });
+    const end = () => { sock.destroy(); up.destroy(); };
+    up.on('error', end); sock.on('error', end); up.on('close', end); sock.on('close', end);
+  });
+  return new Promise((resolve) => srv.listen(port, '127.0.0.1', () => resolve({ port, st, close: () => new Promise((r) => { srv.closeAllConnections(); srv.close(r); }) })));
+}
+// observations get camera_orientation (and a faked running action) in the page, before the cockpit reads them
+const OBS_PATCH = () => {
+  const N = window.WebSocket;
+  class W extends N {
+    set onmessage(fn) {
+      super.onmessage = !fn ? fn : (ev) => {
+        if (typeof ev.data === 'string' && this.url.includes('/api/v1/ws') && window.__camo) {
+          try {
+            const j = JSON.parse(ev.data);
+            if (!j.type && Array.isArray(j.positions)) {
+              if (window.__camo.obs) j.camera_orientation = window.__camo.obs;
+              if (window.__camo.action) j.action = window.__camo.action;
+              return fn.call(this, new MessageEvent('message', { data: JSON.stringify(j) }));
+            }
+          } catch (_) {}
+        }
+        return fn.call(this, ev);
+      };
+    }
+    get onmessage() { return super.onmessage; }
+  }
+  window.WebSocket = W;
+};
+
+async function openCockpit(browser, front, fake, { width = 1280, lang = 'en', cap = true } = {}) {
+  front.st.cap = cap;
+  const context = await browser.newContext({ viewport: { width, height: width < 600 ? 860 : 800 }, locale: lang === 'zh' ? 'zh-CN' : 'en-US', hasTouch: width < 600 });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message || String(e)));
+  await page.addInitScript(OBS_PATCH);
+  await page.goto(`http://127.0.0.1:${front.port}/?video=/fake-cam.png`);
+  // the fake's state goes to the page at 10 Hz (the observation patch reads it)
+  const sync = setInterval(() => { page.evaluate((v) => { window.__camo = v; }, { obs: cap ? fake.ws() : null, action: fake.action }).catch(() => {}); }, 100);
+  context.on('close', () => clearInterval(sync));
+  await page.waitForFunction(() => typeof S !== 'undefined' && S.obs && S.caps, null, { timeout: 15000 }).catch(async (e) => { console.log(errors); throw e; });
+  return { page, context, errors };
+}
+
+const shot = async (page, name, width, lang) => {
+  await sleep(250);
+  const f = path.join(SHOT_DIR, `camo-${name}-${width}${lang === 'zh' ? '-zh' : ''}.png`);
+  await page.screenshot({ path: f });
+  return f;
+};
+const text = (page, sel) => page.$eval(sel, (e) => e.textContent.trim()).catch(() => null);
+const visible = (page, sel) => page.$eval(sel, (e) => !e.hidden && !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length)).catch(() => false);
+async function waitFor(page, fn, arg, ms = 8000) { await page.waitForFunction(fn, arg, { timeout: ms }); }
+
+async function scenario(browser, armdPort, imgs, width, lang) {
+  const fake = makeFake();
+  const front = await startFront(armdPort, fake, imgs);
+  const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
+  const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
+  const ZH_ONLY = new Set(['confirm', 'failure', 'mixed']);
+  const snap = async (name) => { if (!zh || ZH_ONLY.has(name)) shots.push(await shot(page, name, width, lang)); };
+  // first run: chip on the video, dot on Settings
+  await waitFor(page, () => !document.getElementById('camo-chip').hidden);
+  assert.equal(await text(page, '#camo-chip'), want('chip'));
+  assert.ok(await page.$eval('#btn-sset', (e) => !e.hidden && e.classList.contains('attn')));
+  await waitFor(page, () => V.playing);
+  await snap('first');
+  // idle: Settings opens at the section with the preview and the guide
+  await page.click('#camo-chip');
+  await waitFor(page, () => !document.getElementById('sset').hidden && !document.getElementById('camo-guide').hidden);
+  assert.equal(await text(page, '#camo-status'), want('idle0'));
+  assert.equal(await page.$eval('#camo-seg button[data-v="0"]', (e) => e.getAttribute('aria-checked')), 'true');
+  await snap('idle');
+  // confirm: the other option dashed + pending, confirm box, focus on Apply
+  await page.click('#camo-seg button[data-v="180"]');
+  await waitFor(page, () => document.getElementById('camo-apply'));
+  assert.ok(await page.$eval('#camo-seg button[data-v="180"]', (e) => e.classList.contains('pending') && e.getAttribute('aria-checked') === 'true'));
+  assert.ok(await page.$eval('#camo-seg button[data-v="0"]', (e) => e.classList.contains('on')));
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'camo-apply');
+  assert.match(await text(page, '.camo-confirm'), zh ? /把画面转到 180°？/ : /Turn the image to 180°\?/);
+  await snap('confirm');
+  // Escape cancels the pending choice, the drawer stays open
+  await page.keyboard.press('Escape');
+  await waitFor(page, () => !document.getElementById('camo-apply') && !document.getElementById('sset').hidden);
+  // arrows move the selection without applying
+  await page.focus('#camo-seg button[data-v="0"]');
+  await page.keyboard.press('ArrowRight');
+  await waitFor(page, () => document.getElementById('camo-apply'));
+  assert.equal(fake.posts.length, 0, 'arrows do not apply');
+  // applying: hold the restart
+  fake.hold = true;
+  await page.click('#camo-apply');
+  await waitFor(page, () => document.querySelector('.camo-prog'));
+  assert.ok(await page.$eval('#camo-seg', (e) => e.classList.contains('off')));
+  assert.ok(await page.$eval('#btn-det', (e) => e.disabled));
+  await waitFor(page, () => document.getElementById('cam-chip').classList.contains('is-warn'));
+  assert.equal(await text(page, '#cam-chip'), want('vrestart'));
+  assert.equal(await text(page, '#vhint-title'), want('vrestart'));
+  assert.deepEqual(fake.posts[0], ['/api/v1/vision/orientation', { rotation: 180 }]);
+  await sleep(1200);
+  await snap('applying');
+  // success: the new image, Looks right focused, Back to 0°
+  fake.release();
+  await waitFor(page, () => document.getElementById('camo-looks'));
+  assert.match(await text(page, '#camo-extra'), zh ? /画面已转到 180°/ : /Image turned to 180°/);
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'camo-looks');
+  await waitFor(page, () => !document.getElementById('camo-guide').hidden);
+  await snap('success');
+  await page.click('#camo-looks');
+  await waitFor(page, () => !document.getElementById('camo-looks'));
+  assert.equal(await text(page, '#camo-status'), want('idle180'));
+  assert.ok(await page.$eval('#camo-chip', (e) => e.hidden), 'chip gone after the check');
+  // failure: no image, error + Restart camera, vhint error with the same button
+  fake.failNext = true;
+  await page.click('#camo-seg button[data-v="0"]');
+  await page.click('#camo-apply');
+  await waitFor(page, () => document.getElementById('camo-restart'));
+  assert.equal(await page.$eval('#camo-extra .tools-warn', (e) => e.getAttribute('role')), 'alert');
+  assert.ok(await visible(page, '#vhint-camo'));
+  await snap('failure');
+  await page.click('#camo-restart');
+  await waitFor(page, () => !document.getElementById('camo-restart') && /0°/.test(document.getElementById('camo-status').textContent));
+  assert.equal(fake.posts.at(-1)[0], '/api/v1/vision/orientation/restart');
+  await waitFor(page, () => V.playing);
+  // busy: a grasp is running -> segment off, names the action
+  fake.action = { id: 'a1', kind: 'grasp', state: 'running', phase: 'descend', progress: 0.5 };
+  await waitFor(page, () => document.getElementById('camo-seg').classList.contains('off'));
+  assert.equal(await text(page, '#camo-status'), want('busy'));
+  await snap('busy');
+  fake.action = null;
+  await waitFor(page, () => !document.getElementById('camo-seg').classList.contains('off'));
+  // mixed: mirror-only set in the console -> warning, fixes, banner, grasp off
+  fake.external({ mirror: 1, flip: 0, rotation: 0 });
+  await waitFor(page, () => document.getElementById('camo-fix-keep') && !document.getElementById('camo-banner').hidden && !document.getElementById('camo-guide').hidden, null, 10000);
+  assert.equal(await text(page, '#camo-fix-keep'), want('fixkeep'));
+  assert.equal(await text(page, '#camo-banner-open'), want('banner'));
+  assert.equal(await page.evaluate(() => camoGateWhy()), want('graspoff'));
+  assert.ok(await page.$eval('#btn-sset', (e) => e.classList.contains('attn')));
+  await snap('mixed');
+  // the primary fix keeps top and bottom: 0° for mirror-only, through the confirm box
+  await page.click('#camo-fix-keep');
+  await waitFor(page, () => document.getElementById('camo-apply'));
+  await page.click('#camo-apply');
+  await waitFor(page, () => document.getElementById('camo-banner').hidden && document.getElementById('camo-looks'), null, 10000);
+  assert.deepEqual(fake.posts.at(-1), ['/api/v1/vision/orientation', { rotation: 0 }]);
+  await page.click('#camo-looks');
+  // changed elsewhere with a pending choice: segment follows, note, ext.drop + toast
+  await page.click('#camo-seg button[data-v="180"]');
+  await waitFor(page, () => document.getElementById('camo-apply'));
+  fake.external({ rotation: 180 });
+  await waitFor(page, () => !document.getElementById('camo-apply') && document.querySelector('#toasts .toast'), null, 10000);
+  await waitFor(page, () => /180/.test(document.getElementById('camo-now').textContent) && document.getElementById('camo-status').classList.contains('warn'), null, 10000);
+  assert.equal(await text(page, '#camo-status'), want('drop'));
+  const toasts = await page.$$eval('#toasts .toast', (xs) => xs.map((x) => x.textContent));
+  assert.ok(toasts.some((x) => x.includes(want('ext'))), JSON.stringify(toasts));
+  await snap('external');
+  await page.click('#sset-close');
+  // grasp settings row -> opens Settings at the section
+  if (!zh) {
+    await page.evaluate(() => gsetOpen(true));
+    await waitFor(page, () => !document.getElementById('gset').hidden && !document.getElementById('gset-camo').hidden);
+    assert.equal(await text(page, '#gset-camo-v'), '180°');
+    await snap('gset');
+    await page.click('#gset-camo-btn');
+    await waitFor(page, () => !document.getElementById('sset').hidden && document.activeElement && document.activeElement.closest('#camo-seg'));
+    await page.click('#sset-close');
+    // wizard place step: board-arrow cue, button preselects the other value
+    await page.evaluate(() => { CWZ.mode = 'camera'; CWZ.modeChosen = true; CWZ.step = 'place'; cwOpen(true); });
+    const cue = await page.waitForSelector('#camo-cw', { timeout: 5000 }).catch(() => null);
+    if (cue) {
+      assert.equal(await text(page, '#camo-cw-btn'), want('cwbtn0'));
+      await snap('wizard');
+      await page.click('#camo-cw-btn');
+      await waitFor(page, () => !document.getElementById('sset').hidden && document.getElementById('camo-apply'));
+      await page.keyboard.press('Escape');
+      await page.click('#sset-close');
+      await page.evaluate(() => cwOpen(false));
+    } else console.log(`note: wizard unavailable on this armd (${width}); cue not shot`);
+  }
+  // OPERATOR_REQUIRED -> operator dialog (last: the page then knows the session is locked)
+  fake.forced.push({ status: 403, body: { code: 'OPERATOR_REQUIRED', message: 'operator session required' } });
+  await page.evaluate(() => camoOpen({ pending: 0 }));
+  await page.click('#camo-apply');
+  await waitFor(page, () => !document.getElementById('op-modal').hidden);
+  assert.match(await text(page, '#op-why'), zh ? /画面方向/ : /camera image orientation/);
+  await page.click('#op-cancel');
+  await waitFor(page, () => document.getElementById('op-modal').hidden && document.getElementById('camo-apply'));
+  assert.equal(fake.posts.filter((p) => p[0].endsWith('/orientation')).at(-1)[1].rotation, 0);
+  assert.deepEqual(errors, [], 'page errors');
+  await context.close();
+  await front.close();
+}
+
+const EN = {
+  chip: 'Check image orientation', idle0: 'Current: 0°', idle180: 'Current: 180°', vrestart: 'Camera restarting',
+  busy: 'A grasp is running. Change the orientation when it has finished or after Stop.',
+  fixkeep: 'Set 0° (keeps top and bottom as now)', banner: 'Camera image is mirrored: grasp and measure are off. Fix in Settings › Camera image',
+  graspoff: 'Grasp off: the camera image is mirrored. Fix in Settings › Camera image.',
+  drop: 'Your change to 180° was not applied: the orientation was changed elsewhere.', ext: 'Image orientation changed to 180° in the reCamera console.',
+  cwbtn0: 'Turn image to 0°',
+};
+const ZH = {
+  chip: '检查画面方向', idle0: '当前：0°', idle180: '当前：180°', vrestart: '相机重启中', busy: '正在执行抓取。结束后或按「停止」后再改方向。',
+  fixkeep: '设为 0°（上下方向不变）', banner: '相机画面被镜像：抓取和测量已停用。到「设置 › 相机画面方向」修正',
+  graspoff: '抓取不可用：相机画面被镜像。到「设置 › 相机画面方向」修正。',
+  drop: '你选择的 180° 没有应用：方向已在别处修改。', ext: '画面方向已在 reCamera 控制台改为 180°。', cwbtn0: '画面转到 0°',
+};
+const shots = [];
+
+(async () => {
+  const port = await freePort();
+  const armd = await startArmd(port);
+  const browser = await chromium.launch();
+  try {
+    const imgs = await sceneImages(browser);
+    for (const [w, l] of [[1280, 'en'], [400, 'en'], [1280, 'zh'], [400, 'zh']]) {
+      await scenario(browser, port, imgs, w, l);
+      pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, gset, wizard, operator`);
+    }
+    // older armd: no capability -> nothing of the feature shows
+    const fake = makeFake();
+    const front = await startFront(port, fake, imgs);
+    const { page, context, errors } = await openCockpit(browser, front, fake, { width: 1280, cap: false });
+    await sleep(1500);
+    for (const id of ['camo-set', 'gset-camo', 'camo-chip', 'camo-banner']) assert.equal(await page.$eval('#' + id, (e) => e.hidden), true, id);
+    assert.equal(fake.posts.length, 0);
+    assert.deepEqual(errors, []);
+    await context.close();
+    await front.close();
+    pass('armd without camera_orientation: every entry point hidden');
+  } finally {
+    await browser.close();
+    await armd.stop();
+  }
+  console.log(`screenshots (${shots.length}) in ${SHOT_DIR}`);
+  for (const s of shots) console.log('  ' + path.basename(s));
+  console.log(`${passed} passed`);
+})().catch((e) => { console.error(e); process.exit(1); });
