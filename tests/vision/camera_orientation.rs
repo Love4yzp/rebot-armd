@@ -731,17 +731,42 @@ async fn turning_away_from_the_calibration_orientation_is_refused_until_it_is_re
 }
 
 #[tokio::test]
-async fn a_snapshot_names_the_ready_instance_and_epoch_it_was_fetched_in() {
+async fn a_snapshot_names_the_ready_instance_only_when_rebot_vision_reports_it_around_the_fetch() {
     let _s = SERIAL.lock().await;
     let r = rig(None, OperatorAuth::disabled()).await;
-    let app = axum::Router::new().route("/snapshot.jpg", axum::routing::get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], &b"\xff\xd8\xff\xd9"[..]) }));
+    // the snapshot server: `swap` makes an external rebot-vision restart happen during the fetch
+    let swap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (v2, sw2) = (r.vision.clone(), swap.clone());
+    let app = axum::Router::new().route("/snapshot.jpg", axum::routing::get(move || {
+        let (v2, sw2) = (v2.clone(), sw2.clone());
+        async move {
+            if sw2.load(std::sync::atomic::Ordering::SeqCst) { v2.set(|s| s.instance += 1); }
+            ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], &b"\xff\xd8\xff\xd9"[..])
+        }
+    }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     // no other test of this binary reads the variable
     unsafe { std::env::set_var("ARMD_SNAPSHOT_PORT", port.to_string()) };
-    let resp = reqwest::get(format!("http://{}/api/v1/camera/snapshot", r.addr)).await.unwrap();
-    let h = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
-    assert_eq!((h("x-camera-instance-id"), h("x-camera-epoch")), (Some("i1".into()), Some(co::epoch().to_string())));
+    let get = || async {
+        let resp = reqwest::get(format!("http://{}/api/v1/camera/snapshot", r.addr)).await.unwrap();
+        let h = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+        (resp.status().as_u16(), h("x-camera-instance-id"), h("x-camera-epoch"))
+    };
+    assert_eq!(get().await, (200, Some("i1".into()), Some(co::epoch().to_string())));
+    // rebot-vision restarted outside armd (the monitor has not seen it): its JPEG gets no provenance
+    swap.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(get().await, (200, None, None));
+    swap.store(false, std::sync::atomic::Ordering::SeqCst);
+    // the cached ready instance (i1) is not what rebot-vision reports (i2): still none
+    assert_eq!(get().await, (200, None, None));
+    // closed gate: none
+    r.settle().await;
+    r.vision.set(|s| s.hold = true);
+    assert_eq!(r.set(json!(180)).await.0, 202);
+    assert_eq!(get().await, (200, None, None));
+    r.vision.release.add_permits(1);
+    r.until_state("ready").await;
     co::disable_gate();
 }

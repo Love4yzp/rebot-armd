@@ -414,6 +414,12 @@ impl Service {
         self.publish(&st);
     }
 
+    /// The instance rebot-vision reports in its own status now (not the cached ready one); None
+    /// when unreachable or it reports none.
+    pub async fn producer_instance(&self) -> Option<String> {
+        VisionReport::parse(&self.vision.status().await.ok()?).instance_id
+    }
+
     pub fn observation(&self) -> CameraOrientationObs {
         let st = self.lock();
         let (instance_id, frame_seq) = match (&st.ready, &st.seen) {

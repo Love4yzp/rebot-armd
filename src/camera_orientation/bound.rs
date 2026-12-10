@@ -146,13 +146,20 @@ impl DetectionSource for BoundSource {
             Ok((self.frame(f)?, t))
         })
     }
-    /// A JPEG carries no instance: accepted only when the gate did not move during the fetch.
+    /// A JPEG carries no instance: accepted only when the gate did not move during the fetch and,
+    /// for a view of one instance, rebot-vision's own status names that instance before and after
+    /// it (fix5 F: an external restart can serve a JPEG before the monitor notices).
     fn snapshot_jpeg(&self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
         Box::pin(async move {
             let current = || super::current_view().is_ok_and(|v| v.epoch == self.view.epoch);
-            if !current() { return Err(format!("{}: the camera changed before the snapshot", super::CODE_GENERATION_CHANGED)); }
+            let producer_ok = |p: Option<String>| self.view.instance_id.is_none() || p.as_deref() == self.view.instance_id.as_deref();
+            if !current() || !producer_ok(super::producer_instance().await) {
+                return Err(format!("{}: the camera changed before the snapshot", super::CODE_GENERATION_CHANGED));
+            }
             let jpeg = self.inner.snapshot_jpeg().await?;
-            if !current() { return Err(format!("{}: the camera changed during the snapshot", super::CODE_GENERATION_CHANGED)); }
+            if !producer_ok(super::producer_instance().await) || !current() {
+                return Err(format!("{}: the camera changed during the snapshot", super::CODE_GENERATION_CHANGED));
+            }
             Ok(jpeg)
         })
     }

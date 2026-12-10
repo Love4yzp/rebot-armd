@@ -207,6 +207,20 @@ pub fn current_view() -> Result<CamView, Refusal> {
     }
 }
 
+/// The ready view (a running rebot-vision instance with its orientation); None while the gate is
+/// closed or without the service.
+pub fn ready_view() -> Option<CamView> {
+    match gate() { Gate::Ready(v) if v.instance_id.is_some() => Some(v), _ => None }
+}
+
+/// The instance rebot-vision itself reports now (`GET /api/status`, not the cached ready one);
+/// None without the service, when unreachable or when it reports none.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn producer_instance() -> Option<String> {
+    let s = service::installed()?;
+    s.producer_instance().await
+}
+
 /// [`current_view`] as an [`crate::supervisor::ArmError`] (`details.message_zh`, `details.effective`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn view() -> Result<CamView, crate::supervisor::ArmError> {

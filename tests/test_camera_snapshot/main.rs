@@ -29,19 +29,14 @@ async fn snapshot_is_passed_through_from_the_video_port() {
     assert_eq!(r.headers()["content-type"], "image/jpeg");
     assert_eq!(r.headers()["cache-control"], "no-store");
     assert_eq!(r.bytes().await.unwrap().as_ref(), JPEG);
-    // the camera epoch held across the fetch: armd names it (no ready instance id without the service)
+    // a ready view without the orientation service (no producer status to confirm it): no provenance
     armd::camera_orientation::set_gate_for_test(0);
-    let epoch = armd::camera_orientation::epoch();
-    let r = reqwest::get(format!("http://{addr}/api/v1/camera/snapshot")).await.unwrap();
-    assert_eq!(r.headers().get("x-camera-epoch").and_then(|v| v.to_str().ok()), Some(epoch.to_string().as_str()));
-    assert!(!r.headers().contains_key("x-camera-instance-id"));
-    assert_eq!(r.bytes().await.unwrap().as_ref(), JPEG);
-    // the epoch moved during the fetch: no provenance header
-    TURN.store(true, std::sync::atomic::Ordering::SeqCst);
-    let r = reqwest::get(format!("http://{addr}/api/v1/camera/snapshot")).await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert!(!r.headers().contains_key("x-camera-epoch") && !r.headers().contains_key("x-camera-instance-id"), "{:?}", r.headers());
-    assert_ne!(armd::camera_orientation::epoch(), epoch);
+    for turn in [false, true] {
+        TURN.store(turn, std::sync::atomic::Ordering::SeqCst);
+        let r = reqwest::get(format!("http://{addr}/api/v1/camera/snapshot")).await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(!r.headers().contains_key("x-camera-epoch") && !r.headers().contains_key("x-camera-instance-id"), "{:?}", r.headers());
+    }
     TURN.store(false, std::sync::atomic::Ordering::SeqCst);
     armd::camera_orientation::disable_gate();
     // video server down: 502 like the other detector routes
