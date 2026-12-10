@@ -542,7 +542,8 @@ function camoWizardCue(body) {
     const box = camoEl('div', 'tools-warn camo-cw'); box.id = 'camo-cw-mm'; box.setAttribute('role', 'alert');
     const b = camoBtn(t('camo.mm.recal'), () => camoRetire(), 'btn btn-primary', 'camo-cw-mm-btn');
     b.dataset.op = CAMO_RETIRE;
-    box.append(camoEl('b', '', t('camo.cw.mm.t')), camoEl('span', '', t('camo.cw.mm.d')), b);
+    const known = camoCal(CAMO.srv).orientation != null; // known: the old stamp keeps ArUco poses off; unknown (no stamp): poses work
+    box.append(camoEl('b', '', t('camo.cw.mm.t')), camoEl('span', '', t(known ? 'camo.cw.mm.d' : 'camo.cw.mm.du')), b);
     body.appendChild(box);
     return;
   }
