@@ -663,3 +663,15 @@ fn launcher_tool_preset_and_bare_ip_argv() {
     );
 }
 }
+
+/// The reCamera package runs armd with the camera image orientation service on
+/// (`ARMD_CAMERA_ORIENTATION=on`, read by `crate::camera_orientation::enabled_from_env`), on the
+/// one command line that starts armd, never for the vision runner or the user program.
+#[test]
+fn packaged_launcher_enables_the_camera_orientation_service_for_armd_only() {
+    let launches: Vec<&str> = K92_SRC.lines().filter(|l| l.contains("start-stop-daemon -S") && l.contains("\"$DAEMON\"")).collect();
+    assert_eq!(launches.len(), 1, "one armd launch line: {launches:?}");
+    assert!(launches[0].trim_start().starts_with("ARMD_CAMERA_ORIENTATION=on "), "{}", launches[0]);
+    let others = K92_SRC.lines().filter(|l| l.contains("ARMD_CAMERA_ORIENTATION") && !l.trim_start().starts_with('#')).count();
+    assert_eq!(others, 1, "the flag is set nowhere else");
+}
