@@ -432,7 +432,9 @@ fn run_reserve_precheck(
             operator_grant,
             require_kinematics_disarmed,
             expected_grasp_setup_revision,
+            expected_camera_epoch,
         } => {
+            check_camera_epoch(expected_camera_epoch)?;
             if core
                 .check_operator_requirement(
                     crate::auth::OperatorRequirement::Required(operator_grant),
@@ -994,4 +996,13 @@ fn install_sample_calibration_state(
         check_software_zero_idle_rt(core)?;
     }
     snapshot_calibration_sample_rt(core, require_zero_state_checks)
+}
+
+/// The camera epoch a camera calibration apply was admitted in is still the current one (a turn or
+/// rebot-vision restart moves it; fix7 3). A lock-free load.
+pub(crate) fn check_camera_epoch(expected: Option<u64>) -> Result<(), ConfigError> {
+    match expected {
+        Some(e) if e != crate::camera_orientation::epoch() => Err(ConfigError::PlanStale("the camera changed during the calibration apply")),
+        _ => Ok(()),
+    }
 }

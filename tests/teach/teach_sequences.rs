@@ -369,7 +369,7 @@ async fn stop_lease_loss_calibration_change_and_planning_refusal_end_the_run() {
         let cal_precheck = || ReservePrecheck::Calibration {
             allow_during_calibration_busy: false, expected_txn_id: None,
             operator_grant: armd::auth::OperatorGrant::unenforced(),
-            require_kinematics_disarmed: false, expected_grasp_setup_revision: None,
+            require_kinematics_disarmed: false, expected_grasp_setup_revision: None, expected_camera_epoch: None,
         };
         let mut cfg_stamp = cal_sup.capture_admission_stamp();
         cfg_stamp.connection_id = 72;

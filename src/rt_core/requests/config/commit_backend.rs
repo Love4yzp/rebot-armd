@@ -756,8 +756,10 @@ where
             operator_grant,
             require_kinematics_disarmed,
             expected_grasp_setup_revision,
+            expected_camera_epoch,
             ..
         } => VerifyDomainChecks {
+            expected_camera_epoch: *expected_camera_epoch,
             expected_grasp_setup_revision: *expected_grasp_setup_revision,
             expected_gripper_calib_revision: None,
             require_workspace_unblocked: true,
@@ -781,6 +783,7 @@ where
             require_mit_torque_off: false,
             expected_txn_id: *expected_txn_id,
             operator_grant: Some(*operator_grant),
+            expected_camera_epoch: None,
         },
         ReservePrecheck::MitCommissioning {
             expected_txn_id,
@@ -795,6 +798,7 @@ where
             require_mit_torque_off: true,
             expected_txn_id: *expected_txn_id,
             operator_grant: Some(*operator_grant),
+            expected_camera_epoch: None,
         },
         _ => VerifyDomainChecks::default(),
     };

@@ -38,6 +38,8 @@ pub enum ReservePrecheck {
         operator_grant: crate::auth::OperatorGrant,
         require_kinematics_disarmed: bool,
         expected_grasp_setup_revision: Option<u64>,
+        /// A camera calibration apply: the camera epoch it was admitted in (fix7 3).
+        expected_camera_epoch: Option<u64>,
     },
     SoftwareJointZero {
         allow_during_calibration_busy: bool,
@@ -65,6 +67,8 @@ pub struct VerifyDomainChecks {
     pub require_mit_torque_off: bool,
     pub expected_txn_id: Option<u64>,
     pub operator_grant: Option<crate::auth::OperatorGrant>,
+    /// The camera epoch must still be this one (a camera calibration apply, fix7 3).
+    pub expected_camera_epoch: Option<u64>,
 }
 
 /// Kind of executor-mode calibration transaction started via `ConfigRequest::BeginCalibrationTxn`.

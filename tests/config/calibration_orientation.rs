@@ -267,10 +267,11 @@ async fn without_the_orientation_feature_apply_and_sessions_behave_as_before() {
 }
 
 /// rebot-vision's `/api/status` for the orientation service: instance `i<n>`, frames advancing.
-struct StatusPort { instance: Arc<std::sync::atomic::AtomicU64>, seq: std::sync::atomic::AtomicU64 }
+struct StatusPort { instance: Arc<std::sync::atomic::AtomicU64>, seq: std::sync::atomic::AtomicU64, fail: Arc<std::sync::atomic::AtomicBool> }
 
 impl armd::camera_orientation::VisionPort for StatusPort {
     fn status(&self) -> armd::camera_orientation::BoxFut<'_, Result<Value, String>> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) { return Box::pin(async { Err("connection refused".to_string()) }); }
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let v = json!({"instance_id": format!("i{}", self.instance.load(std::sync::atomic::Ordering::SeqCst)),
             "camera_orientation": {"effective": "deg0", "frame_seq": seq}});
@@ -286,7 +287,7 @@ async fn a_vision_write_is_bound_to_the_rebot_vision_instance_it_read() {
     let conf = r._dir.path().join("camera.conf");
     let instance = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let svc = co::Service::new(co::Settings { conf_path: conf, poll: Duration::from_millis(5), ..co::Settings::default() },
-        Arc::new(StatusPort { instance: instance.clone(), seq: 0.into() }));
+        Arc::new(StatusPort { instance: instance.clone(), seq: 0.into(), fail: Arc::default() }));
     co::install(svc.clone());
     for _ in 0..20 { svc.monitor_once().await; if co::view().is_ok() { break; } }
     assert_eq!(co::view().unwrap().instance_id.as_deref(), Some("i1"));
@@ -309,7 +310,7 @@ async fn a_picked_grip_point_counts_as_camera_calibration_and_retire_resets_it()
     std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
     let mut r = rig().await;
     let svc = co::Service::new(co::Settings { conf_path: r._dir.path().join("camera.conf"), poll: Duration::from_millis(5), ..co::Settings::default() },
-        Arc::new(StatusPort { instance: Arc::new(1.into()), seq: 0.into() }));
+        Arc::new(StatusPort { instance: Arc::new(1.into()), seq: 0.into(), fail: Arc::default() }));
     co::install(svc.clone());
     for _ in 0..20 { svc.monitor_once().await; if co::view().is_ok() { break; } }
     let profile_grip = armd::ArmConfig::rebot_dm().grasp.unwrap_or_default().grip_pixel_norm;
@@ -327,3 +328,41 @@ async fn a_picked_grip_point_counts_as_camera_calibration_and_retire_resets_it()
     assert!(!live.camera_calibration_present());
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn feature_on_vision_writes_need_a_producer_and_the_commit_its_camera_epoch() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let svc = co::Service::new(co::Settings { conf_path: r._dir.path().join("camera.conf"), poll: Duration::from_millis(5), ..co::Settings::default() },
+        Arc::new(StatusPort { instance: Arc::new(1.into()), seq: 0.into(), fail: fail.clone() }));
+    co::install(svc.clone());
+    for _ in 0..20 { svc.monitor_once().await; if co::view().is_ok() { break; } }
+    let body = || { let mut b = apply_body(false); b["capture"] = json!({"orientation": 0, "generations": [{"instance_id": "i1", "frame_seq": 3}]}); b };
+    // rebot-vision's status does not answer: no producer identity, nothing written (fix7 3)
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", body()).await;
+    assert_eq!((reply["type"].as_str(), reply["code"].as_str()), (Some("command_reject"), Some("CAMERA_GENERATION_CHANGED")), "{reply}");
+    assert_eq!(r.mock.lock().unwrap().revision, 0, "no intrinsics write");
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    // a retire (a restore underneath, no camera view) with the status failing: refused, nothing written
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", body()).await["type"], "command_ack");
+    let puts = r.mock.lock().unwrap().revision;
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    assert_eq!((reply["type"].as_str(), reply["code"].as_str()), (Some("command_reject"), Some("CAMERA_GENERATION_CHANGED")), "{reply}");
+    assert_eq!(r.mock.lock().unwrap().revision, puts, "no intrinsics write");
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(r);
+    // the camera epoch moves after the last off-RT check: the RT owner refuses the commit
+    let mut r = rig().await;
+    r.sup.set_config_commit_test_hooks(armd::rt_core::requests::config::ConfigCommitTestHooks {
+        before_reserve: Some(Arc::new(co::calibration_changed)), ..Default::default() });
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", body()).await;
+    assert_eq!(reply["type"], "command_reject", "{reply}");
+    assert!(reply["message"].as_str().unwrap_or("").contains("camera changed"), "{reply}");
+    assert!(!r.sup.published_config().await.unwrap().camera_calibrated(), "nothing committed");
+    co::disable_gate();
+}
+

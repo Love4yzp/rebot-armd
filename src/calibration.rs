@@ -1667,10 +1667,18 @@ tokio::task_local! {
 /// [`vision_put_inner`] bound to the transaction's rebot-vision instance: another instance before
 /// the write refuses it (nothing written); another one after it leaves ownership unknown.
 async fn vision_put_executor(deps: &CalibrationDeps, values: &Map<String, Value>, expected_revision: u64) -> VisionPutOutcome {
-    let Some(p) = VISION_PRODUCER.try_with(Clone::clone).ok().flatten() else { return vision_put_inner(deps, values, expected_revision).await };
     let changed = |when: &str| CalibError::new(409, crate::camera_orientation::CODE_GENERATION_CHANGED, format!("rebot-vision restarted {when} the intrinsics write"));
+    let p = match VISION_PRODUCER.try_with(Clone::clone) {
+        Ok(Some(p)) => p,
+        // feature on: no producer identity (its status failed) means no write (fix7 3)
+        Ok(None) if crate::camera_orientation::gate_active() => return VisionPutOutcome::Refused(changed("or did not answer its status before")),
+        _ => return vision_put_inner(deps, values, expected_revision).await,
+    };
     if crate::camera_orientation::producer_instance().await.as_deref() != Some(p.as_str()) { return VisionPutOutcome::Refused(changed("before")); }
-    match vision_put_inner(deps, values, expected_revision).await {
+    // rebot-vision refuses the write itself when it is another process (INSTANCE_CHANGED)
+    let mut values = values.clone();
+    values.insert("expected_instance".into(), json!(p));
+    match vision_put_inner(deps, &values, expected_revision).await {
         VisionPutOutcome::Applied(_) if crate::camera_orientation::producer_instance().await.as_deref() != Some(p.as_str()) => VisionPutOutcome::Unknown(changed("during")),
         other => other,
     }
@@ -2147,6 +2155,8 @@ async fn run_executor_calibration_txn(
             operator_grant: auth.operator_grant,
             require_kinematics_disarmed: kin_changed,
             expected_grasp_setup_revision,
+            // the RT owner refuses the commit once the camera moved on (fix7 3)
+            expected_camera_epoch: camera_view.as_ref().filter(|_| crate::camera_orientation::gate_active()).map(|v| v.epoch),
         },
         candidate: ConfigCandidate::Calibration {
             calibration: after.calibration.clone(),

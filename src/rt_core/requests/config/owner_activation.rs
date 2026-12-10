@@ -163,6 +163,7 @@ fn install_verify_authority(
             return Err(ConfigError::Busy("calibration transaction ownership was lost"));
         }
     }
+    check_camera_epoch(domain_checks.expected_camera_epoch)?;
     if let Some(exp_gs) = domain_checks.expected_grasp_setup_revision {
         if core.grasp_setup_revision != exp_gs {
             return Err(ConfigError::RevisionMismatch {
