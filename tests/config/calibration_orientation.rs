@@ -256,3 +256,40 @@ async fn without_the_orientation_feature_apply_and_sessions_behave_as_before() {
     let body: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join(format!("{}.json", m["id"].as_str().unwrap()))).unwrap()).unwrap();
     assert!(body["orientation"].is_null(), "{body}");
 }
+
+/// rebot-vision's `/api/status` for the orientation service: instance `i<n>`, frames advancing.
+struct StatusPort { instance: Arc<std::sync::atomic::AtomicU64>, seq: std::sync::atomic::AtomicU64 }
+
+impl armd::camera_orientation::VisionPort for StatusPort {
+    fn status(&self) -> armd::camera_orientation::BoxFut<'_, Result<Value, String>> {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let v = json!({"instance_id": format!("i{}", self.instance.load(std::sync::atomic::Ordering::SeqCst)),
+            "camera_orientation": {"effective": "deg0", "frame_seq": seq}});
+        Box::pin(async move { Ok(v) })
+    }
+    fn restart(&self, _budget: Duration) -> armd::camera_orientation::BoxFut<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+}
+
+#[tokio::test]
+async fn a_vision_write_is_bound_to_the_rebot_vision_instance_it_read() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    let conf = r._dir.path().join("camera.conf");
+    let instance = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let svc = co::Service::new(co::Settings { conf_path: conf, poll: Duration::from_millis(5), ..co::Settings::default() },
+        Arc::new(StatusPort { instance: instance.clone(), seq: 0.into() }));
+    co::install(svc.clone());
+    for _ in 0..20 { svc.monitor_once().await; if co::view().is_ok() { break; } }
+    assert_eq!(co::view().unwrap().instance_id.as_deref(), Some("i1"));
+    let cap = |i: &str| json!({"orientation": 0, "generations": [{"instance_id": i, "frame_seq": 3}]});
+    // rebot-vision restarts while armd writes its intrinsics (fix6 3): ownership of the write is
+    // unknown, nothing is committed and calibration stays inhibited (reconciling)
+    let inst = instance.clone();
+    r.mock.lock().unwrap().on_put = Some(Arc::new(move || { inst.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", { let mut b = apply_body(false); b["capture"] = cap("i1"); b }).await;
+    assert_eq!((reply["type"].as_str(), reply["step"].as_str(), reply["reconciling"].as_bool()), (Some("command_reject"), Some("vision"), Some(true)), "{reply}");
+    assert!(reply["message"].as_str().unwrap_or("").contains("restarted during"), "{reply}");
+    assert!(!r.sup.published_config().await.unwrap().camera_calibrated(), "nothing committed");
+    co::disable_gate();
+}
+

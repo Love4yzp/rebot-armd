@@ -1658,7 +1658,24 @@ enum VisionPutOutcome {
     Unknown(CalibError),
 }
 
-async fn vision_put_executor(
+tokio::task_local! {
+    /// The rebot-vision instance whose before-image a calibration transaction read (fix6 3).
+    static VISION_PRODUCER: Option<String>;
+}
+
+/// [`vision_put_inner`] bound to the transaction's rebot-vision instance: another instance before
+/// the write refuses it (nothing written); another one after it leaves ownership unknown.
+async fn vision_put_executor(deps: &CalibrationDeps, values: &Map<String, Value>, expected_revision: u64) -> VisionPutOutcome {
+    let Some(p) = VISION_PRODUCER.try_with(Clone::clone).ok().flatten() else { return vision_put_inner(deps, values, expected_revision).await };
+    let changed = |when: &str| CalibError::new(409, crate::camera_orientation::CODE_GENERATION_CHANGED, format!("rebot-vision restarted {when} the intrinsics write"));
+    if crate::camera_orientation::producer_instance().await.as_deref() != Some(p.as_str()) { return VisionPutOutcome::Refused(changed("before")); }
+    match vision_put_inner(deps, values, expected_revision).await {
+        VisionPutOutcome::Applied(_) if crate::camera_orientation::producer_instance().await.as_deref() != Some(p.as_str()) => VisionPutOutcome::Unknown(changed("during")),
+        other => other,
+    }
+}
+
+async fn vision_put_inner(
     deps: &CalibrationDeps,
     values: &Map<String, Value>,
     expected_revision: u64,
@@ -1955,18 +1972,7 @@ async fn run_executor_calibration_txn(
         )
         .at("vision");
         err.extra.insert("backup".into(), json!(backup.display().to_string()));
-        return Err(revert_vision_or_latch_inconsistent(
-            &sup,
-            &deps,
-            &vision_before_validated,
-            &vision_values,
-            None,
-            false,
-            Some(&marker_path),
-            err,
-            guard,
-        )
-        .await);
+        return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, None, false, Some(&marker_path), err, guard).await);
     }
 
     // Fresh authority recheck AFTER durable marker fsync and IMMEDIATELY before remote Vision PUT.
@@ -1981,18 +1987,7 @@ async fn run_executor_calibration_txn(
     };
     if let Err(mut e) = match view_ok { Ok(()) => recheck_executor_calib_authority(&sup, &auth, txn_id, "vision").await, Err(e) => Err(e) } {
         e.extra.insert("backup".into(), json!(backup.display().to_string()));
-        return Err(revert_vision_or_latch_inconsistent(
-            &sup,
-            &deps,
-            &vision_before_validated,
-            &vision_values,
-            None,
-            false,
-            Some(&marker_path),
-            e,
-            guard,
-        )
-        .await);
+        return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, None, false, Some(&marker_path), e, guard).await);
     }
 
     // Arm the live-owner reconciliation interlock on `guard` BEFORE remote Vision mutation becomes
@@ -2007,18 +2002,7 @@ async fn run_executor_calibration_txn(
             let mut err = e.at("vision");
             err.extra
                 .insert("backup".into(), json!(backup.display().to_string()));
-            return Err(revert_vision_or_latch_inconsistent(
-                &sup,
-                &deps,
-                &vision_before_validated,
-                &vision_values,
-                None,
-                false,
-                Some(&marker_path),
-                err,
-                guard,
-            )
-            .await);
+            return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, None, false, Some(&marker_path), err, guard).await);
         }
         VisionPutOutcome::Unknown(e) => {
             // Timeout, transport failure, 5xx, or malformed 2xx: never guess ownership via GET or
@@ -2027,18 +2011,7 @@ async fn run_executor_calibration_txn(
             let mut err = e.at("vision");
             err.extra
                 .insert("backup".into(), json!(backup.display().to_string()));
-            return Err(revert_vision_or_latch_inconsistent(
-                &sup,
-                &deps,
-                &vision_before_validated,
-                &vision_values,
-                None,
-                true,
-                Some(&marker_path),
-                err,
-                guard,
-            )
-            .await);
+            return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, None, true, Some(&marker_path), err, guard).await);
         }
     };
 
@@ -2049,18 +2022,7 @@ async fn run_executor_calibration_txn(
             let mut err = CalibError::from(arm_err).at("calibration_file");
             err.extra
                 .insert("backup".into(), json!(backup.display().to_string()));
-            return Err(revert_vision_or_latch_inconsistent(
-                &sup,
-                &deps,
-                &vision_before_validated,
-                &vision_values,
-                vision_written,
-                vision_unknown,
-                Some(&marker_path),
-                err,
-                guard,
-            )
-            .await);
+            return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, vision_written, vision_unknown, Some(&marker_path), err, guard).await);
         }
     };
 
@@ -2072,18 +2034,7 @@ async fn run_executor_calibration_txn(
             let mut err = CalibError::new(400, "UNSUPPORTED", e).at("calibration_file");
             err.extra
                 .insert("backup".into(), json!(backup.display().to_string()));
-            return Err(revert_vision_or_latch_inconsistent(
-                &sup,
-                &deps,
-                &vision_before_validated,
-                &vision_values,
-                vision_written,
-                vision_unknown,
-                Some(&marker_path),
-                err,
-                guard,
-            )
-            .await);
+            return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, vision_written, vision_unknown, Some(&marker_path), err, guard).await);
         }
     };
 
@@ -2175,6 +2126,10 @@ async fn run_executor_calibration_txn(
         lease_holder: auth.lease_holder,
     };
 
+    // the apply's view still holds at the local commit (fix6 3); the vision write is reverted otherwise
+    if let Some(Err(e)) = camera_view.as_ref().map(crate::camera_orientation::CamView::still_current) {
+        return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, vision_written, vision_unknown, Some(&marker_path), CalibError::from(e).at("camera"), guard).await);
+    }
     let pub_cal = after.calibration.clone();
     let pub_mount = after.camera_mount.clone();
     let pub_arm_model = arm_model.clone();
@@ -2353,6 +2308,7 @@ pub(crate) async fn apply_executor_with_guard(
             vision_after.insert(k.clone(), v.clone());
         }
         vision_after.remove("revision");
+        req.view.still_current().map_err(|e| CalibError::from(e).at("camera"))?; // preview of this view only (fix6 3)
         return Ok(json!({
             "dry_run": true,
             "before": diff_view_from_published(&vision_before, &before, &pub_cfg),
@@ -2433,6 +2389,7 @@ pub(crate) async fn apply_executor_with_guard(
                     return Err(e);
                 }
             };
+            let producer = crate::camera_orientation::producer_instance().await; // fix6 3: writes go to this rebot-vision only
             let vision_before = match vision_get(&deps_w).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -2444,7 +2401,7 @@ pub(crate) async fn apply_executor_with_guard(
                 guard.release().await;
                 return Err(CalibError::from(e).at("camera"));
             }
-            run_executor_calibration_txn(
+            VISION_PRODUCER.scope(producer, run_executor_calibration_txn(
                 sup_w,
                 deps_w,
                 auth,
@@ -2456,8 +2413,7 @@ pub(crate) async fn apply_executor_with_guard(
                 req.intrinsics,
                 None,
                 Some(req.view),
-            )
-            .await
+            )).await
         }
         .await;
         let _ = done_tx.send(res);
@@ -2702,6 +2658,7 @@ pub(crate) async fn restore_executor_with_guard(
                 }
                 None => {}
             }
+            let producer = crate::camera_orientation::producer_instance().await; // fix6 3: writes go to this rebot-vision only
             let vision_before = match vision_get(&deps_w).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -2709,7 +2666,7 @@ pub(crate) async fn restore_executor_with_guard(
                     return Err(e.at("vision"));
                 }
             };
-            run_executor_calibration_txn(
+            VISION_PRODUCER.scope(producer, run_executor_calibration_txn(
                 sup_w,
                 deps_w,
                 auth,
@@ -2721,8 +2678,7 @@ pub(crate) async fn restore_executor_with_guard(
                 vision_values,
                 Some(name),
                 None,
-            )
-            .await
+            )).await
         }
         .await;
         let _ = done_tx.send(res);

@@ -155,6 +155,8 @@ struct MockVision {
     fail_get_after_puts: Option<usize>,
     /// Refuse unknown PUT fields like rebot-sim (`aruco.py` `check_intrinsics_put`).
     strict_keys: bool,
+    /// Runs when a PUT arrives (a rebot-vision restart during the write, tests of the orientation file).
+    on_put: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 type Mock = Arc<Mutex<MockVision>>;
@@ -175,7 +177,8 @@ async fn mock_get(State(m): State<Mock>) -> axum::response::Response {
 }
 
 async fn mock_put(State(m): State<Mock>, axum::Json(body): axum::Json<Value>) -> axum::response::Response {
-    let delay = { let mut g = m.lock().unwrap(); g.puts += 1; g.put_delay_ms };
+    let (delay, hook) = { let mut g = m.lock().unwrap(); g.puts += 1; (g.put_delay_ms, g.on_put.clone()) };
+    if let Some(h) = hook { h(); }
     tokio::time::sleep(Duration::from_millis(delay)).await;
     let (reply, slow) = {
         let mut m = m.lock().unwrap();
