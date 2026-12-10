@@ -58,6 +58,7 @@ async function cwvSnapshot() {
   const r = await fetch('/api/v1/camera/snapshot', { cache: 'no-store' });
   if (!r.ok) throw Object.assign(new Error('snapshot ' + r.status), { code: 'SNAPSHOT' });
   const buf = await r.arrayBuffer();
+  if (typeof camoFrameGen === 'function' && camoAvail()) CWV.generation = camoFrameGen(null, r.headers); // fingertip sample generation
   const bmp = await createImageBitmap(new Blob([buf], { type: 'image/jpeg' }));
   const c = (CWV.canvas ||= document.createElement('canvas'));
   c.width = bmp.width; c.height = bmp.height;

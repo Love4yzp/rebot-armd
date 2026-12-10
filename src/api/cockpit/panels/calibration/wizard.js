@@ -148,7 +148,7 @@ async function cwCapture() {
   if (!Array.isArray(now) || pos.slice(0, 6).some((v, i) => Math.abs(now[i] - v) > 0.003)) return { err: 'moved' };
   const markers = (data.markers || []).filter((m) => Number(m.id) >= 0 && Number(m.id) < 12 && Array.isArray(m.corners) && m.corners.length === 4)
     .map((m) => ({ id: Number(m.id), corners: m.corners.map((c) => [Number(c[0]), Number(c[1])]) }));
-  return { markers, G: calGripper(pos), q: cwModelQ(pos), joints: pos, frame_id: data.frame_id, ts: new Date().toISOString() };
+  return { markers, G: calGripper(pos), q: cwModelQ(pos), joints: pos, frame_id: data.frame_id, ts: new Date().toISOString(), ...(typeof camoFrameGen === 'function' && camoAvail() ? { generation: camoFrameGen(data) } : {}) };
 }
 // current mount (armd GET /api/v1/calibration, else the grasp setup tilt) -> nominal T_end_cam
 async function cwNominalMount() {
@@ -735,6 +735,7 @@ async function cwSessionLoad(id) {
     s = await res.json();
     if (!res.ok) throw new Error((s && s.message) || 'HTTP ' + res.status);
     if (!Array.isArray(s.views) || !s.board) throw new Error('no views');
+    if (typeof camoSessionStale === 'function' && camoSessionStale(s)) throw new Error(t('ec.capture_stale')); // captured in another orientation
   } catch (e) { CWZ.sessions = { ...CWZ.sessions, busy: false, error: t('cw.sess.err', { m: e.message }) }; cwRender(); return; }
   const fine = s.kind === 'fine';
   CWZ.mode = fine ? 'fine' : 'camera';
@@ -854,7 +855,7 @@ async function cwApply() {
   finally { CWZ.busy = false; cwRender(); }
 }
 // the apply body: the candidate, with the fingertip / acceptance / hover table height once the hovers ran
-const cwApplyBody = () => (cwVerifyOn() && CWV.eval ? cwvApplyBody() : CWZ.solve.apply);
+const cwApplyBody = () => { const b = cwVerifyOn() && CWV.eval ? cwvApplyBody() : CWZ.solve.apply; return typeof camoCaptureBody === 'function' ? camoCaptureBody(b) : b; }; // + the samples' orientation
 const cwBackupName = (b) => (typeof b === 'string' ? b.split('/').filter(Boolean).pop() : '');
 async function cwRestore() {
   const name = cwBackupName(CWZ.applied && CWZ.applied.backup);

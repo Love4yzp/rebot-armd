@@ -363,7 +363,7 @@ function connectDetectionWS() {
     if (performance.now() < (S.detHoldUntil || 0)) return; // a snapshot result is on screen
     try {
       const data = JSON.parse(ev.data);
-      const parsed = parseDetections(data, videoSrcRes());
+      const parsed = typeof camoStampGen === 'function' ? camoStampGen(parseDetections(data, videoSrcRes()), data) : parseDetections(data, videoSrcRes()); // + camera generation
       S.detections = parsed;
       S.detSource = 'det_ws';
       S.detLastReceivedAt = performance.now();
@@ -597,7 +597,7 @@ async function triggerDet({ quiet = false, pipelines = null } = {}) {
       data = await detComposedShot(ctx);
     }
     const receivedAt = performance.now();
-    parsed = parseDetections(data, videoSrcRes());
+    parsed = typeof camoStampGen === 'function' ? camoStampGen(parseDetections(data, videoSrcRes()), data) : parseDetections(data, videoSrcRes());
     parsedReceivedAt = receivedAt;
     const ageMs = detFrameAgeMs(data);
     devAge = ageMs == null ? null : { age: ageMs, rx: receivedAt };

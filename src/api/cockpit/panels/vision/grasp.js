@@ -137,6 +137,7 @@ $('video-box').addEventListener('click', (e) => {
   GR.sel = d ? {
     label: d.label, score: d.score, box: [d.x0, d.y0, d.x1, d.y1], seenAt: performance.now(),
     contour: d.contour || null, contourBox: d.contour ? [d.x0, d.y0, d.x1, d.y1] : null, contourAt: d.contour ? performance.now() : 0,
+    gen: (S.detections && S.detections.gen) || null, // camera generation of the frame the box came from
   } : null;
   if (d && !DET.enabled && detHeld()) S.detHoldUntil = performance.now() + 60000;
   if (d) { buzz(10); if (MS.state && MS.state !== 'running') msClose(); }
@@ -220,7 +221,7 @@ async function graspGo() {
   try {
     const b = s.box.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000);
     const task = graspTaskCur();
-    const ack = await graspRPC('/api/v1/action/grasp', { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', ...(task ? { task } : { strategy: GR.strategy }) });
+    const ack = await graspRPC('/api/v1/action/grasp', { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', ...(task ? { task } : { strategy: GR.strategy }), ...(typeof camoGenBody === 'function' ? camoGenBody(s.gen) : {}) });
     GR.id = ack.action_id ?? null;
     if (GR.setup == null) graspLoadSetup(true);
   } catch (_) {
@@ -390,7 +391,7 @@ async function msStart() {
   MS.state = 'starting'; msRender();
   const b = MS.sel.box.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000);
   try {
-    const ack = await commandRPC('/api/v1/action/measure_multiview', { ...MS_REQ, label: MS.sel.label, target: { box_norm: b } }, true, 5000);
+    const ack = await commandRPC('/api/v1/action/measure_multiview', { ...MS_REQ, label: MS.sel.label, target: { box_norm: b }, ...(typeof camoGenBody === 'function' ? camoGenBody(MS.sel.gen) : {}) }, true, 5000);
     MS.id = ack.action_id ?? null; MS.state = 'running'; MS.phase = ''; MS.progress = 0;
   } catch (e) {
     if (isCancelledErr(e)) { MS.state = 'confirm'; msRender(); return; }
@@ -498,7 +499,8 @@ function gsetOpen(open) {
 function graspSetGrip(pt) {
   GR.pickGrip = false;
   renderGrasp();
-  gsetWrite({ grip_pixel_norm: (typeof camoGripStore === 'function' ? camoGripStore(pt) : pt).map((v) => Math.round(v * 10000) / 10000) }).finally(() => gsetOpen(true));
+  const st = typeof camoGripStore === 'function' && camoAvail(); // stored in the setup's basis, stamped with it (amendment 1)
+  gsetWrite({ grip_pixel_norm: (st ? camoGripStore(pt) : pt).map((v) => Math.round(v * 10000) / 10000), ...(st ? { capture_rotation_deg: camoGripStamp() } : {}) }).finally(() => gsetOpen(true));
 }
 $('btn-gset').addEventListener('click', () => gsetOpen(true));
 $('gset-close').addEventListener('click', () => gsetOpen(false));
