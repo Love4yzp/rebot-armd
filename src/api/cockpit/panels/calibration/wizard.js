@@ -855,7 +855,9 @@ async function cwApply() {
   finally { CWZ.busy = false; cwRender(); }
 }
 // the apply body: the candidate, with the fingertip / acceptance / hover table height once the hovers ran
-const cwApplyBody = () => { const b = cwVerifyOn() && CWV.eval ? cwvApplyBody() : CWZ.solve.apply; return typeof camoCaptureBody === 'function' ? camoCaptureBody(b) : b; }; // + the samples' orientation
+// every calibration apply body (wizard dry-run / apply, fingertip previews, hover resume) gets its capture provenance here
+function cwCaptureBody(b) { return typeof camoCaptureBody === 'function' ? camoCaptureBody(b) : b; }
+const cwApplyBody = () => cwCaptureBody(cwVerifyOn() && CWV.eval ? cwvApplyBody() : CWZ.solve.apply);
 const cwBackupName = (b) => (typeof b === 'string' ? b.split('/').filter(Boolean).pop() : '');
 async function cwRestore() {
   const name = cwBackupName(CWZ.applied && CWZ.applied.backup);

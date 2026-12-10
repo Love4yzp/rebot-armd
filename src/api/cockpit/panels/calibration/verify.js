@@ -120,7 +120,7 @@ async function cwvTipMeasure() {
       const tipCam = CW.posOf(CW.mul(CW.inv(X), CW.make([[1, 0, 0], [0, 1, 0], [0, 0, 1]], tcpEnd)));
       S.physicalContactEnd = tcpEnd.slice();
       const base = { ...CWZ.solve.apply, dry_run: true };
-      const d1 = await commandRPC('/api/v1/calibration/apply', base, true, 15000);
+      const d1 = await commandRPC('/api/v1/calibration/apply', cwCaptureBody(base), true, 15000);
       CWV.xfp = d1.after && d1.after.x_fingerprint;
       const tool = {
         tool_id: capToolId,
@@ -129,7 +129,7 @@ async function cwvTipMeasure() {
         gripper_opening: null,
         x_fingerprint: CWV.xfp,
       };
-      const d2 = await commandRPC('/api/v1/calibration/apply', { ...base, tool }, true, 15000);
+      const d2 = await commandRPC('/api/v1/calibration/apply', cwCaptureBody({ ...base, tool }), true, 15000);
       CWV.fp = d2.after && d2.after.fingerprint;
       CWV.edge = (d2.after && d2.after.tool && Number.isFinite(d2.after.tool.edge_to_low_m))
         ? d2.after.tool.edge_to_low_m
@@ -172,13 +172,13 @@ async function cwvTipMeasure() {
     if (!res.ok) { CWV.roi = cwvRoiImage(last.gray, lastDet); cwSetStatus(t('cw.tip.gates'), 'warn'); return; }
     // the candidate's fingerprints from armd (dry runs): x_fingerprint binds the tip, fingerprint the hovers
     const base = { ...CWZ.solve.apply, dry_run: true };
-    const d1 = await commandRPC('/api/v1/calibration/apply', base, true, 15000);
+    const d1 = await commandRPC('/api/v1/calibration/apply', cwCaptureBody(base), true, 15000);
     CWV.xfp = d1.after && d1.after.x_fingerprint;
     const toolId = capToolId;
     const toolDigest = capToolDigest;
     const tool = { tool_id: toolId, ...(toolDigest ? { tool_config_digest: toolDigest } : {}), tip_cam_m: res.tip_cam_m.map((v) => +v.toFixed(6)), gripper_opening: res.opening, x_fingerprint: CWV.xfp,
       fit: { frames: res.frames, reproj_px: +res.reprojPx.toFixed(3), gap_px: +res.gapPx.toFixed(3), std_mm: +res.stdMm.toFixed(3) } };
-    const d2 = await commandRPC('/api/v1/calibration/apply', { ...base, tool }, true, 15000);
+    const d2 = await commandRPC('/api/v1/calibration/apply', cwCaptureBody({ ...base, tool }), true, 15000);
     CWV.fp = d2.after && d2.after.fingerprint;
     CWV.edge = d2.after && d2.after.tool ? d2.after.tool.edge_to_low_m : null;
     CWV.tool = tool; CWV.toolId = toolId;
@@ -229,7 +229,7 @@ async function cwvStart(confirm = false, resume = null) {
       if (CWV.job && CWV.job.candidate_fingerprint && CWV.job.candidate_fingerprint !== CWV.fp) {
         throw Object.assign(new Error(t('cw.hov.fpchanged')), { code: 'FINGERPRINT' });
       }
-      const dr = await commandRPC('/api/v1/calibration/apply', { ...CWZ.solve.apply, tool: CWV.tool, dry_run: true }, true, 15000, { controlSnap: snap });
+      const dr = await commandRPC('/api/v1/calibration/apply', cwCaptureBody({ ...CWZ.solve.apply, tool: CWV.tool, dry_run: true }), true, 15000, { controlSnap: snap });
       if (!isControlSnapValid(snap)) throw cancelledError();
       if (!dr.after || dr.after.fingerprint !== CWV.fp) throw Object.assign(new Error(t('cw.hov.fpchanged')), { code: 'FINGERPRINT' });
       if (!(S.obs && S.obs.is_torqued)) {
