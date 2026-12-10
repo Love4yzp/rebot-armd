@@ -190,6 +190,8 @@ pub struct Service {
     state: Mutex<State>,
     /// camera.conf reads and commits, serialized (never held with `state` across I/O waits).
     io: Mutex<()>,
+    /// This service drives the geometry gate ([`install`]); the API's fallback instance does not.
+    owns_gate: std::sync::atomic::AtomicBool,
 }
 
 fn unix_ms() -> u64 {
@@ -332,6 +334,7 @@ impl Service {
             settings,
             vision,
             io: Mutex::new(()),
+            owns_gate: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(State {
                 configured, raw, revision: 1, changed_at_ms: unix_ms(), source: Source::External,
                 phase: Phase::Restarting, code: None, applied: None, ready: None, seen: None, blocked: None,
@@ -348,6 +351,7 @@ impl Service {
 
     /// Publish the geometry gate from `st` when this is the installed service.
     fn publish(&self, st: &State) {
+        if !self.owns_gate.load(std::sync::atomic::Ordering::Acquire) { return; }
         if !installed().is_some_and(|s| std::ptr::eq(Arc::as_ptr(&s), self)) { return; }
         let eff = st.configured.effective();
         let unsupported = [st.applied, Some(eff)].into_iter().flatten().find(|o| o.rotation_deg().is_none());
@@ -616,12 +620,23 @@ impl Service {
     }
 }
 
+/// Whether armd runs the service: `ARMD_CAMERA_ORIENTATION` `on` / `off`, else when the
+/// directory of camera.conf exists (the reCamera's /userdata/local; not on a PC with a mock arm).
+pub fn enabled_from_env(settings: &Settings) -> bool {
+    match std::env::var("ARMD_CAMERA_ORIENTATION").as_deref() {
+        Ok("on") => true,
+        Ok("off") => false,
+        _ => settings.conf_path.parent().is_some_and(|d| d.is_dir()),
+    }
+}
+
 // ---- process-wide service ----
 
 static SERVICE: RwLock<Option<Arc<Service>>> = RwLock::new(None);
 
 /// Make `s` the process service (the API, the observation and the geometry gate use it).
 pub fn install(s: Arc<Service>) {
+    s.owns_gate.store(true, std::sync::atomic::Ordering::Release);
     *SERVICE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&s));
     s.publish(&s.lock());
     bump_generation();
@@ -631,8 +646,9 @@ pub(super) fn installed() -> Option<Arc<Service>> {
     SERVICE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The process service; without an installed one, a service from the environment is installed
-/// (read once, no watcher, gate closed until a status probe sees a ready generation).
+/// The process service; without an installed one, a service from the environment answers the
+/// API (read once, no watcher) without driving the geometry gate: an armd that did not start the
+/// service ([`enabled_from_env`]) keeps camera geometry as before.
 pub fn service() -> Arc<Service> {
     if let Some(s) = installed() { return s; }
     let s = Service::new(Settings::from_env(), Arc::new(HttpVision::from_env()));

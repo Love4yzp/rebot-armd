@@ -894,9 +894,10 @@ pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
             return Err(CalibError::invalid(format!("unknown field: {k}")));
         }
     }
+    let intrinsics = validate_intrinsics(o.get("intrinsics").unwrap_or(&Value::Null)).map_err(CalibError::invalid)?;
     // stamped with the orientation the samples were captured in, never the current one
     let rot = crate::camera_orientation::capture_rotation_of_samples(o).map_err(CalibError::from)?;
-    let intrinsics = crate::camera_orientation::stamp_capture(validate_intrinsics(o.get("intrinsics").unwrap_or(&Value::Null)).map_err(CalibError::invalid)?, rot);
+    let intrinsics = crate::camera_orientation::stamp_capture(intrinsics, rot);
     let cm = o.get("camera_mount").and_then(Value::as_object).ok_or_else(|| CalibError::invalid("camera_mount must be {offset_m, q_end_cam}"))?;
     let arr = |k: &str, n: usize| -> Result<Vec<f64>, CalibError> {
         let a = cm.get(k).and_then(Value::as_array).filter(|a| a.len() == n)

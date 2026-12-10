@@ -25,7 +25,7 @@ pub mod conf;
 mod service;
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{
-    install, service, Accepted, BoxFut, HttpVision, Service, Settings, VisionPort, VisionReport, CAPABILITY_VERSION, DEFAULT_CONF_PATH,
+    enabled_from_env, install, service, Accepted, BoxFut, HttpVision, Service, Settings, VisionPort, VisionReport, CAPABILITY_VERSION, DEFAULT_CONF_PATH,
     DEFAULT_RESTART_TIMEOUT,
 };
 

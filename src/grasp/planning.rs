@@ -1274,13 +1274,9 @@ async fn dry_run_plan(
         let api = ApiError::from(e);
         (false, api.code.or(Some(api.error)), Some(api.message))
     };
-    // Preserve 1.6.3 validation order: validate `strategy` before body/snapshot checks; then the
-    // camera image orientation (mirrored / restarting refuses like a live grasp).
-    let refusal = match body.is_object().then(|| parse_explicit_strategy(body)) {
-        Some(Err(e)) => Some(e.into()),
-        _ => crate::camera_orientation::admit_geometry().and_then(|()| crate::camera_orientation::check_request_generation(body)).err(),
-    };
-    if let Some(e) = refusal {
+    // Preserve 1.6.3 validation order: validate `strategy` before body/snapshot checks.
+    if let Some(Err(e)) = body.is_object().then(|| parse_explicit_strategy(body)) {
+        let e: ArmError = e.into();
         let (reachable, code, message) = rejected(e);
         return DryRunPlanResult {
             reachable,
@@ -1306,6 +1302,9 @@ async fn dry_run_plan(
             Err(e) => Err(e),
         };
     let pending_res = pending_res.and_then(|p| {
+        // after the body checks: the camera image orientation refuses like a live grasp
+        crate::camera_orientation::admit_geometry()?;
+        crate::camera_orientation::check_request_generation(body)?;
         if p.suction {
             check_suction_tool_io_ready(supervisor)?;
         }
