@@ -131,6 +131,8 @@ function camoReduce(m, ev) {
       if (ev.code === 'OPERATOR_REQUIRED') { if (restart) m.result = { kind: 'failed', code: a.failCode, d: target, from: null }; else m.pending = target; return m; }
       // the take-control dialog opened (no lease) or the operator dialog was cancelled: the confirm stays for a retry
       if (ev.retireFail && (ev.cancelled || ev.code === 'OPERATOR_REQUIRED')) { m.pending = target; m.retire = true; return m; }
+      // the calibration was retired, then the turn was refused: say so and name the backup (fix 5 J)
+      if (ev.retiredBackup && ev.code !== 'OPERATOR_REQUIRED') { m.result = { kind: 'write', e: ev.code || String(ev.status || 'error'), d: target, retiredBackup: ev.retiredBackup, at: now }; return m; }
       if (ev.retireFail) { m.result = { kind: 'write', e: ev.code, d: target, retire: true, at: now }; return m; }
       // a camera calibration exists: turning the image retires it; the confirm says so, the next apply retires first
       if (ev.code === 'CALIBRATION_WOULD_BE_RETIRED') { m.pending = target; m.retire = true; return m; }
@@ -156,12 +158,13 @@ function camoReduce(m, ev) {
       if (a.posting || !s || s.revision !== a.rev) return m;
       if (s.state === 'failed') { m.result = { kind: 'failed', code: s.code || 'VISION_RESTART_TIMEOUT', d: a.target, from: a.from }; m.apply = null; return m; }
       if (camoGenReady(s, a) && (ev.playing || !a.prePlaying)) {
-        m.result = a.restart ? null : { kind: 'success', d: a.target, from: a.from, retired: a.retired };
+        m.result = a.restart ? null : { kind: 'success', d: a.target, from: a.from, retired: a.retired, backup: a.backup || null };
         m.apply = null;
         m.out.push({ checked: !a.restart });
       }
       return m;
     }
+    case 'retired': if (m.apply) m.apply.backup = ev.backup; return m;
     case 'dismiss': m.result = null; m.note = null; return m;
     default: return m;
   }
@@ -179,9 +182,9 @@ function camoView(m, ctx) {
   if (r && r.kind === 'failed') return { ...base, state: 'failed', code: r.code, target: r.d, from: r.from, restartErr: r.restartErr || null };
   if (s.state === 'failed') return { ...base, state: 'failed', code: s.code || 'VISION_UNAVAILABLE', target: cur, from: null };
   if (s.state === 'restarting') return { ...base, state: 'applying', target: cur, phase: 'restart', secs: null, external: true };
-  if (r && r.kind === 'write') return { ...base, state: 'writeFailed', e: r.e, target: r.d, retire: !!r.retire };
+  if (r && r.kind === 'write') return { ...base, state: 'writeFailed', e: r.e, target: r.d, retire: !!r.retire, retiredBackup: r.retiredBackup || null };
   if (r && r.kind === 'durability') return { ...base, state: 'durability', target: r.d };
-  if (r && r.kind === 'success') return { ...base, state: 'success', target: r.d, from: r.from, retired: !!r.retired };
+  if (r && r.kind === 'success') return { ...base, state: 'success', target: r.d, from: r.from, retired: !!r.retired, backup: r.backup || null };
   const live = camoActionKind(ctx.action);
   if (live) return { ...base, state: 'busy', a: live, live: true };
   if (r && r.kind === 'busy') return { ...base, state: 'busy', a: r.a, why: r.why || null, live: false };
@@ -236,9 +239,12 @@ async function camoApply(deg, opts = {}) {
   const restart = !!opts.restart, path = restart ? CAMO_PATH + '/restart' : CAMO_PATH;
   const body = restart ? {} : { rotation: deg };
   camoDispatch({ type: 'post', target: deg, restart, playing: camoPlaying(), failCode: opts.failCode, retire: !!opts.retire });
+  let backup = opts.backup || null;
   if (opts.retire && !restart) { // confirmed: the calibration goes first, then the image turns
     const rr = await camoRetireWs();
     if (!rr.ok) { camoDispatch({ type: 'postErr', code: rr.code, target: deg, retireFail: true, cancelled: rr.cancelled }); return rr; }
+    backup = rr.data.backup_id || '?';
+    camoDispatch({ type: 'retired', backup });
   }
   const r = await camoPost(path, body);
   if (r.ok) {
@@ -247,10 +253,10 @@ async function camoApply(deg, opts = {}) {
     camoGet();
     return r;
   }
-  camoDispatch({ type: 'postErr', code: r.code, status: r.status, kind: r.kind, target: deg });
+  camoDispatch({ type: 'postErr', code: r.code, status: r.status, kind: r.kind, target: deg, retiredBackup: backup });
   if (r.code === 'OPERATOR_REQUIRED' && !opts.retried) {
     const ok = await opRequire(path, body, { retry: true });
-    if (ok) return camoApply(deg, { restart, retried: true, failCode: opts.failCode });
+    if (ok) return camoApply(deg, { restart, retried: true, failCode: opts.failCode, backup });
   }
   return r;
 }
@@ -403,7 +409,7 @@ function camoRenderSet(v) {
     st.hidden = true;
     const ok = camoEl('div', 'calib-live ok', t('camo.ok', { d })); ok.setAttribute('role', 'status');
     ex.append(ok);
-    if (v.retired) ex.append(camoEl('small', '', t('camo.retired.after')));
+    if (v.retired) ex.append(camoEl('small', '', t('camo.retired.after', { b: v.backup || '?' })));
     acts(camoBtn(t('camo.looks'), () => { camoMarkChecked(); camoDispatch({ type: 'dismiss' }); }, 'btn btn-primary', 'camo-looks'),
       v.from != null ? camoBtn(t('camo.undo', { d: camoDegText(v.from) }), () => camoApply(v.from), 'btn', 'camo-undo') : camoEl('span'));
   } else if (v.state === 'failed') {
@@ -418,7 +424,8 @@ function camoRenderSet(v) {
     const back = v.from != null && v.from !== v.target ? camoBtn(t('camo.undo', { d: camoDegText(v.from) }), () => camoApply(v.from), 'btn', 'camo-back') : null;
     const a = acts(rs); if (back) a.appendChild(back); else a.classList.add('one');
   } else if (v.state === 'writeFailed') {
-    st.className = 'calib-live err'; txt = v.retire ? t('camo.mm.err', { e: camoErrText(v.e) }) : t('camo.err.write', { e: camoErrText(v.e) });
+    st.className = 'calib-live err';
+    txt = v.retiredBackup ? t('camo.retire.postfail', { b: v.retiredBackup, e: camoErrText(v.e) }) : v.retire ? t('camo.mm.err', { e: camoErrText(v.e) }) : t('camo.err.write', { e: camoErrText(v.e) });
   } else if (v.state === 'durability') {
     st.className = 'calib-live err'; txt = t('camo.e.CAMERA_CONFIG_DURABILITY_UNKNOWN');
   } else if (v.state === 'busy') {
@@ -519,7 +526,7 @@ async function camoRetire() {
   CAMO.retireErr = null;
   const r = await camoRetireWs();
   if (r.ok) {
-    toast(t('camo.mm.retired'), 'ok'); camoGet();
+    toast(t('camo.mm.retired', { b: r.data.backup_id || '?' }), 'ok'); camoGet();
     ssetOpen(false); if (typeof cwOpen === 'function') cwOpen(true);
     return r;
   }
