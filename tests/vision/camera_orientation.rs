@@ -525,7 +525,7 @@ async fn calibration_samples_must_be_of_the_ready_camera_or_a_session_stored_in_
     let r = rig(None, OperatorAuth::disabled()).await;
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("ARMD_CALIBRATION_SESSIONS", dir.path()); // own process (nextest)
-    let cap = |c: Value| co::capture_rotation_of_samples(json!({"capture": c}).as_object().unwrap());
+    let cap = |c: Value| co::capture_rotation_of_samples(json!({"capture": c}).as_object().unwrap(), &co::view().unwrap());
     let g = |i: &str| json!({"instance_id": i, "frame_seq": 4});
     assert_eq!(cap(json!({"orientation": 0, "generations": [g("i1")]})).unwrap(), 0);
     assert_eq!(code(cap(json!({"orientation": 180, "generations": [g("i1")]})).unwrap_err()), "CALIBRATION_CAPTURE_STALE");

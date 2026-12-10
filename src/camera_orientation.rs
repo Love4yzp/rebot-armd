@@ -414,12 +414,11 @@ pub fn stamp_capture(
 /// (`crate::calibration_sessions::orientation_of_instance`); anything else is 409
 /// `CALIBRATION_CAPTURE_STALE`. Without `capture` (older clients) only a 0° image is accepted.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Value>) -> Result<u16, crate::supervisor::ArmError> {
+pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Value>, v: &CamView) -> Result<u16, crate::supervisor::ArmError> {
     let stale = |en: &str, zh: &str| crate::supervisor::ArmError::Detailed {
         status: 409, code: "CALIBRATION_CAPTURE_STALE".into(), message: en.into(),
         details: Box::new(serde_json::json!({ "message_zh": zh })),
     };
-    let v = view()?;
     let Some(cap) = body.get("capture") else {
         return if v.rotation_deg == 0 { Ok(0) } else {
             Err(stale("The views do not say which camera image orientation they were captured in. Capture them again.",

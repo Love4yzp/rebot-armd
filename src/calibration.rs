@@ -907,7 +907,8 @@ pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
     }
     let intrinsics = validate_intrinsics(o.get("intrinsics").unwrap_or(&Value::Null)).map_err(CalibError::invalid)?;
     // stamped with the orientation the samples were captured in, never the current one
-    let rot = crate::camera_orientation::capture_rotation_of_samples(o).map_err(CalibError::from)?;
+    let view = crate::camera_orientation::view().map_err(CalibError::from)?;
+    let rot = crate::camera_orientation::capture_rotation_of_samples(o, &view).map_err(CalibError::from)?;
     let intrinsics = crate::camera_orientation::stamp_capture(intrinsics, rot);
     let cm = o.get("camera_mount").and_then(Value::as_object).ok_or_else(|| CalibError::invalid("camera_mount must be {offset_m, q_end_cam}"))?;
     let arr = |k: &str, n: usize| -> Result<Vec<f64>, CalibError> {
@@ -969,7 +970,7 @@ pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
         rms: o.get("rms").filter(|v| !v.is_null()).cloned(),
         solved_at,
         dry_run,
-        view: crate::camera_orientation::view().map_err(CalibError::from)?,
+        view,
         kinematics,
     })
 }
@@ -1874,6 +1875,7 @@ async fn run_executor_calibration_txn(
     vision_before: Value,
     vision_values: Map<String, Value>,
     extra_restored: Option<String>,
+    camera_view: Option<crate::camera_orientation::CamView>,
 ) -> Result<Value, CalibError> {
     use crate::rt_core::config_iface::ConfigDomain;
     use crate::rt_core::requests::config::{
@@ -1959,7 +1961,16 @@ async fn run_executor_calibration_txn(
     }
 
     // Fresh authority recheck AFTER durable marker fsync and IMMEDIATELY before remote Vision PUT.
-    if let Err(mut e) = recheck_executor_calib_authority(&sup, &auth, txn_id, "vision").await {
+    // the apply's camera view (one view from parse to here, fix5 E): still current, and the
+    // rebot-vision about to be written is that view's instance
+    let view_ok = match &camera_view {
+        Some(v) => v.still_current().map_err(|e| CalibError::from(e).at("camera")).and(match v.instance_id.as_deref() {
+            Some(i) if crate::camera_orientation::producer_instance().await.as_deref() != Some(i) => Err(CalibError::from(crate::camera_orientation::generation_changed()).at("camera")),
+            _ => Ok(()),
+        }),
+        None => Ok(()),
+    };
+    if let Err(mut e) = match view_ok { Ok(()) => recheck_executor_calib_authority(&sup, &auth, txn_id, "vision").await, Err(e) => Err(e) } {
         e.extra.insert("backup".into(), json!(backup.display().to_string()));
         return Err(revert_vision_or_latch_inconsistent(
             &sup,
@@ -2237,6 +2248,8 @@ async fn run_executor_calibration_txn(
             // Capture the committed PublishedConfig BEFORE releasing transaction busy so a
             // subsequent calibration cannot interleave into this reply.
             let pub_after = sup.published_config().await.map_err(CalibError::from)?;
+            // running camera geometry stops before calibration admission reopens (fix5 E)
+            crate::camera_orientation::calibration_changed();
             guard.clear_remote_mutated();
             guard.release().await;
             let mut out = json!({
@@ -2433,19 +2446,17 @@ pub(crate) async fn apply_executor_with_guard(
                 vision_before,
                 req.intrinsics,
                 None,
+                Some(req.view),
             )
             .await
         }
         .await;
         let _ = done_tx.send(res);
     });
-    let r = done_rx.await.unwrap_or_else(|e| {
+    done_rx.await.unwrap_or_else(|e| {
         tracing::error!("calibration apply worker failed: {e}");
         Err(CalibError::new(500, "INTERNAL", "calibration task failed: channel closed; check GET /api/v1/calibration and the backups"))
-    });
-    // the stored camera calibration (and its orientation record) changed: running geometry stops
-    if r.is_ok() { crate::camera_orientation::calibration_changed(); }
-    r
+    })
 }
 
 /// Executor-mode `/api/v1/calibration/restore` through PR C's two-phase config worker.
@@ -2699,19 +2710,17 @@ pub(crate) async fn restore_executor_with_guard(
                 vision_before,
                 vision_values,
                 Some(name),
+                None,
             )
             .await
         }
         .await;
         let _ = done_tx.send(res);
     });
-    let r = done_rx.await.unwrap_or_else(|e| {
+    done_rx.await.unwrap_or_else(|e| {
         tracing::error!("calibration restore worker failed: {e}");
         Err(CalibError::new(500, "INTERNAL", "calibration task failed: channel closed; check GET /api/v1/calibration and the backups"))
-    });
-    // the stored camera calibration (and its orientation record) changed: running geometry stops
-    if r.is_ok() { crate::camera_orientation::calibration_changed(); }
-    r
+    })
 }
 
 fn floor_json(profile: f32, (eff, src, z): (f32, &'static str, Option<f64>)) -> Value {
