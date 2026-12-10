@@ -802,13 +802,14 @@ impl ArmSupervisor {
         self.tool_io.read().ok().and_then(|g| g.clone())
     }
 
-    /// Overlay the off-RT external end-effector state onto an observation snapshot.
+    /// Overlay the off-RT external end-effector state and the camera orientation onto an observation.
     /// Zero-cost when no external end-effector is attached; NEVER called on `armd-control`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn attach_tool_io_off_rt(&self, obs: &mut ArmObservation) {
         if let Some(rt) = self.tool_io() {
             obs.tool_io = Some(rt.observation());
         }
+        obs.camera_orientation = crate::camera_orientation::observation();
     }
 
     /// The current observation, without the supervisor lock while the control loop runs

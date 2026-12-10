@@ -505,6 +505,8 @@ struct VisionUseState {
     measures: usize,
     vision_actions: usize,
     switching: bool,
+    /// A camera orientation change restarts rebot-vision (`crate::camera_orientation`).
+    camera_restart: bool,
     swap_attempt_seq: u64,
     pending_swap: Option<PendingSwap>,
 }
@@ -513,6 +515,7 @@ static VISION_USE: Mutex<VisionUseState> = Mutex::new(VisionUseState {
     measures: 0,
     vision_actions: 0,
     switching: false,
+    camera_restart: false,
     swap_attempt_seq: 0,
     pending_swap: None,
 });
@@ -544,6 +547,33 @@ impl Drop for VisionActionGuard {
         }
         VISION_NOTIFY.notify_waiters();
     }
+}
+
+/// Held by a camera orientation change from admission until rebot-vision is back (or failed):
+/// excludes vision actions, depth measurements and model switches (`crate::camera_orientation`).
+pub struct CameraRestartGuard(());
+
+impl Drop for CameraRestartGuard {
+    fn drop(&mut self) {
+        VISION_USE.lock().unwrap_or_else(|e| e.into_inner()).camera_restart = false;
+        VISION_NOTIFY.notify_waiters();
+    }
+}
+
+/// Why [`try_begin_camera_restart`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraRestartBusy { VisionAction, Measure, Switching, Restarting }
+
+/// Reserve the vision provider for a camera restart: refused while a vision action, a depth
+/// measurement, a model switch or another restart holds it.
+pub fn try_begin_camera_restart() -> Result<CameraRestartGuard, CameraRestartBusy> {
+    let mut st = VISION_USE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.vision_actions > 0 { return Err(CameraRestartBusy::VisionAction); }
+    if st.measures > 0 { return Err(CameraRestartBusy::Measure); }
+    if st.switching || st.pending_swap.is_some() { return Err(CameraRestartBusy::Switching); }
+    if st.camera_restart { return Err(CameraRestartBusy::Restarting); }
+    st.camera_restart = true;
+    Ok(CameraRestartGuard(()))
 }
 
 /// Off-RT RAII reservation held by an active model switch (`POST /api/v1/vision/detector`,
@@ -698,6 +728,9 @@ pub(crate) async fn begin_grasp_model_switch(
             if st.vision_actions > 0 {
                 return Err(busy("a vision action is running"));
             }
+            if st.camera_restart {
+                return Err(busy("the camera is restarting for an image orientation change"));
+            }
             if st.measures == 0 && !st.switching {
                 st.switching = true;
                 break SwitchGuard(());
@@ -716,6 +749,7 @@ pub fn try_begin_vision_action() -> Result<VisionActionGuard, ArmError> {
     if st.switching || st.pending_swap.is_some() {
         return Err(busy("a model switch is in progress"));
     }
+    camera_admission(&st)?;
     st.vision_actions = st.vision_actions.saturating_add(1);
     Ok(VisionActionGuard(()))
 }
@@ -757,6 +791,7 @@ pub fn try_begin_measure() -> Result<MeasureGuard, ArmError> {
     if st.switching || st.pending_swap.is_some() {
         return Err(busy("a model switch is in progress"));
     }
+    camera_admission(&st)?;
     st.measures = st.measures.saturating_add(1);
     Ok(MeasureGuard(()))
 }
@@ -767,6 +802,20 @@ pub fn try_begin_measure() -> Result<MeasureGuard, ArmError> {
 pub async fn begin_measure(source: &dyn DetectionSource) -> Result<MeasureGuard, ArmError> {
     reconcile_pending_swap(source).await?;
     try_begin_measure()
+}
+
+/// Camera-geometry admission under the vision lock: no camera restart in progress, and the image
+/// orientation usable ([`crate::camera_orientation::admit_geometry`]).
+fn camera_admission(st: &VisionUseState) -> Result<(), ArmError> {
+    if st.camera_restart {
+        return Err(ArmError::Detailed {
+            status: 503,
+            code: crate::camera_orientation::CODE_VISION_UNAVAILABLE.into(),
+            message: "The camera is restarting for an image orientation change. Try again when the image is back.".into(),
+            details: Box::new(json!({"message_zh": "相机正在为画面方向重启，画面恢复后再试。"})),
+        });
+    }
+    crate::camera_orientation::admit_geometry()
 }
 
 /// Why an action of `kind` in `state` blocks a switch (None: it does not).
@@ -954,6 +1003,9 @@ fn acquire_switch_guard() -> Result<SwitchGuard, ArmError> {
     }
     if st.switching {
         return Err(busy("another model switch is in progress"));
+    }
+    if st.camera_restart {
+        return Err(busy("the camera is restarting for an image orientation change"));
     }
     st.switching = true;
     Ok(SwitchGuard(()))

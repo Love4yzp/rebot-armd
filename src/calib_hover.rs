@@ -192,6 +192,8 @@ pub fn prepare_from_snapshot(
     body: &Value,
     epoch: u64,
 ) -> Result<HoverPlan, ArmError> {
+    // the board markers are camera pixels: refused while the image is mirrored / restarting
+    crate::camera_orientation::admit_geometry()?;
     if epoch != snap.owner.authority.epoch {
         return Err(crate::safety::SafetyError::EpochMismatch {
             expected: snap.owner.authority.epoch,

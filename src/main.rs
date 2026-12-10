@@ -356,6 +356,11 @@ fn mock_startup_gate(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
+    // `armd camera-conf ...`: the camera.conf writer shared with the init script (console setting)
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("camera-conf") {
+        std::process::exit(armd::camera_orientation::conf::cli_main(&argv[2..]));
+    }
     let _ = armd::supervisor::init_process_identity();
     let system = armd::diagnostics::boot::SystemInfo::read();
     let cli = parse_cli_args()?;
@@ -877,6 +882,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (release_server_stop, mut release_server_shutdown) = tokio::sync::oneshot::channel();
     let start_server = || {
         info!("armd API server listening on http://{listen_addr}");
+        armd::camera_orientation::Service::new(
+            armd::camera_orientation::Settings::from_env(),
+            std::sync::Arc::new(armd::camera_orientation::HttpVision::from_env()),
+        ).start();
         let router = create_router_with_auth(supervisor.clone(), operator_auth);
         tokio::spawn(async move {
             axum::serve(

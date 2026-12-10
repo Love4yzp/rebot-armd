@@ -1270,25 +1270,28 @@ async fn dry_run_plan(
         let api = ApiError::from(e);
         (false, api.code.or(Some(api.error)), Some(api.message))
     };
-    // Preserve 1.6.3 validation order: validate `strategy` before body/snapshot checks.
-    if body.is_object() {
-        if let Err(e) = parse_explicit_strategy(body) {
-            let (reachable, code, message) = rejected(e.into());
-            return DryRunPlanResult {
-                reachable,
-                code,
-                message,
-                planner: None,
-                selected_chord: false,
-                task_refusal: None,
-                preflight_spec: None,
-                adaptive: None,
-                admission: None,
-                evidence_from: None,
-                multiview_fallback_reason: None,
-                fresh_target_gate: None,
-            };
-        }
+    // Preserve 1.6.3 validation order: validate `strategy` before body/snapshot checks; then the
+    // camera image orientation (mirrored / restarting refuses like a live grasp).
+    let refusal = match body.is_object().then(|| parse_explicit_strategy(body)) {
+        Some(Err(e)) => Some(e.into()),
+        _ => crate::camera_orientation::admit_geometry().err(),
+    };
+    if let Some(e) = refusal {
+        let (reachable, code, message) = rejected(e);
+        return DryRunPlanResult {
+            reachable,
+            code,
+            message,
+            planner: None,
+            selected_chord: false,
+            task_refusal: None,
+            preflight_spec: None,
+            adaptive: None,
+            admission: None,
+            evidence_from: None,
+            multiview_fallback_reason: None,
+            fresh_target_gate: None,
+        };
     }
     // Adaptive requests carry `legacy` directly from `select_adaptive_route`'s single shared
     // `plan_legacy_top_down` call; top_down requests run `plan(pending)` once.
