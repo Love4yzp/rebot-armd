@@ -3,9 +3,10 @@
    GET/POST /api/v1/vision/orientation, POST /api/v1/vision/orientation/restart, observation.camera_orientation
    {effective, applied, revision, state, code}. Settings › Camera image (#camo-set) is the only control; the grasp
    settings row, the calibration wizard cue, the first-run HUD chip, the mixed-state banner and the video placeholder
-   link to it. Image-space values (grip_pixel_norm) and the camera-view jog frame follow the image's 180° turn.
-   Everything stays hidden on an armd without the capability.
-   Pure parts (camoReduce, camoView, camoGripMap, camoRec, ...) are exercised by tests/test_cockpit_camera_orientation.js.
+   link to it. No 0/180 conversion (CO-D3): a camera calibration is valid only at the image orientation it was made at;
+   armd reports it (calibration_rotation) and the page shows the mismatch with two ways out (recalibrate, turn back),
+   and keeps grasp, measure and camera-view jog off meanwhile. Everything stays hidden without the capability.
+   Pure parts (camoReduce, camoView, camoOlder, ...) are exercised by tests/test_cockpit_camera_orientation.js.
    ================================================================= */
 const CAMO_PATH = '/api/v1/vision/orientation';
 const CAMO_GRACE_MS = 5000;      // after armd's deadline_ms before the page calls it failed (armd normally reports first)
@@ -39,16 +40,7 @@ function camoActionKind(a) {
   if (/^policy/.test(k)) return 'policy';
   return 'motion';
 }
-// a normalized image point recorded at rotation `from` seen at rotation `to` (0 <-> 180: x' = 1 - x, y' = 1 - y)
-function camoGripMap(p, from, to) {
-  if (!Array.isArray(p) || p.length < 2) return p;
-  return ((((Number(to) || 0) - (Number(from) || 0)) % 360) + 360) % 360 === 180 ? [1 - p[0], 1 - p[1]] : [p[0], p[1]];
-}
-// R_end_cam of the image turned by `deg` about the optical axis: R * Rz(180) negates the camera x and y columns
-function camoRec(R, deg) {
-  if (!R || ((((Number(deg) || 0) % 360) + 360) % 360) !== 180) return R;
-  return R.map((row) => [-row[0], -row[1], row[2], ...row.slice(3)]);
-}
+
 // is snapshot s older than prev? revision first, then frame_seq within one vision instance; a new telemetry socket
 // (epoch) may start the revision count again
 function camoOlder(s, prev, epoch, prevEpoch) {
@@ -177,7 +169,8 @@ function camoView(m, ctx) {
   if (r && r.kind === 'busy') return { ...base, state: 'busy', a: r.a, why: r.why || null, live: false };
   if (m.pending != null) return { ...base, state: 'pending', target: m.pending };
   if (mixed) return { ...base, state: 'mixed' };
-  if (s.code === 'CALIBRATION_ORIENTATION_UNCONFIRMED') return { ...base, state: 'unconfirmed' };
+  const cal = camoCalRot(s);
+  if (cal != null && cur != null && s.state === 'ready' && cal !== cur) return { ...base, state: 'mismatch', cal };
   if (r && r.kind === 'drop') return { ...base, state: 'ext', dropped: r.d };
   if (m.note) return { ...base, state: 'ext', at: m.note.at };
   return { ...base, state: 'idle', tooOld: s.code === 'VISION_TOO_OLD', durability: s.code === 'CAMERA_CONFIG_DURABILITY_UNKNOWN' };
@@ -246,19 +239,28 @@ function camoGateWhy() {
   if (camoMixed()) return t(CAMO.srv.effective === 'flipped' ? 'camo.grasp.off.f' : 'camo.grasp.off');
   if (camoApplying() || camoFailed()) return t('camo.gate.restart');
   if (CAMO.srv.code === 'VISION_TOO_OLD' && CAMO.srv.effective !== 'deg0') return t('camo.e.VISION_TOO_OLD');
-  if (CAMO.srv.code === 'CALIBRATION_ORIENTATION_UNCONFIRMED') return t('camo.unc.gate');
+  if (camoMismatch()) return t('camo.mm.gate', { a: camoDegText(camoCalRot(CAMO.srv)), b: camoDegText(camoDeg(CAMO.srv.effective)) });
   return null;
 }
-/* Camera geometry usable now for client-solved camera-frame jog (CO-D2): armd reports a ready generation that latched
-   0° or 180°, no orientation change is in progress here, and no unconfirmed calibration. Without the capability (older
-   armd, or the service off) camera-view jog works as before. When false, camMountNow leaves CFG.view.Rec null and both
-   jog paths (browser IK, WASM frame-2) refuse with camo.jog.off. */
+/* Camera geometry usable now for client-solved camera-frame jog (CO-D2/CO-D3): armd reports a ready generation that
+   latched 0° or 180°, no orientation change is in progress here, and the camera calibration (if any) was made at this
+   orientation. Without the capability (older armd, or the service off) camera-view jog works as before. When false,
+   camMountNow leaves CFG.view.Rec null and both jog paths (browser IK, WASM frame-2) refuse with a reason. */
 function camoViewReady() {
   if (!camoAvail()) return true;
   const s = CAMO.srv;
-  if (!s || s.state !== 'ready' || camoDeg(s.applied) == null || CAMO.apply || s.code === 'CALIBRATION_ORIENTATION_UNCONFIRMED') return false;
+  if (!s || s.state !== 'ready' || camoDeg(s.applied) == null || CAMO.apply || camoMismatch()) return false;
   return !('generation' in s) || !!(s.generation && s.generation.instance_id != null);
 }
+// the orientation the camera calibration was made at (amendment 6: 0 | 180, null without a calibration)
+function camoCalRot(s) { const c = s && s.calibration_rotation; return c === 0 || c === 180 ? c : null; }
+// calibration made at the other orientation than the image now: grasp, measure and camera-view jog are off
+function camoMismatch() {
+  const s = CAMO.srv, cal = camoCalRot(s), cur = s ? camoDeg(s.effective) : null;
+  return !!(camoAvail() && cal != null && cur != null && cal !== cur);
+}
+// why camera-view jog refuses (camo.jog.off while the camera restarts; the mismatch says what to do)
+function camoJogWhy() { return camoMismatch() ? 'camo.mm.jog' : 'camo.jog.off'; }
 // armd's CAMERA_ORIENTATION_UNSUPPORTED explained for the image as it is now (mirrored or flipped)
 function camoUnsupportedWhy() { return t(CAMO.srv && CAMO.srv.effective === 'flipped' ? 'camo.grasp.off.f' : 'camo.grasp.off'); }
 // an error code of a refused write, in words (unknown codes are shown as they are)
@@ -274,17 +276,6 @@ function camoGateGrasp() {
 }
 // image rotation now (0 | 180) and the stamps of calibrated image-space values (missing = recorded at 0°)
 function camoImageDeg() { const s = CAMO.srv; if (!camoAvail() || !s) return 0; const d = camoDeg(s.applied || s.effective); return d == null ? 0 : d; }
-function camoViewDeg() { return camoImageDeg() - (CFG.view.qEndCam ? Number(CFG.view.qEndCamRot) || 0 : 0); }
-/* Camera-frame jog (contract amendment 4): armd's jog snapshot r_end_cam and frame-2 twists are in the mount
-   (calibration) frame, the user steers in the image frame. Each camera-frame path the page drives turns exactly once:
-   browser IK (camMountNow), WASM frame-2 twists (wjCamR image frame + camoTwistToMount) and view look rates
-   (camoViewSign). move_relative(frame="camera") is converted by armd: the page sends it unturned. */
-function camoViewSign() { return ((((camoViewDeg() % 360) + 360) % 360) === 180 ? -1 : 1); }
-// a twist [vx, vy, vz, wx, wy, wz] in image-frame components -> mount-frame components (Rz(180): x, y negated)
-function camoTwistToMount(tw) { return camoViewSign() === -1 ? [-tw[0], -tw[1], tw[2], -tw[3], -tw[4], tw[5]] : tw; }
-const camoGripStamp = () => Number(GR.setup && GR.setup.capture_rotation_deg) || 0;
-function camoGripView(gp) { return Array.isArray(gp) ? camoGripMap(gp, camoGripStamp(), camoImageDeg()) : gp; }
-function camoGripStore(pt) { return camoGripMap(pt, camoImageDeg(), camoGripStamp()); }
 // E7: the video placeholder while the camera restarts or after it failed (null: video.js decides)
 function camoHint() {
   if (!camoAvail() || camoPlaying()) return null;
@@ -399,8 +390,9 @@ function camoRenderSet(v) {
     const keep = camoFixKeep(v.eff);
     acts(camoBtn(t('camo.fix.keep', { d: camoDegText(keep) }), () => camoSelect(keep, true), 'btn btn-primary', 'camo-fix-keep'),
       camoBtn(t('camo.fix.other', { d: camoDegText(other(keep)) }), () => camoSelect(other(keep), true), 'btn', 'camo-fix-other')).classList.add('one');
-  } else if (v.state === 'unconfirmed') {
-    camoRenderUnconfirmed(ex);
+  } else if (v.state === 'mismatch') {
+    st.hidden = true;
+    camoRenderMismatch(ex, v);
   } else if (v.state === 'ext') {
     st.className = 'calib-live warn';
     const when = CAMO.note && CAMO.note.at ? ' (' + new Date(CAMO.note.at).toLocaleTimeString(LANG === 'zh' ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit' }) + ')' : '';
@@ -451,7 +443,6 @@ function camoPreview() {
       const g = cv.getContext('2d'), k = Math.min(cv.width / sw, cv.height / sh), dw = sw * k, dh = sh * k;
       g.fillStyle = '#1f2937'; g.fillRect(0, 0, cv.width, cv.height);
       try { g.drawImage(src, (cv.width - dw) / 2, (cv.height - dh) / 2, dw, dh); drawn = true; } catch (_) {}
-      if (drawn) camoDrawCandidates(g, (cv.width - dw) / 2, (cv.height - dh) / 2, dw, dh, dpr);
     }
   }
   ph.hidden = drawn; guide.hidden = !drawn;
@@ -464,61 +455,18 @@ function camoOnSset(open) {
   CAMO.pvTimer = setInterval(camoPreview, 500);
 }
 
-/* ---- unconfirmed calibration (CO-D2 C6): a calibration made before this feature, the image now at 180°: armd cannot
-   tell in which orientation it was made. The live preview shows where the stored grip point lands for each answer
-   (marker 1: made at the current orientation, marker 2: made at the other one); the user picks the marker that sits on
-   the jaws (POST /vision/orientation/confirm {calibration_rotation}) or recalibrates. ---- */
-function camoCandidates() {
-  const gp = GR.setup && Array.isArray(GR.setup.grip_pixel_norm) ? GR.setup.grip_pixel_norm : null;
-  if (!gp) return null;
-  const cur = camoImageDeg(), other = cur === 180 ? 0 : 180;
-  return [{ n: 1, rot: cur, p: camoGripMap(gp, cur, cur) }, { n: 2, rot: other, p: camoGripMap(gp, other, cur) }];
-}
-// the two markers coincide (grip point at the image centre): the answer cannot be read from the image
-function camoCandidatesSame(c) { return !c || Math.hypot(c[0].p[0] - c[1].p[0], c[0].p[1] - c[1].p[1]) < 0.04; }
-function camoDrawCandidates(g, x0, y0, w, h, dpr) {
-  if (camoCur().state !== 'unconfirmed') return;
-  const c = camoCandidates();
-  if (!c) return;
-  for (const m of c) {
-    const x = x0 + m.p[0] * w, y = y0 + m.p[1] * h, r = 11 * dpr;
-    g.lineWidth = 3 * dpr; g.strokeStyle = m.n === 1 ? '#8CC020' : '#faad14'; g.fillStyle = 'rgba(17,24,39,0.78)';
-    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill(); g.stroke();
-    g.fillStyle = '#fff'; g.font = `600 ${12 * dpr}px sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
-    g.fillText(String(m.n), x, y + 0.5 * dpr);
-  }
-}
-function camoRenderUnconfirmed(ex) {
-  if (GR.setup == null && typeof graspLoadSetup === 'function' && !CAMO.setupAsked) { CAMO.setupAsked = true; graspLoadSetup(true).then(() => camoFlush(true)).catch(() => {}); }
+/* ---- calibration made at the other image orientation (CO-D3): no conversion; the two ways out ---- */
+function camoRenderMismatch(ex, v) {
+  const a = camoDegText(v.cal), b = camoDegText(v.cur);
   const w = camoEl('div', 'tools-warn'); w.setAttribute('role', 'alert');
-  w.append(camoEl('b', '', t('camo.unc.t')), t('camo.unc.d'));
+  w.append(camoEl('b', '', t('camo.mm.t')), t('camo.mm.d', { a, b }));
   ex.appendChild(w);
-  const c = camoCandidates(), same = camoCandidatesSame(c);
-  if (!same) ex.appendChild(camoEl('small', '', t('camo.unc.how')));
-  else ex.appendChild(camoEl('small', '', t('camo.unc.same')));
   const acts = camoEl('div', 'camo-acts stack');
-  if (!same) for (const m of c) {
-    const b = camoBtn(t('camo.unc.on', { n: m.n }), () => camoConfirm(m.rot), m.n === 1 ? 'btn btn-primary' : 'btn', 'camo-unc-' + m.n);
-    b.dataset.op = CAMO_PATH + '/confirm';
-    acts.appendChild(b);
-  }
-  acts.appendChild(camoBtn(t('camo.unc.recal'), () => { ssetOpen(false); if (typeof cwOpen === 'function') cwOpen(true); }, 'btn', 'camo-unc-recal'));
-  if (acts.childElementCount === 1) acts.classList.add('one');
+  acts.append(camoBtn(t('camo.mm.recal'), () => { ssetOpen(false); if (typeof cwOpen === 'function') cwOpen(true); }, 'btn btn-primary', 'camo-mm-recal'));
+  const back = camoBtn(t('camo.mm.back', { a }), () => camoApply(v.cal), 'btn', 'camo-mm-back');
+  back.dataset.op = CAMO_PATH;
+  acts.append(back);
   ex.appendChild(acts);
-  if (CAMO.uncErr) ex.appendChild(camoEl('div', 'calib-live err', t('camo.unc.err', { e: camoErrText(CAMO.uncErr) })));
-  if (!$('sset').hidden) camoPreview(); // markers follow the grip point now, not at the next preview tick
-}
-async function camoConfirm(rot, retried = false) {
-  const path = CAMO_PATH + '/confirm', body = { calibration_rotation: rot };
-  CAMO.uncErr = null;
-  const r = await camoPost(path, body);
-  if (r.ok) { toast(t('camo.unc.ok'), 'ok'); camoGet(); if (typeof graspLoadSetup === 'function') graspLoadSetup(true); camoFlush(true); return r; }
-  if (r.code === 'OPERATOR_REQUIRED' && !retried) {
-    const ok = await opRequire(path, body, { retry: true });
-    if (ok) return camoConfirm(rot, true);
-  }
-  CAMO.uncErr = r.code; camoFlush(true);
-  return r;
 }
 
 /* ---- E4: calibration wizard cue (board / place steps, before the first capture) ---- */
@@ -618,10 +566,10 @@ function camoCaptureBody(body) {
 /* ---- everything outside the section: banner, chip, grasp row, Settings dot, video, jog frame, toasts ---- */
 function camoRenderOutside(v) {
   const av = camoAvail();
-  const mixed = av && v.mixed, unc = av && v.state === 'unconfirmed', show = mixed || unc;
+  const mixed = av && v.mixed, mm = av && camoMismatch(), show = mixed || mm;
   const bn = $('camo-banner');
   bn.hidden = !show;
-  if (show) setText($('camo-banner-open'), t(unc ? 'camo.unc.banner' : v.eff === 'flipped' ? 'camo.banner.f' : 'camo.banner'));
+  if (show) setText($('camo-banner-open'), mm ? t('camo.mm.banner', { a: camoDegText(camoCalRot(CAMO.srv)) }) : t(v.eff === 'flipped' ? 'camo.banner.f' : 'camo.banner'));
   bn.classList.toggle('low', show && !$('cal-stale').hidden);
   const first = camoFirstRun();
   $('camo-chip').hidden = !first;
