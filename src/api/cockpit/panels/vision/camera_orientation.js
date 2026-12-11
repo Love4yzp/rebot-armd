@@ -27,6 +27,8 @@ const CAMO = {
   skew: 0,         // armd clock - page clock (ms), from the Date header of GET replies
   key: '', imgDeg: 0, prevState: '', videoDown: false, calibrated: null, pvTimer: null, pollAt: 0, getting: false, obsKey: '',
   wsSeq: 0, sock: null, cwDropped: '', stampKey: '', stamped: null,
+  mountWait: null, // schema load seq whose camera mount is awaited after a calibration change (fix 13: 8)
+  calKey: null,
 };
 
 /* ---- pure helpers ---- */
@@ -235,8 +237,11 @@ async function camoPost(path, body) {
 // retire the camera calibration (armd archives it as a backup): WS command; commandRPC takes the lease, opens the
 // operator dialog when needed and sends it again after the unlock
 async function camoRetireWs() {
-  try { const d = await commandRPC(CAMO_RETIRE, {}, true, 15000); return { ok: true, data: d || {} }; }
+  let d;
+  try { d = await commandRPC(CAMO_RETIRE, {}, true, 15000); }
   catch (e) { return { ok: false, code: (e && e.code) || 'error', cancelled: typeof isCancelledErr === 'function' && isCancelledErr(e) }; }
+  if (typeof camoMountReload === 'function') camoMountReload(); // the retired calibration's mount (fix 13: 8)
+  return { ok: true, data: d || {} };
 }
 async function camoApply(deg, opts = {}) {
   const restart = !!opts.restart, path = restart ? CAMO_PATH + '/restart' : CAMO_PATH;
@@ -288,7 +293,7 @@ function camoGateWhy() {
 function camoViewReady() {
   if (!camoAvail()) return true;
   const s = CAMO.srv;
-  if (!s || s.state !== 'ready' || camoDeg(s.applied) == null || CAMO.apply || camoMismatch()) return false;
+  if (!s || s.state !== 'ready' || camoDeg(s.applied) == null || CAMO.apply || camoMismatch() || CAMO.mountWait != null) return false;
   return !('generation' in s) || !!(s.generation && s.generation.instance_id != null);
 }
 // armd's calibration record (amendment 8): present, and the orientation it was made at (null: none, or a legacy
@@ -310,7 +315,25 @@ function camoMismatchWhy() {
   return cal == null ? t('camo.mm.gateu', { b: camoDegText(cur) }) : t('camo.mm.gate', { a: camoDegText(cal), b: camoDegText(cur) });
 }
 // why camera-view jog refuses (camo.jog.off while the camera restarts; the mismatch says what to do)
-function camoJogWhy() { return camoMismatch() ? 'camo.mm.jog' : 'camo.jog.off'; }
+function camoJogWhy() { return camoMismatch() ? 'camo.mm.jog' : CAMO.mountWait != null ? 'camo.mount.jog' : 'camo.jog.off'; }
+// the calibration changed (retire, apply, restore, or elsewhere): the camera mount the jog uses is reloaded from armd's
+// schema; camera-view jog (browser IK and WASM) stays fenced until a schema load started after the change has installed
+// the mount of the current calibration (fix 13: 8). loadSchema retries on failure; any later load also counts.
+function camoMountReload() {
+  let seq; try { seq = schemaLoadSeq; } catch (_) { return; } // verify.js not loaded yet
+  if (typeof loadSchema !== 'function') return;
+  CAMO.mountWait = seq + 1; // the seq of the load started below (loadSchema increments first)
+  if (typeof camMountNow === 'function') camMountNow(); // Rec null while waiting
+  camoViewChanged(); // goals and gestures of the old mount
+  loadSchema();
+}
+// loadSchema installed the camera mount of load `seq` (verify.js)
+function camoMountLoaded(seq) {
+  if (CAMO.mountWait == null || seq < CAMO.mountWait) return;
+  CAMO.mountWait = null;
+  if (typeof camMountNow === 'function') camMountNow(); // Rec from the reloaded mount
+  camoFlush(true);
+}
 // armd's CAMERA_ORIENTATION_UNSUPPORTED explained for the image as it is now (mirrored or flipped)
 function camoUnsupportedWhy() { return t(CAMO.srv && CAMO.srv.effective === 'flipped' ? 'camo.grasp.off.f' : 'camo.grasp.off'); }
 // an error code of a refused write, in words (unknown codes are shown as they are)
@@ -729,6 +752,8 @@ function camoFlush(force) {
     else if (e.toast === 'drop') toast(t('camo.ext.drop', { d: camoDegText(e.d) }), 'warn');
     else if (e.toast === 'busy') toast(camoBusyText(e), 'warn', e.why === 'vision' ? '' : e.why === 'other' ? 'CAMERA_ORIENTATION_BUSY' : e.why === 'calib' ? 'CALIBRATION_BUSY' : 'MOTION_BUSY'); // VISION_BUSY: its generic hint is about grasps
   }
+  const ck = JSON.stringify(camoCal(CAMO.srv)); // a calibration change elsewhere (another client, the console): reload the mount
+  if (CAMO.srv && ck !== CAMO.calKey) { const first = CAMO.calKey == null; CAMO.calKey = ck; if (!first) camoMountReload(); }
   const key = JSON.stringify(v) + LANG + (CAMO.note && CAMO.note.at) + $('cal-stale').hidden + camoChecked() + CAMO.calibrated + !!CFG.view.qEndCam + camoPlaying();
   if (!force && key === CAMO.key) return;
   CAMO.key = key;

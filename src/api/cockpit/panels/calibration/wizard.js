@@ -845,7 +845,7 @@ async function cwApply() {
         if (!ok) cwSetStatus(t('cw.app.readback') + cwDropped(), 'warn');
       } catch (e) { CWZ.readback = { ok: false }; cwSetStatus(t('cw.app.readback') + cwDropped(), 'warn'); }
     }
-    if (cwFine()) loadSchema(); // the corrected model (kinematics_correction) for CALM / VIK
+    if (typeof camoMountReload === 'function') camoMountReload(); else if (cwFine()) loadSchema(); // the mount (and the corrected model) of the new calibration
     toolsLoadStatus(); // a new calibration clears `stale`
   } catch (e) {
     if (isCancelledErr(e)) { cwSetStatus(''); return; }
@@ -871,7 +871,7 @@ async function cwRestore() {
     CWZ.applied = { ...r, restoredFrom: name };
     toolsLoadStatus();
     cwSetStatus(t('cw.app.restored', { b: name }) + cwDropped(r), 'ok');
-    if (cwFine()) loadSchema();
+    if (typeof camoMountReload === 'function') camoMountReload(); else if (cwFine()) loadSchema();
   } catch (e) { if (isCancelledErr(e)) { cwSetStatus(''); return; } cwSetStatus(t('cw.err', { m: (e.code ? e.code + ': ' : '') + e.message }), 'warn'); }
   finally { CWZ.busy = false; cwRender(); }
 }

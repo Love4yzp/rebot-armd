@@ -990,6 +990,7 @@ Object.assign(I18N.en, {
   'camo.cw.mm.t': 'Remove the old camera calibration first',
   'camo.cw.mm.d': 'The current camera calibration was made with the image turned the other way. ArUco poses stay off until it is removed: start the recalibration with "Remove camera calibration and recalibrate" (a backup is kept).',
   'camo.cw.mm.du': 'The image orientation of the current camera calibration is not known, so it cannot be used at this orientation: start the recalibration with "Remove camera calibration and recalibrate" (a backup is kept).',
+  'camo.mount.jog': 'Camera-view jog is off while the new camera calibration loads; it resumes by itself. The base frame (Expert) still moves the arm.',
   'camo.cw.mm.dg': 'The image orientation differs from the one the grasp setup was made in. Start the recalibration with "Remove camera calibration and recalibrate" (a backup is kept).',
   'camo.dropped': 'Grasp task values picked at another image orientation were removed: {l}. Pick them again in the grasp task settings.',
   'camo.busy.calib': 'A camera calibration step is running (capture, hover check or apply). Change the orientation when it has finished.',

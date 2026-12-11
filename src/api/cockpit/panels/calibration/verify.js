@@ -1257,6 +1257,7 @@ async function loadSchema() {
       // calibrated mount (camera calibration wizard): q_end_cam replaces camFlip / camRotDeg
       const qEnd = sc.camera_mount && Array.isArray(sc.camera_mount.q_end_cam) ? sc.camera_mount.q_end_cam : null;
       if (JSON.stringify(qEnd) !== JSON.stringify(CFG.view.qEndCam || null)) { CFG.view.qEndCam = qEnd; camMountNow(); V3.key = ''; }
+      if (typeof camoMountLoaded === 'function') camoMountLoaded(seq); // the mount of a calibration change is installed
       // kinematic correction (fine calibration): CALM.fk / VIK.frames use the same model as armd
       if (CALM.setCorrection(sc.kinematics_correction || null)) { camMountNow(); V3.key = ''; PCARD.key = ''; }
       const homeKey = JSON.stringify(S.home);
