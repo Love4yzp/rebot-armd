@@ -1418,6 +1418,8 @@ fn after_state_from_published(
         camera_tilt_deg: f64::from(mount.tilt_deg), image_orientation: None, // the calibration record covers the setup (fix8 1)
         ..base
     };
+    // image-space task overrides of another (or an unknown) orientation do not survive the new record (fix9 3)
+    crate::camera_orientation::keep_overrides_for_record(&mut setup, crate::camera_orientation::record_of(pub_cfg.calibration.as_ref(), pub_cfg.config.grasp.as_ref()), Some(crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())))));
     let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
     // a grip point the new camera model cannot place in the image is reset (never the old
@@ -2643,6 +2645,8 @@ pub(crate) async fn restore_executor_with_guard(
                         &pub_cfg.config.arm_model,
                         &pub_cfg.config.tcp_offset,
                     );
+                    // the live tasks' image-space overrides meet the backup's record (fix9 3)
+                    crate::camera_orientation::keep_overrides_for_record(&mut live_b, crate::camera_orientation::record_of(before.calibration.as_ref(), before.grasp_setup.as_ref()), target.calibration.as_ref().and_then(|c| c.orientation));
                     if let Err(e) = live_b.validate() {
                         guard.release().await;
                         return Err(CalibError::invalid(format!(

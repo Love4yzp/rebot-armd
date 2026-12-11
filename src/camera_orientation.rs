@@ -273,6 +273,21 @@ pub fn calibration_present(cal: Option<&crate::calibration::CalibrationFile>, gr
 /// calibrated in (fix8 1).
 pub const IMAGE_SPACE_FIELDS: [&str; 4] = ["grip_pixel_norm", "cx_px", "cy_px", "camera_tilt_deg"];
 
+/// Drop image-space fields from every task override of `g` and its own record (retire, and an
+/// apply / cross-tool restore whose new record is not their orientation, fix9 3).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn strip_image_overrides(g: &mut crate::grasp::GraspSetup) {
+    g.image_orientation = None;
+    for t in g.tasks.values_mut() { t.overrides.retain(|k, _| !IMAGE_SPACE_FIELDS.contains(&k.as_str())); }
+}
+
+/// With the feature on: when the stored set's orientation (`old`, None = unknown) is not the new
+/// calibration record `new`, the image-space task overrides go (fix9 3).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn keep_overrides_for_record(g: &mut crate::grasp::GraspSetup, old: Option<u16>, new: Option<u16>) {
+    if gate_active() && (old.is_none() || old != new) { strip_image_overrides(g); }
+}
+
 /// The orientation record of the stored camera set: the calibration's, else the one armd recorded
 /// with an image-space setup write (fix8 1).
 #[cfg(not(target_arch = "wasm32"))]

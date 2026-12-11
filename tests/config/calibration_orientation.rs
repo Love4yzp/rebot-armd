@@ -498,3 +498,26 @@ async fn grasp_planning_uses_a_pick_in_its_orientation_and_request_overrides_rid
     assert!(e.contains("image_orientation"), "{e}");
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn an_apply_drops_task_overrides_of_another_orientation_and_keeps_its_own() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    let task = |grip: [f64; 2]| json!({"tasks": {"cup": {"overrides": {"grip_pixel_norm": grip}}}, "generation": {"instance_id": "x", "frame_seq": 1}});
+    let cup = || grasp_body(json!({"task": "cup"}));
+    // recorded 0 with the override; recalibrating at 0 keeps it (fix9 3)
+    co::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", task([0.5, 0.7])).await["type"], "command_ack");
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    assert_eq!(plan(&r, cup()).await.expect("planned").grip_pixel_norm, [0.5, 0.7]);
+    // the image is turned elsewhere and the camera recalibrated at 180: the 0° override goes in the
+    // same transaction; the planned aim is the new calibration's grip point
+    co::set_gate_for_test(180);
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(180)).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    assert!(!g.tasks["cup"].overrides.contains_key("grip_pixel_norm"), "{:?}", g.tasks["cup"]);
+    assert_eq!(plan(&r, cup()).await.expect("planned").grip_pixel_norm, g.grip_pixel_norm);
+    co::disable_gate();
+}
