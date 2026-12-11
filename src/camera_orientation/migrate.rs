@@ -27,7 +27,9 @@ pub async fn migrate_on_start(sup: &crate::supervisor::ArmSupervisor, calibratio
     let marker = marker_path(calibration_path);
     if marker.exists() { set_migrated(true); return; }
     let mut inner = sup.inner().write().await;
-    if image_deg0 {
+    // a set the feature-off mark says is unknown is never stamped (fix12 1)
+    let marked = inner.grasp_setup().and_then(|g| g.image_orientation).is_some_and(|r| r != 0 && r != 180);
+    if image_deg0 && !marked {
         if let Some(mut c) = inner.calibration.clone().filter(|c| c.orientation.is_none() && super::calibration_present(Some(c), None)) {
             c.orientation = Some(0);
             let text = serde_json::to_string_pretty(&c).unwrap_or_default();

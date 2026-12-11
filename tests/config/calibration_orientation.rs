@@ -238,10 +238,11 @@ fn calibration_apply_retire_and_restore_run_on_a_1_mib_worker_stack() {
 }
 
 #[tokio::test]
-async fn an_apply_without_the_orientation_service_records_no_orientation() {
+async fn an_apply_without_the_orientation_service_records_an_unknown_orientation() {
     let mut r = rig().await;
     assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await["type"], "command_ack");
-    assert!(record(&r).is_null(), "the image orientation is unknown without the service");
+    // fix12 1 (was None, fix5 K): explicit unknown, so a first enable never migrates it as 0°
+    assert_eq!(record(&r), json!(armd::camera_orientation::UNKNOWN_RECORD), "the image orientation is unknown without the service");
 }
 
 #[tokio::test]
@@ -255,7 +256,8 @@ async fn without_the_orientation_feature_apply_and_sessions_behave_as_before() {
     // calibration.json and the preview carry no stamp either; a `capture` is not validated (fix7 4)
     assert!(reply["calibration"]["intrinsics"].get("capture_rotation_deg").is_none(), "{reply}");
     let file: Value = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
-    assert!(file["intrinsics"].get("capture_rotation_deg").is_none() && file["orientation"].is_null(), "{file}");
+    // no vision stamp; the record is the explicit unknown one (fix12 1)
+    assert!(file["intrinsics"].get("capture_rotation_deg").is_none() && file["orientation"] == json!(armd::camera_orientation::UNKNOWN_RECORD), "{file}");
     let mut preview = apply_body(true);
     preview["capture"] = json!({"orientation": 180, "generations": [{"instance_id": "x"}]});
     let p = cmd(&mut r, "/api/v1/calibration/apply", preview).await;
@@ -790,3 +792,59 @@ async fn a_malformed_calibration_stamp_is_unknown_and_keeps_the_rest_of_the_file
     assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}");
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn a_feature_off_pick_is_not_masked_by_the_hand_eye_record() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack"); // record 0
+    // the feature off; the image turned to 180° elsewhere; a grip point picked there
+    co::disable_gate();
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78]})).await["type"], "command_ack");
+    // fix12 1: on again at 0°: the setup's unknown mark wins over the hand-eye record 0
+    co::set_gate_for_test(0);
+    let e = plan(&r, grasp_body(json!({}))).await.unwrap_err();
+    assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}");
+    co::disable_gate();
+}
+
+#[tokio::test]
+async fn migration_neither_stamps_a_feature_off_pick_nor_a_feature_off_apply() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let start = |cal_json: Value, setup_json: Value| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (cal, setup) = (dir.path().join("calibration.json"), dir.path().join("grasp_setup.json"));
+        std::fs::write(&cal, cal_json.to_string()).unwrap();
+        std::fs::write(&setup, setup_json.to_string()).unwrap();
+        let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+        grasp::load_into(&sup, &setup).await;
+        calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
+        co::migrate::migrate_on_start(&sup, &cal, &setup, true).await;
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(&cal).unwrap()).unwrap();
+        (Arc::new(sup), file, dir)
+    };
+    let legacy = serde_json::to_value(calib_file(q_tilt(-15.0))).unwrap(); // no record
+    // a legacy calibration plus a pick made with the feature off (the unknown mark): no 0° stamp
+    let (sup, file, _d) = start(legacy.clone(), json!({"grip_pixel_norm": [0.5, 0.78], "image_orientation": co::UNKNOWN_RECORD})).await;
+    assert!(file["orientation"].is_null(), "{file}");
+    let mut r = rig_sup(sup, |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    assert!(plan(&r, grasp_body(json!({}))).await.unwrap_err().contains("CALIBRATION_ORIENTATION_MISMATCH"));
+    co::disable_gate();
+    drop(r);
+    // a calibration applied with the feature off (explicit unknown): stays unknown at a first 0° start
+    let mut off = legacy;
+    off["orientation"] = json!(co::UNKNOWN_RECORD);
+    let (sup, file, _d) = start(off, json!({})).await;
+    assert_eq!(file["orientation"], json!(co::UNKNOWN_RECORD));
+    let mut r = rig_sup(sup, |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    assert!(plan(&r, grasp_body(json!({}))).await.unwrap_err().contains("CALIBRATION_ORIENTATION_MISMATCH"));
+    co::disable_gate();
+}
+

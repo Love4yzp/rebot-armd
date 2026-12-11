@@ -307,7 +307,15 @@ pub fn keep_overrides_for_record(g: &mut crate::grasp::GraspSetup, old: Option<u
 /// with an image-space setup write (fix8 1).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn record_of(cal: Option<&crate::calibration::CalibrationFile>, grasp: Option<&crate::grasp::GraspSetup>) -> Option<u16> {
-    cal.and_then(|c| c.orientation).or(grasp.and_then(|g| g.image_orientation))
+    // every consumed group's record counts (fix12 1): an unknown setup mark (a feature-off pick)
+    // wins over the hand-eye record, and two known records that disagree are unknown
+    let known = |r: u16| r == 0 || r == 180;
+    match (cal.and_then(|c| c.orientation), grasp.and_then(|g| g.image_orientation)) {
+        (_, Some(g)) if !known(g) => Some(UNKNOWN_RECORD),
+        (Some(c), Some(g)) if known(c) && c != g => Some(UNKNOWN_RECORD),
+        (Some(c), _) => Some(c),
+        (None, g) => g,
+    }
 }
 
 /// [`check_calibration`] for a snapshot's stored camera set (`grasp`: the effective setup).

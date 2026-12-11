@@ -1529,7 +1529,9 @@ fn after_state_from_published(
         tool,
         acceptance: None,
         // without the service the image orientation is unknown: no record (fix5 K)
-        orientation: crate::camera_orientation::gate_active().then(|| crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())))),
+        // feature off: an explicit unknown record (the image orientation is unknown there; a first
+        // enable must not migrate it as 0°, fix12 1); rebot-vision still gets no stamp
+        orientation: Some(if crate::camera_orientation::gate_active() { crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone()))) } else { crate::camera_orientation::UNKNOWN_RECORD }),
         mit_qualification: pub_cfg
             .calibration
             .as_ref()
