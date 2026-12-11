@@ -521,3 +521,20 @@ async fn an_apply_drops_task_overrides_of_another_orientation_and_keeps_its_own(
     assert_eq!(plan(&r, cup()).await.expect("planned").grip_pixel_norm, g.grip_pixel_norm);
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn retire_without_hand_eye_calibration_keeps_the_touched_table_height() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let mut r = rig().await;
+    co::set_gate_for_test(0);
+    // table height set directly (as "Use current TCP height" does), grip point picked
+    let w = cmd(&mut r, "/api/v1/grasp/setup", json!({"table_z_m": 0.031, "grip_pixel_norm": [0.5, 0.78], "generation": {"instance_id": "x", "frame_seq": 1}})).await;
+    assert_eq!(w["type"], "command_ack", "{w}");
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({})).await["type"], "command_ack");
+    let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    let profile = armd::ArmConfig::rebot_dm().grasp.unwrap_or_default();
+    // fix10 2: no calibration produced the table height or the focal lengths: they stay
+    assert_eq!((g.table_z_m, g.fx_px, g.grip_pixel_norm), (0.031, profile.fx_px, profile.grip_pixel_norm));
+    co::disable_gate();
+}

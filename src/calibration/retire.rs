@@ -62,11 +62,14 @@ async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -
     target.camera_mount = pub_cfg.profile_camera_mount.clone();
     target.calibration = target.calibration.and_then(retire_camera_fields);
     if let Some(g) = target.grasp_setup.as_mut() {
-        // every field the apply derived from the camera calibration goes back to the profile's
-        // presets (fix6 4): principal point, grip point, tilt, focal lengths, table height
+        // the image-space fields go back to the profile's presets (fix6 4); focal lengths and the
+        // table height only when the calibration produced them (intrinsics / table_z_m stored,
+        // fix10 2: a table height set by TCP touch on a unit without hand-eye calibration stays)
         let p = pub_cfg.profile_grasp.clone().unwrap_or_default();
+        let cal = pub_cfg.calibration.as_ref();
         (g.cx_px, g.cy_px, g.grip_pixel_norm) = (p.cx_px, p.cy_px, p.grip_pixel_norm);
-        (g.fx_px, g.fy_px, g.table_z_m, g.image_size_px) = (p.fx_px, p.fy_px, p.table_z_m, p.image_size_px);
+        if cal.is_some_and(|c| c.intrinsics.is_some()) { (g.fx_px, g.fy_px, g.image_size_px) = (p.fx_px, p.fy_px, p.image_size_px); }
+        if cal.is_some_and(|c| c.table_z_m.is_some()) { g.table_z_m = p.table_z_m; }
         g.camera_tilt_deg = f64::from(pub_cfg.profile_camera_mount.tilt_deg);
         // image-space task overrides and the setup's own orientation record go too (fix8 1)
         crate::camera_orientation::strip_image_overrides(g);
