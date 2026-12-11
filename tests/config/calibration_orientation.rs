@@ -416,3 +416,30 @@ async fn an_image_space_task_override_counts_and_retire_clears_it() {
     assert!(!r.sup.published_config().await.unwrap().camera_calibration_present());
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn a_setup_with_an_orientation_record_loads_again_and_a_bad_key_keeps_the_rest() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    co::set_gate_for_test(180);
+    let pick = json!({"grip_pixel_norm": [0.5, 0.78], "table_z_m": 0.031, "generation": {"instance_id": "x", "frame_seq": 1}});
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", pick).await["type"], "command_ack");
+    co::disable_gate();
+    // fix9 1: the file armd wrote loads on the next start with the same values
+    let cfg = r.sup.published_config().await.unwrap();
+    let profile = armd::ArmConfig::rebot_dm().grasp.unwrap_or_default();
+    let path = r.deps.setup_path.clone().unwrap();
+    let (s, out) = grasp::load_setup_for_tool(&path, &profile, &cfg.config.active_tool);
+    assert_eq!(out, grasp::LoadOutcome::Loaded, "{out:?}");
+    assert_eq!((s.image_orientation, s.grip_pixel_norm, s.table_z_m), (Some(180), [0.5, 0.78], 0.031));
+    // one bad key: the other fields stay (not the profile's table height)
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    file["no_such_field"] = json!(1);
+    std::fs::write(&path, file.to_string()).unwrap();
+    let (s, out) = grasp::load_setup_for_tool(&path, &profile, &cfg.config.active_tool);
+    assert!(matches!(&out, grasp::LoadOutcome::Invalid(e) if e.contains("no_such_field")), "{out:?}");
+    assert_eq!((s.table_z_m, s.grip_pixel_norm, s.image_orientation), (0.031, [0.5, 0.78], Some(180)));
+    // the record is armd's: not in a task or a request override
+    assert!(s.patched_request(&json!({"image_orientation": 0})).is_err());
+    assert!(s.patched(&json!({"tasks": {"cup": {"overrides": {"image_orientation": 0}}}})).is_err());
+}

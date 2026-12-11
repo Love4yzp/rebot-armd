@@ -330,6 +330,7 @@ impl GraspSetup {
             "lift_height_m must be at least grasp_height_m + 0.02 and at most 0.4 m")?;
         check(self.grip_pixel_norm.iter().all(|v| (0.0..=1.0).contains(v)), "grip_pixel_norm must be in [0, 1]")?;
         check(self.camera_tilt_deg.abs() <= 60.0, "camera_tilt_deg must be in [-60, 60]")?;
+        check(self.image_orientation.is_none_or(|r| r == 0 || r == 180), "image_orientation must be 0 or 180")?;
         check(self.image_size_px.iter().all(|v| *v >= 16.0 && *v <= 8192.0), "image_size_px must be in [16, 8192]")?;
         check(self.fx_px > 10.0 && self.fy_px > 10.0 && self.fx_px < 1e5 && self.fy_px < 1e5, "fx_px / fy_px must be in (10, 1e5)")?;
         check(self.cx_px.is_none_or(|c| c.is_finite() && c > 0.0 && c < self.image_size_px[0])
@@ -382,6 +383,7 @@ impl GraspSetup {
                 check(valid_task_name(name), &format!("grasp task name {name:?} must be 1..32 characters of a-z, 0-9, _ and -"))?;
                 check(task.description.as_ref().is_none_or(|d| d.len() <= 200), &format!("grasp task {name}: description must be at most 200 bytes"))?;
                 check(!task.overrides.contains_key("tasks"), &format!("grasp task {name}: overrides cannot contain tasks"))?;
+                check(!task.overrides.contains_key("image_orientation"), &format!("grasp task {name}: overrides cannot contain image_orientation (recorded by armd)"))?;
                 if let Some(m) = &task.models { m.validate().map_err(|e| format!("grasp task {name}: {e}"))?; }
                 base.apply_fields(&task.overrides).and_then(|s| s.validate()).map_err(|e| format!("grasp task {name}: {e}"))?;
             }
@@ -467,12 +469,13 @@ impl GraspSetup {
     pub fn patched_request(&self, patch: &Value) -> Result<Self, String> {
         let Some(obj) = patch.as_object() else { return Err("grasp setup must be a JSON object".into()); };
         if obj.contains_key("tasks") { return Err("tasks cannot be overridden per request".into()); }
+        if obj.contains_key("image_orientation") { return Err("image_orientation is recorded by armd, not a request override".into()); }
         self.patched(patch)
     }
 }
 
 /// Setup fields left out of the JSON while unset (`null` in a patch unsets them).
-const OPTIONAL_FIELDS: [&str; 3] = ["cx_px", "cy_px", "suction"];
+const OPTIONAL_FIELDS: [&str; 4] = ["cx_px", "cy_px", "suction", "image_orientation"];
 
 /// Setup file path: `ARMD_GRASP_SETUP` or [`DEFAULT_SETUP_PATH`].
 pub fn setup_path_from_env() -> PathBuf {
@@ -497,7 +500,7 @@ pub fn load_setup(path: &Path, base: &GraspSetup) -> (GraspSetup, LoadOutcome) {
     };
     match base.patched(&value) {
         Ok(s) => (s, LoadOutcome::Loaded),
-        Err(e) => (base.clone(), LoadOutcome::Invalid(format!("{}: {e}", path.display()))),
+        Err(e) => salvage(base, &value, format!("{}: {e}", path.display())),
     }
 }
 
@@ -548,8 +551,25 @@ pub fn load_setup_for_tool(path: &Path, base: &GraspSetup, active_tool: &crate::
     }
     match base.patched(&value) {
         Ok(s) => (s, LoadOutcome::Loaded),
-        Err(e) => (base.clone(), LoadOutcome::Invalid(format!("{}: {e}", path.display()))),
+        Err(e) => salvage(base, &value, format!("{}: {e}", path.display())),
     }
+}
+
+/// A setup file that does not load as a whole: keep every field that applies on its own (two
+/// passes, so fields valid only together still land), report the ones dropped (fix9 1: one bad
+/// key must not silently reset the table height, heights, grip point and tasks to the profile).
+fn salvage(base: &GraspSetup, value: &Value, why: String) -> (GraspSetup, LoadOutcome) {
+    let Some(obj) = value.as_object() else { return (base.clone(), LoadOutcome::Invalid(why)) };
+    let mut cur = base.clone();
+    let mut left: Vec<&String> = obj.keys().collect();
+    for _ in 0..2 {
+        left.retain(|k| match cur.patched(&serde_json::json!({ k.as_str(): obj[k.as_str()] })) {
+            Ok(s) => { cur = s; false }
+            Err(_) => true,
+        });
+    }
+    if left.is_empty() { return (cur, LoadOutcome::Loaded); }
+    (cur, LoadOutcome::Invalid(format!("{why}; kept the other fields, dropped {left:?}")))
 }
 
 /// Load the persisted setup into the supervisor at startup (logs the outcome).
@@ -571,7 +591,7 @@ pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
             needs_camera_sync = true;
         }
         LoadOutcome::Invalid(e) => {
-            tracing::warn!("Ignoring grasp setup file: {e}; using defaults");
+            tracing::warn!("Grasp setup file not fully loaded: {e}");
             needs_camera_sync = true;
         }
     }
