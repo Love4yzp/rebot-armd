@@ -645,7 +645,10 @@ function camoCaptureBody(body) {
   if (!samples.length) return body;
   // never filtered (fix 6, codex C2): a sample without provenance is sent as {instance_id: null, frame_seq: null}
   const gens = samples.map(([g]) => g || { instance_id: null, frame_seq: null, rotation_deg: null });
-  const uniq = [...new Map(gens.map((g, i) => [g.instance_id == null ? 'none:' + i : g.instance_id + ':' + g.frame_seq, { instance_id: g.instance_id ?? null, frame_seq: g.frame_seq ?? null }])).values()];
+  // amendment 10: detection frames {instance_id, frame_seq}; JPEG snapshots (fingertip) {instance_id, camera_epoch, kind}
+  const entry = (g) => ('epoch' in g ? { instance_id: g.instance_id ?? null, camera_epoch: g.epoch ?? null, kind: 'snapshot' } : { instance_id: g.instance_id ?? null, frame_seq: g.frame_seq ?? null });
+  const key = (g, i) => (g.instance_id == null ? 'none:' + i : 'epoch' in g ? 's:' + g.instance_id + ':' + g.epoch : g.instance_id + ':' + g.frame_seq);
+  const uniq = [...new Map(gens.map((g, i) => [key(g, i), entry(g)])).values()];
   const withRot = gens.find((g) => g.rotation_deg === 0 || g.rotation_deg === 180);
   return { ...body, capture: { orientation: withRot ? withRot.rotation_deg : camoImageDeg(), generations: uniq } };
 }
