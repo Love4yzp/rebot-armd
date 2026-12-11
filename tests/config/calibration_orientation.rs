@@ -819,6 +819,18 @@ async fn without_the_feature_get_grasp_setup_has_no_orientation_record() {
     co::disable_gate();
 }
 
+#[test]
+fn the_setup_validation_names_the_unknown_record() {
+    let mut g = armd::grasp::GraspSetup::default();
+    for r in [0, 180, armd::camera_orientation::UNKNOWN_RECORD] {
+        g.image_orientation = Some(r);
+        assert!(g.validate().is_ok(), "{r}");
+    }
+    g.image_orientation = Some(90);
+    let e = g.validate().unwrap_err();
+    assert!(e.contains("0, 180 or 1 (unknown"), "fix12 7: {e}");
+}
+
 #[tokio::test]
 async fn the_migration_does_not_rewrite_a_partly_loaded_grasp_setup() {
     use armd::camera_orientation as co;
