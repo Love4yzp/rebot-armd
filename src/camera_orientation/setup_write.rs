@@ -38,6 +38,7 @@ pub fn image_setup_write(
     let v = view()?;
     bind_frame(&v, generation.as_ref())?;
     check_setup(&v, cal, Some(base))?;
-    if cal.and_then(|c| c.orientation).is_none() { setup.image_orientation = Some(v.rotation_deg); }
+    // the calibration's record covers the pick only when a camera calibration is stored (fix13 2)
+    if cal.filter(|c| super::calibration_present(Some(c), None)).and_then(|c| c.orientation).is_none() { setup.image_orientation = Some(v.rotation_deg); }
     Ok((setup, Some(guard)))
 }

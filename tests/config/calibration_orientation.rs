@@ -577,6 +577,26 @@ async fn a_feature_off_apply_keeping_task_overrides_marks_the_set_unknown() {
     assert_eq!(g.image_orientation, Some(co::UNKNOWN_RECORD));
 }
 
+/// fix13 2: an orientation key in a calibration.json without camera calibration (hand-edited) does
+/// not stand for a pick: the pick carries its own record.
+#[tokio::test]
+async fn a_pick_records_its_orientation_when_no_camera_calibration_is_stored() {
+    use armd::camera_orientation as co;
+    let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+    sup.inner().write().await.set_calibration(Some(CalibrationFile { orientation: Some(0), ..Default::default() }));
+    let mut r = rig_sup(Arc::new(sup), |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
+    assert_eq!(r.sup.published_config().await.unwrap().calibration.as_ref().and_then(|c| c.orientation), Some(0));
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(180);
+    let w = cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78], "generation": {"instance_id": "x", "frame_seq": 1}})).await;
+    assert_eq!(w["type"], "command_ack", "{w}");
+    assert_eq!(r.sup.published_config().await.unwrap().grasp_setup().unwrap().image_orientation, Some(180));
+    assert_eq!(plan(&r, grasp_body(json!({}))).await.expect("planned at 180").grip_pixel_norm, [0.5, 0.78]);
+    co::set_gate_for_test(0);
+    assert!(plan(&r, grasp_body(json!({}))).await.unwrap_err().contains("CALIBRATION_ORIENTATION_MISMATCH"));
+    co::disable_gate();
+}
+
 #[tokio::test]
 async fn retire_without_hand_eye_calibration_keeps_the_touched_table_height() {
     use armd::camera_orientation as co;

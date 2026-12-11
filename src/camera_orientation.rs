@@ -335,6 +335,8 @@ pub fn record_of(cal: Option<&crate::calibration::CalibrationFile>, grasp: Optio
     // every consumed group's record counts (fix12 1): an unknown setup mark (a feature-off pick)
     // wins over the hand-eye record, and two known records that disagree are unknown
     let known = |r: u16| r == 0 || r == 180;
+    // a calibration record counts only with a stored camera calibration (fix13 2)
+    let cal = cal.filter(|c| calibration_present(Some(c), None));
     match (cal.and_then(|c| c.orientation), grasp.and_then(|g| g.image_orientation)) {
         (_, Some(g)) if !known(g) => Some(UNKNOWN_RECORD),
         (Some(c), Some(g)) if known(c) && c != g => Some(UNKNOWN_RECORD),
