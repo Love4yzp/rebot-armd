@@ -26,7 +26,9 @@ pub struct GraspRequest {
     pub setup: GraspSetup,
     /// The stored part of it: base and the task's overrides (checked against the camera view; the
     /// request's own overrides are bound by its box generation, fix9 5).
-    pub stored_setup: GraspSetup,
+    /// Boxed: `GraspRequest` is moved through deep planning frames (a second inline setup
+    /// overflowed a 2 MiB debug test thread).
+    pub stored_setup: Box<GraspSetup>,
     pub tag: Option<String>,
     /// Name of the task in `GraspSetup.tasks`, when the request named one.
     pub task: Option<String>,
@@ -83,7 +85,7 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         task_planner = t.planner;
     }
     let resolved = Planner::resolve(body, task.as_deref(), task_planner)?;
-    let stored_setup = setup.clone();
+    let stored_setup = Box::new(setup.clone());
     match body.get("overrides") {
         None | Some(Value::Null) => {}
         Some(o) => setup = setup.patched_request(o).map_err(MotionError::InvalidCommand)?,
