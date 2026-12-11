@@ -122,9 +122,9 @@ function graspVideoPoint(e) {
 }
 $('video-box').addEventListener('click', (e) => {
   if (e.target.closest && e.target.closest('.hud, .grasp-bar, .grasp-pick, .vhint-btn, .depth-panel, .meas-card')) return;
+  if (GR.pickGrip) { gpTap(e); return; } // grip_pick.js: a tap on the stamped picture (or the live video without the feature)
   const pt = graspVideoPoint(e);
   if (!pt) return;
-  if (GR.pickGrip) { graspSetGrip(pt); return; }
   // tap an ArUco marker (or its tag) for its pose HUD; tap it again for the automatic choice
   const mk = aruAt(e.clientX, e.clientY);
   if (mk !== undefined) { ARU.pick = ARU.pick === mk ? null : mk; buzz(10); return; }
@@ -236,7 +236,7 @@ function renderGrasp() {
   if (!run && !graspDetOn() && GR.sel && !GR.sending) GR.sel = null;
   const show = !!(run || (GR.sel && graspDetOn()) || GR.sending);
   bar.hidden = !show || GR.pickGrip;
-  $('grasp-pick').hidden = !GR.pickGrip;
+  $('grasp-pick').hidden = !GR.pickGrip; if (typeof gpBar === 'function') gpBar();
   const gs = $('btn-gset');
   if (gs) gs.hidden = !(GR.supported || (S.caps && S.caps.grasp));
   if (!show) { placeObjCard(null); if (typeof exSyncCtx === 'function') exSyncCtx(); return; }
@@ -474,9 +474,10 @@ async function graspLoadSetup(quiet) {
     if (!quiet) gsetRender(t('gset.err', { e: e.message }));
   }
 }
-async function gsetWrite(patch) {
+// bound: the generation of the picture a grip point was tapped in (grip_pick.js); other image-space fields: the frame shown
+async function gsetWrite(patch, bound) {
   try {
-    const gen = typeof camoSetupGen === 'function' ? await camoSetupGen(patch) : null; // image-space fields: the frame shown (fix 8: 11)
+    const gen = bound !== undefined ? bound : typeof camoSetupGen === 'function' ? await camoSetupGen(patch) : null;
     const body = { ...patch, ...(GR.rev != null ? { expected_revision: GR.rev } : {}), ...(gen ? { generation: gen } : {}) };
     const ack = await graspRPC('/api/v1/grasp/setup', body);
     if (ack.setup) GR.setup = ack.setup;
@@ -498,19 +499,12 @@ function gsetOpen(open) {
   $('gset').hidden = !open;
   if (open) { gsetRender(); graspLoadSetup(false); $('gset-close').focus({ preventScroll: true }); }
 }
-function graspSetGrip(pt) {
-  GR.pickGrip = false;
-  renderGrasp();
-  gsetWrite({ grip_pixel_norm: pt.map((v) => Math.round(v * 10000) / 10000) }).finally(() => gsetOpen(true));
-}
 $('btn-gset').addEventListener('click', () => gsetOpen(true));
 $('gset-close').addEventListener('click', () => gsetOpen(false));
 $('gset').addEventListener('click', (e) => { if (e.target === e.currentTarget) gsetOpen(false); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('gset').hidden) gsetOpen(false); });
 $('gset-reload').addEventListener('click', () => graspLoadSetup(false));
 $('gset-table-tcp').addEventListener('click', () => gsetWrite({ table_z_from_tcp: true }));
-$('gset-grip-pick').addEventListener('click', () => { gsetOpen(false); GR.pickGrip = true; renderGrasp(); });
-$('grasp-pick-x').addEventListener('click', () => { GR.pickGrip = false; renderGrasp(); gsetOpen(true); });
 $('gset-tilt').addEventListener('input', () => { GR.tiltEdited = true; });
 $('gset-save').addEventListener('click', () => {
   const a = Number($('gset-approach').value), g = Number($('gset-grasp').value), tl = Number($('gset-tilt').value);

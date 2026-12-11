@@ -85,6 +85,7 @@
       <div class="video" id="video-box">
         <video id="video-stream" autoplay playsinline muted disablepictureinpicture></video>
         <img class="mjpeg" id="video-mjpeg" alt="">
+        <img class="grip-snap" id="grip-snap" alt="" hidden>
         <canvas class="overlay depth-ov" id="depth-overlay" hidden></canvas>
         <canvas class="overlay" id="video-overlay"></canvas>
         <div class="vhint connecting" id="vhint">
@@ -158,7 +159,7 @@
           <div class="dp-row"><label class="dp-sub dp-op-k" for="dp-op" id="dp-op-k">不透明度</label><input class="dp-op" id="dp-op" type="range" min="10" max="100" step="5" value="60"><span class="dp-sub" id="dp-note">未校准，仅表示相对远近</span><span class="dp-sub dp-status" id="dp-status" role="status" aria-live="polite"></span></div>
         </div>
         <div class="depth-read" id="depth-read" hidden></div>
-        <div class="grasp-pick" id="grasp-pick" role="status" hidden><span data-i18n="gset.grip.tap">点击画面中夹爪之间物体的中心</span><button class="btn" id="grasp-pick-x" type="button" data-i18n="grasp.cancel">取消</button></div>
+        <div class="grasp-pick" id="grasp-pick" role="status" hidden><span id="grasp-pick-t">点击画面中夹爪之间物体的中心</span><button class="btn" id="grasp-pick-new" type="button" data-i18n="gset.grip.snap.new" hidden>重新取图</button><button class="btn" id="grasp-pick-x" type="button" data-i18n="grasp.cancel">取消</button></div>
         <div class="banner" data-i18n="banner.lock">遥测断开 · 控制已锁定</div>
       </div>
       <!-- expert: video card wrapper (attached perception toolbar + clean video + transient model popover) -->
@@ -1272,6 +1273,7 @@
 <!-- @include cockpit/panels/vision/video.js -->
 <!-- @include cockpit/panels/motion/pose_card.js -->
 <!-- @include cockpit/panels/vision/grasp.js -->
+<!-- @include cockpit/panels/vision/grip_pick.js -->
 <!-- @include cockpit/panels/diagnostics/collision.js -->
 <!-- @include cockpit/panels/calibration/tools.js -->
 <!-- @include cockpit/panels/teaching/teach.js -->

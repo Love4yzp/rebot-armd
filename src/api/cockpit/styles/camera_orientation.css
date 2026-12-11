@@ -61,3 +61,5 @@
   .camo-prog .calib-bar i { animation: none; width: 40%; }
   .vhint.camo .vhint-icon { animation: none; }
 }
+/* grip point picker: the stamped camera picture the user taps (fix 9: 8), under the overlay canvas */
+.video .grip-snap { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #1f2937; cursor: crosshair; }

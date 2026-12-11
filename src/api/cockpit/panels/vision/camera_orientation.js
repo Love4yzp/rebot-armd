@@ -343,6 +343,12 @@ function camoViewChanged() {
   if (typeof C !== 'undefined' && C.T) { C.Tg = C.T; C.wq = [0, 0]; C.tailUntil = 0; }
   if (typeof WJ !== 'undefined') { if (WJ.state === 'Active') wjEnd('stopped'); else if (WJ.tap) wjClearTap(); }
   if (typeof CWV !== 'undefined' && CWV.plan) { CWV.plan = null; CWV.base = null; if (typeof CWZ !== 'undefined' && CWZ.open) cwRender(); } // hover plan of the old view
+  if (typeof GP !== 'undefined' && (GP.state === 'shown' || GP.state === 'loading')) gpChanged(); // grip picture of the old view
+}
+// what the image on screen depends on: orientation, readiness, revision, camera instance
+function camoViewKey() {
+  const g = CAMO.srv && CAMO.srv.generation;
+  return [camoImageDeg(), camoViewReady(), CAMO.srv && CAMO.srv.revision, g && g.instance_id].join();
 }
 // the progress in words for screen readers (one announcement per phase, not per second)
 function camoProgressText(v) {
@@ -615,12 +621,12 @@ function camoGenBody(gen) {
   if (!camoAvail() || !gen || gen.instance_id == null) return {}; // no provenance: untagged (armd's rule decides)
   return { generation: { instance_id: gen.instance_id, frame_seq: gen.frame_seq } };
 }
-// image-space grasp-setup writes (grip point, principal point, camera tilt) carry the generation of the frame shown
-// (amendment 10): the detection frame on screen when it is fresh, else a camera snapshot's armd headers; none without
-// provenance (armd refuses)
+// image-space grasp-setup writes (principal point, camera tilt) carry the generation of the frame shown (amendment 10):
+// the detection frame on screen when it is fresh, else a camera snapshot's armd headers; none without provenance (armd
+// refuses). The grip point is bound to the picture it was tapped in (grip_pick.js, fix 9: 8), never stamped here.
 const CAMO_SETUP_KEYS = ['grip_pixel_norm', 'cx_px', 'cy_px', 'camera_tilt_deg'];
 async function camoSetupGen(patch) {
-  if (!camoAvail() || !patch || !CAMO_SETUP_KEYS.some((k) => k in patch)) return null;
+  if (!camoAvail() || !patch || !CAMO_SETUP_KEYS.some((k) => k in patch) || 'grip_pixel_norm' in patch) return null;
   const d = S.detections && S.detections.gen, fresh = S.detLastReceivedAt && performance.now() - S.detLastReceivedAt < 1500;
   if (d && fresh && d.instance_id != null && d.frame_seq != null) return { instance_id: d.instance_id, frame_seq: d.frame_seq };
   try {
@@ -727,8 +733,7 @@ function camoFlush(force) {
     if (!$('sset').hidden) camoPreview();
     if (lastHint) videoHint(...lastHint); // the placeholder follows (camoHint)
   }
-  const g = CAMO.srv && CAMO.srv.generation;
-  const img = [camoImageDeg(), camoViewReady(), CAMO.srv && CAMO.srv.revision, g && g.instance_id].join();
+  const img = camoViewKey();
   if (img !== CAMO.imgDeg) { const first = CAMO.imgDeg === 0; CAMO.imgDeg = img; camMountNow(); if (!first) camoViewChanged(); }
 }
 // frame loop (~16 Hz): observation field, apply progress, GET fallback when the observation lacks the field
