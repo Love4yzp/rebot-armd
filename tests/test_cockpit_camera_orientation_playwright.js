@@ -660,14 +660,36 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
   await front.close();
 }
 
+/* CAMO_REAL=1, CO-D5 migration at 0°: a calibration from before 1.6.8 (no record) on a unit at 0° gets record 0 and
+   the marker on the first start; a later start does not migrate again. */
+async function realMigration0() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-camo-mig-'));
+  const confPath = path.join(dir, 'camera.conf'), calPath = path.join(dir, 'calibration.json');
+  fs.writeFileSync(confPath, 'CAM_MIRROR=0\nCAM_FLIP=0\nCAM_ROTATION=0\n');
+  fs.writeFileSync(calPath, JSON.stringify({ camera_mount: { offset_m: [-0.0728, 0.0012, 0.0655], q_end_cam: [0.5, 0.5, 0.5, 0.5] }, solved_at: '2026-12-01T00:00:00Z' }));
+  const vision = await startVision(confPath);
+  const port = await freePort();
+  const env = { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_CALIBRATION: calPath, ARMD_GRASP_SETUP: path.join(dir, 'grasp_setup.json'), ARMD_CALIBRATION_BACKUPS: path.join(dir, 'calibration-backups'), ARMD_CALIBRATION_SESSIONS: path.join(dir, 'calibration-sessions'), ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_SNAPSHOT_PORT: String(vision.port) };
+  let armd = await startArmd(port, env);
+  try {
+    const get = async () => (await (await fetch(`http://127.0.0.1:${port}/api/v1/vision/orientation`)).json()).calibration;
+    assert.deepEqual(await get(), { present: true, orientation: 0 }, 'legacy at 0°: record 0');
+    assert.equal(JSON.parse(fs.readFileSync(calPath, 'utf8')).orientation, 0, 'calibration.json carries record 0');
+    assert.ok(fs.existsSync(path.join(dir, 'camera-orientation-migrated')), 'migration marker written');
+    await armd.stop(); armd = await startArmd(port, env);
+    assert.deepEqual(await get(), { present: true, orientation: 0 }, 'second start: record kept');
+  } finally { await armd.stop(); await vision.close(); }
+}
+
 /* CAMO_REAL=1, calibrated arm (CO-D4): calibration.json with a calibrated camera mount (no record, image at 0°: made at
    0°). A console change to 180° leaves the mismatch; armd refuses geometry with CALIBRATION_ORIENTATION_MISMATCH;
    "Turn image back to 0°" ends it and keeps the calibration; turning from the cockpit retires it (retire_calibration). */
 async function realMismatchScenario(browser, imgs, width, lang, legacy = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-camo-cal-'));
   const confPath = path.join(dir, 'camera.conf'), calPath = path.join(dir, 'calibration.json');
-  fs.writeFileSync(confPath, 'CAM_MIRROR=0\nCAM_FLIP=0\nCAM_ROTATION=0\n');
-  // legacy: no orientation record (a calibration from before 1.6.8); else the record made at 0°
+  // legacy: a calibration from before 1.6.8 (no record) on a unit whose image is already at 180° when armd 1.6.8 first
+  // starts: the migration (CO-D5) leaves it unknown. Else the record made at 0°, image at 0°.
+  fs.writeFileSync(confPath, `CAM_MIRROR=0\nCAM_FLIP=0\nCAM_ROTATION=${legacy ? 180 : 0}\n`);
   fs.writeFileSync(calPath, JSON.stringify({ camera_mount: { offset_m: [-0.0728, 0.0012, 0.0655], q_end_cam: [0.5, 0.5, 0.5, 0.5] }, solved_at: '2026-12-01T00:00:00Z', ...(legacy ? {} : { orientation: 0 }) }));
   const vision = await startVision(confPath);
   vision.imgs = imgs;
@@ -683,16 +705,22 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
   try {
     await fake.reset();
     const g0 = await fake.get();
-    assert.deepEqual(g0.calibration, { present: true, orientation: 0 }, (legacy ? 'no record, image at 0° = treated as 0° (CO-D4 R2): ' : 'record 0: ') + JSON.stringify(g0));
+    assert.deepEqual(g0.calibration, { present: true, orientation: legacy ? null : 0 }, (legacy ? 'no record, first start at 180°: unknown (CO-D5): ' : 'record 0: ') + JSON.stringify(g0));
+    if (legacy) {
+      assert.ok(fs.existsSync(path.join(dir, 'camera-orientation-migrated')), 'migration marker written');
+      assert.equal(JSON.parse(fs.readFileSync(calPath, 'utf8')).orientation, undefined, 'no record written at 180°');
+    }
     const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
     ctx = context;
     await page.evaluate(() => camoOpen());
     await waitFor(page, () => CAMO.srv && CAMO.srv.calibration && CAMO.srv.calibration.present && document.getElementById('camo-status').textContent.length > 0);
-    assert.equal(await page.evaluate(() => camoCur().state), 'idle', 'at 0°: no mismatch');
-    // a change in the console (camera.conf + vision restart) leaves a mismatch (CO-D4 R5)
-    fake.external({ rotation: 180 });
+    if (!legacy) {
+      assert.equal(await page.evaluate(() => camoCur().state), 'idle', 'at 0°: no mismatch');
+      // a change in the console (camera.conf + vision restart) leaves a mismatch (CO-D4 R5)
+      fake.external({ rotation: 180 });
+    }
     if (legacy) {
-      // armd: a calibration without a record is unknown at 180 (CO-D4 R2): only "Remove camera calibration and recalibrate"
+      // armd: a calibration without a record is unknown (CO-D5): only "Remove camera calibration and recalibrate"
       await waitFor(page, () => document.getElementById('camo-mm-recal'), null, 20000);
       assert.deepEqual((await fake.get()).calibration, { present: true, orientation: null });
       assert.equal(await page.$('#camo-mm-back'), null, 'never "Turn image back" for an unknown legacy calibration');
@@ -896,9 +924,11 @@ const REAL = process.env.CAMO_REAL === '1';
       pass(`states ${w} px ${l}: first, idle, confirm, applying, success, failure, busy, mixed, external, late GET ignored, mismatch (+ unknown legacy, take control + WS retire), retire confirm -> WS retire -> POST (+ refused turn names the backup), VISION_BUSY, gset, wizard (+ restart drops views), operator, jog fence`);
     }
     if (REAL) {
+      await realMigration0();
+      pass('real armd, CO-D5 migration: legacy calibration at 0° on the first start -> record 0 + marker, kept on the next start');
       for (const [w, l] of [[1280, 'en'], [400, 'zh']]) {
         await realMismatchScenario(browser, imgs, w, l, true);
-        pass(`real armd, legacy calibration without a record (${w} px ${l}): console turn -> unknown orientation, only Remove and recalibrate, also from the wizard (take control, WS retire) -> calibration absent`);
+        pass(`real armd, legacy calibration without a record, first start at 180° (${w} px ${l}): unknown orientation, only Remove and recalibrate, also from the wizard (take control, WS retire) -> calibration absent`);
         await realMismatchScenario(browser, imgs, w, l);
         pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it (take control, WS retire, POST), recalibration at 180 (real captures + preview + apply, faked solve, no hover) -> {present, 180}, geometry available, grip pick (survives an armd restart) write + grasp dry-run with generation`);
       }
