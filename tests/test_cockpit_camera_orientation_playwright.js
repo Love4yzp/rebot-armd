@@ -713,7 +713,7 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
     const { page, context, errors } = await openCockpit(browser, front, fake, { width, lang });
     ctx = context;
     await page.evaluate(() => camoOpen());
-    await waitFor(page, () => CAMO.srv && CAMO.srv.calibration && CAMO.srv.calibration.present && document.getElementById('camo-status').textContent.length > 0);
+    await waitFor(page, (lg) => CAMO.srv && CAMO.srv.calibration && CAMO.srv.calibration.present && (lg || document.getElementById('camo-status').textContent.length > 0), legacy);
     if (!legacy) {
       assert.equal(await page.evaluate(() => camoCur().state), 'idle', 'at 0°: no mismatch');
       // a change in the console (camera.conf + vision restart) leaves a mismatch (CO-D4 R5)
@@ -830,7 +830,9 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
       .catch(async (e) => { throw new Error('picker: ' + JSON.stringify(await page.evaluate(() => ({ GP: { state: GP.state, err: GP.err, gen: GP.gen }, ready: camoViewReady(), key: camoViewKey(), srv: CAMO.srv && CAMO.srv.generation })))); });
     const ib = await page.$eval('#grip-snap', (e) => { const r = e.getBoundingClientRect(), k = Math.min(r.width / e.naturalWidth, r.height / e.naturalHeight);
       const x0 = r.x + (r.width - e.naturalWidth * k) / 2, y0 = r.y + (r.height - e.naturalHeight * k) / 2; return { x: x0 + 0.52 * e.naturalWidth * k, y: y0 + 0.61 * e.naturalHeight * k }; });
-    const hit = await page.evaluate((p) => { const e = document.elementFromPoint(p.x, p.y); return e && (e.id || e.className); }, ib);
+    // the tap lands on the picture once transient layers (toasts) above it are gone
+    await waitFor(page, (p) => { const e = document.elementFromPoint(p.x, p.y); return e && e.id === 'grip-snap'; }, ib, 10000).catch(() => {});
+    const hit = await page.evaluate((p) => { const e = document.elementFromPoint(p.x, p.y); return e && (e.id || e.className || e.tagName + ' in ' + (e.closest('[id]') || {}).id); }, ib);
     await page.mouse.click(ib.x, ib.y);
     await waitFor(page, () => window.__gw.length === 1 && !document.getElementById('gset').hidden, null, 10000)
       .catch(async () => { throw new Error('picker write (hit ' + hit + '): ' + JSON.stringify(await page.evaluate((ib) => ({ gw: window.__gw, GP: { state: GP.state, err: GP.err }, pick: GR.pickGrip, gset: !document.getElementById('gset').hidden, take: !document.getElementById('take-modal').hidden, top: (() => { const r = document.getElementById('grip-snap').getBoundingClientRect(); const e = document.elementFromPoint(r.x + r.width * 0.52, r.y + r.height * 0.61); return e && (e.id || e.className); })(), pt: gpPoint({ clientX: ib.x, clientY: ib.y }), same: GP.view === camoViewKey(), ready: camoViewReady() }), ib))); });
