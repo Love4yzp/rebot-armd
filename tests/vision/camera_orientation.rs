@@ -797,7 +797,17 @@ async fn a_snapshot_names_the_ready_instance_only_when_rebot_vision_reports_it_a
         let h = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
         (resp.status().as_u16(), h("x-camera-instance-id"), h("x-camera-epoch"))
     };
-    assert_eq!(get().await, (200, Some("i1".into()), Some(co::epoch().to_string())));
+    let (_, inst, epoch) = get().await;
+    assert_eq!((inst.as_deref(), epoch.clone()), (Some("i1"), Some(co::epoch().to_string())));
+    // fix8 2: a fingertip sample is exactly what the proxy stamped; an apply accepts it in that epoch only
+    let sample = json!({"instance_id": inst, "camera_epoch": epoch.unwrap().parse::<u64>().unwrap(), "kind": "snapshot"});
+    let cap = |s: &Value| co::capture_rotation_of_samples(json!({"capture": {"orientation": 0, "generations": [s]}}).as_object().unwrap(), &co::view().unwrap());
+    assert_eq!(cap(&sample).unwrap(), 0);
+    let mut other = sample.clone();
+    other["instance_id"] = json!("i9");
+    assert_eq!(code(cap(&other).unwrap_err()), "CALIBRATION_CAPTURE_STALE");
+    co::calibration_changed();
+    assert_eq!(code(cap(&sample).unwrap_err()), "CALIBRATION_CAPTURE_STALE", "the camera epoch moved");
     // rebot-vision restarted outside armd (the monitor has not seen it): its JPEG gets no provenance
     swap.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(get().await, (200, None, None));

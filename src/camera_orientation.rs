@@ -461,7 +461,16 @@ pub fn capture_rotation_of_samples(body: &serde_json::Map<String, serde_json::Va
     let gens = cap.get("generations").and_then(serde_json::Value::as_array).filter(|a| !a.is_empty())
         .ok_or_else(|| stale("capture.generations must list {instance_id, frame_seq} for every sample", "capture.generations 格式不对"))?;
     for g in gens {
-        // every sample names its frame: instance and an integer frame_seq (fix7 2)
+        // a JPEG snapshot sample (fingertip) carries what armd's proxy stamped: the ready instance
+        // and the camera epoch of the fetch (X-Camera-Instance-Id / X-Camera-Epoch); it is valid
+        // only in that same epoch (amendment 10, fix8 2)
+        if g.get("kind").and_then(serde_json::Value::as_str) == Some("snapshot") {
+            let ok = g.get("instance_id").and_then(serde_json::Value::as_str).is_some_and(|i| v.accepts(Some(i)))
+                && g.get("camera_epoch").and_then(serde_json::Value::as_u64) == Some(v.epoch);
+            if !ok { return Err(stale("A fingertip image was taken before the camera changed. Measure the fingertip again.", "指尖图像拍摄后相机发生了变化，请重新测量指尖。")); }
+            continue;
+        }
+        // every other sample names its frame: instance and an integer frame_seq (fix7 2)
         let ok = match (g.get("instance_id").and_then(serde_json::Value::as_str), g.get("frame_seq").and_then(serde_json::Value::as_u64)) {
             (Some(i), Some(_)) if v.instance_id.as_deref() == Some(i) || v.instance_id.is_none() => true,
             // a sample of an earlier camera start: that exact sample (instance and frame_seq) must be
