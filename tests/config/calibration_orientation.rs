@@ -621,3 +621,29 @@ async fn startup_sync_keeps_the_fields_a_partly_loaded_setup_file_holds() {
     assert_eq!(g.table_z_m, 0.01);
 }
 
+
+#[tokio::test]
+async fn a_cross_tool_restore_resets_a_grip_point_its_camera_cannot_place() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    let cap = json!({"orientation": 0, "generations": [{"instance_id": "sim", "frame_seq": 1}]});
+    let apply = |q| { let mut b = apply_body_q(false, q); b["capture"] = cap.clone(); b };
+    // a v8 calibration (the jaw point is outside the image), then another one: the second apply's
+    // backup holds the v8 calibration
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply(v8_q())).await["type"], "command_ack");
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply(q_tilt(-15.0))).await;
+    let backup = std::path::PathBuf::from(reply["backup"].as_str().unwrap());
+    // a grip point picked now; the backup is made another tool's (cross-tool restore keeps the live setup)
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78], "generation": {"instance_id": "x", "frame_seq": 1}})).await["type"], "command_ack");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(backup.join("manifest.json")).unwrap()).unwrap();
+    m["tool_id"] = json!("another-tool");
+    m["tool_config_digest"] = json!("v1:another");
+    std::fs::write(backup.join("manifest.json"), m.to_string()).unwrap();
+    let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": backup.file_name().unwrap().to_str().unwrap()})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    // fix10 1: the planned aim is not the old pick
+    assert_eq!(plan(&r, grasp_body(json!({}))).await.expect("planned").grip_pixel_norm, [0.5, 0.5]);
+    co::disable_gate();
+}

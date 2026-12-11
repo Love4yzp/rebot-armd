@@ -1014,7 +1014,7 @@ fn refresh_grasp_setup_camera_fields(
     table_z_m: Option<f64>,
     arm_model: &crate::chain::ArmModel,
     tcp_offset: &[f64; 3],
-) {
+) -> bool {
     if let Some(intr) = intrinsics {
         if let Some(fx) = intr.get("fx").and_then(Value::as_f64).filter(|v| v.is_finite()) {
             setup.fx_px = fx;
@@ -1039,7 +1039,9 @@ fn refresh_grasp_setup_camera_fields(
         .filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v)))
     {
         setup.grip_pixel_norm = p;
+        return true;
     }
+    false
 }
 
 /// The grasp setup fields the calibration sets.
@@ -2643,7 +2645,7 @@ pub(crate) async fn restore_executor_with_guard(
                 }
                 if let Some(mut live_b) = before.grasp_setup.clone() {
                     let intrinsics_val = Value::Object(vision_values.clone());
-                    refresh_grasp_setup_camera_fields(
+                    let placed = refresh_grasp_setup_camera_fields(
                         &mut live_b,
                         Some(&intrinsics_val),
                         &target.camera_mount,
@@ -2653,6 +2655,8 @@ pub(crate) async fn restore_executor_with_guard(
                     );
                     // the live tasks' image-space overrides meet the backup's record (fix9 3)
                     crate::camera_orientation::keep_overrides_for_record(&mut live_b, crate::camera_orientation::record_of(before.calibration.as_ref(), before.grasp_setup.as_ref()), target.calibration.as_ref().and_then(|c| c.orientation));
+                    // a grip point the backup's camera cannot place is reset as an apply does (fix10 1)
+                    if !placed && crate::camera_orientation::gate_active() { live_b.grip_pixel_norm = [0.5, 0.5]; }
                     if let Err(e) = live_b.validate() {
                         guard.release().await;
                         return Err(CalibError::invalid(format!(
