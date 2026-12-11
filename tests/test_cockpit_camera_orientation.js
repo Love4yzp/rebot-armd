@@ -354,7 +354,7 @@ async function opFlow(unlock) {
   assert.equal(G(`return camoTipFramesOk([])`), false);
   // apply: every fingertip frame's generation is listed with the views
   assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify(v1)} }]; CWV.tip = { ok: true }; CWV.tipGens = ${JSON.stringify([fg('i2', 5), fg('i2', 6)])}; const b = camoCaptureBody({}); CWV.tip = null; return b.capture`),
-    { orientation: 180, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', frame_seq: 5 }, { instance_id: 'i2', frame_seq: 6 }] });
+    { orientation: 180, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', camera_epoch: 'e7', kind: 'snapshot' }] }, 'fingertip snapshots as {instance_id, camera_epoch, kind} (amendment 10), one per epoch');
   assert.deepEqual(G(`CWZ.views = [{ generation: { instance_id: null, frame_seq: null, rotation_deg: 180 } }, { generation: ${JSON.stringify({ ...v1 })} }]; CWV.tip = null; return camoCaptureBody({}).capture.generations`), [{ instance_id: null, frame_seq: null }, { instance_id: 'i2', frame_seq: 70 }], 'a sample without provenance is listed as such (armd refuses; no silent filtering)');
   assert.deepEqual(G(`CWZ.views = [{}, { generation: ${JSON.stringify(v1)} }, {}]; CWV.tip = null; return camoCaptureBody({}).capture`),
     { orientation: 180, generations: [{ instance_id: null, frame_seq: null }, { instance_id: 'i2', frame_seq: 70 }, { instance_id: null, frame_seq: null }] }, 'views without any generation field are sent too, one entry each (fix 6)');
@@ -370,7 +370,7 @@ async function opFlow(unlock) {
   assert.match(html, /return \{ \.\.\.\(typeof camoGenBody === 'function' \? camoGenBody\(gen\) : \{\}\), candidate_fingerprint: CWV\.fp,/);
   assert.match(html, /function cwvBody\(points, gen = CWV\.base && CWV\.base\.generation\)/);
   assert.match(html, /body = \{ resume, candidate_fingerprint: CWV\.fp, \.\.\.\(typeof camoGenBody === 'function' \? camoGenBody\(b\.generation\) : \{\}\) \};/);
-  assert.match(html, /body = cwvBody\(cp\.points, b\.generation\);/);
+  assert.match(html, /body = cwvBody\(cp\.points\); \/\/ the plan's board capture \(CWV\.base\)/, 'confirm hover: the plan board generation (executed below)');
   assert.match(html, /q: cwModelQ\(v\.joints\), generation: v\.generation \|\| null \};/, 'board capture keeps its generation');
   vm.runInContext(fnSource('camoViewChanged'), g);
   assert.deepEqual(G(`CWV.plan = { points: [] }; CWV.base = { generation: {} }; camoViewChanged(); return [CWV.plan, CWV.base]`), [null, null], 'pending hover plan dropped on a view change');
@@ -383,6 +383,37 @@ async function opFlow(unlock) {
   assert.deepEqual(JSON.parse(vm.runInContext('graspTrack(); JSON.stringify([GR.sel.box, GR.sel.gen])', tr)), [[0.41, 0.4, 0.51, 0.5], { instance_id: 'i2', frame_seq: 9 }], 'box and generation updated together');
   assert.equal(vm.runInContext("S.detections.gen = { instance_id: 'i3', frame_seq: 1 }; graspTrack(); GR.sel", tr), null, 'another vision instance: selection dropped');
   assert.match(html, /MS\.sel = \{ \.\.\.GR\.sel \}/, 'multiview confirmation copies box and generation');
+  // fix 8 (9): the confirm-hover click runs through to the submission with the plan board's generation
+  const cf = vm.createContext({ console, JSON, Promise });
+  vm.runInContext(`${['cwvBody', 'cwvStart'].map(fnSource).join('\n')}
+    ${constSource('CALIB_HOVER_PATH')}
+    var sent = null; const commandRPC = async (path, body) => { sent = { path, body }; return { job_id: 'j1' }; };
+    const requireLeaseSyncOrPrompt = () => ({ leaseGen: 1, epoch: 1 }); const isControlSnapValid = () => true; const cwvGripCheck = () => {};
+    const cwvCand = () => ({ K: 1, X: 1, kCand: 1, kLive: 1, ch: 1 }); const modelLimits6 = () => ({ lo: 0, hi: 1 }); const cwBoard = () => ({});
+    const cwvPoll = () => {}; const cwRender = () => {}; const cwSetStatus = () => {}; const t = (k) => k; const isCancelledErr = () => false;
+    const camoGenBody = (g) => (g && g.instance_id != null ? { generation: { instance_id: g.instance_id, frame_seq: g.frame_seq } } : {});
+    var S = { physicalContactEnd: [0, 0, 0.1] };
+    var CWZ = { busy: false, thickMm: 0.5, CW: { HOVER_PLAN: {}, planHover: () => ({ points: [{ id: 1, approach_m: [0, 0, 0.2], hover_m: [0, 0, 0.1], rpy_rad: [0, 0, 0] }] }) } };
+    var CWV = { fp: 'fp1', plan: { Tbb: [], points: [] }, base: { q: [], generation: { instance_id: 'i2', frame_seq: 41 } }, tool: { tip_cam_m: [0, 0, 0] }, edge: 0, eval: { table_z_m: 0 } };
+  `, cf);
+  await vm.runInContext('cwvStart(true)', cf);
+  const sent = JSON.parse(vm.runInContext('JSON.stringify(sent)', cf));
+  assert.equal(sent.path, '/api/v1/action/calib_hover');
+  assert.deepEqual(sent.body.generation, { instance_id: 'i2', frame_seq: 41 }, 'confirm hover body carries CWV.base generation');
+  assert.equal(JSON.parse(vm.runInContext('JSON.stringify(CWV.confirmJob)', cf)).id, 'j1');
+  // fix 8 (11): image-space setup writes carry the generation of the frame shown
+  assert.match(html, /const gen = typeof camoSetupGen === 'function' \? await camoSetupGen\(patch\) : null;/);
+  const sg = vm.createContext({ console, performance, JSON });
+  vm.runInContext(`${['camoDeg', 'camoFrameGen', 'camoSetupGen'].map(fnSource).join('\n')} ${constSource('CAMO_SETUP_KEYS')}
+    var avail = true; const camoAvail = () => avail; const camoImageDeg = () => 180; var CAMO = { srv: { revision: 3 } };
+    var S = { detections: Object.assign([], { gen: { instance_id: 'i2', frame_seq: 12 } }), detLastReceivedAt: performance.now() };
+    var hdr = { 'x-camera-instance-id': 'i2', 'x-camera-epoch': '8' };
+    const fetch = async () => ({ ok: true, headers: { get: (k) => hdr[k] ?? null } });`, sg);
+  const SG = async (c) => JSON.parse(JSON.stringify(await vm.runInContext(c, sg)));
+  assert.deepEqual(await SG(`camoSetupGen({ grip_pixel_norm: [0.5, 0.6] })`), { instance_id: 'i2', frame_seq: 12 }, 'fresh detection frame on screen');
+  assert.deepEqual(await SG(`S.detLastReceivedAt = 0; camoSetupGen({ camera_tilt_deg: 10 })`), { instance_id: 'i2', camera_epoch: '8', kind: 'snapshot' }, 'else a snapshot provenance');
+  assert.equal(await SG(`hdr = {}; camoSetupGen({ grip_pixel_norm: [0.5, 0.6] })`), null, 'no provenance: none (armd refuses)');
+  assert.equal(await SG(`camoSetupGen({ approach_height_m: 0.1 })`), null, 'not image-space: none');
   pass('calibration: samples carry generation, a change drops views, stale device sessions refused, apply sends the samples\' stamp');
 
   // grip write stamp, jog paths, texts
@@ -473,7 +504,12 @@ async function opFlow(unlock) {
     reset(); ev({ type: 'post', target: 180, retire: true }); ev({ type: 'retired', backup: 'b5' }); ev({ type: 'postOk', revision: 2, state: 'restarting', deadline_ms: ${NOW} + 1000 });
     snap('deg180', 2, { applied: null, state: 'failed', code: 'VISION_RESTART_TIMEOUT' }); tick(${NOW} + 10, false);
     v = view(); assert.equal(v.state, 'failed'); assert.equal(v.backup, 'b5', 'restart failed after a retire: backup kept');`);
-  assert.match(html, /if \(v\.backup\) w\.append\(camoEl\('span', 'camo-rs-err', ' ' \+ t\('camo\.retired\.after', \{ b: v\.backup \}\)\)\);/);
+  assert.match(html, /const nt = CAMO\.notice;/, 'backup / durability notice rendered outside the result states');
+  // fix 8 (12): the notice survives the restart resolution (restarting, failed)
+  run(`reset(); ev({ type: 'post', target: 180, retire: true }); ev({ type: 'retired', backup: 'b6' }); ev({ type: 'postErr', code: 'CAMERA_CONFIG_DURABILITY_UNKNOWN', status: 500, target: 180, retiredBackup: 'b6' });
+    snap('deg180', 2, { applied: null, state: 'restarting' }); assert.equal(view().state, 'applying'); assert.deepEqual(m.notice, { backup: 'b6', durability: true }, 'kept while restarting');
+    snap('deg180', 2, { applied: null, state: 'failed', code: 'VISION_RESTART_TIMEOUT' }); assert.equal(view().state, 'failed'); assert.equal(m.notice.backup, 'b6', 'kept when failed');
+    ev({ type: 'select', deg: 0 }); assert.equal(m.notice, null, 'cleared by the next choice');`);
   run(`reset('deg0', 1); snap('deg0', 1, { calibration: { present: false, orientation: null } }); ev({ type: 'select', deg: 180 }); assert.equal(view().retire, false, 'no calibration: no retire');
     ev({ type: 'post', target: 180 }); ev({ type: 'postErr', code: 'CALIBRATION_WOULD_BE_RETIRED', status: 409 });
     const v = view(); assert.equal(v.state, 'pending'); assert.equal(v.target, 180); assert.equal(v.retire, true, '409 CALIBRATION_WOULD_BE_RETIRED shows the retire confirm');
