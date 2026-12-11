@@ -567,6 +567,12 @@ function camoCalStamped() {
   }
   return CAMO.stamped === true;
 }
+// calibration apply / restore replies name the image-space task overrides they dropped ("task.field", made at another
+// or an unknown orientation, fix 10): the success text lists them so the user picks them again
+function camoDroppedText(r) {
+  const d = r && Array.isArray(r.dropped_task_overrides) ? r.dropped_task_overrides.filter((x) => typeof x === 'string') : [];
+  return d.length ? ' ' + t('camo.dropped', { l: d.join(', ') }) : '';
+}
 /* ---- E4: calibration wizard cue (board / place steps, before the first capture) ---- */
 function camoWizardCue(body) {
   // the old calibration was made at the other (or an unknown) orientation: recalibration starts with "Remove camera

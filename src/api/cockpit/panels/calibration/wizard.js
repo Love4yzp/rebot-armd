@@ -835,7 +835,7 @@ async function cwApply() {
   try {
     const body = cwApplyBody();
     CWZ.applied = await commandRPC('/api/v1/calibration/apply', { ...body, dry_run: false }, true, 30000);
-    CWZ.step = 'applied'; cwSetStatus(t('cw.app.ok'), 'ok');
+    CWZ.step = 'applied'; cwSetStatus(t('cw.app.ok') + (typeof camoDroppedText === 'function' ? camoDroppedText(CWZ.applied) : ''), 'ok');
     // read back: what armd holds now must be what was applied (else restore the backup in the next step)
     if (cwVerifyOn() && body.acceptance) {
       try {
@@ -868,7 +868,7 @@ async function cwRestore() {
     const r = await commandRPC('/api/v1/calibration/restore', { backup: name }, true, 30000);
     CWZ.applied = { ...r, restoredFrom: name };
     toolsLoadStatus();
-    cwSetStatus(t('cw.app.restored', { b: name }), 'ok');
+    cwSetStatus(t('cw.app.restored', { b: name }) + (typeof camoDroppedText === 'function' ? camoDroppedText(r) : ''), 'ok');
     if (cwFine()) loadSchema();
   } catch (e) { if (isCancelledErr(e)) { cwSetStatus(''); return; } cwSetStatus(t('cw.err', { m: (e.code ? e.code + ': ' : '') + e.message }), 'warn'); }
   finally { CWZ.busy = false; cwRender(); }
