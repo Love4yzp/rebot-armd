@@ -776,6 +776,15 @@ static void test_owned_delete() {
     CHECK(pr.status == 409 && pi["error"] == "INSTANCE_CHANGED" && pi["instance_id"] == "rv-a");
     pr = handle_control_request(c, "PUT", "/api/calibration/intrinsics", put + R"(,"expected_instance":"rv-a"})", 1000100, nullptr, local);
     CHECK(json::parse(pr.body)["error"] != "INSTANCE_CHANGED");  // its own instance: past the check
+    // fix8 6: feature off, the wire shape of before 1.6.8; on, the additive fields
+    unsetenv("ARMD_CAMERA_ORIENTATION");
+    json so = req(c, "GET", "/api/status", "", &st);
+    json io = req(c, "GET", "/api/calibration/intrinsics", "", &st);
+    CHECK(!so.contains("camera_orientation") && !io.contains("capture_rotation_deg"));
+    setenv("ARMD_CAMERA_ORIENTATION", "on", 1);
+    so = req(c, "GET", "/api/status", "", &st);
+    CHECK(so.contains("camera_orientation") && !req(c, "GET", "/api/calibration/intrinsics", "", &st).contains("capture_rotation_deg"));
+    unsetenv("ARMD_CAMERA_ORIENTATION");
 }
 
 static void test_trigger_pipelines() {
