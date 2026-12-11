@@ -68,8 +68,12 @@ async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -
         let p = pub_cfg.profile_grasp.clone().unwrap_or_default();
         let cal = pub_cfg.calibration.as_ref();
         (g.cx_px, g.cy_px, g.grip_pixel_norm) = (p.cx_px, p.cy_px, p.grip_pixel_norm);
-        if cal.is_some_and(|c| c.intrinsics.is_some()) { (g.fx_px, g.fy_px, g.image_size_px) = (p.fx_px, p.fy_px, p.image_size_px); }
-        if cal.is_some_and(|c| c.table_z_m.is_some()) { g.table_z_m = p.table_z_m; }
+        // ... and only while the setup still holds the calibration's value (a later TCP touch or
+        // setup write is the user's, fix11 2)
+        let same = |a: f64, b: Option<f64>| b.is_some_and(|b| (a - b).abs() < 1e-6);
+        let intr = |k: &str| cal.and_then(|c| c.intrinsics.as_ref()).and_then(|i| i.get(k)).and_then(Value::as_f64);
+        if same(g.fx_px, intr("fx")) && same(g.fy_px, intr("fy")) { (g.fx_px, g.fy_px, g.image_size_px) = (p.fx_px, p.fy_px, p.image_size_px); }
+        if same(g.table_z_m, cal.and_then(|c| c.table_z_m)) { g.table_z_m = p.table_z_m; }
         g.camera_tilt_deg = f64::from(pub_cfg.profile_camera_mount.tilt_deg);
         // image-space task overrides and the setup's own orientation record go too (fix8 1)
         crate::camera_orientation::strip_image_overrides(g);

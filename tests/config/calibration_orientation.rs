@@ -717,3 +717,20 @@ async fn the_one_time_migration_records_0_then_a_missing_record_is_unknown() {
     assert_eq!(co::resolve_record(None, 0), None);
     assert_eq!(co::calibration_info(None, true, 0).orientation, None);
 }
+
+#[tokio::test]
+async fn retire_keeps_a_table_height_touched_after_the_calibration() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack"); // board table 0.012
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"table_z_m": 0.031})).await["type"], "command_ack"); // a later touch
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({})).await["type"], "command_ack");
+    // fix11 2: the planned contact height is the touched one; the calibration's focal lengths went
+    let s = plan(&r, grasp_body(json!({}))).await.expect("planned");
+    let profile = armd::ArmConfig::rebot_dm().grasp.unwrap_or_default();
+    assert_eq!((s.table_z_m, s.fx_px), (0.031, profile.fx_px));
+    co::disable_gate();
+}
