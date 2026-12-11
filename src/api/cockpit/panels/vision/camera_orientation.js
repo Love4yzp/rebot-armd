@@ -137,8 +137,8 @@ function camoReduce(m, ev) {
       // a camera calibration exists: turning the image retires it; the confirm says so, the next apply retires first
       if (ev.code === 'CALIBRATION_WOULD_BE_RETIRED') { m.pending = target; m.retire = true; return m; }
       if (ev.code === 'MOTION_BUSY') { m.result = { kind: 'busy', a: ev.kind || 'motion', at: now }; m.out.push({ toast: 'busy', a: ev.kind || 'motion' }); return m; }
-      if (ev.code === 'CAMERA_ORIENTATION_BUSY' || ev.code === 'VISION_BUSY') {
-        const why = ev.code === 'VISION_BUSY' ? 'vision' : 'other';
+      if (ev.code === 'CAMERA_ORIENTATION_BUSY' || ev.code === 'VISION_BUSY' || ev.code === 'CALIBRATION_BUSY') {
+        const why = ev.code === 'VISION_BUSY' ? 'vision' : ev.code === 'CALIBRATION_BUSY' ? 'calib' : 'other';
         m.result = { kind: 'busy', why, at: now }; m.out.push({ toast: 'busy', why }); return m;
       }
       if (ev.code === 'CAMERA_CONFIG_DURABILITY_UNKNOWN') { m.result = { kind: 'durability', d: target, at: now, backup: ev.retiredBackup || null }; m.notice = { ...(m.notice || {}), durability: true }; return m; }
@@ -465,6 +465,7 @@ function camoRenderSet(v) {
 function camoBusyText(v) {
   if (v.why === 'vision') return t('camo.busy.vision');
   if (v.why === 'other') return t('camo.busy.other');
+  if (v.why === 'calib') return t('camo.busy.calib'); // armd's camera-setup reservation (fix 8)
   return t('camo.busy', { a: t('camo.busy.' + v.a) });
 }
 // changed elsewhere: the value in words (a mirrored / flipped image has its own sentence, no enum tokens)
@@ -695,7 +696,7 @@ function camoFlush(force) {
     if (e.checked) camoMarkChecked();
     if (e.toast === 'ext') toast(camoExtText(e.eff), 'warn');
     else if (e.toast === 'drop') toast(t('camo.ext.drop', { d: camoDegText(e.d) }), 'warn');
-    else if (e.toast === 'busy') toast(camoBusyText(e), 'warn', e.why === 'vision' ? '' : e.why === 'other' ? 'CAMERA_ORIENTATION_BUSY' : 'MOTION_BUSY'); // VISION_BUSY: its generic hint is about grasps
+    else if (e.toast === 'busy') toast(camoBusyText(e), 'warn', e.why === 'vision' ? '' : e.why === 'other' ? 'CAMERA_ORIENTATION_BUSY' : e.why === 'calib' ? 'CALIBRATION_BUSY' : 'MOTION_BUSY'); // VISION_BUSY: its generic hint is about grasps
   }
   const key = JSON.stringify(v) + LANG + (CAMO.note && CAMO.note.at) + $('cal-stale').hidden + camoChecked() + CAMO.calibrated + !!CFG.view.qEndCam + camoPlaying();
   if (!force && key === CAMO.key) return;

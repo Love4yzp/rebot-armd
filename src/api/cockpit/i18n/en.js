@@ -988,4 +988,6 @@ Object.assign(I18N.en, {
   'camo.cw.mm.t': 'Remove the old camera calibration first',
   'camo.cw.mm.d': 'The current camera calibration was made with the image turned the other way. ArUco poses stay off until it is removed: start the recalibration with "Remove camera calibration and recalibrate" (a backup is kept).',
   'camo.cw.mm.du': 'The image orientation of the current camera calibration is not known, so it cannot be used at this orientation: start the recalibration with "Remove camera calibration and recalibrate" (a backup is kept).',
+  'camo.busy.calib': 'A camera calibration step is running (capture, hover check or apply). Change the orientation when it has finished.',
+  'camo.e.CALIBRATION_BUSY': 'a camera calibration step is running',
 });
