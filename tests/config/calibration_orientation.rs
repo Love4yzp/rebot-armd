@@ -669,7 +669,7 @@ async fn a_feature_off_edit_makes_the_set_unknown_across_the_off_on_transition()
     let mut r = rig().await;
     assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
     co::set_gate_for_test(180);
-    let w = json!({"grip_pixel_norm": [0.5, 0.78], "tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.8]}}}, "generation": {"instance_id": "x", "frame_seq": 1}});
+    let w = json!({"grip_pixel_norm": [0.52, 0.55], "tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.8]}}}, "generation": {"instance_id": "x", "frame_seq": 1}});
     assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", w).await["type"], "command_ack");
     // the feature off, the image turned to 0°, only the base grip point edited
     co::disable_gate();
@@ -780,6 +780,27 @@ async fn a_quarantined_start_writes_nothing_and_a_missing_record_is_unknown() {
 }
 
 #[tokio::test]
+async fn a_feature_off_cross_tool_restore_keeps_the_principal_point() {
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await; // feature off
+    let backup = std::path::PathBuf::from(reply["backup"].as_str().unwrap());
+    let cxy = |g: armd::grasp::GraspSetup| (g.cx_px, g.cy_px);
+    let before = cxy(r.sup.published_config().await.unwrap().grasp_setup().unwrap());
+    assert!(before.0.is_some(), "the apply calibrated the principal point");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(backup.join("manifest.json")).unwrap()).unwrap();
+    m["tool_id"] = json!("another-tool");
+    m["tool_config_digest"] = json!("v1:another");
+    std::fs::write(backup.join("manifest.json"), m.to_string()).unwrap();
+    let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": backup.file_name().unwrap().to_str().unwrap()})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    // fix12 5: as 1.6.7 without the feature, the principal point follows the written intrinsics
+    let after = cxy(g);
+    assert!(after.0.is_some() && after.1.is_some(), "{after:?}");
+}
+
+#[tokio::test]
 async fn the_migration_does_not_rewrite_a_partly_loaded_grasp_setup() {
     use armd::camera_orientation as co;
     std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
@@ -826,6 +847,9 @@ async fn a_cross_tool_restore_of_a_backup_without_camera_calibration_leaves_no_p
     // the first apply's backup holds the state before it: no camera calibration
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await;
     let backup = std::path::PathBuf::from(reply["backup"].as_str().unwrap());
+    // fix12 5: the image-space set picked since then (grip point, task override) also goes
+    let gen = json!({"instance_id": "x", "frame_seq": 1});
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.52, 0.55], "tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.7]}}}, "generation": gen})).await["type"], "command_ack");
     let mut m: Value = serde_json::from_str(&std::fs::read_to_string(backup.join("manifest.json")).unwrap()).unwrap();
     m["tool_id"] = json!("another-tool");
     m["tool_config_digest"] = json!("v1:another");
@@ -834,6 +858,11 @@ async fn a_cross_tool_restore_of_a_backup_without_camera_calibration_leaves_no_p
     assert_eq!(reply["type"], "command_ack", "{reply}");
     let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
     assert_eq!((g.cx_px, g.cy_px), (None, None), "fix11 4");
+    let (grip, tilt) = co::profile_grip_state().unwrap();
+    assert_eq!(g.grip_pixel_norm, grip, "fix12 5: the profile grip point");
+    if let Some(t) = tilt { assert!((g.camera_tilt_deg - t).abs() < 1e-6, "fix12 5: the profile tilt, got {}", g.camera_tilt_deg); }
+    assert!(!co::calibration_present(None, Some(&g)), "nothing image-space left");
+    assert!(reply["dropped_task_overrides"].as_array().unwrap().contains(&json!("cup.grip_pixel_norm")), "{reply}");
     // nothing image-space left that a 180° image would refuse as unknown
     co::set_gate_for_test(180);
     assert!(plan(&r, grasp_body(json!({}))).await.is_ok());

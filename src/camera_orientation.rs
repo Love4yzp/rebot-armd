@@ -282,6 +282,19 @@ pub fn strip_image_overrides(g: &mut crate::grasp::GraspSetup) {
     for t in g.tasks.values_mut() { t.overrides.retain(|k, _| !IMAGE_SPACE_FIELDS.contains(&k.as_str())); }
 }
 
+/// Every image-space field of `g` back to the profile's values (grip point, no calibrated
+/// principal point, the profile tilt, no image-space task override): a cross-tool restore of a
+/// backup without camera calibration (fix12 5). Returns the task overrides it dropped.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reset_image_space_to_profile(g: &mut crate::grasp::GraspSetup) -> Vec<String> {
+    let (grip, tilt) = profile_grip_state().unwrap_or((crate::grasp::GraspSetup::default().grip_pixel_norm, None));
+    let before = g.clone();
+    (g.grip_pixel_norm, g.cx_px, g.cy_px) = (grip, None, None);
+    if let Some(t) = tilt { g.camera_tilt_deg = t; }
+    strip_image_overrides(g);
+    dropped_overrides(Some(&before), Some(g))
+}
+
 /// Image-space task overrides in `before` that are gone in `after`, as "task.field".
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dropped_overrides(before: Option<&crate::grasp::GraspSetup>, after: Option<&crate::grasp::GraspSetup>) -> Vec<String> {

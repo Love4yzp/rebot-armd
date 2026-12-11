@@ -2671,10 +2671,13 @@ pub(crate) async fn restore_executor_with_guard(
                     );
                     // the live tasks' image-space overrides meet the backup's record (fix9 3)
                     target.dropped_overrides = crate::camera_orientation::keep_overrides_for_record(&mut live_b, crate::camera_orientation::record_of(before.calibration.as_ref(), before.grasp_setup.as_ref()), target.calibration.as_ref().and_then(|c| c.orientation));
-                    // a grip point the backup's camera cannot place is reset as an apply does (fix10 1)
-                    if !placed && crate::camera_orientation::gate_active() { live_b.grip_pixel_norm = [0.5, 0.5]; }
-                    // a backup without camera calibration: no calibrated principal point (fix11 4)
-                    if !target.calibration.as_ref().is_some_and(CalibrationFile::has_camera) { (live_b.cx_px, live_b.cy_px) = (None, None); }
+                    if crate::camera_orientation::gate_active() {
+                        if !target.calibration.as_ref().is_some_and(CalibrationFile::has_camera) {
+                            // no camera calibration in the backup: the image-space set returns to the profile (fix12 5)
+                            let d = crate::camera_orientation::reset_image_space_to_profile(&mut live_b);
+                            target.dropped_overrides.get_or_insert_with(Vec::new).extend(d);
+                        } else if !placed { live_b.grip_pixel_norm = [0.5, 0.5]; } // as an apply does (fix10 1)
+                    }
                     if let Err(e) = live_b.validate() {
                         guard.release().await;
                         return Err(CalibError::invalid(format!(
