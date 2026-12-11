@@ -581,3 +581,20 @@ async fn an_apply_at_0_keeps_legacy_task_overrides() {
     co::disable_gate();
 }
 
+
+#[tokio::test]
+async fn a_profile_equal_task_override_still_binds_the_task_to_its_orientation() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    let profile = armd::ArmConfig::rebot_dm().grasp.unwrap_or_default();
+    co::set_gate_for_test(0);
+    let w = json!({"tasks": {"cup": {"overrides": {"grip_pixel_norm": profile.grip_pixel_norm}}}, "generation": {"instance_id": "x", "frame_seq": 1}});
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", w).await["type"], "command_ack");
+    assert!(plan(&r, grasp_body(json!({"task": "cup"}))).await.is_ok());
+    // fix10 4: after an external turn the task is refused, although its value equals the profile's
+    co::set_gate_for_test(180);
+    let e = plan(&r, grasp_body(json!({"task": "cup"}))).await.unwrap_err();
+    assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}");
+    co::disable_gate();
+}

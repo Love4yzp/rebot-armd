@@ -85,7 +85,10 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         task_planner = t.planner;
     }
     let resolved = Planner::resolve(body, task.as_deref(), task_planner)?;
-    let stored_setup = Box::new(setup.clone());
+    let mut stored_setup = Box::new(setup.clone());
+    // the selected task travels with it, so its image-space overrides count as stored camera
+    // calibration also when they equal the profile's values (fix10 4)
+    if let Some(t) = task.as_ref().and_then(|n| base.tasks.get(n).map(|t| (n, t))) { stored_setup.tasks.insert(t.0.clone(), t.1.clone()); }
     match body.get("overrides") {
         None | Some(Value::Null) => {}
         Some(o) => setup = setup.patched_request(o).map_err(MotionError::InvalidCommand)?,
