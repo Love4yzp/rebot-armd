@@ -888,7 +888,9 @@ async fn without_the_feature_get_grasp_setup_has_no_orientation_record() {
     let mut r = rig().await;
     assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
     co::disable_gate();
-    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78]})).await["type"], "command_ack");
+    let ack = cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78]})).await;
+    assert_eq!(ack["type"], "command_ack");
+    assert!(ack["setup"].get("image_orientation").is_none(), "fix13 4: the ACK as the GET: {}", ack["setup"]);
     // the unknown mark is kept (memory and file) for a later feature-on start ...
     assert_eq!(r.sup.published_config().await.unwrap().grasp_setup().unwrap().image_orientation, Some(co::UNKNOWN_RECORD));
     // ... but the reply has the 1.6.7 shape (fix12 6)

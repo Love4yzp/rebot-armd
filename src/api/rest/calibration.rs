@@ -22,12 +22,8 @@ pub async fn get_grasp_setup(
     let path = deps.setup_path.as_ref().map(|p| p.display().to_string());
     Ok(match setup {
         Some(s) => {
-            let mut v = serde_json::json!({"supported": true, "setup": s, "path": path, "revision": revision,
+            let mut v = serde_json::json!({"supported": true, "setup": crate::camera_orientation::setup_reply(&s), "path": path, "revision": revision,
                 "width_check": width_check});
-            // without the feature the reply keeps the 1.6.7 shape: no orientation record (fix12 6)
-            if !crate::camera_orientation::gate_active() {
-                if let Some(o) = v["setup"].as_object_mut() { o.remove("image_orientation"); }
-            }
             let invalid_tasks = s.invalid_tasks();
             if !invalid_tasks.is_empty() {
                 v["invalid_tasks"] = serde_json::json!(invalid_tasks);

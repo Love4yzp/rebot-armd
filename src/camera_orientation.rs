@@ -270,6 +270,15 @@ pub fn calibration_present(cal: Option<&crate::calibration::CalibrationFile>, gr
             || g.tasks.values().any(|t| IMAGE_SPACE_FIELDS.iter().any(|k| t.overrides.contains_key(*k))))
 }
 
+/// A grasp setup as an API reply: without the feature the 1.6.7 shape, no orientation record
+/// (GET /api/v1/grasp/setup and the WS ACK, fix12 6, fix13 4).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn setup_reply(setup: &crate::grasp::GraspSetup) -> serde_json::Value {
+    let mut v = serde_json::json!(setup);
+    if !gate_active() { if let Some(o) = v.as_object_mut() { o.remove("image_orientation"); } }
+    v
+}
+
 /// Grasp-setup fields in image space: valid only in the orientation they were picked or
 /// calibrated in (fix8 1).
 pub const IMAGE_SPACE_FIELDS: [&str; 4] = ["grip_pixel_norm", "cx_px", "cy_px", "camera_tilt_deg"];

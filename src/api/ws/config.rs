@@ -1353,7 +1353,7 @@ async fn commit_prepared_config(
                     cfg.config.camera_mount.tilt_deg = setup.camera_tilt_deg as f32;
                     cfg.config.grasp = Some(setup.clone());
                     cfg.grasp_setup_revision = act.revision;
-                    vec![("setup", json!(setup)), ("revision", json!(act.revision))]
+                    vec![("setup", crate::camera_orientation::setup_reply(&setup)), ("revision", json!(act.revision))]
                 }
                 AckMeta::ToolCommissioning { confirmed_at } => {
                     cfg.config.active_tool.commissioning_required = false;
