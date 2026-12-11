@@ -279,7 +279,19 @@ pub const IMAGE_SPACE_FIELDS: [&str; 4] = ["grip_pixel_norm", "cx_px", "cy_px", 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn strip_image_overrides(g: &mut crate::grasp::GraspSetup) {
     g.image_orientation = None;
+    strip_task_image_overrides(g);
+}
+
+/// Drop image-space fields from every task override of `g` (its record stays).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn strip_task_image_overrides(g: &mut crate::grasp::GraspSetup) {
     for t in g.tasks.values_mut() { t.overrides.retain(|k, _| !IMAGE_SPACE_FIELDS.contains(&k.as_str())); }
+}
+
+/// Any task override of `g` holds an image-space field.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn has_task_image_overrides(g: &crate::grasp::GraspSetup) -> bool {
+    g.tasks.values().any(|t| IMAGE_SPACE_FIELDS.iter().any(|k| t.overrides.contains_key(*k)))
 }
 
 /// Every image-space field of `g` back to the profile's values (grip point, no calibrated

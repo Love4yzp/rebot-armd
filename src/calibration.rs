@@ -1440,6 +1440,8 @@ fn after_state_from_published(
     // a set without a record counts as 0° before the one-time migration (CO-D5, fix10 5)
     let new_rot = crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())));
     let dropped_overrides = crate::camera_orientation::keep_overrides_for_record(&mut setup, crate::camera_orientation::resolve_record(crate::camera_orientation::record_of(pub_cfg.calibration.as_ref(), pub_cfg.config.grasp.as_ref()), new_rot), Some(new_rot));
+    // feature off: kept image-space task overrides are of an unknown orientation (fix13 1)
+    if dropped_overrides.is_none() && crate::camera_orientation::has_task_image_overrides(&setup) { setup.image_orientation = Some(crate::camera_orientation::UNKNOWN_RECORD); }
     let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
     // a grip point the new camera model cannot place in the image is reset (never the old
@@ -2671,6 +2673,8 @@ pub(crate) async fn restore_executor_with_guard(
                     );
                     // the live tasks' image-space overrides meet the backup's record (fix9 3)
                     target.dropped_overrides = crate::camera_orientation::keep_overrides_for_record(&mut live_b, crate::camera_orientation::record_of(before.calibration.as_ref(), before.grasp_setup.as_ref()), target.calibration.as_ref().and_then(|c| c.orientation));
+                    // feature off: they go too, unlisted (a deviation from 1.6.7, fix13 1)
+                    if target.dropped_overrides.is_none() { crate::camera_orientation::strip_task_image_overrides(&mut live_b); }
                     if crate::camera_orientation::gate_active() {
                         if !target.calibration.as_ref().is_some_and(CalibrationFile::has_camera) {
                             // no camera calibration in the backup: the image-space set returns to the profile (fix12 5)

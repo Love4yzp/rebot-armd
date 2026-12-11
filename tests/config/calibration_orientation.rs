@@ -527,6 +527,56 @@ async fn an_apply_drops_task_overrides_of_another_orientation_and_keeps_its_own(
     co::disable_gate();
 }
 
+/// fix13 1: a task override kept by a feature-off cross-tool restore is not planned with under the
+/// restored calibration's record.
+#[tokio::test]
+async fn a_feature_off_cross_tool_restore_drops_image_space_task_overrides() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    // recalibrated at 180° (its backup: the 0° calibration); a task override picked at 180° relies
+    // on the calibration record (codex C1)
+    co::set_gate_for_test(180);
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(180)).await;
+    let backup = std::path::PathBuf::from(reply["backup"].as_str().unwrap());
+    let w = cmd(&mut r, "/api/v1/grasp/setup", json!({"tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.7]}}}, "generation": {"instance_id": "x", "frame_seq": 1}})).await;
+    assert_eq!(w["type"], "command_ack", "{w}");
+    // the feature off: a cross-tool restore of the 0° backup
+    co::disable_gate();
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(backup.join("manifest.json")).unwrap()).unwrap();
+    m["tool_id"] = json!("another-tool");
+    m["tool_config_digest"] = json!("v1:another");
+    std::fs::write(backup.join("manifest.json"), m.to_string()).unwrap();
+    let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": backup.file_name().unwrap().to_str().unwrap()})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert!(reply.get("dropped_task_overrides").is_none(), "feature-off reply shape: {reply}");
+    // on again at 0° (image turned back elsewhere): the 180° override is not planned with
+    co::set_gate_for_test(0);
+    match plan(&r, grasp_body(json!({"task": "cup"}))).await {
+        Ok(s) => assert_ne!(s.grip_pixel_norm, [0.5, 0.7], "the feature-off override was planned with"),
+        Err(e) => assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}"),
+    }
+    co::disable_gate();
+}
+
+/// fix13 1: a feature-off apply that leaves image-space task overrides marks the set unknown.
+#[tokio::test]
+async fn a_feature_off_apply_keeping_task_overrides_marks_the_set_unknown() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    let task = json!({"tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.7]}}}, "generation": {"instance_id": "x", "frame_seq": 1}});
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", task).await["type"], "command_ack");
+    co::disable_gate();
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    assert!(g.tasks["cup"].overrides.contains_key("grip_pixel_norm"), "feature off keeps it (1.6.7)");
+    assert_eq!(g.image_orientation, Some(co::UNKNOWN_RECORD));
+}
+
 #[tokio::test]
 async fn retire_without_hand_eye_calibration_keeps_the_touched_table_height() {
     use armd::camera_orientation as co;
