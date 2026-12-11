@@ -944,7 +944,8 @@ async fn retire_keeps_a_table_height_touched_after_the_calibration() {
     let (lo, hi): ([f64; 6], [f64; 6]) = (std::array::from_fn(|i| f64::from(cfg.limits[i].min_position)), std::array::from_fn(|i| f64::from(cfg.limits[i].max_position)));
     let q_seed = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0];
     let down = k::rpy_to_r(0.0, std::f64::consts::FRAC_PI_2, 0.0);
-    let sol = cfg.arm_model.solve_dls(&k::Pose::new(down, cfg.arm_model.fk(&q_seed).p), &q_seed, &lo, &hi, k::PAR.w);
+    // TCP touch at about 0.12 m: the camera above it still sees the grasp plane (fix13 7)
+    let sol = cfg.arm_model.solve_dls(&k::Pose::new(down, [0.25, 0.0, 0.12]), &q_seed, &lo, &hi, k::PAR.w);
     assert!(sol.ok);
     let q: Vec<f32> = sol.q.iter().map(|&v| v as f32).chain([0.0]).collect();
     let sup = ArmSupervisor::new(cfg.clone());
@@ -959,10 +960,24 @@ async fn retire_keeps_a_table_height_touched_after_the_calibration() {
     let touched = touch["setup"]["table_z_m"].as_f64().unwrap();
     assert!((touched - 0.012).abs() > 1e-3, "the touch differs from the board table: {touched}");
     assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({})).await["type"], "command_ack");
-    // fix11 2: the planned contact target is the touched height; the calibration's focal lengths went
+    // fix11 2: the planned contact height is the touched one; the calibration's focal lengths went
     let s = plan(&r, grasp_body(json!({}))).await.expect("planned");
     let profile = cfg.grasp.unwrap_or_default();
     assert_eq!((s.table_z_m, s.fx_px), (touched, profile.fx_px));
+    // fix13 7: the planned target lies on the grasp plane above the touched table
+    let mut stamp = r.sup.capture_admission_stamp();
+    stamp.connection_id = 1;
+    let snap = armd::rt_core::requests::actions::ActionSnapshot::capture(&r.sup, stamp, std::time::Instant::now() + Duration::from_secs(10)).await.unwrap();
+    let mut pend = grasp::prepare_from_snapshot(&snap, &grasp_body(json!({})), stamp.estop_epoch).unwrap();
+    // captured from a pose 0.30 m up with the (profile) camera looking down; at the touch pose
+    // the camera is at the table
+    let cam = grasp::CamModel::resolved(&pend.input.arm, &pend.request.setup, &pend.input.cam, &pend.request.view);
+    let view = cfg.arm_model.solve_dls(&k::Pose::new(grasp::camera_down(&down, &cam.rec), [0.22, 0.0, 0.30]), &q_seed, &lo, &hi, k::PAR.w);
+    assert!(view.ok);
+    pend.input.q0 = view.q;
+    if let Some(sh) = pend.shared.as_mut() { sh.snapshot.input.q0 = view.q; }
+    let planned = grasp::plan(pend).expect("planned grasp");
+    assert!((planned.target[2] - (touched + s.grasp_height_m)).abs() < 1e-9, "contact target z {} vs touched {touched}", planned.target[2]);
     co::disable_gate();
 }
 
