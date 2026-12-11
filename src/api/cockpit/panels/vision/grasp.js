@@ -448,7 +448,7 @@ function gsetRender(status) {
   $('gset-grip-pick').hidden = cd;
   for (const [id, v] of [['gset-approach', s && mm(s.approach_height_m)], ['gset-grasp', s && mm(s.grasp_height_m)], ['gset-tilt', s && tilt1(s.camera_tilt_deg)]]) {
     const el = $(id);
-    if (document.activeElement !== el) { el.value = v == null ? '' : String(v); if (id === 'gset-tilt') GR.tiltEdited = false; }
+    if (document.activeElement !== el) { el.value = v == null ? '' : String(v); if (id === 'gset-tilt') { GR.tiltEdited = false; GR.tiltBind = null; } }
     el.disabled = !s;
   }
   for (const id of ['gset-table-tcp', 'gset-grip-pick', 'gset-save']) $(id).disabled = !s;
@@ -474,10 +474,10 @@ async function graspLoadSetup(quiet) {
     if (!quiet) gsetRender(t('gset.err', { e: e.message }));
   }
 }
-// bound: the generation of the picture a grip point was tapped in (grip_pick.js); other image-space fields: the frame shown
+// bound: the generation of the view an image-space field was entered in (grip_pick.js); never stamped at save time
 async function gsetWrite(patch, bound) {
   try {
-    const gen = bound !== undefined ? bound : typeof camoSetupGen === 'function' ? await camoSetupGen(patch) : null;
+    const gen = bound ?? null;
     const body = { ...patch, ...(GR.rev != null ? { expected_revision: GR.rev } : {}), ...(gen ? { generation: gen } : {}) };
     const ack = await graspRPC('/api/v1/grasp/setup', body);
     if (ack.setup) GR.setup = ack.setup;
@@ -505,13 +505,13 @@ $('gset').addEventListener('click', (e) => { if (e.target === e.currentTarget) g
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('gset').hidden) gsetOpen(false); });
 $('gset-reload').addEventListener('click', () => graspLoadSetup(false));
 $('gset-table-tcp').addEventListener('click', () => gsetWrite({ table_z_from_tcp: true }));
-$('gset-tilt').addEventListener('input', () => { GR.tiltEdited = true; });
+$('gset-tilt').addEventListener('input', () => { if (!GR.tiltEdited) gpEditBegin(); GR.tiltEdited = true; }); // the view the tilt is entered in (grip_pick.js)
 $('gset-save').addEventListener('click', () => {
   const a = Number($('gset-approach').value), g = Number($('gset-grasp').value), tl = Number($('gset-tilt').value);
   if (![a, g, tl].every(Number.isFinite) || $('gset-approach').value === '' || $('gset-grasp').value === '' || $('gset-tilt').value === '') { gsetRender(t('gset.bad')); return; }
   const patch = { approach_height_m: a / 1000, grasp_height_m: g / 1000 };
   if (GR.tiltEdited) patch.camera_tilt_deg = tl;
-  gsetWrite(patch);
+  gpEditSave(patch);
 });
 i18nHooks.push(() => { renderGrasp(); if (!$('gset').hidden) gsetRender(); });
 graspLoadSetup(true);

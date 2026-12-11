@@ -344,6 +344,7 @@ function camoViewChanged() {
   if (typeof WJ !== 'undefined') { if (WJ.state === 'Active') wjEnd('stopped'); else if (WJ.tap) wjClearTap(); }
   if (typeof CWV !== 'undefined' && CWV.plan) { CWV.plan = null; CWV.base = null; if (typeof CWZ !== 'undefined' && CWZ.open) cwRender(); } // hover plan of the old view
   if (typeof GP !== 'undefined' && (GP.state === 'shown' || GP.state === 'loading')) gpChanged(); // grip picture of the old view
+  if (typeof GR !== 'undefined' && GR.tiltEdited && typeof gpEditStale === 'function') gpEditStale(); // tilt entered in the old view
 }
 // what the image on screen depends on: orientation, readiness, revision, camera instance
 function camoViewKey() {
@@ -627,9 +628,10 @@ function camoGenBody(gen) {
   if (!camoAvail() || !gen || gen.instance_id == null) return {}; // no provenance: untagged (armd's rule decides)
   return { generation: { instance_id: gen.instance_id, frame_seq: gen.frame_seq } };
 }
-// image-space grasp-setup writes (principal point, camera tilt) carry the generation of the frame shown (amendment 10):
-// the detection frame on screen when it is fresh, else a camera snapshot's armd headers; none without provenance (armd
-// refuses). The grip point is bound to the picture it was tapped in (grip_pick.js, fix 9: 8), never stamped here.
+// the generation of the view an image-space grasp-setup edit (camera tilt) is entered in, captured when the edit starts
+// (fix 11: 7, gpEditBegin): the detection frame on screen when it is fresh, else a camera snapshot's armd headers; none
+// without provenance (armd refuses). Never called at save time. The grip point is bound to the picture it was tapped in
+// (grip_pick.js, fix 9: 8), never stamped here.
 const CAMO_SETUP_KEYS = ['grip_pixel_norm', 'cx_px', 'cy_px', 'camera_tilt_deg'];
 async function camoSetupGen(patch) {
   if (!camoAvail() || !patch || !CAMO_SETUP_KEYS.some((k) => k in patch) || 'grip_pixel_norm' in patch) return null;

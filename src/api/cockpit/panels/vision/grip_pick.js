@@ -81,6 +81,29 @@ function gpBar() {
   setText($('grasp-pick-t'), t(k, { e: GP.err }));
   $('grasp-pick-new').hidden = !(GP.state === 'changed' || GP.state === 'failed');
 }
+/* Image-space grasp-setup edits other than the grip point (the camera tilt; fix 11: 7): the edit is bound to the view it
+   is entered in. Its generation is captured when the edit starts (the detection frame on screen, else an armd-stamped
+   snapshot taken then); a view change before the save drops the pending edit and asks to enter it again. The save never
+   takes a later detection or JPEG. Without the capability the setup is written as before. */
+function gpEditBegin() {
+  if (!camoAvail()) { GR.tiltBind = null; return; }
+  const view = camoViewKey();
+  GR.tiltBind = !camoViewReady() ? Promise.resolve(null)
+    : camoSetupGen({ camera_tilt_deg: 0 }).then((gen) => (gen && view === camoViewKey() ? { gen, view } : null), () => null);
+}
+function gpEditStale() {
+  GR.tiltEdited = false; GR.tiltBind = null;
+  if ($('gset').hidden) return;
+  const el = $('gset-tilt');
+  if (document.activeElement === el) el.blur();
+  gsetRender(t('gset.tilt.stale')); // shows the stored tilt again
+}
+async function gpEditSave(patch) {
+  if (!('camera_tilt_deg' in patch) || !camoAvail()) return gsetWrite(patch);
+  const b = await GR.tiltBind;
+  if (!b || !b.gen || b.view !== camoViewKey() || !camoViewReady()) { gpEditStale(); return false; }
+  return gsetWrite(patch, b.gen);
+}
 $('gset-grip-pick').addEventListener('click', gpStart);
 $('grasp-pick-new').addEventListener('click', gpSnap);
 $('grasp-pick-x').addEventListener('click', () => { gpEnd(); renderGrasp(); gsetOpen(true); });

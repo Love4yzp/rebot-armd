@@ -91,6 +91,7 @@ I18N.zh = {
   'gset.open': '抓取设置', 'gset.title': '抓取设置', 'gset.hint': '选择 YOLO（或开启「识别」）后点画面里的框即可抓取。下面三项每次换桌面或相机支架后设置一次，保存在机械臂上。',
   'gset.table': '桌面高度', 'gset.table.tcp': '用当前夹爪尖高度', 'gset.table.hint': '先把夹爪尖慢慢点动到刚好碰到桌面，再点上面的按钮。',
   'gset.grip': '夹爪位置（画面）', 'gset.grip.pick': '在画面上点选', 'gset.grip.hint': '夹爪朝下停在接近高度，张开，把物体放在桌面上两指正中间，然后点画面上物体的中心。', 'gset.grip.tap': '点击画面中夹爪之间物体的中心',
+  'gset.tilt.stale': '输入倾角时相机画面变了或未就绪，倾角没有保存：请重新输入。',
   'gset.grip.snap.loading': '正在从相机取一张图…', 'gset.grip.snap.tap': '在这张图上点击夹爪之间物体的中心', 'gset.grip.snap.changed': '取图之后相机画面变了。请重新取图再点选。', 'gset.grip.snap.fail': '取不到用于夹取点的相机图：{e}', 'gset.grip.snap.nogen': '这张图没有 armd 的相机代号', 'gset.grip.snap.view': '相机画面未就绪', 'gset.grip.snap.new': '重新取图',
   'gset.grip.cd': '未使用：相机朝下对准', 'gset.grip.cd.hint': '当前安装用相机朝下对准：抓取时相机先垂直朝下，把物体对准画面中心，再转为夹爪朝下。不使用这个点。',
   'gset.approach': '接近高度 mm', 'gset.grasp': '抓取高度 mm', 'gset.tilt': '相机俯角 °', 'gset.save': '保存高度', 'gset.reload': '重新读取',
