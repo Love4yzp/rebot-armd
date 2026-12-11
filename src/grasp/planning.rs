@@ -482,7 +482,7 @@ fn prepare_from_env_parts(
         policy.open_rad
     };
     let mut request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
-    request.view = crate::camera_orientation::bind_checked(body, env.calibration.as_ref(), crate::camera_orientation::calibration_present(env.calibration.as_ref(), env.config.grasp.as_ref()))?;
+    request.view = crate::camera_orientation::bind_checked(body, env.calibration.as_ref(), Some(&request.setup))?; // the effective setup (task overrides applied, fix8 1)
     let adaptive = request.planner == Planner::Adaptive;
     let source = request.planner_source;
     check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;

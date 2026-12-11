@@ -68,6 +68,9 @@ async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -
         (g.cx_px, g.cy_px, g.grip_pixel_norm) = (p.cx_px, p.cy_px, p.grip_pixel_norm);
         (g.fx_px, g.fy_px, g.table_z_m, g.image_size_px) = (p.fx_px, p.fy_px, p.table_z_m, p.image_size_px);
         g.camera_tilt_deg = f64::from(pub_cfg.profile_camera_mount.tilt_deg);
+        // image-space task overrides and the setup's own orientation record go too (fix8 1)
+        g.image_orientation = None;
+        for t in g.tasks.values_mut() { t.overrides.retain(|k, _| !crate::camera_orientation::IMAGE_SPACE_FIELDS.contains(&k.as_str())); }
     }
     let vision = retire_vision_intrinsics(vision_get(deps).await?);
     let name = format!("{STAGING_PREFIX}{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"));

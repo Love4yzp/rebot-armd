@@ -1415,7 +1415,7 @@ fn after_state_from_published(
         cy_px: Some(g("cy")),
         image_size_px: IMAGE_SIZE_PX,
         table_z_m: req.table_z_m,
-        camera_tilt_deg: f64::from(mount.tilt_deg),
+        camera_tilt_deg: f64::from(mount.tilt_deg), image_orientation: None, // the calibration record covers the setup (fix8 1)
         ..base
     };
     let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());

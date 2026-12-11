@@ -2841,7 +2841,7 @@ fn prepare_move_common(
     }
     let kind_name = if relative { "move_relative" } else { "move_to" };
     // image camera frame: calibration fits the view (same snapshot); its revision is checked at commit
-    let camera_frame = relative && crate::camera_orientation::check_camera_move(body, snap.env.calibration.as_ref().and_then(|c| c.orientation), crate::camera_orientation::calibration_present(snap.env.calibration.as_ref(), snap.env.config.grasp.as_ref())).map_err(no_hint)?;
+    let camera_frame = relative && crate::camera_orientation::check_camera_move(body, snap.env.calibration.as_ref(), snap.env.config.grasp.as_ref()).map_err(no_hint)?;
     let (spec, mut speed, tag) = if relative {
         motion::parse_move_relative(body).map_err(ArmError::from).map_err(no_hint)?
     } else {

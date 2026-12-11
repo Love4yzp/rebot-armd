@@ -322,7 +322,7 @@ async fn a_picked_grip_point_counts_as_camera_calibration_and_retire_resets_it()
     let profile_grip = armd::ArmConfig::rebot_dm().grasp.unwrap_or_default().grip_pixel_norm;
     assert!(!r.sup.published_config().await.unwrap().camera_calibration_present());
     // the cockpit grip picker, no camera calibration (fix7 5)
-    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78]})).await["type"], "command_ack");
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78], "generation": {"instance_id": "i1", "frame_seq": 1}})).await["type"], "command_ack");
     assert!(r.sup.published_config().await.unwrap().camera_calibration_present(), "a picked grip point is camera calibration");
     // turning the image would use it mirrored: the turn is refused until it is retired
     let e = svc.apply(&r.sup, 180).await.map(|_| ()).expect_err("refused");
@@ -372,3 +372,47 @@ async fn feature_on_vision_writes_need_a_producer_and_the_commit_its_camera_epoc
     co::disable_gate();
 }
 
+
+#[tokio::test]
+async fn an_image_space_setup_write_is_bound_to_its_view_and_records_the_orientation() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    co::set_gate_for_test(180); // the feature on, the image at 180°, no calibration
+    let pick = |g: Value| json!({"grip_pixel_norm": [0.5, 0.78], "generation": g});
+    // fix8 1: the picker names the frame it was picked in
+    let rej = cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78]})).await;
+    assert_eq!(rej["code"].as_str(), Some("CAMERA_GENERATION_REQUIRED"), "{rej}");
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", pick(json!({"instance_id": "x", "frame_seq": 1}))).await["type"], "command_ack");
+    let cfg = r.sup.published_config().await.unwrap();
+    assert_eq!(cfg.grasp_setup().unwrap().image_orientation, Some(180), "the record is stored with the pick");
+    // at 180 the picked grip point is valid (no unknown-legacy loop); after an external turn to 0 it is refused
+    co::check_setup(&co::view().unwrap(), cfg.calibration.as_ref(), cfg.config.grasp.as_ref()).unwrap();
+    co::set_gate_for_test(0);
+    let e = co::check_setup(&co::view().unwrap(), cfg.calibration.as_ref(), cfg.config.grasp.as_ref()).unwrap_err();
+    assert!(format!("{e:?}").contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e:?}");
+    // a client cannot set the record itself
+    let rej = cmd(&mut r, "/api/v1/grasp/setup", json!({"image_orientation": 0})).await;
+    assert_eq!(rej["type"], "command_reject", "{rej}");
+    co::disable_gate();
+}
+
+#[tokio::test]
+async fn an_image_space_task_override_counts_and_retire_clears_it() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let mut r = rig().await;
+    let svc = co::Service::new(co::Settings { conf_path: r._dir.path().join("camera.conf"), poll: Duration::from_millis(5), ..co::Settings::default() },
+        Arc::new(StatusPort { instance: Arc::new(1.into()), seq: 0.into(), fail: Arc::default() }));
+    co::install(svc.clone());
+    for _ in 0..20 { svc.monitor_once().await; if co::view().is_ok() { break; } }
+    let task = json!({"tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.7]}}}, "generation": {"instance_id": "i1", "frame_seq": 3}});
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", task).await["type"], "command_ack");
+    assert!(r.sup.published_config().await.unwrap().camera_calibration_present(), "an image-space task override is camera calibration");
+    let e = svc.apply(&r.sup, 180).await.map(|_| ()).expect_err("refused");
+    assert!(format!("{e:?}").contains("CALIBRATION_WOULD_BE_RETIRED"), "{e:?}");
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({})).await["type"], "command_ack");
+    let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    assert!(!g.tasks["cup"].overrides.contains_key("grip_pixel_norm"), "retire cleared the override: {:?}", g.tasks["cup"]);
+    assert!(!r.sup.published_config().await.unwrap().camera_calibration_present());
+    co::disable_gate();
+}

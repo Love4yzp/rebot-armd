@@ -44,6 +44,11 @@ pub struct GraspSetup {
     pub cx_px: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cy_px: Option<f64>,
+    /// Image orientation (0 / 180) the image-space fields (grip point, principal point, tilt, also
+    /// in task overrides) were picked in, recorded by armd when no camera calibration record exists
+    /// (fix8 1); never set by a client. `crate::camera_orientation::record_of`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_orientation: Option<u16>,
     /// Centring is done when the box centre is within this many pixels of the grip pixel ...
     pub centre_tol_px: f64,
     /// ... for this many consecutive frames.
@@ -243,6 +248,7 @@ impl Default for GraspSetup {
             fy_px: 600.0,
             cx_px: None,
             cy_px: None,
+            image_orientation: None,
             centre_tol_px: 10.0,
             stable_frames: 3,
             median_frames: 3,

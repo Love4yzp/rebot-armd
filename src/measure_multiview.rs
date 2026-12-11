@@ -643,7 +643,7 @@ pub fn prepare_from_snapshot(
         crate::model::PlanningScope::arm_only(&snap.env.config),
         Some(0.0),
     )?;
-    let cam = CamModel::resolved(&snap.env.config.arm_model, &setup, &snap.env.config.camera_mount, &crate::camera_orientation::bind_checked(body, snap.env.calibration.as_ref(), crate::camera_orientation::calibration_present(snap.env.calibration.as_ref(), snap.env.config.grasp.as_ref()))?);
+    let cam = CamModel::resolved(&snap.env.config.arm_model, &setup, &snap.env.config.camera_mount, &crate::camera_orientation::bind_checked(body, snap.env.calibration.as_ref(), snap.env.config.grasp.as_ref())?);
     let vmin = snap
         .env
         .planning_limits(None)

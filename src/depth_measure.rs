@@ -164,7 +164,7 @@ fn snapshot_from_service(svc: &ServiceSnapshot, view: &crate::camera_orientation
     check_driver_feedback(svc, Instant::now())?;
     check_still(svc)?;
     let arm = &env.config.arm_model;
-    crate::camera_orientation::check_calibration(view, env.calibration.as_ref().and_then(|c| c.orientation), crate::camera_orientation::calibration_present(env.calibration.as_ref(), env.config.grasp.as_ref()))?;
+    crate::camera_orientation::check_setup(view, env.calibration.as_ref(), env.config.grasp.as_ref())?;
     let cam = CamModel::resolved(arm, &setup, &env.config.camera_mount, view);
     let pose = arm
         .fk_f32(&svc.snapshot.rt.commanded_positions)

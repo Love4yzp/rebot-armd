@@ -35,6 +35,10 @@ pub use bound::{action_check, bind_action, bind_view, check_frame, BoundSource, 
 #[cfg(not(target_arch = "wasm32"))]
 mod service;
 #[cfg(not(target_arch = "wasm32"))]
+mod setup_write;
+#[cfg(not(target_arch = "wasm32"))]
+pub use setup_write::image_setup_write;
+#[cfg(not(target_arch = "wasm32"))]
 pub use service::{
     enabled, enabled_from_env, install, installed, Accepted, BoxFut, HttpVision, Service, Settings, VisionPort, VisionReport, CAPABILITY_VERSION, DEFAULT_CONF_PATH,
     DEFAULT_RESTART_TIMEOUT,
@@ -253,13 +257,31 @@ pub struct CalibrationInfo {
 
 /// Any part of the camera calibration set is stored: the hand-eye mount, the intrinsics copy
 /// (rebot-vision's intrinsics are written with it), a calibrated principal point in the grasp
-/// setup, or a grip point other than the profile's (picked in the image, fix7 5): an orientation
-/// check covers all of them, not the mount alone (fix5 G).
+/// setup, or a grip point other than the profile's (picked in the image, fix7 5), also as an
+/// image-space task override (fix8 1): an orientation check covers all of them (fix5 G).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn calibration_present(cal: Option<&crate::calibration::CalibrationFile>, grasp: Option<&crate::grasp::GraspSetup>) -> bool {
     let profile_grip = PROFILE_GRIP.read().unwrap_or_else(|e| e.into_inner()).unwrap_or(crate::grasp::GraspSetup::default().grip_pixel_norm);
     cal.is_some_and(|c| c.camera_mount.q_end_cam.is_some() || c.intrinsics.is_some())
-        || grasp.is_some_and(|g| g.cx_px.is_some() || g.cy_px.is_some() || g.grip_pixel_norm.iter().zip(profile_grip).any(|(a, b)| (a - b).abs() > 1e-6))
+        || grasp.is_some_and(|g| g.cx_px.is_some() || g.cy_px.is_some() || g.grip_pixel_norm.iter().zip(profile_grip).any(|(a, b)| (a - b).abs() > 1e-6)
+            || g.tasks.values().any(|t| IMAGE_SPACE_FIELDS.iter().any(|k| t.overrides.contains_key(*k))))
+}
+
+/// Grasp-setup fields in image space: valid only in the orientation they were picked or
+/// calibrated in (fix8 1).
+pub const IMAGE_SPACE_FIELDS: [&str; 4] = ["grip_pixel_norm", "cx_px", "cy_px", "camera_tilt_deg"];
+
+/// The orientation record of the stored camera set: the calibration's, else the one armd recorded
+/// with an image-space setup write (fix8 1).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn record_of(cal: Option<&crate::calibration::CalibrationFile>, grasp: Option<&crate::grasp::GraspSetup>) -> Option<u16> {
+    cal.and_then(|c| c.orientation).or(grasp.and_then(|g| g.image_orientation))
+}
+
+/// [`check_calibration`] for a snapshot's stored camera set (`grasp`: the effective setup).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_setup(view: &CamView, cal: Option<&crate::calibration::CalibrationFile>, grasp: Option<&crate::grasp::GraspSetup>) -> Result<(), crate::supervisor::ArmError> {
+    check_calibration(view, record_of(cal, grasp), calibration_present(cal, grasp))
 }
 
 /// The profile's grasp-setup grip point (set when the supervisor is built; [`calibration_present`]).
@@ -299,18 +321,18 @@ pub fn check_calibration(view: &CamView, record: Option<u16>, calibrated: bool) 
 /// [`bind_request`] then [`check_calibration`] with the snapshot's calibration (`calibration`,
 /// `calibrated`: the same snapshot the camera model is built from).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn bind_checked(body: &serde_json::Value, calibration: Option<&crate::calibration::CalibrationFile>, calibrated: bool) -> Result<CamView, crate::supervisor::ArmError> {
+pub fn bind_checked(body: &serde_json::Value, calibration: Option<&crate::calibration::CalibrationFile>, grasp: Option<&crate::grasp::GraspSetup>) -> Result<CamView, crate::supervisor::ArmError> {
     let v = bind_request(body)?;
-    check_calibration(&v, calibration.and_then(|c| c.orientation), calibrated)?;
+    check_setup(&v, calibration, grasp)?;
     Ok(v)
 }
 
 /// A `move_relative` body in the image camera frame: the view now must be usable and the stored
 /// calibration (record of the planning snapshot) must fit it. Ok(true) for `frame: "camera"`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn check_camera_move(body: &serde_json::Value, record: Option<u16>, calibrated: bool) -> Result<bool, crate::supervisor::ArmError> {
+pub fn check_camera_move(body: &serde_json::Value, cal: Option<&crate::calibration::CalibrationFile>, grasp: Option<&crate::grasp::GraspSetup>) -> Result<bool, crate::supervisor::ArmError> {
     if body.get("frame").and_then(serde_json::Value::as_str) != Some("camera") { return Ok(false); }
-    check_calibration(&view()?, record, calibrated)?;
+    check_setup(&view()?, cal, grasp)?;
     Ok(true)
 }
 
@@ -411,6 +433,22 @@ pub fn bind_request(body: &serde_json::Value) -> Result<CamView, crate::supervis
             status: 400, code: "INVALID_COMMAND".into(), message: "generation must be {instance_id, frame_seq}".into(),
         }),
     }
+}
+
+/// A frame named by a client (`generation`): {instance_id, frame_seq} of a detection frame or
+/// {instance_id, camera_epoch, kind: "snapshot"} of an armd-stamped snapshot (amendment 10); it
+/// must be of `v` (snapshot: also its epoch). Missing / malformed: `CAMERA_GENERATION_REQUIRED`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn bind_frame(v: &CamView, g: Option<&serde_json::Value>) -> Result<(), crate::supervisor::ArmError> {
+    let g = g.filter(|g| g.is_object()).ok_or_else(generation_required)?;
+    let inst = g.get("instance_id").and_then(serde_json::Value::as_str).ok_or_else(generation_required)?;
+    let fresh = if g.get("kind").and_then(serde_json::Value::as_str) == Some("snapshot") {
+        g.get("camera_epoch").and_then(serde_json::Value::as_u64).ok_or_else(generation_required)? == v.epoch
+    } else {
+        g.get("frame_seq").and_then(serde_json::Value::as_u64).ok_or_else(generation_required)?;
+        true
+    };
+    if v.accepts(Some(inst)) && fresh { Ok(()) } else { Err(generation_changed()) }
 }
 
 /// 409 `CAMERA_GENERATION_REQUIRED`: an image box without the camera generation of its frame.

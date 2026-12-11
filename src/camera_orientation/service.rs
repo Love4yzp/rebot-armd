@@ -405,7 +405,7 @@ impl Service {
     fn calibration_info(&self, rotation_deg: u16) -> super::CalibrationInfo {
         let sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(std::sync::Weak::upgrade);
         match sup.and_then(|s| s.published_config_hub().latest()) {
-            Some(c) => super::calibration_info(c.calibration.as_ref().and_then(|f| f.orientation), c.camera_calibration_present(), rotation_deg),
+            Some(c) => super::calibration_info(super::record_of(c.calibration.as_ref(), c.config.grasp.as_ref()), c.camera_calibration_present(), rotation_deg),
             None => super::calibration_info(None, false, rotation_deg),
         }
     }
@@ -565,7 +565,7 @@ impl Service {
         // camera calibration is retired first (WS /api/v1/calibration/retire, lease + operator:
         // calibration transactions are lease-bound), then the image turns
         // turning back to the recorded orientation needs no retirement (the calibration fits again)
-        let fits = |c: &crate::rt_core::requests::config::PublishedConfig| c.calibration.as_ref().and_then(|f| f.orientation)
+        let fits = |c: &crate::rt_core::requests::config::PublishedConfig| super::record_of(c.calibration.as_ref(), c.config.grasp.as_ref())
             .or_else(|| (st_rot(&self.lock()) == 0).then_some(0)) == Some(rotation);
         // busy refusals first (fix5 J), then the calibration check under the camera restart
         // reservation, which calibration writes also take (fix8 5): none can commit in between; a
