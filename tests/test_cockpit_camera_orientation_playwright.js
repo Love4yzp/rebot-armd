@@ -673,7 +673,8 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
   const cmd = path.join(dir, 'restart-vision.sh');
   fs.writeFileSync(cmd, `#!/bin/sh\nexec curl -s -X POST http://127.0.0.1:${vision.port}/restart\n`, { mode: 0o755 });
   const port = await freePort();
-  const armd = await startArmd(port, { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_CALIBRATION: calPath, ARMD_GRASP_SETUP: path.join(dir, 'grasp_setup.json'), ARMD_CALIBRATION_BACKUPS: path.join(dir, 'calibration-backups'), ARMD_CALIBRATION_SESSIONS: path.join(dir, 'calibration-sessions'), ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_SNAPSHOT_PORT: String(vision.port), ARMD_VISION_RESTART_TIMEOUT_S: '4' });
+  const armdEnv = { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_CALIBRATION: calPath, ARMD_GRASP_SETUP: path.join(dir, 'grasp_setup.json'), ARMD_CALIBRATION_BACKUPS: path.join(dir, 'calibration-backups'), ARMD_CALIBRATION_SESSIONS: path.join(dir, 'calibration-sessions'), ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_SNAPSHOT_PORT: String(vision.port), ARMD_VISION_RESTART_TIMEOUT_S: '4' };
+  let armd = await startArmd(port, armdEnv);
   const fake = makeReal(port, vision, confPath);
   const front = await startFront(port, fake, imgs);
   const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
@@ -818,6 +819,17 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
     console.log('note: grasp dry-run at 180 after the recalibration: ' + (dry.ok ? 'ok ' + JSON.stringify(dry.r).slice(0, 160) : dry.code + ' ' + (dry.msg || '').slice(0, 160)));
     assert.deepEqual(errors, [], 'page errors');
     await context.close();
+    // fix 9 (1): armd restarted after the pick at 180 loads grasp_setup.json (with its image_orientation): the picked grip
+    // point and the table height survive
+    const gsGet = async () => { const j = await (await fetch(`http://127.0.0.1:${port}/api/v1/grasp/setup`, { cache: 'no-store' })).json(); return j.setup || j; };
+    const b4 = await gsGet();
+    const file = JSON.parse(fs.readFileSync(path.join(dir, 'grasp_setup.json'), 'utf8'));
+    await armd.stop(); armd = await startArmd(port, armdEnv);
+    const af = await gsGet();
+    console.log('note: armd restart: grasp_setup.json ' + JSON.stringify(file).slice(0, 200) + ' | before ' + JSON.stringify({ grip: b4.grip_pixel_norm, table_z_m: b4.table_z_m }) + ' after ' + JSON.stringify({ grip: af.grip_pixel_norm, table_z_m: af.table_z_m }));
+    assert.deepEqual(af.grip_pixel_norm, pick.sent, 'picked grip point survives an armd restart: ' + JSON.stringify(af));
+    assert.equal(af.table_z_m, b4.table_z_m, 'table height survives an armd restart');
+    if (!legacy) assert.equal(file.image_orientation, 180, 'the file records the pick orientation: ' + JSON.stringify(file));
   } finally {
     if (ctx) await ctx.close().catch(() => {});
     await front.close(); await armd.stop(); await vision.close();
@@ -881,7 +893,7 @@ const REAL = process.env.CAMO_REAL === '1';
         await realMismatchScenario(browser, imgs, w, l, true);
         pass(`real armd, legacy calibration without a record (${w} px ${l}): console turn -> unknown orientation, only Remove and recalibrate, also from the wizard (take control, WS retire) -> calibration absent`);
         await realMismatchScenario(browser, imgs, w, l);
-        pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it (take control, WS retire, POST), recalibration at 180 (real captures + preview + apply, faked solve, no hover) -> {present, 180}, geometry available, grip pick write + grasp dry-run with generation`);
+        pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it (take control, WS retire, POST), recalibration at 180 (real captures + preview + apply, faked solve, no hover) -> {present, 180}, geometry available, grip pick (survives an armd restart) write + grasp dry-run with generation`);
       }
       return;
     }
