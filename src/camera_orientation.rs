@@ -313,6 +313,12 @@ pub fn check_setup(view: &CamView, cal: Option<&crate::calibration::CalibrationF
 /// [`calibration_present`]).
 static PROFILE_GRIP: RwLock<Option<([f64; 2], Option<f64>)>> = RwLock::new(None);
 
+/// The recorded profile values, to keep them across a supervisor built from a live config (the RT
+/// executor's detached shell carries the loaded setup, not the profile).
+pub fn profile_grip_state() -> Option<([f64; 2], Option<f64>)> { *PROFILE_GRIP.read().unwrap_or_else(|e| e.into_inner()) }
+
+pub fn restore_profile_grip_state(s: Option<([f64; 2], Option<f64>)>) { *PROFILE_GRIP.write().unwrap_or_else(|e| e.into_inner()) = s; }
+
 /// Record the profile's grip point and camera-mount tilt (supervisor construction).
 pub fn set_profile_grip(p: Option<[f64; 2]>, tilt_deg: Option<f64>) {
     *PROFILE_GRIP.write().unwrap_or_else(|e| e.into_inner()) = Some((p.unwrap_or([0.5, 0.5]), tilt_deg)); // [0.5, 0.5]: GraspSetup::default()

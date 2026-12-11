@@ -535,7 +535,10 @@ impl SupervisorInner {
         atomic_fenced_lease_gen: Arc<AtomicU64>,
         pending_disconnect_hold: Arc<AtomicU64>,
     ) -> Self {
+        // the shell's config is the live one (loaded grasp setup): the profile values stay (fix11)
+        let profile = crate::camera_orientation::profile_grip_state();
         let mut shell = Self::new_inner(config.clone(), false, false);
+        crate::camera_orientation::restore_profile_grip_state(profile);
         shell.e_stop_latched = crate::rt_core::urgent::EstopLatchView::new(estop_state.clone());
         shell.requested_estop_count = crate::rt_core::urgent::EstopCounterView::new(estop_state.clone());
         shell.estop_state = estop_state;
