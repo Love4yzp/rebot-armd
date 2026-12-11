@@ -597,6 +597,18 @@ async fn a_pick_records_its_orientation_when_no_camera_calibration_is_stored() {
     co::disable_gate();
 }
 
+#[test]
+fn an_unknown_record_refusal_names_the_cause_neutrally() {
+    use armd::camera_orientation as co;
+    co::set_gate_for_test(0);
+    let v = co::view().expect("view");
+    let e = co::check_calibration(&v, Some(co::UNKNOWN_RECORD), true).unwrap_err();
+    let armd::supervisor::ArmError::Detailed { message, details, .. } = e else { panic!("{e:?}") };
+    assert_eq!(message, "The image orientation of the stored camera calibration is unknown. Remove the camera calibration and recalibrate.");
+    assert_eq!(details["message_zh"], "已存相机标定的画面方向未知。请移除相机标定并重新标定。");
+    co::disable_gate();
+}
+
 #[tokio::test]
 async fn retire_without_hand_eye_calibration_keeps_the_touched_table_height() {
     use armd::camera_orientation as co;

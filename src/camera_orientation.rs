@@ -402,8 +402,9 @@ pub fn check_calibration(view: &CamView, record: Option<u16>, calibrated: bool) 
     let (en, zh) = match info.orientation {
         Some(a) => (format!("Camera calibration was made with the image at {a}°; the image is now {b}°. Recalibrate, or turn the image back to {a}°."),
                     format!("相机标定时画面方向为 {a}°，现在是 {b}°。请重新标定，或把画面转回 {a}°。")),
-        None => (format!("The camera calibration was made before armd recorded the image orientation and the image is now {b}°. Recalibrate the camera."),
-                 format!("相机标定早于画面方向记录，当前画面为 {b}°。请重新标定相机。")),
+        // neutral: unknown also after a feature-off write or an unreadable record (fix13 3)
+        None => ("The image orientation of the stored camera calibration is unknown. Remove the camera calibration and recalibrate.".to_string(),
+                 "已存相机标定的画面方向未知。请移除相机标定并重新标定。".to_string()),
     };
     Err(crate::supervisor::ArmError::Detailed { status: 409, code: CODE_MISMATCH.into(), message: en,
         details: Box::new(serde_json::json!({ "message_zh": zh, "calibration_rotation": info.orientation, "image_rotation": b })) })
