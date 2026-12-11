@@ -462,3 +462,39 @@ async fn a_tilt_only_setup_write_counts_as_camera_calibration() {
     assert!(format!("{e:?}").contains("CALIBRATION_WOULD_BE_RETIRED"), "{e:?}");
     co::disable_gate();
 }
+
+/// Grasp planning (the dry run's first step) for `body`: Ok(effective setup) or the error text.
+async fn plan(r: &Rig, body: Value) -> Result<grasp::GraspSetup, String> {
+    let mut stamp = r.sup.capture_admission_stamp();
+    stamp.connection_id = 1;
+    let snap = armd::rt_core::requests::actions::ActionSnapshot::capture(&r.sup, stamp, std::time::Instant::now() + Duration::from_secs(10)).await.unwrap();
+    grasp::prepare_from_snapshot(&snap, &body, stamp.estop_epoch).map(|p| p.request.setup.clone()).map_err(|e| format!("{e:?}"))
+}
+
+fn grasp_body(extra: Value) -> Value {
+    let mut b = json!({"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "generation": {"instance_id": "x", "frame_seq": 5}});
+    for (k, v) in extra.as_object().unwrap() { b[k] = v.clone(); }
+    b
+}
+
+#[tokio::test]
+async fn grasp_planning_uses_a_pick_in_its_orientation_and_request_overrides_ride_on_the_box() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(180);
+    // fix9 5: a request's own image-space override is bound by its box generation (no record needed)
+    let s = plan(&r, grasp_body(json!({"overrides": {"grip_pixel_norm": [0.5, 0.7]}}))).await.expect("planned");
+    assert_eq!(s.grip_pixel_norm, [0.5, 0.7]);
+    // fix9 7: pick at 180 -> grasp planning not refused, aims at the pick
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78], "generation": {"instance_id": "x", "frame_seq": 1}})).await["type"], "command_ack");
+    assert_eq!(plan(&r, grasp_body(json!({}))).await.expect("planned").grip_pixel_norm, [0.5, 0.78]);
+    // an external turn to 0: planning refuses
+    co::set_gate_for_test(0);
+    let e = plan(&r, grasp_body(json!({}))).await.unwrap_err();
+    assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}");
+    // a request override cannot set the record
+    let e = plan(&r, grasp_body(json!({"overrides": {"image_orientation": 0}}))).await.unwrap_err();
+    assert!(e.contains("image_orientation"), "{e}");
+    co::disable_gate();
+}

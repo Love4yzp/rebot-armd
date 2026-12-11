@@ -24,6 +24,9 @@ pub struct GraspRequest {
     pub frame_id: Option<u64>,
     /// Effective setup: base, then the task's overrides, then the request's (no `tasks`).
     pub setup: GraspSetup,
+    /// The stored part of it: base and the task's overrides (checked against the camera view; the
+    /// request's own overrides are bound by its box generation, fix9 5).
+    pub stored_setup: GraspSetup,
     pub tag: Option<String>,
     /// Name of the task in `GraspSetup.tasks`, when the request named one.
     pub task: Option<String>,
@@ -80,6 +83,7 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         task_planner = t.planner;
     }
     let resolved = Planner::resolve(body, task.as_deref(), task_planner)?;
+    let stored_setup = setup.clone();
     match body.get("overrides") {
         None | Some(Value::Null) => {}
         Some(o) => setup = setup.patched_request(o).map_err(MotionError::InvalidCommand)?,
@@ -96,6 +100,7 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         box_norm,
         frame_id,
         setup,
+        stored_setup,
         tag,
         task,
         requires,
@@ -482,7 +487,7 @@ fn prepare_from_env_parts(
         policy.open_rad
     };
     let mut request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
-    request.view = crate::camera_orientation::bind_checked(body, env.calibration.as_ref(), Some(&request.setup))?; // the effective setup (task overrides applied, fix8 1)
+    request.view = crate::camera_orientation::bind_checked(body, env.calibration.as_ref(), Some(&request.stored_setup))?; // stored setup incl. the task's overrides (fix8 1); request overrides ride on the box generation (fix9 5)
     let adaptive = request.planner == Planner::Adaptive;
     let source = request.planner_source;
     check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
