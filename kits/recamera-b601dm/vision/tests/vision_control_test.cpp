@@ -499,7 +499,14 @@ static void test_result_json() {
     json extra = json::parse("{" + debug_extra(Mode::Both, markers_json({m}, 2, 2)) + "}");
     CHECK(extra["mode"] == "both" && extra["markers"].size() == 1 && !extra.contains("contours"));
     extra = json::parse("{" + debug_extra(Mode::Yolo, "") + "}");
-    CHECK(extra["markers"].empty() && !extra.contains("contours"));
+    CHECK(extra["markers"].empty() && !extra.contains("contours") && !extra.contains("instance_id"));
+    // fix8 3: the frame's camera generation, inside the byte budget
+    const std::string inst = "rv-0123456789abcdef";
+    const std::string with_gen = debug_extra(Mode::Yolo, "", "", inst, 4242);
+    extra = json::parse("{" + with_gen + "}");
+    CHECK(extra["instance_id"] == inst && extra["frame_seq"] == 4242);
+    CHECK(with_gen.size() - debug_extra(Mode::Yolo, "").size() <= ws_provenance_bytes(inst) && ws_provenance_bytes("") == 0);
+    CHECK(ws_contours_budget(Mode::Yolo, {}, "", 1000, ws_provenance_bytes(inst)) + ws_provenance_bytes(inst) == ws_contours_budget(Mode::Yolo, {}, "", 1000));
 
     // WS contours: aligned with detections, normalised to content rect, null for objects without a mask,
     // capped at kMaxContourVertices per object and bounded to the frame size budget.

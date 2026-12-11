@@ -949,11 +949,13 @@ int main(int argc, char** argv) {
             r.inference_ms = vr.inference_ms;
             r.set_boxes(boxes.data(), boxes.size());
             std::string display_contours;
+            // the frame's camera generation in /results with the orientation feature (fix8 3)
+            const std::string ws_instance = rv::orientation_feature_on() ? vr.instance_id : std::string();
             if (vr.ran_yolo && detector && detector->getKind() == yolo::Kind::Segment) {
-                const size_t budget = rv::ws_contours_budget(vr.mode, dets, display_markers);
+                const size_t budget = rv::ws_contours_budget(vr.mode, dets, display_markers, rv::kMaxWsFrameBytes, rv::ws_provenance_bytes(ws_instance));
                 display_contours = rv::contours_json(dets, content, frame.width, frame.height, budget);
             }
-            extra = rv::debug_extra(vr.mode, display_markers, display_contours);
+            extra = rv::debug_extra(vr.mode, display_markers, display_contours, ws_instance, vr.frame_seq);
             r.debug_extra = extra;
 
             if (g_cfg.verbose) {
