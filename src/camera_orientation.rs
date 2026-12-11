@@ -281,6 +281,14 @@ pub fn strip_image_overrides(g: &mut crate::grasp::GraspSetup) {
     for t in g.tasks.values_mut() { t.overrides.retain(|k, _| !IMAGE_SPACE_FIELDS.contains(&k.as_str())); }
 }
 
+/// Image-space task overrides in `before` that are gone in `after`, as "task.field".
+#[cfg(not(target_arch = "wasm32"))]
+pub fn dropped_overrides(before: Option<&crate::grasp::GraspSetup>, after: Option<&crate::grasp::GraspSetup>) -> Vec<String> {
+    let Some(b) = before else { return Vec::new() };
+    b.tasks.iter().flat_map(|(name, t)| IMAGE_SPACE_FIELDS.iter().filter(move |k| t.overrides.contains_key(**k)
+        && !after.and_then(|a| a.tasks.get(name)).is_some_and(|at| at.overrides.contains_key(**k))).map(move |k| format!("{name}.{k}"))).collect()
+}
+
 /// With the feature on: when the stored set's orientation (`old`, None = unknown) is not the new
 /// calibration record `new`, the image-space task overrides go (fix9 3).
 #[cfg(not(target_arch = "wasm32"))]

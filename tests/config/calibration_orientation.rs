@@ -516,6 +516,7 @@ async fn an_apply_drops_task_overrides_of_another_orientation_and_keeps_its_own(
     co::set_gate_for_test(180);
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(180)).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert_eq!(reply["dropped_task_overrides"], json!(["cup.grip_pixel_norm"]), "fix10 5: the reply names what went");
     let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
     assert!(!g.tasks["cup"].overrides.contains_key("grip_pixel_norm"), "{:?}", g.tasks["cup"]);
     assert_eq!(plan(&r, cup()).await.expect("planned").grip_pixel_norm, g.grip_pixel_norm);
@@ -564,3 +565,19 @@ async fn update_setup_follows_the_image_space_rules() {
     assert_eq!(s.image_orientation, Some(0));
     armd::camera_orientation::disable_gate();
 }
+
+#[tokio::test]
+async fn an_apply_at_0_keeps_legacy_task_overrides() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    // a task override written before the record existed (feature off): no orientation recorded
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.7]}}}})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await;
+    assert_eq!((reply["type"].as_str(), reply["dropped_task_overrides"].clone()), (Some("command_ack"), json!([])), "{reply}");
+    // fix10 5: legacy counts as 0° (R2), the first recalibration at 0° keeps the task's aim
+    assert_eq!(plan(&r, grasp_body(json!({"task": "cup"}))).await.expect("planned").grip_pixel_norm, [0.5, 0.7]);
+    co::disable_gate();
+}
+

@@ -1419,7 +1419,9 @@ fn after_state_from_published(
         ..base
     };
     // image-space task overrides of another (or an unknown) orientation do not survive the new record (fix9 3)
-    crate::camera_orientation::keep_overrides_for_record(&mut setup, crate::camera_orientation::record_of(pub_cfg.calibration.as_ref(), pub_cfg.config.grasp.as_ref()), Some(crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())))));
+    // a set without a record counts as 0° (R2): recalibrating at 0° keeps legacy overrides (fix10 5)
+    let new_rec = Some(crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone()))));
+    crate::camera_orientation::keep_overrides_for_record(&mut setup, crate::camera_orientation::record_of(pub_cfg.calibration.as_ref(), pub_cfg.config.grasp.as_ref()).or((new_rec == Some(0)).then_some(0)), new_rec);
     let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
     // a grip point the new camera model cannot place in the image is reset (never the old
@@ -2237,6 +2239,8 @@ async fn run_executor_calibration_txn(
                 "kinematics_correction": pub_after.config.arm_model.correction(),
                 "grasp": pub_after.grasp_setup().map(|s| grasp_fields(&s)),
                 "grasp_revision": pub_after.grasp_setup_revision,
+                // image-space task overrides this transaction dropped ("task.field", fix10 5)
+                "dropped_task_overrides": crate::camera_orientation::dropped_overrides(before.grasp_setup.as_ref(), pub_after.grasp_setup().as_ref()),
                 "durability_confirmed": outcome.durability_confirmed,
             });
             if let Some(warn) = outcome.durability_warning {
