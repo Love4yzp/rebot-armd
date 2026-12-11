@@ -340,23 +340,24 @@ async function opFlow(unlock) {
   // fingertip (CO-D4 R6, codex review 4 C2): every contributing frame carries its JPEG's producer provenance and the set
   // is validated before the tip is solved
   assert.match(html, /const gen = typeof camoFrameGen === 'function' && camoAvail\(\) \? camoFrameGen\(null, r\.headers\) : null;/);
-  assert.equal(G(`const h = { get: (k) => ({ 'x-camera-epoch': '7', 'x-vision-instance-id': 'i2', 'x-vision-frame-seq': '3' })[k] ?? null }; return camoFrameGen(null, h).epoch`), '7', 'X-Camera-Epoch read from the snapshot');
+  assert.equal(G(`const h = { get: (k) => ({ 'x-camera-epoch': '7', 'x-vision-instance-id': 'i2', 'x-vision-frame-seq': '3' })[k] ?? null }; return camoFrameGen(null, h).epoch`), 7, 'X-Camera-Epoch read from the snapshot as a number (armd: u64)');
+  assert.equal(G(`return camoFrameGen(null, { get: (k) => ({ 'x-camera-epoch': 'x7' })[k] ?? null }).epoch`), null, 'non-numeric epoch: absent');
   assert.equal(G(`return camoFrameGen(null, { get: () => null }).epoch`), null);
-  assert.deepEqual(G(`const h = { get: (k) => ({ 'x-camera-epoch': '9', 'x-camera-instance-id': 'i5' })[k] ?? null }; const g = camoFrameGen(null, h); return [g.instance_id, g.epoch]`), ['i5', '9'], 'X-Camera-Instance-Id (armd d9b460e6)');
+  assert.deepEqual(G(`const h = { get: (k) => ({ 'x-camera-epoch': '9', 'x-camera-instance-id': 'i5' })[k] ?? null }; const g = camoFrameGen(null, h); return [g.instance_id, g.epoch]`), ['i5', 9], 'X-Camera-Instance-Id (armd d9b460e6)');
   assert.match(html, /frames\.push\(\{ key: f\.key, points: d\.points, gen: f\.gen \}\)/, 'each frame keeps its own generation');
   assert.match(html, /if \(typeof camoTipFramesOk === 'function' && !camoTipFramesOk\(frames\.map\(\(f\) => f\.gen\)\)\) \{ CWV\.tip = \{ ok: false, why: 'gen' \}/, 'validated before measureTip');
   vm.runInContext(fnSource('camoTipFramesOk'), g);
-  const fg = (i, s, e = 'e7') => ({ instance_id: i, frame_seq: s, rotation_deg: 180, epoch: e });
+  const fg = (i, s, e = 7) => ({ instance_id: i, frame_seq: s, rotation_deg: 180, epoch: e });
   assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i2', 2), fg('i2', 3)])})`), true);
-  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i3', 1, 'e8')])})`), false, 'two camera epochs (restart mid-collection)');
+  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i3', 1, 8)])})`), false, 'two camera epochs (restart mid-collection)');
   assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i2', 2, null)])})`), false, 'a frame without X-Camera-Epoch');
-  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg(null, null, 'e7')])})`), false, 'a frame without the instance (fix 5 F: instance + epoch)');
+  assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg(null, null, 7)])})`), false, 'a frame without the instance (fix 5 F: instance + epoch)');
   assert.equal(G(`return camoTipFramesOk(${JSON.stringify([fg('i2', 1), fg('i3', 2)])})`), false, 'one epoch but two instances');
   assert.equal(G(`return camoTipFramesOk(${JSON.stringify([{ ...fg('i2', 1), rotation_deg: 0 }])})`), false, 'another orientation');
   assert.equal(G(`return camoTipFramesOk([])`), false);
   // apply: every fingertip frame's generation is listed with the views
   assert.deepEqual(G(`CWZ.views = [{ generation: ${JSON.stringify(v1)} }]; CWV.tip = { ok: true }; CWV.tipGens = ${JSON.stringify([fg('i2', 5), fg('i2', 6)])}; const b = camoCaptureBody({}); CWV.tip = null; return b.capture`),
-    { orientation: 180, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', camera_epoch: 'e7', kind: 'snapshot' }] }, 'fingertip snapshots as {instance_id, camera_epoch, kind} (amendment 10), one per epoch');
+    { orientation: 180, generations: [{ instance_id: 'i2', frame_seq: 70 }, { instance_id: 'i2', camera_epoch: 7, kind: 'snapshot' }] }, 'fingertip snapshots as {instance_id, camera_epoch, kind} (amendment 10), one per epoch');
   assert.deepEqual(G(`CWZ.views = [{ generation: { instance_id: null, frame_seq: null, rotation_deg: 180 } }, { generation: ${JSON.stringify({ ...v1 })} }]; CWV.tip = null; return camoCaptureBody({}).capture.generations`), [{ instance_id: null, frame_seq: null }, { instance_id: 'i2', frame_seq: 70 }], 'a sample without provenance is listed as such (armd refuses; no silent filtering)');
   assert.deepEqual(G(`CWZ.views = [{}, { generation: ${JSON.stringify(v1)} }, {}]; CWV.tip = null; return camoCaptureBody({}).capture`),
     { orientation: 180, generations: [{ instance_id: null, frame_seq: null }, { instance_id: 'i2', frame_seq: 70 }, { instance_id: null, frame_seq: null }] }, 'views without any generation field are sent too, one entry each (fix 6)');
@@ -413,7 +414,7 @@ async function opFlow(unlock) {
     const fetch = async () => ({ ok: true, headers: { get: (k) => hdr[k] ?? null } });`, sg);
   const SG = async (c) => JSON.parse(JSON.stringify(await vm.runInContext(c, sg)));
   assert.deepEqual(await SG(`camoSetupGen({ grip_pixel_norm: [0.5, 0.6] })`), { instance_id: 'i2', frame_seq: 12 }, 'fresh detection frame on screen');
-  assert.deepEqual(await SG(`S.detLastReceivedAt = 0; camoSetupGen({ camera_tilt_deg: 10 })`), { instance_id: 'i2', camera_epoch: '8', kind: 'snapshot' }, 'else a snapshot provenance');
+  assert.deepEqual(await SG(`S.detLastReceivedAt = 0; camoSetupGen({ camera_tilt_deg: 10 })`), { instance_id: 'i2', camera_epoch: 8, kind: 'snapshot' }, 'else a snapshot provenance (camera_epoch a number)');
   assert.equal(await SG(`hdr = {}; camoSetupGen({ grip_pixel_norm: [0.5, 0.6] })`), null, 'no provenance: none (armd refuses)');
   assert.equal(await SG(`camoSetupGen({ approach_height_m: 0.1 })`), null, 'not image-space: none');
   pass('calibration: samples carry generation, a change drops views, stale device sessions refused, apply sends the samples\' stamp');

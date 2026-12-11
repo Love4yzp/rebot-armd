@@ -581,7 +581,8 @@ function camoFrameGen(raw, headers) {
     instance_id: inst != null && inst !== '' ? String(inst) : null,
     frame_seq: inst != null && seq != null && Number.isFinite(Number(seq)) ? Number(seq) : null,
     rotation_deg: camoImageDeg(), revision: CAMO.srv ? CAMO.srv.revision : null,
-    ...(headers ? { epoch: epoch != null && epoch !== '' ? String(epoch) : null } : {}),
+    // armd's camera epoch is an unsigned integer on the wire (camera_epoch); a non-numeric header counts as absent
+    ...(headers ? { epoch: epoch != null && /^\d+$/.test(String(epoch)) ? Number(epoch) : null } : {}),
   };
 }
 // fingertip frames of one measurement (every contributing frame, amendment 9): each carries armd's X-Camera-Epoch and
