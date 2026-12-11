@@ -437,7 +437,7 @@ async fn a_setup_with_an_orientation_record_loads_again_and_a_bad_key_keeps_the_
     file["no_such_field"] = json!(1);
     std::fs::write(&path, file.to_string()).unwrap();
     let (s, out) = grasp::load_setup_for_tool(&path, &profile, &cfg.config.active_tool);
-    assert!(matches!(&out, grasp::LoadOutcome::Invalid(e) if e.contains("no_such_field")), "{out:?}");
+    assert!(matches!(&out, grasp::LoadOutcome::Partial(e, d) if e.contains("no_such_field") && d == &vec!["no_such_field".to_string()]), "{out:?}");
     assert_eq!((s.table_z_m, s.grip_pixel_norm, s.image_orientation), (0.031, [0.5, 0.78], Some(180)));
     // the record is armd's: not in a task or a request override
     assert!(s.patched_request(&json!({"image_orientation": 0})).is_err());
@@ -598,3 +598,26 @@ async fn a_profile_equal_task_override_still_binds_the_task_to_its_orientation()
     assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}");
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn startup_sync_keeps_the_fields_a_partly_loaded_setup_file_holds() {
+    // the real startup order: grasp_setup.json, then calibration.json (with its own table height)
+    let dir = tempfile::tempdir().unwrap();
+    let (setup, cal) = (dir.path().join("grasp_setup.json"), dir.path().join("calibration.json"));
+    std::fs::write(&cal, serde_json::to_string(&calib_file(q_tilt(-15.0))).unwrap()).unwrap(); // table_z_m 0.01
+    let start = |text: String| { let (setup, cal) = (setup.clone(), cal.clone()); async move {
+        std::fs::write(&setup, text).unwrap();
+        let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+        grasp::load_into(&sup, &setup).await;
+        calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
+        let g = sup.inner().read().await.grasp_setup().unwrap();
+        g
+    } };
+    // fix10 3: one bad key: the file's table height survives the camera sync
+    let g = start(json!({"table_z_m": 0.031, "no_such_field": 1}).to_string()).await;
+    assert_eq!(g.table_z_m, 0.031);
+    // a file that does not load at all: the sync sets the calibration's table height
+    let g = start("not json".into()).await;
+    assert_eq!(g.table_z_m, 0.01);
+}
+

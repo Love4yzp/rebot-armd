@@ -438,7 +438,7 @@ async fn grasp_tasks_through_the_setup_api_persist_and_reload() {
     let bad = dir.path().join("bad.json");
     std::fs::write(&bad, json!({"grasp_height_m": 0.055, "tasks": {"plain": {"overrides": {"max_grasp_height_m": 0.05}}}}).to_string()).unwrap();
     let (s, outcome) = grasp::load_setup(&bad, &base);
-    assert!(matches!(&outcome, grasp::LoadOutcome::Invalid(e) if e.contains("dropped [\"tasks\"]")), "{outcome:?}");
+    assert!(matches!(&outcome, grasp::LoadOutcome::Partial(e, _) if e.contains("dropped [\"tasks\"]")), "{outcome:?}");
     assert_eq!((s.grasp_height_m, s.tasks.len()), (0.055, 0));
     // `{}` deletes all tasks
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup", json!({"tasks": {}})).await;

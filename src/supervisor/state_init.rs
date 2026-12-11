@@ -391,7 +391,7 @@ impl SupervisorInner {
             zero_check_params: None,
             gripper_calib_revision: 1,
             grasp_setup_revision: 1,
-            grasp_setup_needs_camera_sync: false,
+            grasp_setup_needs_camera_sync: crate::grasp::CameraSync::Nothing,
             defer_zero_check_persist: false,
             prepared_quintics_used: 0,
             tick_phase_mark: None,

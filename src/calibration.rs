@@ -661,7 +661,7 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
             } else {
                 None
             };
-            let candidate_grasp = if inner.grasp_setup_needs_camera_sync {
+            let candidate_grasp = if inner.grasp_setup_needs_camera_sync.wanted() {
                 if let Some(mut setup) = inner.config.grasp.clone() {
                     let arm_ref = candidate_arm_model.as_ref().unwrap_or(&inner.config.arm_model);
                     let tcp_offset = inner.config.tcp_offset;
@@ -676,12 +676,14 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
                     );
                     // persisted intrinsics an older armd accepted (cx 0, ...) must not stop the
                     // start: sync without them, else keep the setup as it is
+                    inner.grasp_setup_needs_camera_sync.keep_loaded(&base, &mut setup); // fields the file loaded stay (fix10 3)
                     match setup.validate() {
                         Ok(()) => Some(setup),
                         Err(e) => {
                             tracing::warn!("calibration.json: grasp setup synced with its intrinsics is invalid ({e}); syncing without the intrinsics");
-                            let mut setup = base;
+                            let mut setup = base.clone();
                             refresh_grasp_setup_camera_fields(&mut setup, None, &mount, file.table_z_m, arm_ref, &tcp_offset);
+                            inner.grasp_setup_needs_camera_sync.keep_loaded(&base, &mut setup);
                             match setup.validate() {
                                 Ok(()) => Some(setup),
                                 Err(e) => {
@@ -712,11 +714,11 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
                     tracing::info!("Kinematic correction loaded from {} (fit {fit})", path.display());
                 }
             }
-            if inner.grasp_setup_needs_camera_sync {
+            if inner.grasp_setup_needs_camera_sync.wanted() {
                 if let Some(setup) = candidate_grasp {
                     inner.set_grasp_setup(setup);
                 }
-                inner.grasp_setup_needs_camera_sync = false;
+                inner.grasp_setup_needs_camera_sync = crate::grasp::CameraSync::Nothing;
             }
             inner.set_calibration(Some(file));
             Ok(())

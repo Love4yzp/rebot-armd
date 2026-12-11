@@ -484,7 +484,43 @@ pub fn setup_path_from_env() -> PathBuf {
 
 /// Result of reading the setup file.
 #[derive(Debug, Clone, PartialEq)]
-pub enum LoadOutcome { Loaded, Missing, Invalid(String) }
+pub enum LoadOutcome {
+    Loaded,
+    Missing,
+    Invalid(String),
+    /// The file did not load as a whole: the other fields loaded, these keys were dropped (fix10 3).
+    Partial(String, Vec<String>),
+}
+
+/// Which camera-derived fields the startup sync from `calibration.json` may write into the
+/// loaded grasp setup ([`crate::calibration::load_into`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum CameraSync {
+    /// The setup came from its file: nothing.
+    #[default]
+    Nothing,
+    /// No (usable) file: all of them.
+    All,
+    /// A partly loaded file: only the dropped ones; a field that loaded is the user's (fix10 3).
+    Only(Vec<String>),
+}
+
+/// Grasp-setup fields the camera calibration sync writes.
+pub const CAMERA_SYNC_FIELDS: [&str; 8] = ["fx_px", "fy_px", "cx_px", "cy_px", "image_size_px", "table_z_m", "camera_tilt_deg", "grip_pixel_norm"];
+
+impl CameraSync {
+    pub fn wanted(&self) -> bool { !matches!(self, Self::Nothing) }
+
+    /// Put back into `synced` every field of `loaded` the sync may not change.
+    pub fn keep_loaded(&self, loaded: &GraspSetup, synced: &mut GraspSetup) {
+        let Self::Only(allowed) = self else { return };
+        let (Ok(Value::Object(src)), Ok(Value::Object(mut dst))) = (serde_json::to_value(loaded), serde_json::to_value(&*synced)) else { return };
+        for k in CAMERA_SYNC_FIELDS.iter().filter(|k| !allowed.iter().any(|a| a == *k)) {
+            match src.get(*k) { Some(v) => { dst.insert((*k).into(), v.clone()); } None => { dst.remove(*k); } }
+        }
+        if let Ok(s) = serde_json::from_value(Value::Object(dst)) { *synced = s; }
+    }
+}
 
 /// Read the persisted setup on top of `base`. A missing file keeps `base`; an unreadable,
 /// malformed or invalid file keeps `base` and reports why (the file is left untouched).
@@ -569,7 +605,9 @@ fn salvage(base: &GraspSetup, value: &Value, why: String) -> (GraspSetup, LoadOu
         });
     }
     if left.is_empty() { return (cur, LoadOutcome::Loaded); }
-    (cur, LoadOutcome::Invalid(format!("{why}; kept the other fields, dropped {left:?}")))
+    if left.len() == obj.len() { return (base.clone(), LoadOutcome::Invalid(why)); } // nothing loaded: whole-file fallback
+    let dropped: Vec<String> = left.iter().map(|k| (*k).clone()).collect();
+    (cur, LoadOutcome::Partial(format!("{why}; kept the other fields, dropped {left:?}"), dropped))
 }
 
 /// Load the persisted setup into the supervisor at startup (logs the outcome).
@@ -577,7 +615,7 @@ pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
     let mut inner = supervisor.inner().write().await;
     let Some(base) = inner.grasp_setup() else { return; };
     let (setup, outcome) = load_setup_for_tool(path, &base, &inner.config.active_tool);
-    let mut needs_camera_sync = false;
+    let mut needs_camera_sync = CameraSync::Nothing;
     match &outcome {
         LoadOutcome::Loaded => {
             tracing::info!("Grasp setup loaded from {}", path.display());
@@ -588,11 +626,16 @@ pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
         }
         LoadOutcome::Missing => {
             tracing::info!("No grasp setup at {}; using defaults", path.display());
-            needs_camera_sync = true;
+            needs_camera_sync = CameraSync::All;
         }
         LoadOutcome::Invalid(e) => {
-            tracing::warn!("Grasp setup file not fully loaded: {e}");
-            needs_camera_sync = true;
+            tracing::warn!("Ignoring grasp setup file: {e}; using defaults");
+            needs_camera_sync = CameraSync::All;
+        }
+        LoadOutcome::Partial(e, dropped) => {
+            tracing::warn!("Grasp setup file partly loaded: {e}");
+            let sync: Vec<String> = dropped.iter().filter(|k| CAMERA_SYNC_FIELDS.contains(&k.as_str())).cloned().collect();
+            if !sync.is_empty() { needs_camera_sync = CameraSync::Only(sync); }
         }
     }
     inner.grasp_setup_needs_camera_sync = needs_camera_sync;

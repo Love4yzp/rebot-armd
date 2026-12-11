@@ -960,7 +960,7 @@ async fn r7_m6_and_m7_startup_sync_atomicity_and_stock_legacy_hover_fingerprint(
         let inner = sup_bad.inner().read().await;
         assert_ne!(inner.config.camera_mount, orig_mount, "M6: the calibrated mount is installed");
         assert_eq!(inner.joint_zero_offsets.len(), orig_dof);
-        assert!(!inner.grasp_setup_needs_camera_sync);
+        assert!(!inner.grasp_setup_needs_camera_sync.wanted());
         assert!(inner.calibration.is_some());
         let g = inner.grasp_setup().unwrap();
         assert!(g.validate().is_ok() && g.fx_px > 10.0, "fx 0 is not synced: {}", g.fx_px);
