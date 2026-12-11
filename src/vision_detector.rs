@@ -503,6 +503,8 @@ struct PendingSwap {
 #[derive(Default)]
 struct VisionUseState {
     measures: usize,
+    /// Camera calibration / image-space setup writes (fix8 5): a camera restart waits for them.
+    camera_setup: usize,
     vision_actions: usize,
     switching: bool,
     /// A camera orientation change restarts rebot-vision (`crate::camera_orientation`).
@@ -513,6 +515,7 @@ struct VisionUseState {
 
 static VISION_USE: Mutex<VisionUseState> = Mutex::new(VisionUseState {
     measures: 0,
+    camera_setup: 0,
     vision_actions: 0,
     switching: false,
     camera_restart: false,
@@ -562,13 +565,14 @@ impl Drop for CameraRestartGuard {
 
 /// Why [`try_begin_camera_restart`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CameraRestartBusy { VisionAction, Measure, Switching, Restarting }
+pub enum CameraRestartBusy { VisionAction, Measure, Switching, Restarting, CameraSetup }
 
 /// Why a camera restart would be refused now, without reserving anything.
 pub fn camera_restart_busy() -> Option<CameraRestartBusy> {
     let st = VISION_USE.lock().unwrap_or_else(|e| e.into_inner());
     if st.vision_actions > 0 { return Some(CameraRestartBusy::VisionAction); }
     if st.measures > 0 { return Some(CameraRestartBusy::Measure); }
+    if st.camera_setup > 0 { return Some(CameraRestartBusy::CameraSetup); }
     if st.switching || st.pending_swap.is_some() { return Some(CameraRestartBusy::Switching); }
     st.camera_restart.then_some(CameraRestartBusy::Restarting)
 }
@@ -579,6 +583,7 @@ pub fn try_begin_camera_restart() -> Result<CameraRestartGuard, CameraRestartBus
     let mut st = VISION_USE.lock().unwrap_or_else(|e| e.into_inner());
     if st.vision_actions > 0 { return Err(CameraRestartBusy::VisionAction); }
     if st.measures > 0 { return Err(CameraRestartBusy::Measure); }
+    if st.camera_setup > 0 { return Err(CameraRestartBusy::CameraSetup); }
     if st.switching || st.pending_swap.is_some() { return Err(CameraRestartBusy::Switching); }
     if st.camera_restart { return Err(CameraRestartBusy::Restarting); }
     st.camera_restart = true;
@@ -804,6 +809,24 @@ pub fn measure_in_flight() -> MeasureGuard {
 
 /// Atomically registers an in-flight depth measurement if no model switch (active or unsettled on
 /// the provider) holds the vision provider, refusing with `409 VISION_BUSY` otherwise.
+/// A camera calibration or image-space setup write in progress: a camera restart (orientation
+/// POST) is refused meanwhile, and the write is refused while a restart runs (fix8 5).
+pub struct CameraSetupGuard(());
+
+impl Drop for CameraSetupGuard {
+    fn drop(&mut self) {
+        let mut st = VISION_USE.lock().unwrap_or_else(|e| e.into_inner());
+        st.camera_setup = st.camera_setup.saturating_sub(1);
+    }
+}
+
+pub fn try_begin_camera_setup() -> Result<CameraSetupGuard, ArmError> {
+    let mut st = VISION_USE.lock().unwrap_or_else(|e| e.into_inner());
+    camera_admission(&st)?;
+    st.camera_setup = st.camera_setup.saturating_add(1);
+    Ok(CameraSetupGuard(()))
+}
+
 pub fn try_begin_measure() -> Result<MeasureGuard, ArmError> {
     let mut st = VISION_USE.lock().unwrap_or_else(|e| e.into_inner());
     if st.switching || st.pending_swap.is_some() {

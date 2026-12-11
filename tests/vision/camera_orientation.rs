@@ -760,6 +760,11 @@ async fn turning_away_from_the_calibration_orientation_is_refused_until_it_is_re
     let (s, v) = r.set(json!(180)).await;
     assert_eq!((s, v["code"].as_str(), v["action_kind"].as_str()), (409, Some("MOTION_BUSY"), Some("measure")), "{v}");
     drop(measuring);
+    // a calibration / setup write in progress holds the same boundary (fix8 5)
+    let writing = armd::vision_detector::try_begin_camera_setup().unwrap();
+    let (s, v) = r.set(json!(180)).await;
+    assert_eq!((s, v["code"].as_str()), (409, Some("CALIBRATION_BUSY")), "{v}");
+    drop(writing);
     let (s, v) = r.set(json!(180)).await;
     assert_eq!((s, v["code"].as_str(), v["retire_path"].as_str()), (409, Some("CALIBRATION_WOULD_BE_RETIRED"), Some("/api/v1/calibration/retire")), "{v}");
     assert_eq!((r.text(), r.vision.restarts()), ("KEEP=1\n".to_string(), 0), "nothing changed");
@@ -775,8 +780,12 @@ async fn turning_away_from_the_calibration_orientation_is_refused_until_it_is_re
     let cdir = tempfile::tempdir().unwrap();
     let r = rig_sup(calibrated(cdir.path(), Some(180)).await, None, OperatorAuth::disabled(), |_| {}).await;
     r.settle().await;
+    r.vision.set(|s| s.hold = true);
     let (s, v) = r.set(json!(180)).await;
     assert_eq!((s, v["state"].as_str()), (202, Some("restarting")), "{v}");
+    // while the camera restarts, a calibration / setup write is refused (fix8 5)
+    assert_eq!(code(armd::vision_detector::try_begin_camera_setup().err().unwrap()), "VISION_UNAVAILABLE");
+    r.vision.release.add_permits(1);
     r.until_state("ready").await;
     co::disable_gate();
 }

@@ -2332,6 +2332,8 @@ pub(crate) async fn apply_executor_with_guard(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let res = async move {
+            // a camera restart (orientation POST) waits for this write and vice versa (fix8 5)
+            let _camera_setup = match crate::vision_detector::try_begin_camera_setup() { Ok(g) => g, Err(e) => { if let Some(g) = existing_guard { g.release().await; } return Err(CalibError::from(e)); } };
             let guard = match existing_guard {
                 Some(g) => g,
                 None => match auth.txn_id {
@@ -2459,6 +2461,8 @@ pub(crate) async fn restore_executor_with_guard(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let res = async move {
+            // a camera restart (orientation POST) waits for this write and vice versa (fix8 5)
+            let _camera_setup = match crate::vision_detector::try_begin_camera_setup() { Ok(g) => g, Err(e) => { if let Some(g) = existing_guard { g.release().await; } return Err(CalibError::from(e)); } };
             let guard = match existing_guard {
                 Some(g) => g,
                 None => match auth.txn_id {
