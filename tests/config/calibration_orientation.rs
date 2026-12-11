@@ -765,3 +765,28 @@ async fn a_cross_tool_restore_of_a_backup_without_camera_calibration_leaves_no_p
     assert!(plan(&r, grasp_body(json!({}))).await.is_ok());
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn a_malformed_calibration_stamp_is_unknown_and_keeps_the_rest_of_the_file() {
+    use armd::camera_orientation as co;
+    let dir = tempfile::tempdir().unwrap();
+    let cal = dir.path().join("calibration.json");
+    let mut file = serde_json::to_value(calib_file(q_tilt(-15.0))).unwrap();
+    file["kinematics"] = kin_value();
+    file["orientation"] = json!("180");
+    std::fs::write(&cal, file.to_string()).unwrap();
+    let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+    calibration::load_into(&sup, &cal, None).await.unwrap();
+    {
+        let inner = sup.inner().read().await;
+        let c = inner.calibration.as_ref().expect("the calibration stays");
+        // fix12 2: the stamp alone is unknown; the hand-eye calibration and the kinematic correction load
+        assert_eq!((c.orientation, c.camera_mount.q_end_cam.is_some(), c.kinematics.is_some()), (Some(co::UNKNOWN_RECORD), true, true));
+    }
+    let mut r = rig_sup(Arc::new(sup), |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    let e = plan(&r, grasp_body(json!({}))).await.unwrap_err();
+    assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}");
+    co::disable_gate();
+}

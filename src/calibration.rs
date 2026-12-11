@@ -103,9 +103,19 @@ pub struct CalibrationFile {
     pub mit_qualification: Option<Value>,
     /// Image orientation (0 / 180) the camera calibration was captured in, written in the same
     /// transaction as the camera calibration (apply; a restored backup brings its own). None =
-    /// a calibration from before 1.6.8 (`crate::camera_orientation::check_calibration`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// a calibration from before 1.6.8 (`crate::camera_orientation::check_calibration`). Decoded on
+    /// its own: a value that is not a number is the unknown record, the rest of the file stays (fix12 2).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_orientation")]
     pub orientation: Option<u16>,
+}
+
+/// `orientation` of calibration.json / a backup manifest: null or absent is no record; a u16 is kept
+/// (0 / 180 known, others unknown); anything else is the unknown record (fix12 2).
+fn lenient_orientation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Null => None,
+        v => Some(v.as_u64().and_then(|r| u16::try_from(r).ok()).unwrap_or(crate::camera_orientation::UNKNOWN_RECORD)),
+    })
 }
 
 /// `calibration.json` `tool`: the fingertip measured with the 4-dot sticker. `tip_end = X · tip_cam`
