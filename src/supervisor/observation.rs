@@ -408,6 +408,7 @@ impl SupervisorInner {
     pub fn current_observation(&self) -> ArmObservation {
         let mut obs = ArmObservation::blank();
         self.fill_observation(self.start_time.elapsed().as_secs_f64(), &mut obs);
+        obs.calibration_revision = Some(self.calibration_revision); // as the off-RT overlay
         obs
     }
 
