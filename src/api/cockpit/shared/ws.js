@@ -115,7 +115,7 @@ function applyObservation(o, fromWs) {
     const armdBusy = presetArmdBusy(st.name, o);
     if (st.name === 'EStop' || st.name === 'Fault' || (!armdBusy && ((st.name === 'Armed' && presetAge > 500) || (presetAge > 1000 && speedsNearZero)))) { S.presetRunning = false; S.preset = null; }
   }
-  if (fromWs && o.detections && !(performance.now() < (S.detHoldUntil || 0))) { S.detections = parseDetections(o.detections, [o.width, o.height]); S.detSource = 'telemetry_ws'; S.detLastReceivedAt = performance.now(); }
+  if (fromWs && o.detections && !(performance.now() < (S.detHoldUntil || 0))) { S.detections = parseDetections(o.detections, [o.width, o.height]); if (typeof camoStampGen === 'function') camoStampGen(S.detections, o.detections); S.detSource = 'telemetry_ws'; S.detLastReceivedAt = performance.now(); }
   if (o.positions.length > GRIP && S.grip == null) S.grip = gripFrac(o.positions[GRIP]);
 }
 // armd restart detection on the first valid observation of each socket: the first boot_id the page sees is the

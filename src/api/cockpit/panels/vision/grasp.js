@@ -122,9 +122,9 @@ function graspVideoPoint(e) {
 }
 $('video-box').addEventListener('click', (e) => {
   if (e.target.closest && e.target.closest('.hud, .grasp-bar, .grasp-pick, .vhint-btn, .depth-panel, .meas-card')) return;
+  if (GR.pickGrip) { gpTap(e); return; } // grip_pick.js: a tap on the stamped picture (or the live video without the feature)
   const pt = graspVideoPoint(e);
   if (!pt) return;
-  if (GR.pickGrip) { graspSetGrip(pt); return; }
   // tap an ArUco marker (or its tag) for its pose HUD; tap it again for the automatic choice
   const mk = aruAt(e.clientX, e.clientY);
   if (mk !== undefined) { ARU.pick = ARU.pick === mk ? null : mk; buzz(10); return; }
@@ -137,6 +137,7 @@ $('video-box').addEventListener('click', (e) => {
   GR.sel = d ? {
     label: d.label, score: d.score, box: [d.x0, d.y0, d.x1, d.y1], seenAt: performance.now(),
     contour: d.contour || null, contourBox: d.contour ? [d.x0, d.y0, d.x1, d.y1] : null, contourAt: d.contour ? performance.now() : 0,
+    gen: (S.detections && S.detections.gen) || null, // camera generation of the frame the box came from
   } : null;
   if (d && !DET.enabled && detHeld()) S.detHoldUntil = performance.now() + 60000;
   if (d) { buzz(10); if (MS.state && MS.state !== 'running') msClose(); }
@@ -151,8 +152,9 @@ function graspIou(a, b) {
 }
 // Follow the selected box across frames: same label, best IoU, or nearest centre within 8 % of the image.
 function graspTrack() {
-  const s = GR.sel;
+  const s = GR.sel, g = S.detections && S.detections.gen; // box and camera generation move together (fix 7: 9)
   if (!s || !S.detections) return;
+  if (g && s.gen && g.instance_id != null && s.gen.instance_id != null && g.instance_id !== s.gen.instance_id) { GR.sel = null; return; } // camera restarted
   const c = [(s.box[0] + s.box[2]) / 2, (s.box[1] + s.box[3]) / 2];
   let best = null, score = 0;
   for (const d of S.detections) {
@@ -162,7 +164,7 @@ function graspTrack() {
     const sc = iou > 0.3 ? 1 + iou : dist < 0.08 ? 1 - dist : 0;
     if (sc > score) { score = sc; best = { b, d }; }
   }
-  if (best) { s.box = best.b; s.score = best.d.score; s.seenAt = performance.now(); }
+  if (best) { s.box = best.b; s.score = best.d.score; s.seenAt = performance.now(); s.gen = g || null; }
 }
 function graspDraw(g, rect, fresh) {
   if (fresh) graspTrack();
@@ -210,6 +212,7 @@ async function graspGo() {
   if (!s || GR.sending) return;
   const inv = graspSelectedInvalid();
   if (inv) { toast(inv.reason, 'err'); renderGrasp(); return; }
+  if (typeof camoRefuse === 'function' && camoRefuse()) return;
   if (!armUi.allows('grasp')) { armRefusal('grasp', armUi.why('grasp')); renderGrasp(); return; } // the button is hidden too
   if (isLocked()) { toast(lockReason(), 'err'); flashLock(); return; }
   if (leaseModalOrPending()) return;
@@ -219,7 +222,7 @@ async function graspGo() {
   try {
     const b = s.box.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000);
     const task = graspTaskCur();
-    const ack = await graspRPC('/api/v1/action/grasp', { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', ...(task ? { task } : { strategy: GR.strategy }) });
+    const ack = await graspRPC('/api/v1/action/grasp', { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', ...(task ? { task } : { strategy: GR.strategy }), ...(typeof camoGenBody === 'function' ? camoGenBody(s.gen) : {}) });
     GR.id = ack.action_id ?? null;
     if (GR.setup == null) graspLoadSetup(true);
   } catch (_) {
@@ -233,7 +236,7 @@ function renderGrasp() {
   if (!run && !graspDetOn() && GR.sel && !GR.sending) GR.sel = null;
   const show = !!(run || (GR.sel && graspDetOn()) || GR.sending);
   bar.hidden = !show || GR.pickGrip;
-  $('grasp-pick').hidden = !GR.pickGrip;
+  $('grasp-pick').hidden = !GR.pickGrip; if (typeof gpBar === 'function') gpBar();
   const gs = $('btn-gset');
   if (gs) gs.hidden = !(GR.supported || (S.caps && S.caps.grasp));
   if (!show) { placeObjCard(null); if (typeof exSyncCtx === 'function') exSyncCtx(); return; }
@@ -267,6 +270,7 @@ function renderGrasp() {
   const mg = $('meas-go');
   mg.hidden = !!run || !measOk;
   mg.disabled = GR.sending || !GR.sel || MS.state === 'running' || MS.state === 'starting';
+  if (typeof camoGateGrasp === 'function') camoGateGrasp(); // mirrored image or camera restarting: grasp and measure off
   if (run) {
     const ph = run.phase || 'start';
     const txt = ph === 'centring' && run.iteration != null && run.error_px != null
@@ -384,11 +388,11 @@ function msOpen() {
   msRender();
 }
 async function msStart() {
-  if (MS.state !== 'confirm' || !MS.sel) return;
+  if (MS.state !== 'confirm' || !MS.sel || (typeof camoRefuse === 'function' && camoRefuse())) return;
   MS.state = 'starting'; msRender();
   const b = MS.sel.box.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000);
   try {
-    const ack = await commandRPC('/api/v1/action/measure_multiview', { ...MS_REQ, label: MS.sel.label, target: { box_norm: b } }, true, 5000);
+    const ack = await commandRPC('/api/v1/action/measure_multiview', { ...MS_REQ, label: MS.sel.label, target: { box_norm: b }, ...(typeof camoGenBody === 'function' ? camoGenBody(MS.sel.gen) : {}) }, true, 5000);
     MS.id = ack.action_id ?? null; MS.state = 'running'; MS.phase = ''; MS.progress = 0;
   } catch (e) {
     if (isCancelledErr(e)) { MS.state = 'confirm'; msRender(); return; }
@@ -400,7 +404,7 @@ async function msStart() {
 async function msQuick() {
   if (!MS.sel) return;
   try {
-    const d = await api('/api/v1/grasp/measure', { label: MS.sel.label }, { quiet: true });
+    const d = await api('/api/v1/grasp/measure', { label: MS.sel.label, ...(typeof camoGenBody === 'function' ? camoGenBody(MS.sel.gen) : {}) }, { quiet: true });
     const dets = (d && d.detections) || [];
     const iou = (a, b) => { const x = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])), y = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1])), i = x * y;
       return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i || 1); };
@@ -444,7 +448,7 @@ function gsetRender(status) {
   $('gset-grip-pick').hidden = cd;
   for (const [id, v] of [['gset-approach', s && mm(s.approach_height_m)], ['gset-grasp', s && mm(s.grasp_height_m)], ['gset-tilt', s && tilt1(s.camera_tilt_deg)]]) {
     const el = $(id);
-    if (document.activeElement !== el) { el.value = v == null ? '' : String(v); if (id === 'gset-tilt') GR.tiltEdited = false; }
+    if (document.activeElement !== el) { el.value = v == null ? '' : String(v); if (id === 'gset-tilt') { GR.tiltEdited = false; GR.tiltBind = null; } }
     el.disabled = !s;
   }
   for (const id of ['gset-table-tcp', 'gset-grip-pick', 'gset-save']) $(id).disabled = !s;
@@ -470,9 +474,11 @@ async function graspLoadSetup(quiet) {
     if (!quiet) gsetRender(t('gset.err', { e: e.message }));
   }
 }
-async function gsetWrite(patch) {
+// bound: the generation of the view an image-space field was entered in (grip_pick.js); never stamped at save time
+async function gsetWrite(patch, bound) {
   try {
-    const body = GR.rev != null ? { ...patch, expected_revision: GR.rev } : patch;
+    const gen = bound ?? null;
+    const body = { ...patch, ...(GR.rev != null ? { expected_revision: GR.rev } : {}), ...(gen ? { generation: gen } : {}) };
     const ack = await graspRPC('/api/v1/grasp/setup', body);
     if (ack.setup) GR.setup = ack.setup;
     if (typeof ack.revision === 'number') GR.rev = ack.revision;
@@ -493,26 +499,19 @@ function gsetOpen(open) {
   $('gset').hidden = !open;
   if (open) { gsetRender(); graspLoadSetup(false); $('gset-close').focus({ preventScroll: true }); }
 }
-function graspSetGrip(pt) {
-  GR.pickGrip = false;
-  renderGrasp();
-  gsetWrite({ grip_pixel_norm: pt.map((v) => Math.round(v * 10000) / 10000) }).finally(() => gsetOpen(true));
-}
 $('btn-gset').addEventListener('click', () => gsetOpen(true));
 $('gset-close').addEventListener('click', () => gsetOpen(false));
 $('gset').addEventListener('click', (e) => { if (e.target === e.currentTarget) gsetOpen(false); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('gset').hidden) gsetOpen(false); });
 $('gset-reload').addEventListener('click', () => graspLoadSetup(false));
 $('gset-table-tcp').addEventListener('click', () => gsetWrite({ table_z_from_tcp: true }));
-$('gset-grip-pick').addEventListener('click', () => { gsetOpen(false); GR.pickGrip = true; renderGrasp(); });
-$('grasp-pick-x').addEventListener('click', () => { GR.pickGrip = false; renderGrasp(); gsetOpen(true); });
-$('gset-tilt').addEventListener('input', () => { GR.tiltEdited = true; });
+$('gset-tilt').addEventListener('input', () => { if (!GR.tiltEdited) gpEditBegin(); GR.tiltEdited = true; }); // the view the tilt is entered in (grip_pick.js)
 $('gset-save').addEventListener('click', () => {
   const a = Number($('gset-approach').value), g = Number($('gset-grasp').value), tl = Number($('gset-tilt').value);
   if (![a, g, tl].every(Number.isFinite) || $('gset-approach').value === '' || $('gset-grasp').value === '' || $('gset-tilt').value === '') { gsetRender(t('gset.bad')); return; }
   const patch = { approach_height_m: a / 1000, grasp_height_m: g / 1000 };
   if (GR.tiltEdited) patch.camera_tilt_deg = tl;
-  gsetWrite(patch);
+  gpEditSave(patch);
 });
 i18nHooks.push(() => { renderGrasp(); if (!$('gset').hidden) gsetRender(); });
 graspLoadSetup(true);

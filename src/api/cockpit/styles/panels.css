@@ -233,7 +233,7 @@ body.ui-simple .tch-bar { position: fixed; z-index: 190; top: 8px; left: 50%; tr
   .meas-card { left: 8px; right: 8px; bottom: calc(8px + env(safe-area-inset-bottom)); width: auto; max-height: 62dvh; }
 }
 .grasp-acts .grasp-stop { color: #fff; background: var(--sc-estop); border-color: var(--sc-estop); }
-.grasp-pick { position: absolute; left: 50%; top: 52px; transform: translateX(-50%); z-index: 5; display: flex; align-items: center; gap: 10px; width: max-content; max-width: calc(100% - 24px);
+.grasp-pick { position: absolute; left: 50%; top: 52px; transform: translateX(-50%); z-index: 5; display: flex; align-items: center; gap: 10px; width: max-content; max-width: min(520px, calc(100% - 24px));
   padding: 6px 6px 6px 12px; border-radius: 16px; font-size: 13px; font-weight: 500; color: var(--sc-status-warning-fg); background: rgba(255,247,230,0.95); border: 1px solid #ffd591; box-shadow: 0 4px 14px rgba(0,0,0,0.12); }
 .grasp-pick .btn { min-height: 34px; padding: 0 12px; flex-shrink: 0; }
 .det-btn.det-gset::before { background: var(--sc-color-primary); border-radius: 2px; transform: rotate(45deg); }

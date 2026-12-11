@@ -89,6 +89,7 @@ function frame(ts) {
   setText($('lock-txt'), lockReason());
   renderGc();
   renderCollision(live, ts);
+  if (typeof renderCamo === 'function') renderCamo();
   renderMotorSettings();
   renderMsDrawer();
 
@@ -199,7 +200,9 @@ function frame(ts) {
   const simple = S.ui === 'simple';
   // simple mode: one camera chip, live + rate + latency (expert: separate #vstat chip)
   const camStat = V.mode === 'mjpeg' ? '' : ` · ${V.fps == null ? '--' : V.fps} fps · ${V.lat == null ? '--' : Math.round(V.lat)} ms`;
-  if (V.playing) { setText(cam, simple ? t('v.live') + camStat : t('v.live') + ' · ' + (MODE_LABEL[V.mode] || '')); setCls(cam, 'sc-status-badge is-ok'); }
+  const camo = typeof camoChip === 'function' ? camoChip() : null; // camera restarting / no image after an orientation change
+  if (camo) { setText(cam, camo[0]); setCls(cam, 'sc-status-badge ' + camo[1]); }
+  else if (V.playing) { setText(cam, simple ? t('v.live') + camStat : t('v.live') + ' · ' + (MODE_LABEL[V.mode] || '')); setCls(cam, 'sc-status-badge is-ok'); }
   else { setText(cam, t('v.chip.connecting')); setCls(cam, 'sc-status-badge is-warn'); }
   const vs = $('vstat');
   vs.hidden = !V.playing || (V.mode === 'mjpeg' && simple);
