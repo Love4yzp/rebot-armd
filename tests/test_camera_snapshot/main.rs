@@ -158,3 +158,30 @@ async fn http_detection_source_gray_negotiation_and_strict_fetch() {
     assert_eq!((v6_gray.img.w, v6_gray.img.h), (640, 360));
     assert!(v6_gray.fetch_ms >= 0.0 && v6_gray.fetch_ms.is_finite());
 }
+
+/// fix8 3: a /results message of rebot-vision carries the frame's instance_id and frame_seq; armd's
+/// detection WS proxy passes them to the cockpit unchanged.
+#[tokio::test]
+async fn detection_ws_proxy_passes_the_frame_generation() {
+    use futures_util::{SinkExt, StreamExt};
+    let producer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = format!("ws://{}/results", producer.local_addr().unwrap());
+    let msg = r#"{"width":640,"height":360,"boxes":[],"mode":"yolo","markers":[],"instance_id":"rv-7f3a","frame_seq":42}"#;
+    tokio::spawn(async move {
+        let (s, _) = producer.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        for _ in 0..20 { if ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.into())).await.is_err() { break; } tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+    });
+    let router = create_router_with_detector(Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm())), DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), armd::OperatorAuth::disabled())
+        .layer(axum::Extension(armd::api::proxy::DetectionWsUpstream(up)));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap(); });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/detection/ws")).await.unwrap();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) = ws.next().await { return serde_json::from_str::<serde_json::Value>(&t).unwrap(); }
+        }
+    }).await.expect("a relayed message");
+    assert_eq!((got["instance_id"].as_str(), got["frame_seq"].as_u64()), (Some("rv-7f3a"), Some(42)), "{got}");
+}
