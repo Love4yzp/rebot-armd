@@ -476,7 +476,8 @@ async function graspLoadSetup(quiet) {
 }
 async function gsetWrite(patch) {
   try {
-    const body = GR.rev != null ? { ...patch, expected_revision: GR.rev } : patch;
+    const gen = typeof camoSetupGen === 'function' ? await camoSetupGen(patch) : null; // image-space fields: the frame shown (fix 8: 11)
+    const body = { ...patch, ...(GR.rev != null ? { expected_revision: GR.rev } : {}), ...(gen ? { generation: gen } : {}) };
     const ack = await graspRPC('/api/v1/grasp/setup', body);
     if (ack.setup) GR.setup = ack.setup;
     if (typeof ack.revision === 'number') GR.rev = ack.revision;

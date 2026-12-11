@@ -592,6 +592,21 @@ function camoGenBody(gen) {
   if (!camoAvail() || !gen || gen.instance_id == null) return {}; // no provenance: untagged (armd's rule decides)
   return { generation: { instance_id: gen.instance_id, frame_seq: gen.frame_seq } };
 }
+// image-space grasp-setup writes (grip point, principal point, camera tilt) carry the generation of the frame shown
+// (amendment 10): the detection frame on screen when it is fresh, else a camera snapshot's armd headers; none without
+// provenance (armd refuses)
+const CAMO_SETUP_KEYS = ['grip_pixel_norm', 'cx_px', 'cy_px', 'camera_tilt_deg'];
+async function camoSetupGen(patch) {
+  if (!camoAvail() || !patch || !CAMO_SETUP_KEYS.some((k) => k in patch)) return null;
+  const d = S.detections && S.detections.gen, fresh = S.detLastReceivedAt && performance.now() - S.detLastReceivedAt < 1500;
+  if (d && fresh && d.instance_id != null && d.frame_seq != null) return { instance_id: d.instance_id, frame_seq: d.frame_seq };
+  try {
+    const r = await fetch('/api/v1/camera/snapshot', { cache: 'no-store' });
+    const g = camoFrameGen(null, r.headers);
+    if (r.ok && g.instance_id != null && g.epoch != null) return { instance_id: g.instance_id, camera_epoch: g.epoch, kind: 'snapshot' };
+  } catch (_) {}
+  return null;
+}
 // armd refused a box because the camera restarted since that frame: drop the selection, the user detects again
 function camoGenChanged() {
   GR.sel = null;
