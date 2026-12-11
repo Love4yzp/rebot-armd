@@ -651,6 +651,41 @@ async fn the_calibration_revision_moves_with_each_apply_in_observation_and_schem
     assert!(o4 > o3 && s4 == o4, "{o4} {s4}");
 }
 
+/// fix14 (Fable backlog 1): a feature-off cross-tool restore whose camera cannot place the live
+/// grip point marks the setup unknown instead of planning that point under the backup's record.
+#[tokio::test]
+async fn a_feature_off_cross_tool_restore_with_an_unplaceable_grip_point_is_unknown() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    let apply = |q, rot: u16| { let mut b = apply_body_q(false, q); b["capture"] = json!({"orientation": rot, "generations": [{"instance_id": "sim", "frame_seq": 1}]}); b };
+    // a v8 calibration at 0° (its camera does not see the jaws), then one at 180° whose backup holds it
+    co::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply(v8_q(), 0)).await["type"], "command_ack");
+    co::set_gate_for_test(180);
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply(q_tilt(-15.0), 180)).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    let backup = std::path::PathBuf::from(reply["backup"].as_str().unwrap());
+    let grip180 = r.sup.published_config().await.unwrap().grasp_setup().unwrap().grip_pixel_norm;
+    // the feature off: a cross-tool restore of the 0° backup keeps the 180° grip point
+    co::disable_gate();
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(backup.join("manifest.json")).unwrap()).unwrap();
+    m["tool_id"] = json!("another-tool");
+    m["tool_config_digest"] = json!("v1:another");
+    std::fs::write(backup.join("manifest.json"), m.to_string()).unwrap();
+    let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": backup.file_name().unwrap().to_str().unwrap()})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    assert_eq!(g.grip_pixel_norm, grip180, "feature off keeps the grip point (1.6.7)");
+    // on again at 0°: not planned with the 180° grip point
+    co::set_gate_for_test(0);
+    match plan(&r, grasp_body(json!({}))).await {
+        Ok(s) => assert_ne!(s.grip_pixel_norm, grip180, "the 180° grip point was planned with"),
+        Err(e) => assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}"),
+    }
+    co::disable_gate();
+}
+
 #[tokio::test]
 async fn retire_without_hand_eye_calibration_keeps_the_touched_table_height() {
     use armd::camera_orientation as co;

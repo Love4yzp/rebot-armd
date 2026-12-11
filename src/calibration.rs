@@ -2681,7 +2681,7 @@ pub(crate) async fn restore_executor_with_guard(
                             let d = crate::camera_orientation::reset_image_space_to_profile(&mut live_b);
                             target.dropped_overrides.get_or_insert_with(Vec::new).extend(d);
                         } else if !placed { live_b.grip_pixel_norm = [0.5, 0.5]; } // as an apply does (fix10 1)
-                    }
+                    } else if !placed { live_b.image_orientation = Some(crate::camera_orientation::UNKNOWN_RECORD); } // kept grip point: unknown (fix14)
                     if let Err(e) = live_b.validate() {
                         guard.release().await;
                         return Err(CalibError::invalid(format!(
