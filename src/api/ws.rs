@@ -97,7 +97,7 @@ pub use test_hooks::{
     TEST_LEASE_GRANTED_DELAY_MS,
     TEST_DEFERRED_ACK_DELAY_MS,
     test_ws_connection_id_for_supervisor,
-    set_test_ws_blocking_plan_paused, set_test_ws_before_action_submit,
+    set_test_ws_blocking_plan_paused, set_test_ws_before_action_submit, maybe_before_action_submit,
     test_ws_blocking_plan_blocked_count,
     set_test_ws_worker_before_lock_paused,
     test_ws_worker_before_lock_blocked_count,

@@ -464,6 +464,7 @@ async fn begin_executor_inner(
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
 ) -> Result<((u64, f64, String), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::requests::actions::{ActionStamp, DEFAULT_ACTION_DEADLINE};
+    #[cfg(any(test, feature = "testing"))] crate::api::ws::maybe_before_action_submit(); // camera changes after admission (tests)
     let handle = sup.executor_handle().ok_or_else(|| ArmError::Rejected {
         status: 503,
         code: "EXECUTOR_UNAVAILABLE".into(),

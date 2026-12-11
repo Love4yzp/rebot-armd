@@ -271,7 +271,7 @@ pub fn set_test_ws_before_action_submit(hook: Option<Arc<dyn Fn() + Send + Sync>
     *TEST_WS_BEFORE_ACTION_SUBMIT.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
-pub(super) fn maybe_before_action_submit() {
+pub fn maybe_before_action_submit() {
     let hook = TEST_WS_BEFORE_ACTION_SUBMIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(h) = hook { h(); }
 }
