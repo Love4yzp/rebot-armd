@@ -810,6 +810,7 @@ impl ArmSupervisor {
             obs.tool_io = Some(rt.observation());
         }
         obs.camera_orientation = crate::camera_orientation::observation();
+        obs.calibration_revision = self.published_config.latest_with_gen_if_available().map(|(c, _)| c.calibration_revision);
     }
 
     /// The current observation, without the supervisor lock while the control loop runs
@@ -1160,6 +1161,7 @@ impl ArmSupervisor {
                     if let Some((pub_cfg, _)) = self.published_config.latest_with_gen_if_available() {
                         schema.kinematics_correction = pub_cfg.config.arm_model.correction().copied();
                         schema.camera_mount = pub_cfg.config.camera_mount.clone();
+                        schema.calibration_revision = pub_cfg.calibration_revision;
                         schema.workspace = pub_cfg.config.workspace.clone();
                         schema.gripper_policy = pub_cfg.config.gripper_policy.clone();
                     }

@@ -609,6 +609,48 @@ fn an_unknown_record_refusal_names_the_cause_neutrally() {
     co::disable_gate();
 }
 
+/// fix14: the committed calibration revision is in the observation and the schema (next to the
+/// camera mount it belongs to), with and without the feature; a second apply with another
+/// quaternion at the same orientation moves it.
+#[tokio::test]
+async fn the_calibration_revision_moves_with_each_apply_in_observation_and_schema() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest): retire route
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    let cap = json!({"orientation": 0, "generations": [{"instance_id": "sim", "frame_seq": 1}]});
+    let apply = |q| { let mut b = apply_body_q(false, q); b["capture"] = cap.clone(); b };
+    let revs = |r: &Rig| {
+        let sup = r.sup.clone();
+        async move {
+            let obs = serde_json::to_value(sup.observation().await.unwrap()).unwrap();
+            let schema = serde_json::to_value(sup.schema().await.unwrap()).unwrap();
+            (obs["calibration_revision"].as_u64().expect("observation calibration_revision"),
+             schema["calibration_revision"].as_u64().expect("schema calibration_revision"),
+             schema["camera_mount"]["q_end_cam"].clone())
+        }
+    };
+    let (o0, s0, _) = revs(&r).await;
+    assert_eq!(o0, s0);
+    co::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply(q_tilt(-15.0))).await["type"], "command_ack");
+    let (o1, s1, m1) = revs(&r).await;
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply(q_tilt(-20.0))).await["type"], "command_ack");
+    let (o2, s2, m2) = revs(&r).await;
+    assert!(o0 < o1 && o1 < o2, "{o0} {o1} {o2}");
+    assert_eq!((s1, s2), (o1, o2), "the schema's mount is of the observed revision");
+    assert_ne!(m1, m2);
+    // a retire moves it as well
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({})).await["type"], "command_ack");
+    let (o3, s3, _) = revs(&r).await;
+    assert!(o3 > o2 && s3 == o3, "{o3} {s3}");
+    // without the feature too
+    co::disable_gate();
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_body_q(false, q_tilt(-25.0))).await["type"], "command_ack");
+    let (o4, s4, _) = revs(&r).await;
+    assert!(o4 > o3 && s4 == o4, "{o4} {s4}");
+}
+
 #[tokio::test]
 async fn retire_without_hand_eye_calibration_keeps_the_touched_table_height() {
     use armd::camera_orientation as co;

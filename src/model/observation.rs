@@ -268,6 +268,12 @@ pub struct ArmObservation {
     /// field names); attached off-RT, omitted without the orientation service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_orientation: Option<crate::camera_orientation::CameraOrientationObs>,
+    /// Revision of the committed calibration (bumps on every calibration apply, restore, retire
+    /// and joint-zero commit; the schema's `calibration_revision` is the one its `camera_mount`
+    /// belongs to). Attached off-RT from the published config, with or without the camera
+    /// orientation feature; omitted while no published config is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_revision: Option<u64>,
     /// Reason the lease watchdog held position instead of starting a park (for example
     /// `"configuration reconciliation active"` or `"configuration hold active"`),
     /// cleared on fault clear or subsequent park; omitted when null.
@@ -360,7 +366,7 @@ impl ArmObservation {
             action: None, previous_action: None, control_mode: ControlMode::default(), gravity_comp: GravityCompObservation::default(),
             driver_range_check: None, lease_holder: None, motion_limit: None, workspace_violation: None, motor_errors: Vec::new(),
             fault: None, faults: crate::safety::FaultCodeList::empty(), residual_torques: None, collision: None, power: None, gripper_zero: None, tcp: None, gripper: None,
-            loads: None, policy: None, tool_io: None, camera_orientation: None, watchdog_park_blocked_reason: None, safety_log_dropped: 0,
+            loads: None, policy: None, tool_io: None, camera_orientation: None, calibration_revision: None, watchdog_park_blocked_reason: None, safety_log_dropped: 0,
             effective_owner: EffectiveOwner::Legacy,
             owner_reason: OwnerReason::Default,
             motor_settings: None,
@@ -524,4 +530,4 @@ impl ArmObservation {
     }
 }
 
-crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, model_rev, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, stop_generation, jog_gen, jog_cause, jog_echo, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, faults, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, tool_io, camera_orientation, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });
+crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, model_rev, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, stop_generation, jog_gen, jog_cause, jog_echo, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, faults, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, tool_io, camera_orientation, calibration_revision, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });
