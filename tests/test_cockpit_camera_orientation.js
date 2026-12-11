@@ -405,7 +405,8 @@ async function opFlow(unlock) {
   assert.deepEqual(sent.body.generation, { instance_id: 'i2', frame_seq: 41 }, 'confirm hover body carries CWV.base generation');
   assert.equal(JSON.parse(vm.runInContext('JSON.stringify(CWV.confirmJob)', cf)).id, 'j1');
   // fix 8 (11): image-space setup writes carry the generation of the frame shown
-  assert.match(html, /const gen = bound !== undefined \? bound : typeof camoSetupGen === 'function' \? await camoSetupGen\(patch\) : null;/);
+  assert.match(html, /const gen = bound \?\? null;/, 'no stamp at save time (fix 11: 7)');
+  assert.equal((html.match(/camoSetupGen\(/g) || []).length, 2, 'camoSetupGen: its definition and the edit-start capture only');
   const sg = vm.createContext({ console, performance, JSON });
   vm.runInContext(`${['camoDeg', 'camoFrameGen', 'camoSetupGen'].map(fnSource).join('\n')} ${constSource('CAMO_SETUP_KEYS')}
     var avail = true; const camoAvail = () => avail; const camoImageDeg = () => 180; var CAMO = { srv: { revision: 3 } };
@@ -655,10 +656,62 @@ async function opFlow(unlock) {
     assert.equal(vm.runInContext(`camoDroppedText({ dropped_task_overrides: ['cup.grip_pixel_norm', 'box.cx_px'] })`, dc), ' camo.dropped:cup.grip_pixel_norm, box.cx_px');
     assert.equal(vm.runInContext(`camoDroppedText({ dropped_task_overrides: [] })`, dc), '', 'empty: nothing');
     assert.equal(vm.runInContext(`camoDroppedText({})`, dc), '', 'older armd: nothing');
-    assert.match(html, /cwSetStatus\(t\('cw\.app\.ok'\) \+ \(typeof camoDroppedText === 'function' \? camoDroppedText\(CWZ\.applied\) : ''\), 'ok'\);/);
-    assert.match(html, /cwSetStatus\(t\('cw\.app\.restored', \{ b: name \}\) \+ \(typeof camoDroppedText === 'function' \? camoDroppedText\(r\) : ''\), 'ok'\);/);
+    assert.match(html, /cwSetStatus\(t\('cw\.app\.ok'\) \+ cwDropped\(\), 'ok'\);/);
+    assert.match(html, /cwSetStatus\(t\('cw\.app\.restored', \{ b: name \}\) \+ cwDropped\(r\), 'ok'\);/);
     pass('fix 10: apply / restore success names dropped_task_overrides when non-empty');
   }
+  // fix 11 (7): an image-space edit (tilt) is bound to the view it was entered in; a stale edit is not sent
+  {
+    const te = vm.createContext({ console, JSON, Promise });
+    vm.runInContext(`${['gpEditBegin', 'gpEditStale', 'gpEditSave'].map(fnSource).join('\n')}
+      var avail = true, key = 'k1', ready = true, sent = [], rendered = [], captures = 0, genNow = { instance_id: 'i3', frame_seq: 40 };
+      var GR = { tiltEdited: false, tiltBind: null };
+      const el = { blur() {} }, gsetEl = { hidden: false };
+      const $ = (id) => (id === 'gset' ? gsetEl : el), document = { activeElement: null };
+      const camoAvail = () => avail, camoViewKey = () => key, camoViewReady = () => ready, t = (k) => k;
+      const camoSetupGen = async () => { captures++; return genNow; };
+      const gsetRender = (m) => { rendered.push(m); };
+      const gsetWrite = async (patch, gen) => { sent.push({ patch, gen }); return true; };
+      const edit = () => { if (!GR.tiltEdited) gpEditBegin(); GR.tiltEdited = true; };`, te);
+    const T = (c) => vm.runInContext(c, te);
+    const TJ = (c) => JSON.parse(JSON.stringify(T(c)));
+    // entered and saved in the same view: sent with the generation captured at edit time
+    T('edit(); edit()'); assert.equal(T('captures'), 1, 'captured once, when the edit starts');
+    T("genNow = { instance_id: 'i9', frame_seq: 1 }"); // a later frame on screen: never used
+    assert.equal(await T('gpEditSave({ approach_height_m: 0.1, camera_tilt_deg: 12 })'), true);
+    assert.deepEqual(TJ('sent'), [{ patch: { approach_height_m: 0.1, camera_tilt_deg: 12 }, gen: { instance_id: 'i3', frame_seq: 40 } }], 'edit-time generation, not the later frame');
+    // stale tilt edit: the view changed between entering and saving -> not sent, the stored tilt shown again
+    T("sent.length = 0; GR.tiltEdited = false; genNow = { instance_id: 'i3', frame_seq: 41 }; edit()");
+    assert.deepEqual(JSON.parse(JSON.stringify(await T('GR.tiltBind'))), { gen: { instance_id: 'i3', frame_seq: 41 }, view: 'k1' }, 'bound at edit time');
+    T("key = 'k2'"); // the view changes after the capture, before the save
+    assert.equal(await T('gpEditSave({ approach_height_m: 0.1, camera_tilt_deg: 30 })'), false);
+    assert.equal(T('sent.length'), 0, 'stale tilt edit not sent');
+    assert.deepEqual(TJ('rendered'), ['gset.tilt.stale'], 'asks to enter it again'); assert.equal(T('GR.tiltEdited'), false);
+    // view changes while the edit-start capture is in flight: no binding
+    T("rendered.length = 0; let res; GR.tiltEdited = false; key = 'k3'; edit(); key = 'k4'");
+    assert.equal(await T('gpEditSave({ camera_tilt_deg: 5 })'), false); assert.equal(T('sent.length'), 0);
+    // entered while the image was not ready: no binding, not sent
+    T("key = 'k5'; ready = false; GR.tiltEdited = false; edit(); ready = true");
+    assert.equal(await T('gpEditSave({ camera_tilt_deg: 5 })'), false); assert.equal(T('sent.length'), 0);
+    // not image-space, or the capability off: written as before (unbound)
+    assert.equal(await T('gpEditSave({ approach_height_m: 0.2 })'), true);
+    T('avail = false'); assert.equal(await T('gpEditSave({ camera_tilt_deg: 7 })'), true);
+    assert.deepEqual(TJ('sent.map((x) => x.gen ?? null)'), [null, null]);
+    // camoViewChanged drops a pending tilt edit
+    assert.match(html, /if \(typeof GR !== 'undefined' && GR\.tiltEdited && typeof gpEditStale === 'function'\) gpEditStale\(\);/);
+    assert.match(html, /\$\('gset-tilt'\)\.addEventListener\('input', \(\) => \{ if \(!GR\.tiltEdited\) gpEditBegin\(\); GR\.tiltEdited = true; \}\);/);
+    assert.match(html, /if \(GR\.tiltEdited\) patch\.camera_tilt_deg = tl;\n  gpEditSave\(patch\);/);
+    pass('fix 11 (7): tilt edit bound to the view it was entered in; a stale tilt edit is not sent');
+  }
+  // fix 11 (8): the dropped-overrides text stays next to the read-back warning
+  assert.match(html, /if \(!ok\) cwSetStatus\(t\('cw\.app\.readback'\) \+ cwDropped\(\), 'warn'\);/);
+  assert.match(html, /CWZ\.readback = \{ ok: false \}; cwSetStatus\(t\('cw\.app\.readback'\) \+ cwDropped\(\), 'warn'\);/);
+  {
+    const dw = vm.createContext({ JSON });
+    vm.runInContext(`${fnSource('camoDroppedText')} ${fnSource('cwDropped')} const t = (k, p) => k + (p ? ':' + p.l : ''); var CWZ = { applied: { dropped_task_overrides: ['cup.camera_tilt_deg'] } };`, dw);
+    assert.equal(vm.runInContext(`t('cw.app.readback') + cwDropped()`, dw), 'cw.app.readback camo.dropped:cup.camera_tilt_deg');
+  }
+  pass('fix 11 (8): read-back warning keeps the dropped-overrides text');
   // fix 9 (9): wizard mismatch text: ArUco poses off only with stamped intrinsics
   {
     const wz = vm.createContext({ console, JSON });
