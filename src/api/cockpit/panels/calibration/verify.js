@@ -259,7 +259,7 @@ async function cwvStart(confirm = false, resume = null) {
       const cp = CWZ.CW.planHover({ Tbb: CWV.plan.Tbb, X, tipCam: CWV.tool.tip_cam_m, edgeToLow: CWV.edge, ch, kCand, kLive, q0: CWV.base.q, K, board: cwBoard(), lo, hi, tableZ: CWV.eval.table_z_m, physicalContactEnd: S.physicalContactEnd, thickness: CWZ.thickMm / 1000, plan: { ...CWZ.CW.HOVER_PLAN, count: 2, minCount: 1 } });
       if (!cp.points.length) throw Object.assign(new Error(t('cw.hov.why.reach')), { code: 'PLAN' });
       CWV.confirmPlan = cp;
-      body = cwvBody(cp.points, b.generation);
+      body = cwvBody(cp.points); // the plan's board capture (CWV.base) (fix 8: 9)
     } else body = cwvBody(CWV.plan.points);
     if (!isControlSnapValid(snap)) throw cancelledError();
     cwvGripCheck();
