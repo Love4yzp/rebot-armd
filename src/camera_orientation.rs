@@ -261,9 +261,11 @@ pub struct CalibrationInfo {
 /// image-space task override (fix8 1): an orientation check covers all of them (fix5 G).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn calibration_present(cal: Option<&crate::calibration::CalibrationFile>, grasp: Option<&crate::grasp::GraspSetup>) -> bool {
-    let profile_grip = PROFILE_GRIP.read().unwrap_or_else(|e| e.into_inner()).unwrap_or(crate::grasp::GraspSetup::default().grip_pixel_norm);
+    let (profile_grip, profile_tilt) = PROFILE_GRIP.read().unwrap_or_else(|e| e.into_inner()).unwrap_or((crate::grasp::GraspSetup::default().grip_pixel_norm, None));
     cal.is_some_and(|c| c.camera_mount.q_end_cam.is_some() || c.intrinsics.is_some())
         || grasp.is_some_and(|g| g.cx_px.is_some() || g.cy_px.is_some() || g.grip_pixel_norm.iter().zip(profile_grip).any(|(a, b)| (a - b).abs() > 1e-6)
+            // an off-profile camera tilt was set in an image (fix9 2)
+            || profile_tilt.is_some_and(|t| (g.camera_tilt_deg - t).abs() > 1e-3)
             || g.tasks.values().any(|t| IMAGE_SPACE_FIELDS.iter().any(|k| t.overrides.contains_key(*k))))
 }
 
@@ -284,11 +286,14 @@ pub fn check_setup(view: &CamView, cal: Option<&crate::calibration::CalibrationF
     check_calibration(view, record_of(cal, grasp), calibration_present(cal, grasp))
 }
 
-/// The profile's grasp-setup grip point (set when the supervisor is built; [`calibration_present`]).
-static PROFILE_GRIP: RwLock<Option<[f64; 2]>> = RwLock::new(None);
+/// The profile's grasp-setup grip point and camera tilt (set when the supervisor is built;
+/// [`calibration_present`]).
+static PROFILE_GRIP: RwLock<Option<([f64; 2], Option<f64>)>> = RwLock::new(None);
 
-/// Record the profile's grip point (supervisor construction).
-pub fn set_profile_grip(p: Option<[f64; 2]>) { *PROFILE_GRIP.write().unwrap_or_else(|e| e.into_inner()) = p; }
+/// Record the profile's grip point and camera-mount tilt (supervisor construction).
+pub fn set_profile_grip(p: Option<[f64; 2]>, tilt_deg: Option<f64>) {
+    *PROFILE_GRIP.write().unwrap_or_else(|e| e.into_inner()) = Some((p.unwrap_or([0.5, 0.5]), tilt_deg)); // [0.5, 0.5]: GraspSetup::default()
+}
 
 /// [`CalibrationInfo`] of a stored calibration (`calibrated`: the snapshot's camera calibration
 /// flag) for an image at `rotation_deg`. A calibration without a record is from before the record

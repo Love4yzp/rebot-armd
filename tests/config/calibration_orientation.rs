@@ -443,3 +443,22 @@ async fn a_setup_with_an_orientation_record_loads_again_and_a_bad_key_keeps_the_
     assert!(s.patched_request(&json!({"image_orientation": 0})).is_err());
     assert!(s.patched(&json!({"tasks": {"cup": {"overrides": {"image_orientation": 0}}}})).is_err());
 }
+
+#[tokio::test]
+async fn a_tilt_only_setup_write_counts_as_camera_calibration() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    let svc = co::Service::new(co::Settings { conf_path: r._dir.path().join("camera.conf"), poll: Duration::from_millis(5), ..co::Settings::default() },
+        Arc::new(StatusPort { instance: Arc::new(1.into()), seq: 0.into(), fail: Arc::default() }));
+    co::install(svc.clone());
+    for _ in 0..20 { svc.monitor_once().await; if co::view().is_ok() { break; } }
+    assert!(!r.sup.published_config().await.unwrap().camera_calibration_present());
+    let tilt = r.sup.published_config().await.unwrap().grasp_setup().unwrap().camera_tilt_deg + 7.0;
+    let w = cmd(&mut r, "/api/v1/grasp/setup", json!({"camera_tilt_deg": tilt, "generation": {"instance_id": "i1", "frame_seq": 2}})).await;
+    assert_eq!(w["type"], "command_ack", "{w}");
+    // fix9 2: an off-profile tilt is camera calibration; the cockpit turn needs a retire
+    assert!(r.sup.published_config().await.unwrap().camera_calibration_present());
+    let e = svc.apply(&r.sup, 180).await.map(|_| ()).expect_err("refused");
+    assert!(format!("{e:?}").contains("CALIBRATION_WOULD_BE_RETIRED"), "{e:?}");
+    co::disable_gate();
+}
