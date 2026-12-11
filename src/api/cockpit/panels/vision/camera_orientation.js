@@ -100,7 +100,7 @@ function camoReduce(m, ev) {
     case 'select': {
       const cur = m.srv ? camoDeg(m.srv.effective) : null;
       m.pending = ev.deg === cur ? null : ev.deg;
-      m.result = null; m.note = null; m.retire = false;
+      m.result = null; m.note = null; m.retire = false; m.notice = null;
       return m;
     }
     case 'cancel': m.pending = null; return m;
@@ -141,7 +141,7 @@ function camoReduce(m, ev) {
         const why = ev.code === 'VISION_BUSY' ? 'vision' : 'other';
         m.result = { kind: 'busy', why, at: now }; m.out.push({ toast: 'busy', why }); return m;
       }
-      if (ev.code === 'CAMERA_CONFIG_DURABILITY_UNKNOWN') { m.result = { kind: 'durability', d: target, at: now, backup: ev.retiredBackup || null }; return m; }
+      if (ev.code === 'CAMERA_CONFIG_DURABILITY_UNKNOWN') { m.result = { kind: 'durability', d: target, at: now, backup: ev.retiredBackup || null }; m.notice = { ...(m.notice || {}), durability: true }; return m; }
       // Restart camera refused: the setting stays saved, the failure box stays with the reason
       if (restart) { m.result = { kind: 'failed', code: a.failCode, d: target, from: null, restartErr: ev.code || String(ev.status || 'error') }; return m; }
       m.result = { kind: 'write', e: ev.code || String(ev.status || 'error'), d: target, at: now };
@@ -164,8 +164,8 @@ function camoReduce(m, ev) {
       }
       return m;
     }
-    case 'retired': if (m.apply) m.apply.backup = ev.backup; return m;
-    case 'dismiss': m.result = null; m.note = null; return m;
+    case 'retired': if (m.apply) m.apply.backup = ev.backup; m.notice = { ...(m.notice || {}), backup: ev.backup }; return m;
+    case 'dismiss': m.result = null; m.note = null; m.notice = null; return m;
     default: return m;
   }
 }
@@ -423,7 +423,6 @@ function camoRenderSet(v) {
     const w = camoEl('div', 'tools-warn err'); w.setAttribute('role', 'alert');
     w.append(camoEl('b', '', t(un ? 'camo.err.unavail.t' : 'camo.err.t')), t(un ? 'camo.err.unavail' : 'camo.err.timeout', { d }));
     if (v.restartErr) w.append(camoEl('span', 'camo-rs-err', ' ' + t('camo.err.restart', { e: camoErrText(v.restartErr), d })));
-    if (v.backup) w.append(camoEl('span', 'camo-rs-err', ' ' + t('camo.retired.after', { b: v.backup }))); // the setting is committed, the calibration gone
     ex.appendChild(w);
     const rs = camoBtn(t('camo.restart'), () => camoApply(v.target, { restart: true, failCode: v.code }), 'btn btn-primary', 'camo-restart');
     rs.dataset.op = CAMO_PATH + '/restart';
@@ -454,6 +453,12 @@ function camoRenderSet(v) {
   }
   if (v.state === 'writeFailed' || v.state === 'durability') { st.setAttribute('role', 'alert'); st.removeAttribute('aria-live'); }
   else { st.setAttribute('role', 'status'); st.setAttribute('aria-live', 'polite'); }
+  // the backup id of a retire and an uncertain durability stay visible while the camera restarts or failed (fix 8: 12)
+  const nt = CAMO.notice;
+  if (nt && !['success', 'durability'].includes(v.state) && !(v.state === 'writeFailed' && v.retiredBackup)) {
+    const line = [nt.durability ? t('camo.e.CAMERA_CONFIG_DURABILITY_UNKNOWN') : '', nt.backup ? t('camo.retired.after', { b: nt.backup }) : ''].filter(Boolean).join(' ');
+    if (line) { const n = camoEl('div', 'calib-live warn camo-notice', line); n.setAttribute('role', 'status'); ex.appendChild(n); }
+  }
   setText(st, txt);
   ex.hidden = !ex.childElementCount;
 }
