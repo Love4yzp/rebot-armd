@@ -277,7 +277,7 @@ async function opFlow(unlock) {
     assert.doesNotMatch(html, new RegExp('function ' + name + '\\(|const ' + name + ' ='), name + ' removed');
   assert.doesNotMatch(html, /orientation\/confirm|qEndCamRot|CALIBRATION_ORIENTATION_UNCONFIRMED/, 'no confirm call, no mount stamp conversion, no unconfirmed state');
   assert.match(html, /const gp = GR\.camDown !== true && GR\.setup && GR\.setup\.grip_pixel_norm;/, 'grip marker shows the stored point as is');
-  assert.match(html, /gsetWrite\(\{ grip_pixel_norm: pt\.map\(\(v\) => Math\.round\(v \* 10000\) \/ 10000\) \}\)/, 'grip write unconverted');
+  assert.match(html, /gsetWrite\(\{ grip_pixel_norm: pt\.map\(\(v\) => Math\.round\(v \* 10000\) \/ 10000\) \}, gen\)/, 'grip write unconverted');
   assert.match(html, /return R\.map\(\(row\) => \[0, 1, 2\]\.map\(\(j\) => row\[0\] \* rec\[0\]\[j\] \+ row\[1\] \* rec\[1\]\[j\] \+ row\[2\] \* rec\[2\]\[j\]\)\);/, 'WASM r_end_cam as armd sends it');
   pass('CO-D3: grip marker, browser-IK and WASM camera-frame jog unconverted; no confirm / unconfirmed');
 
@@ -405,7 +405,7 @@ async function opFlow(unlock) {
   assert.deepEqual(sent.body.generation, { instance_id: 'i2', frame_seq: 41 }, 'confirm hover body carries CWV.base generation');
   assert.equal(JSON.parse(vm.runInContext('JSON.stringify(CWV.confirmJob)', cf)).id, 'j1');
   // fix 8 (11): image-space setup writes carry the generation of the frame shown
-  assert.match(html, /const gen = typeof camoSetupGen === 'function' \? await camoSetupGen\(patch\) : null;/);
+  assert.match(html, /const gen = bound !== undefined \? bound : typeof camoSetupGen === 'function' \? await camoSetupGen\(patch\) : null;/);
   const sg = vm.createContext({ console, performance, JSON });
   vm.runInContext(`${['camoDeg', 'camoFrameGen', 'camoSetupGen'].map(fnSource).join('\n')} ${constSource('CAMO_SETUP_KEYS')}
     var avail = true; const camoAvail = () => avail; const camoImageDeg = () => 180; var CAMO = { srv: { revision: 3 } };
@@ -413,9 +413,11 @@ async function opFlow(unlock) {
     var hdr = { 'x-camera-instance-id': 'i2', 'x-camera-epoch': '8' };
     const fetch = async () => ({ ok: true, headers: { get: (k) => hdr[k] ?? null } });`, sg);
   const SG = async (c) => JSON.parse(JSON.stringify(await vm.runInContext(c, sg)));
-  assert.deepEqual(await SG(`camoSetupGen({ grip_pixel_norm: [0.5, 0.6] })`), { instance_id: 'i2', frame_seq: 12 }, 'fresh detection frame on screen');
+  assert.deepEqual(await SG(`camoSetupGen({ camera_tilt_deg: 10 })`), { instance_id: 'i2', frame_seq: 12 }, 'fresh detection frame on screen');
+  assert.equal(await SG(`camoSetupGen({ grip_pixel_norm: [0.5, 0.6] })`), null, 'grip point: never from a detection (fix 9: 8)');
   assert.deepEqual(await SG(`S.detLastReceivedAt = 0; camoSetupGen({ camera_tilt_deg: 10 })`), { instance_id: 'i2', camera_epoch: 8, kind: 'snapshot' }, 'else a snapshot provenance (camera_epoch a number)');
-  assert.equal(await SG(`hdr = {}; camoSetupGen({ grip_pixel_norm: [0.5, 0.6] })`), null, 'no provenance: none (armd refuses)');
+  assert.equal(await SG(`S.detLastReceivedAt = 0; camoSetupGen({ grip_pixel_norm: [0.5, 0.6] })`), null, 'grip point: never from a later JPEG (fix 9: 8)');
+  assert.equal(await SG(`hdr = {}; camoSetupGen({ cx_px: 320 })`), null, 'no provenance: none (armd refuses)');
   assert.equal(await SG(`camoSetupGen({ approach_height_m: 0.1 })`), null, 'not image-space: none');
   pass('calibration: samples carry generation, a change drops views, stale device sessions refused, apply sends the samples\' stamp');
 
@@ -586,6 +588,77 @@ async function opFlow(unlock) {
   const used = new Set([...html.matchAll(/t\('(camo\.[a-z.]+)'[,)]/g)].map((m) => m[1]));
   for (const k of used) assert.ok(en.has(k), 'missing key ' + k);
   pass('i18n: EN and ZH keys match, every used key exists');
+
+  // fix 9 (8): the grip picker shows a stamped snapshot, binds the tap to it, and never sends a stale pick
+  {
+    const gp = vm.createContext({ console, JSON, String, Number, Math, Error, Promise });
+    vm.runInContext(`${['camoFrameGen', 'gpDrop', 'gpStart', 'gpEnd', 'gpChanged', 'gpSnap', 'gpTap', 'gpSave'].map(fnSource).join('\n')}
+      ${html.slice(html.indexOf('const GP = {'), html.indexOf('\n};', html.indexOf('const GP = {')) + 3)}
+      var key = 'k1', ready = true, sent = [], opened = 0, fetches = 0, snapHdr = { 'x-camera-instance-id': 'i7', 'x-camera-epoch': '21' };
+      var GR = { pickGrip: false }, CAMO = { srv: { generation: { instance_id: 'i7' } } };
+      var img = { hidden: true, src: null, removeAttribute(k) { this[k] = null; } };
+      const $ = (id) => (id === 'grip-snap' ? img : null);
+      const URL = { createObjectURL: () => 'blob:1', revokeObjectURL() {} };
+      const camoAvail = () => true, camoViewKey = () => key, camoViewReady = () => ready, camoImageDeg = () => 180;
+      const t = (k) => k, renderGrasp = () => {}, gsetOpen = (o) => { if (o) opened++; };
+      const gsetWrite = (patch, gen) => { sent.push({ patch, gen }); return Promise.resolve(true); };
+      var hold = null;
+      const fetch = (u) => { fetches++; const h = Object.assign({}, snapHdr); const reply = { ok: true, headers: { get: (k) => h[k] ?? null }, blob: async () => 'jpeg' };
+        return hold ? new Promise((res) => { hold = () => res(reply); }) : Promise.resolve(reply); };`, gp);
+    const G = (c) => vm.runInContext(c, gp);
+    const J = (c) => JSON.parse(JSON.stringify(G(c)));
+    // fresh pick: the tap is sent with the shown picture's generation (camera_epoch a number)
+    G('gpStart()'); await G('Promise.resolve()'); await new Promise((r) => setImmediate(r));
+    assert.equal(G('GP.state'), 'shown'); assert.equal(G('img.hidden'), false, 'the picture is shown over the video');
+    assert.deepEqual(J('GP.gen'), { instance_id: 'i7', camera_epoch: 21, kind: 'snapshot' });
+    assert.equal(G('gpSave([0.52, 0.61], GP)'), true);
+    assert.deepEqual(J('sent'), [{ patch: { grip_pixel_norm: [0.52, 0.61] }, gen: { instance_id: 'i7', camera_epoch: 21, kind: 'snapshot' } }]);
+    assert.equal(G('GR.pickGrip || !img.hidden'), false, 'picker closed, picture dropped');
+    // stale pick: the view changed between the picture and the save -> not sent, picture dropped, a new one asked for
+    G('sent.length = 0; gpStart()'); await new Promise((r) => setImmediate(r));
+    const stalePick = G('({ gen: GP.gen, view: GP.view })');
+    G("key = 'k2'; snapHdr = { 'x-camera-instance-id': 'i8', 'x-camera-epoch': '22' }");
+    assert.equal(G('gpSave([0.4, 0.4], GP)'), false);
+    assert.equal(G('sent.length'), 0, 'stale pick not sent');
+    assert.equal(G('GP.state'), 'changed'); assert.equal(G('GP.gen'), null); assert.equal(G('img.hidden'), true);
+    assert.equal(G('GR.pickGrip'), true, 'still picking: asks for a new picture');
+    gp.stalePick = stalePick;
+    assert.equal(G('gpSave([0.4, 0.4], stalePick)'), false, 'an old pick object is refused too'); assert.equal(G('sent.length'), 0);
+    // a tap while no picture is shown is ignored (no later JPEG, no re-stamp)
+    const fb = G('fetches'); G('gpTap({ clientX: 1, clientY: 1 })');
+    assert.equal(G('sent.length'), 0); assert.equal(G('fetches'), fb, 'no new snapshot fetched for the save');
+    // view change while the picture loads: discarded, never shown
+    G("hold = 1; gpSnap()"); assert.equal(G('GP.state'), 'loading');
+    G("key = 'k3'"); G('hold()'); await new Promise((r) => setImmediate(r));
+    assert.equal(G('GP.state'), 'changed'); assert.equal(G('img.hidden'), true);
+    // camera instance of the picture differs from the current one: discarded
+    G("hold = null; key = 'k4'; snapHdr = { 'x-camera-instance-id': 'old', 'x-camera-epoch': '3' }; gpSnap()"); await new Promise((r) => setImmediate(r));
+    assert.equal(G('GP.state'), 'changed', 'picture of another camera instance');
+    // a snapshot without armd's epoch header: no picture, the error is shown
+    G("snapHdr = { 'x-camera-instance-id': 'i7' }; gpSnap()"); await new Promise((r) => setImmediate(r));
+    assert.equal(G('GP.state'), 'failed'); assert.equal(G('GP.err'), 'gset.grip.snap.nogen');
+    // camoViewChanged drops a shown picture
+    assert.match(html, /if \(typeof GP !== 'undefined' && \(GP\.state === 'shown' \|\| GP\.state === 'loading'\)\) gpChanged\(\);/);
+    assert.match(html, /if \(GR\.pickGrip\) \{ gpTap\(e\); return; \}/, 'picker taps go to the picture before any video point');
+    pass('fix 9 (8): grip picker binds the tap to the stamped picture; a stale pick (view changed) is not sent');
+  }
+  // fix 9 (9): wizard mismatch text: ArUco poses off only with stamped intrinsics
+  {
+    const wz = vm.createContext({ console, JSON });
+    vm.runInContext(`${['camoCalStamped'].map(fnSource).join('\n')}
+      var CAMO = { srv: { revision: 4 }, stampKey: '', stamped: null }, CWZ = { open: true }, renders = 0, cal = null;
+      const camoCal = () => ({ present: true, orientation: 0 }), cwRender = () => { renders++; };
+      const fetch = async () => ({ json: async () => cal });`, wz);
+    vm.runInContext(`cal = { calibration: { intrinsics: { fx: 1, capture_rotation_deg: 0 } } }`, wz);
+    assert.equal(vm.runInContext('camoCalStamped()', wz), false, 'unknown until read');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(vm.runInContext('camoCalStamped()', wz), true, 'stamped intrinsics');
+    vm.runInContext(`CAMO.srv.revision = 5; cal = { calibration: { intrinsics: { fx: 1 } } }; camoCalStamped()`, wz);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(vm.runInContext('camoCalStamped()', wz), false, 'record from the grasp setup only');
+    assert.match(html, /d = !known \? 'camo\.cw\.mm\.du' : camoCalStamped\(\) \? 'camo\.cw\.mm\.d' : 'camo\.cw\.mm\.dg';/);
+    pass('fix 9 (9): wizard mismatch text names ArUco poses only with stamped intrinsics');
+  }
 
   console.log(`${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

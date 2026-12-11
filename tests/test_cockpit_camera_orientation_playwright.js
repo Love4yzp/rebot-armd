@@ -240,6 +240,12 @@ async function startFront(armdPort, fake, imgs) {
         res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(imgs[fake.applied]); return;
       }
       if (u.pathname === '/api/v1/calibration' && req.method === 'GET') return json(res, 200, { calibrated: false });
+      // armd's stamped camera snapshot (X-Camera-Instance-Id / X-Camera-Epoch); the real run goes through armd
+      if (u.pathname === '/api/v1/camera/snapshot' && !fake.real) {
+        if (fake.state !== 'ready' || !fake.applied) { res.writeHead(503); res.end(); return; }
+        res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store', 'x-camera-instance-id': 'v' + fake.inst, 'x-camera-epoch': String(fake.inst * 10) });
+        res.end(imgs[fake.applied]); return;
+      }
       if (u.pathname.startsWith('/api/v1/vision/orientation') && fake.real) {
         if (req.method === 'POST') { fake.posts.push([u.pathname, JSON.parse(String(body) || '{}')]); if (fake.forced.length) { const r = fake.forced.shift(); return json(res, r.status, r.body); } }
         const delay = req.method === 'GET' ? fake.getDelay : 0;
@@ -586,6 +592,35 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     await page.click('#gset-camo-btn');
     await waitFor(page, () => !document.getElementById('sset').hidden && document.activeElement && document.activeElement.closest('#camo-seg'));
     await page.click('#sset-close');
+    // grip point picker (fix 9: 8): a stamped snapshot is the picking image; the tap is bound to its generation; a view
+    // change discards it and asks for a new one
+    await page.evaluate(() => { window.__gw = []; const w = gsetWrite; window.gsetWrite = (p, g) => { window.__gw.push({ p, g }); return w(p, g); }; gpStart(); });
+    await waitFor(page, () => GP.state === 'shown' && document.getElementById('grip-snap').naturalWidth > 0, null, 10000);
+    assert.ok(await visible(page, '#grip-snap'), 'the picture is shown over the video');
+    const [g1, inst1] = await page.evaluate(() => [GP.gen, CAMO.srv.generation && CAMO.srv.generation.instance_id]);
+    assert.equal(g1.kind, 'snapshot'); assert.ok(Number.isSafeInteger(g1.camera_epoch) && g1.instance_id === inst1, 'picture generation: ' + JSON.stringify([g1, inst1]));
+    await snap('grip-pick');
+    fake.restart(); // camera restart: the picture of the old view is dropped
+    await waitFor(page, () => GP.state === 'changed', null, 10000);
+    assert.equal(await visible(page, '#grip-snap'), false);
+    assert.ok(await visible(page, '#grasp-pick-new'), 'asks for a new picture');
+    await waitFor(page, () => CAMO.srv.state === 'ready', null, 10000);
+    await snap('grip-changed');
+    const vb = await page.$eval('#video-box', (e) => { const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    await page.mouse.click(vb.x, vb.y);
+    await sleep(300);
+    assert.equal(await page.evaluate(() => window.__gw.length), 0, 'a tap without a current picture is not sent');
+    await page.click('#grasp-pick-new');
+    await waitFor(page, () => GP.state === 'shown' && document.getElementById('grip-snap').naturalWidth > 0, null, 10000);
+    const g2 = await page.evaluate(() => GP.gen);
+    assert.notEqual(g2.instance_id, g1.instance_id, 'new picture of the new camera instance');
+    await page.mouse.click(vb.x, vb.y);
+    await waitFor(page, () => window.__gw.length === 1 && !GR.pickGrip);
+    const w1 = await page.evaluate(() => window.__gw[0]);
+    assert.deepEqual(w1.g, g2, 'write bound to the picture tapped in');
+    assert.ok(w1.p.grip_pixel_norm.every((v) => v > 0.3 && v < 0.7), 'tap position in the picture: ' + JSON.stringify(w1.p));
+    await waitFor(page, () => !document.getElementById('gset').hidden, null, 10000);
+    await page.evaluate(() => gsetOpen(false));
     // wizard place step: board-arrow cue, button preselects the other value
     await page.evaluate(() => { CWZ.mode = 'camera'; CWZ.modeChosen = true; CWZ.step = 'place'; cwOpen(true); });
     const cue = await page.waitForSelector('#camo-cw', { timeout: 5000 }).catch(() => null);
