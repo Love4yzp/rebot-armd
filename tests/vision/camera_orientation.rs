@@ -567,6 +567,14 @@ async fn calibration_samples_must_be_of_the_ready_camera_or_a_session_stored_in_
     std::fs::write(dir.path().join("legacy.meta.json"), json!({"id": "legacy", "kind": "camera", "stored_seq": 1}).to_string()).unwrap();
     r.vision.set(|s| s.instance += 1);
     r.settle().await;
+    // fix8 4: an autosave over a loaded session after the restart (its i1 samples plus a new i2
+    // view) keeps the record for the samples armd verified before; an unverified one drops it
+    let save = |id: &str, views: Value| {
+        armd::calibration_sessions::store(dir.path(), json!({"id": id, "kind": "camera", "views": views}).as_object().unwrap().clone(), 10).unwrap();
+        serde_json::from_str::<Value>(&std::fs::read_to_string(dir.path().join(format!("{id}.json"))).unwrap()).unwrap()["orientation"].clone()
+    };
+    assert_eq!(save("auto", json!([{"generation": g("i1")}, {"generation": g("i2")}])), json!(0));
+    assert_eq!(save("auto2", json!([{"generation": {"instance_id": "i1", "frame_seq": 99}}, {"generation": g("i2")}])), Value::Null);
     // the stamped session admits its views after the restart; the unstamped ones do not
     assert_eq!(cap(json!({"orientation": 0, "generations": [g("i1"), g("i2")]})).unwrap(), 0);
     // the exact stored sample only (fix6 2): another frame of that camera start, or none, is refused
