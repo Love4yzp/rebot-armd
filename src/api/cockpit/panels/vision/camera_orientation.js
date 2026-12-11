@@ -26,7 +26,7 @@ const CAMO = {
   out: [],         // events for the page (toasts)
   skew: 0,         // armd clock - page clock (ms), from the Date header of GET replies
   key: '', imgDeg: 0, prevState: '', videoDown: false, calibrated: null, pvTimer: null, pollAt: 0, getting: false, obsKey: '',
-  wsSeq: 0, sock: null, cwDropped: '',
+  wsSeq: 0, sock: null, cwDropped: '', stampKey: '', stamped: null,
 };
 
 /* ---- pure helpers ---- */
@@ -546,16 +546,32 @@ async function camoRetire() {
   return r;
 }
 
+// armd's calibration intrinsics carry the capture stamp (written together with rebot-vision's stamped intrinsics): then
+// rebot-vision keeps ArUco poses off at the other orientation. null until read; re-read when the record changes.
+function camoCalStamped() {
+  const k = CAMO.srv ? CAMO.srv.revision + ':' + JSON.stringify(camoCal(CAMO.srv)) : '';
+  if (CAMO.stampKey !== k) {
+    CAMO.stampKey = k; CAMO.stamped = null;
+    fetch('/api/v1/calibration', { cache: 'no-store' }).then((r) => r.json()).then((c) => {
+      const i = c && c.calibration && c.calibration.intrinsics;
+      if (CAMO.stampKey !== k) return;
+      CAMO.stamped = !!(i && i.capture_rotation_deg != null);
+      if (typeof CWZ !== 'undefined' && CWZ.open) cwRender();
+    }).catch(() => {});
+  }
+  return CAMO.stamped === true;
+}
 /* ---- E4: calibration wizard cue (board / place steps, before the first capture) ---- */
 function camoWizardCue(body) {
-  // the old calibration was made at the other (or an unknown) orientation: armd keeps ArUco poses off until it is removed,
-  // so recalibration starts with "Remove camera calibration and recalibrate"
+  // the old calibration was made at the other (or an unknown) orientation: recalibration starts with "Remove camera
+  // calibration and recalibrate". ArUco poses are off only when the record comes from stamped intrinsics (fix 9: 9);
+  // a record from the grasp setup alone leaves them on.
   if (camoMismatch()) {
     const box = camoEl('div', 'tools-warn camo-cw'); box.id = 'camo-cw-mm'; box.setAttribute('role', 'alert');
     const b = camoBtn(t('camo.mm.recal'), () => camoRetire(), 'btn btn-primary', 'camo-cw-mm-btn');
     b.dataset.op = CAMO_RETIRE;
-    const known = camoCal(CAMO.srv).orientation != null; // known: the old stamp keeps ArUco poses off; unknown (no stamp): poses work
-    box.append(camoEl('b', '', t('camo.cw.mm.t')), camoEl('span', '', t(known ? 'camo.cw.mm.d' : 'camo.cw.mm.du')), b);
+    const known = camoCal(CAMO.srv).orientation != null, d = !known ? 'camo.cw.mm.du' : camoCalStamped() ? 'camo.cw.mm.d' : 'camo.cw.mm.dg';
+    box.append(camoEl('b', '', t('camo.cw.mm.t')), camoEl('span', '', t(d)), b);
     body.appendChild(box);
     return;
   }
