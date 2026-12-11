@@ -434,7 +434,7 @@ async function opFlow(unlock) {
   // --- 5. CO-D2: camera-view jog fence, unconfirmed calibration, translated errors ---
   const r5 = vm.createContext({ console, assert, JSON, Promise });
   vm.runInContext(`
-    ${['camoDeg', 'camoViewReady', 'camoMismatch', 'camoViewChanged'].map(fnSource).join('\n')}
+    ${['camoDeg', 'camoViewReady', 'camoMountCurrent', 'camoMismatch', 'camoViewChanged'].map(fnSource).join('\n')}
     ${fnSource('camoCal')}
     ${lineFn('camoJogWhy')}
     ${constSource('CAMO_PATH')}
@@ -716,7 +716,7 @@ async function opFlow(unlock) {
   // the current calibration is installed, and Rec comes from the reloaded mount, not the cached one
   {
     const mc = vm.createContext({ JSON });
-    vm.runInContext(`${['camoDeg', 'camoCal', 'camoMismatch', 'camoViewReady', 'camoJogWhy', 'camoMountReload', 'camoMountLoaded'].map(fnSource).join('\n')}
+    vm.runInContext(`${['camoDeg', 'camoCal', 'camoMismatch', 'camoViewReady', 'camoJogWhy', 'camoMountReload', 'camoMountLoaded', 'camoMountCurrent', 'camoMountObs', 'camoMountFetch'].map(fnSource).join('\n')}
       ${constSource('camMountNow')}
       var CAMO = { srv: { state: 'ready', applied: 'deg180', effective: 'deg180', calibration: { present: true, orientation: 180 }, generation: { instance_id: 'i1' } }, apply: null, mountWait: null };
       const camoAvail = () => true, camoImageDeg = () => 180, camoMixed = () => false;
@@ -750,9 +750,68 @@ async function opFlow(unlock) {
   assert.match(html, /\n  if \(typeof camoMountReload === 'function'\) camoMountReload\(\); \/\/ the retired calibration's mount \(fix 13: 8\)\n  return \{ ok: true, data: d \|\| \{\} \};/, 'retire reloads the mount');
   assert.match(html, /if \(typeof camoMountReload === 'function'\) camoMountReload\(\); else if \(cwFine\(\)\) loadSchema\(\); \/\/ the mount/, 'wizard apply (camera-only too) reloads the mount');
   assert.match(html, /cwDropped\(r\), 'ok'\);\n    if \(typeof camoMountReload === 'function'\) camoMountReload\(\); else if \(cwFine\(\)\) loadSchema\(\);/, 'restore reloads the mount');
-  assert.match(html, /CFG\.view\.qEndCam = qEnd; camMountNow\(\); V3\.key = ''; \}\n      if \(typeof camoMountLoaded === 'function'\) camoMountLoaded\(seq\);/, 'loadSchema reports the installed mount');
+  assert.match(html, /CFG\.view\.qEndCam = qEnd; camMountNow\(\); V3\.key = ''; \}\n      if \(typeof camoMountLoaded === 'function'\) camoMountLoaded\(seq, sc\.calibration_revision\);/, 'loadSchema reports the installed mount and its revision');
   assert.match(html, /if \(CAMO\.srv && ck !== CAMO\.calKey\) \{ const first = CAMO\.calKey == null; CAMO\.calKey = ck; if \(!first\) camoMountReload\(\); \}/, 'a calibration change elsewhere reloads too');
   pass('fix 13 (8): calibration change -> mount reload; jog fenced until the reloaded mount is installed; Rec from it');
+  // fix 14: calibration_revision, through the observation handler (renderCamo -> camoMountObs): two applies with different
+  // quaternions at the same orientation (record unchanged) -> reload requested, jog refused meanwhile, Rec from the new mount
+  {
+    const rc = vm.createContext({ JSON, Number });
+    vm.runInContext(`${['camoDeg', 'camoCal', 'camoMismatch', 'camoViewReady', 'camoJogWhy', 'camoMountCurrent', 'camoMountObs', 'camoMountFetch', 'camoMountLoaded', 'renderCamo'].map(fnSource).join('\n')}
+      ${constSource('camMountNow')}
+      var avail = true; const camoAvail = () => avail, camoImageDeg = () => 180, camoMixed = () => false;
+      var CAMO = { srv: { state: 'ready', applied: 'deg180', effective: 'deg180', calibration: { present: true, orientation: 180 }, generation: { instance_id: 'i1' } },
+        apply: null, mountWait: null, revSeen: null, revInstalled: null, revTimer: null, sock: null, epoch: 0, obsKey: '', videoDown: false };
+      const QA = [0.1, 0.7, 0.1, 0.7], QB = [0.7, 0.1, 0.7, 0.1];
+      var CFG = { view: { camFlip: false, camRotDeg: 0, qEndCam: QA, Rec: null } };
+      const VIK = { camMount: (f, r, q, qe) => 'R' + JSON.stringify(qe) }, toModel6 = (x) => x, restJoints = () => [];
+      var schemaLoadSeq = 0, loads = [], changed = 0, timers = 0;
+      var schema = { calibration_revision: 5, camera_mount: { q_end_cam: QA } }; // what armd's schema answers now
+      const loadSchema = () => { loads.push(++schemaLoadSeq); };
+      const answer = () => { const seq = loads[loads.length - 1], sc = schema, qEnd = sc.camera_mount.q_end_cam;
+        if (JSON.stringify(qEnd) !== JSON.stringify(CFG.view.qEndCam || null)) { CFG.view.qEndCam = qEnd; camMountNow(); }
+        camoMountLoaded(seq, sc.calibration_revision); };
+      const setTimeout = () => { timers++; return 1; }, clearTimeout = () => {};
+      const camoViewChanged = () => { changed++; }, camoFlush = () => {}, camoReduce = () => {}, camoGet = () => {}, camoNow = () => 0;
+      const camoPlaying = () => true, camoCalibGuard = () => {}, camoVideoDown = () => {}, camoVideoUp = () => {};
+      var S = { ws: null, obs: { calibration_revision: 5 } };`, rc);
+    const R = (c) => vm.runInContext(c, rc);
+    // boot: observation revision 5, schema of revision 5 with QA installed
+    R('renderCamo(); answer(); camMountNow()');
+    assert.equal(R('camoMountCurrent()'), true); assert.equal(R('CFG.view.Rec'), 'R[0.1,0.7,0.1,0.7]');
+    // an apply elsewhere with another quaternion at the same orientation: the record ({present, 180}) is unchanged,
+    // only calibration_revision moves
+    R("loads.length = 0; S.obs = { calibration_revision: 6, camera_orientation: null }; schema = { calibration_revision: 6, camera_mount: { q_end_cam: QB } }; renderCamo()");
+    assert.equal(R('loads.length'), 1, 'reload requested by the revision');
+    assert.equal(R('CFG.view.Rec'), null, 'Rec null while the mount of revision 6 is not installed');
+    assert.equal(R('camoViewReady()'), false, 'jog refused meanwhile (browser IK: Rec null; WASM: camoViewReady)');
+    assert.equal(R('camoJogWhy()'), 'camo.mount.jog');
+    R('renderCamo()'); assert.equal(R('loads.length'), 1, 'one reload per revision, not per frame');
+    // a schema still of revision 5 answers (raced the commit): stays fenced, fetched again later
+    R("schema = { calibration_revision: 5, camera_mount: { q_end_cam: QA } }; answer()");
+    assert.equal(R('CFG.view.Rec'), null); assert.equal(R('timers'), 1, 'another load scheduled');
+    // the schema of revision 6 arrives: Rec from QB
+    R("loadSchema(); schema = { calibration_revision: 6, camera_mount: { q_end_cam: QB } }; answer()");
+    assert.equal(R('camoMountCurrent()'), true); assert.equal(R('camoViewReady()'), true);
+    assert.equal(R('CFG.view.Rec'), 'R[0.7,0.1,0.7,0.1]', 'Rec from the new mount');
+    // feature off: the same fence
+    R("avail = false; loads.length = 0; S.obs = { calibration_revision: 7 }; schema = { calibration_revision: 7, camera_mount: { q_end_cam: QA } }; renderCamo()");
+    assert.equal(R('loads.length'), 1); assert.equal(R('CFG.view.Rec'), null); assert.equal(R('camoViewReady()'), false);
+    R('answer()'); assert.equal(R('CFG.view.Rec'), 'R[0.1,0.7,0.1,0.7]');
+    // an armd without the field: no fence
+    R("avail = true; CAMO.revSeen = null; CAMO.revInstalled = null; S.obs = {}; renderCamo()"); assert.equal(R('camoMountCurrent()'), true);
+    pass('fix 14: calibration_revision through the observation handler: same orientation, new quaternion -> reload, jog fenced, Rec from the new mount (feature off too)');
+  }
+  // fix 14 backlog 2: a retire refused with CAMERA_ORIENTATION_UNSUPPORTED names the console route
+  {
+    const re = vm.createContext({});
+    vm.runInContext(`${lineFn('camoRetireErrText')} const t = (k, p) => k + (p ? ':' + p.e : ''), camoErrText = (c) => c;`, re);
+    assert.equal(vm.runInContext(`camoRetireErrText('CAMERA_ORIENTATION_UNSUPPORTED')`, re), 'camo.mm.err.unsup');
+    assert.equal(vm.runInContext(`camoRetireErrText('MOTION_BUSY')`, re), 'camo.mm.err:MOTION_BUSY');
+    assert.match(html, /'camo\.mm\.err\.unsup': '[^']*reCamera console \(rebot-teleop settings, group Camera, Image rotation\)/);
+    assert.match(html, /'camo\.mm\.err\.unsup': '[^']*reCamera 控制台（rebot-teleop 设置，相机分组，画面旋转）/);
+    pass('fix 14 backlog 2: retire refused with CAMERA_ORIENTATION_UNSUPPORTED names the reCamera console route (EN + ZH)');
+  }
   // fix 9 (9): wizard mismatch text: ArUco poses off only with stamped intrinsics
   {
     const wz = vm.createContext({ console, JSON });
