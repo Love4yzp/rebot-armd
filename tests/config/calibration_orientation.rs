@@ -538,3 +538,15 @@ async fn retire_without_hand_eye_calibration_keeps_the_touched_table_height() {
     assert_eq!((g.table_z_m, g.fx_px, g.grip_pixel_norm), (0.031, profile.fx_px, profile.grip_pixel_norm));
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn a_feature_off_image_space_write_clears_the_record() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    co::set_gate_for_test(180);
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78], "generation": {"instance_id": "x", "frame_seq": 1}})).await["type"], "command_ack");
+    assert_eq!(r.sup.published_config().await.unwrap().grasp_setup().unwrap().image_orientation, Some(180));
+    co::disable_gate(); // the feature off
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.6]})).await["type"], "command_ack");
+    assert_eq!(r.sup.published_config().await.unwrap().grasp_setup().unwrap().image_orientation, None, "fix10 6");
+}

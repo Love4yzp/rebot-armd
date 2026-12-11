@@ -30,7 +30,9 @@ pub fn image_setup_write(
     }
     let image = touches_image_space(patch);
     let mut setup = base.patched_arm(&Value::Object(patch.clone()))?;
-    if !image || !super::gate_active() { return Ok((setup, None)); }
+    if !image { return Ok((setup, None)); }
+    // feature off: the record would describe an older pick; it goes (fix10 6)
+    if !super::gate_active() { setup.image_orientation = None; return Ok((setup, None)); }
     let guard = crate::vision_detector::try_begin_camera_setup()?;
     let v = view()?;
     bind_frame(&v, generation.as_ref())?;
