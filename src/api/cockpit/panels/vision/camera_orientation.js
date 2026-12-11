@@ -29,6 +29,7 @@ const CAMO = {
   wsSeq: 0, sock: null, cwDropped: '', stampKey: '', stamped: null,
   mountWait: null, // schema load seq whose camera mount is awaited after a calibration change (fix 13: 8)
   calKey: null,
+  revSeen: null, revInstalled: null, revTimer: null, // calibration_revision: latest observed / of the installed schema (fix 14)
 };
 
 /* ---- pure helpers ---- */
@@ -291,6 +292,7 @@ function camoGateWhy() {
    orientation. Without the capability (older armd, or the service off) camera-view jog works as before. When false,
    camMountNow leaves CFG.view.Rec null and both jog paths (browser IK, WASM frame-2) refuse with a reason. */
 function camoViewReady() {
+  if (!camoMountCurrent()) return false; // the camera mount of the latest calibration is not installed yet (feature on or off)
   if (!camoAvail()) return true;
   const s = CAMO.srv;
   if (!s || s.state !== 'ready' || camoDeg(s.applied) == null || CAMO.apply || camoMismatch() || CAMO.mountWait != null) return false;
@@ -315,7 +317,25 @@ function camoMismatchWhy() {
   return cal == null ? t('camo.mm.gateu', { b: camoDegText(cur) }) : t('camo.mm.gate', { a: camoDegText(cal), b: camoDegText(cur) });
 }
 // why camera-view jog refuses (camo.jog.off while the camera restarts; the mismatch says what to do)
-function camoJogWhy() { return camoMismatch() ? 'camo.mm.jog' : CAMO.mountWait != null ? 'camo.mount.jog' : 'camo.jog.off'; }
+function camoJogWhy() { return camoMismatch() ? 'camo.mm.jog' : CAMO.mountWait != null || !camoMountCurrent() ? 'camo.mount.jog' : 'camo.jog.off'; }
+// fix 14: armd publishes the committed calibration revision at the top level of the observation and of the schema (next
+// to camera_mount). The installed mount is current iff the schema it came from carries the latest observed revision;
+// until then camera-view jog stays fenced and the schema is reloaded. An armd without the field: no fence (as before).
+// The same holds with the feature off (it also ends a stale mount after a calibration change there).
+function camoMountCurrent() { return CAMO.revSeen == null || CAMO.revInstalled === CAMO.revSeen; }
+function camoMountObs(o) {
+  const r = o && Number.isSafeInteger(o.calibration_revision) ? o.calibration_revision : null;
+  if (r == null || r === CAMO.revSeen) return;
+  const was = camoMountCurrent();
+  CAMO.revSeen = r;
+  if (camoMountCurrent()) return;
+  if (was) { if (typeof camMountNow === 'function') camMountNow(); camoViewChanged(); } // Rec null, goals of the old mount dropped
+  camoMountFetch();
+}
+function camoMountFetch() {
+  if (CAMO.revTimer) { clearTimeout(CAMO.revTimer); CAMO.revTimer = null; }
+  if (typeof loadSchema === 'function') loadSchema();
+}
 // the calibration changed (retire, apply, restore, or elsewhere): the camera mount the jog uses is reloaded from armd's
 // schema; camera-view jog (browser IK and WASM) stays fenced until a schema load started after the change has installed
 // the mount of the current calibration (fix 13: 8). loadSchema retries on failure; any later load also counts.
@@ -327,16 +347,26 @@ function camoMountReload() {
   camoViewChanged(); // goals and gestures of the old mount
   loadSchema();
 }
-// loadSchema installed the camera mount of load `seq` (verify.js)
-function camoMountLoaded(seq) {
-  if (CAMO.mountWait == null || seq < CAMO.mountWait) return;
-  CAMO.mountWait = null;
+// loadSchema installed the camera mount of load `seq`, from a schema of calibration revision `rev` (verify.js)
+function camoMountLoaded(seq, rev) {
+  let lifted = false;
+  if (Number.isSafeInteger(rev)) {
+    const was = camoMountCurrent();
+    CAMO.revInstalled = rev;
+    if (!camoMountCurrent()) { if (!CAMO.revTimer) CAMO.revTimer = setTimeout(camoMountFetch, 1000); } // an older schema: again
+    else if (!was) lifted = true;
+  }
+  if (CAMO.mountWait != null && seq >= CAMO.mountWait) { CAMO.mountWait = null; lifted = true; }
+  if (!lifted) return;
   if (typeof camMountNow === 'function') camMountNow(); // Rec from the reloaded mount
-  camoFlush(true);
+  if (camoAvail()) camoFlush(true);
 }
 // armd's CAMERA_ORIENTATION_UNSUPPORTED explained for the image as it is now (mirrored or flipped)
 function camoUnsupportedWhy() { return t(CAMO.srv && CAMO.srv.effective === 'flipped' ? 'camo.grasp.off.f' : 'camo.grasp.off'); }
 // an error code of a refused write, in words (unknown codes are shown as they are)
+// a refused retire: armd refuses it with CAMERA_ORIENTATION_UNSUPPORTED while the image is mirrored or flipped; the fix is
+// in the reCamera console (fix 14, backlog 2)
+function camoRetireErrText(code) { return code === 'CAMERA_ORIENTATION_UNSUPPORTED' ? t('camo.mm.err.unsup') : t('camo.mm.err', { e: camoErrText(code) }); }
 function camoErrText(code) { const k = 'camo.e.' + code; return I18N.zh[k] !== undefined ? t(k) : t('camo.e.other', { c: code }); }
 function camoRefuse() {
   const why = camoGateWhy();
@@ -460,7 +490,7 @@ function camoRenderSet(v) {
     const a = acts(rs); if (back) a.appendChild(back); else a.classList.add('one');
   } else if (v.state === 'writeFailed') {
     st.className = 'calib-live err';
-    txt = v.retiredBackup ? t('camo.retire.postfail', { b: v.retiredBackup, e: camoErrText(v.e) }) : v.retire ? t('camo.mm.err', { e: camoErrText(v.e) }) : t('camo.err.write', { e: camoErrText(v.e) });
+    txt = v.retiredBackup ? t('camo.retire.postfail', { b: v.retiredBackup, e: camoErrText(v.e) }) : v.retire ? camoRetireErrText(v.e) : t('camo.err.write', { e: camoErrText(v.e) });
   } else if (v.state === 'durability') {
     st.className = 'calib-live err'; txt = t('camo.e.CAMERA_CONFIG_DURABILITY_UNKNOWN') + (v.backup ? ' ' + t('camo.retired.after', { b: v.backup }) : '');
   } else if (v.state === 'busy') {
@@ -561,7 +591,7 @@ function camoRenderMismatch(ex, v) {
     acts.append(back);
   }
   ex.appendChild(acts);
-  if (CAMO.retireErr) ex.appendChild(camoEl('div', 'calib-live err', t('camo.mm.err', { e: camoErrText(CAMO.retireErr) })));
+  if (CAMO.retireErr) ex.appendChild(camoEl('div', 'calib-live err', camoRetireErrText(CAMO.retireErr)));
 }
 // "Remove camera calibration and recalibrate": armd archives the calibration (backup kept), then the wizard opens
 async function camoRetire() {
@@ -771,6 +801,7 @@ function camoFlush(force) {
 }
 // frame loop (~16 Hz): observation field, apply progress, GET fallback when the observation lacks the field
 function renderCamo() {
+  camoMountObs(S.obs); // calibration_revision (fix 14), feature on or off
   if (!camoAvail()) return;
   if (S.ws !== CAMO.sock) { CAMO.sock = S.ws; CAMO.epoch++; } // a new telemetry socket: armd may have restarted
   const o = S.obs && S.obs.camera_orientation;
