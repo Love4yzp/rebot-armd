@@ -835,15 +835,15 @@ async function cwApply() {
   try {
     const body = cwApplyBody();
     CWZ.applied = await commandRPC('/api/v1/calibration/apply', { ...body, dry_run: false }, true, 30000);
-    CWZ.step = 'applied'; cwSetStatus(t('cw.app.ok') + (typeof camoDroppedText === 'function' ? camoDroppedText(CWZ.applied) : ''), 'ok');
+    CWZ.step = 'applied'; cwSetStatus(t('cw.app.ok') + cwDropped(), 'ok');
     // read back: what armd holds now must be what was applied (else restore the backup in the next step)
     if (cwVerifyOn() && body.acceptance) {
       try {
         const st = await (await fetch('/api/v1/calibration', { cache: 'no-store' })).json(), c = st.calibration || {};
         const ok = c.table_z_source === body.table_z_source && Math.abs((c.table_z_m ?? NaN) - body.table_z_m) < 1e-9 && c.acceptance && c.acceptance.fingerprint === body.acceptance.fingerprint;
         CWZ.readback = { ok, floor: st.floor || null, verification: st.verification || null };
-        if (!ok) cwSetStatus(t('cw.app.readback'), 'warn');
-      } catch (e) { CWZ.readback = { ok: false }; cwSetStatus(t('cw.app.readback'), 'warn'); }
+        if (!ok) cwSetStatus(t('cw.app.readback') + cwDropped(), 'warn');
+      } catch (e) { CWZ.readback = { ok: false }; cwSetStatus(t('cw.app.readback') + cwDropped(), 'warn'); }
     }
     if (cwFine()) loadSchema(); // the corrected model (kinematics_correction) for CALM / VIK
     toolsLoadStatus(); // a new calibration clears `stale`
@@ -854,6 +854,8 @@ async function cwApply() {
   }
   finally { CWZ.busy = false; cwRender(); }
 }
+// image-space task overrides armd dropped in this apply / restore: kept in the status, also next to a read-back warning
+function cwDropped(r = CWZ.applied) { return typeof camoDroppedText === 'function' ? camoDroppedText(r) : ''; }
 // the apply body: the candidate, with the fingertip / acceptance / hover table height once the hovers ran
 // every calibration apply body (wizard dry-run / apply, fingertip previews, hover resume) gets its capture provenance here
 function cwCaptureBody(b) { return typeof camoCaptureBody === 'function' ? camoCaptureBody(b) : b; }
@@ -868,7 +870,7 @@ async function cwRestore() {
     const r = await commandRPC('/api/v1/calibration/restore', { backup: name }, true, 30000);
     CWZ.applied = { ...r, restoredFrom: name };
     toolsLoadStatus();
-    cwSetStatus(t('cw.app.restored', { b: name }) + (typeof camoDroppedText === 'function' ? camoDroppedText(r) : ''), 'ok');
+    cwSetStatus(t('cw.app.restored', { b: name }) + cwDropped(r), 'ok');
     if (cwFine()) loadSchema();
   } catch (e) { if (isCancelledErr(e)) { cwSetStatus(''); return; } cwSetStatus(t('cw.err', { m: (e.code ? e.code + ': ' : '') + e.message }), 'warn'); }
   finally { CWZ.busy = false; cwRender(); }
