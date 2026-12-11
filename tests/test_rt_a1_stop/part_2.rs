@@ -212,6 +212,11 @@ async fn connection_teardown_joins_spawned_tasks_and_releases_late_acquire_under
 //     Also covers WS end-to-end policy/start & preset stop-vs-motion races and lease/epoch mismatches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn motion_start_gate_table_refuses_every_entry_point_after_stop() {
+    // the table's future is large: on the heap, not the test thread's stack
+    Box::pin(motion_start_gate_table()).await;
+}
+
+async fn motion_start_gate_table() {
     use armd::api::rest::ApiError;
     use armd::backlash::{Pre, Request as BacklashRequest};
     use armd::gravity_comp::GravityCompRequest;
