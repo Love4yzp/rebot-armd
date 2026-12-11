@@ -352,6 +352,7 @@ const shot = async (page, name, width, lang) => {
 };
 const text = (page, sel) => page.$eval(sel, (e) => e.textContent.trim()).catch(() => null);
 const visible = (page, sel) => page.$eval(sel, (e) => !e.hidden && !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length)).catch(() => false);
+async function waitFor0(fn, what, ms = 15000) { const end = Date.now() + ms; for (;;) { try { if (await fn()) return; } catch (_) {} if (Date.now() > end) throw new Error('timeout: ' + what); await sleep(200); } }
 async function waitFor(page, fn, arg, ms = 8000) { await page.waitForFunction(fn, arg, { timeout: ms }); }
 
 async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
@@ -829,7 +830,9 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
     console.log('note: armd restart: grasp_setup.json ' + JSON.stringify(file).slice(0, 200) + ' | before ' + JSON.stringify({ grip: b4.grip_pixel_norm, table_z_m: b4.table_z_m }) + ' after ' + JSON.stringify({ grip: af.grip_pixel_norm, table_z_m: af.table_z_m }));
     assert.deepEqual(af.grip_pixel_norm, pick.sent, 'picked grip point survives an armd restart: ' + JSON.stringify(af));
     assert.equal(af.table_z_m, b4.table_z_m, 'table height survives an armd restart');
-    if (!legacy) assert.equal(file.image_orientation, 180, 'the file records the pick orientation: ' + JSON.stringify(file));
+    // the calibration record (180) covers the pick, so armd writes no image_orientation of its own (setup_write.rs)
+    assert.equal(file.image_orientation, undefined, 'record from the calibration, none in grasp_setup.json');
+    await waitFor0(async () => { const g = await fake.get(); return g && g.state === 'ready' && g.calibration && g.calibration.present && g.calibration.orientation === 180; }, 'calibration {present, 180} after the restart');
   } finally {
     if (ctx) await ctx.close().catch(() => {});
     await front.close(); await armd.stop(); await vision.close();
