@@ -154,6 +154,11 @@ async function startVision(confPath) {
   v.release = () => { v.hold = false; if (!v.up) v.come(); };
   const srv = http.createServer((req, res) => {
     if (req.url === '/restart' && req.method === 'POST') { v.restart(); res.end('ok\n'); return; }
+    // rebot-vision's video server: the JPEG snapshot armd proxies (ARMD_SNAPSHOT_PORT points here)
+    if (req.url.startsWith('/snapshot.jpg')) {
+      if (!v.up) { res.writeHead(503); res.end(); return; }
+      res.writeHead(200, { 'content-type': 'image/jpeg' }); res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9])); return;
+    }
     // rebot-vision's ArUco intrinsics (armd's calibration apply / retire read and write them)
     if (req.url === '/api/calibration/intrinsics') {
       if (req.method === 'GET') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(v.intr)); return; }
@@ -630,7 +635,7 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
   const cmd = path.join(dir, 'restart-vision.sh');
   fs.writeFileSync(cmd, `#!/bin/sh\nexec curl -s -X POST http://127.0.0.1:${vision.port}/restart\n`, { mode: 0o755 });
   const port = await freePort();
-  const armd = await startArmd(port, { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_CALIBRATION: calPath, ARMD_GRASP_SETUP: path.join(dir, 'grasp_setup.json'), ARMD_CALIBRATION_BACKUPS: path.join(dir, 'calibration-backups'), ARMD_CALIBRATION_SESSIONS: path.join(dir, 'calibration-sessions'), ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_VISION_RESTART_TIMEOUT_S: '4' });
+  const armd = await startArmd(port, { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_CALIBRATION: calPath, ARMD_GRASP_SETUP: path.join(dir, 'grasp_setup.json'), ARMD_CALIBRATION_BACKUPS: path.join(dir, 'calibration-backups'), ARMD_CALIBRATION_SESSIONS: path.join(dir, 'calibration-sessions'), ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_SNAPSHOT_PORT: String(vision.port), ARMD_VISION_RESTART_TIMEOUT_S: '4' });
   const fake = makeReal(port, vision, confPath);
   const front = await startFront(port, fake, imgs);
   const zh = lang === 'zh', want = (k) => (zh ? ZH[k] : EN[k]);
@@ -745,6 +750,28 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
     assert.ok(!['CALIBRATION_ORIENTATION_MISMATCH', 'CAMERA_ORIENTATION_UNSUPPORTED', 'VISION_UNAVAILABLE'].includes(m2.body && m2.body.code), 'armd admits camera geometry after the recalibration: ' + JSON.stringify(m2));
     console.log('note: measure after the recalibration (no object in the fake camera): ' + m2.status + ' ' + (m2.body && m2.body.code));
     shots.push(await shot(page, 'real-recalibrated-180', width, lang));
+    // grip-point picker write at 180 (fix 8 / amendment 10): the image-space write carries a root generation (here from
+    // the snapshot provenance armd adds; no detection on screen) and armd stores it
+    const pick = await page.evaluate(async () => {
+      await graspLoadSetup(true); S.detLastReceivedAt = 0;
+      const gen = await camoSetupGen({ grip_pixel_norm: [0.52, 0.61] });
+      let err = null;
+      try { await gsetWrite({ grip_pixel_norm: [0.52, 0.61] }); } catch (e) { err = { code: e.code, msg: e.message }; }
+      await graspLoadSetup(true);
+      return { gen, err, stored: GR.setup && GR.setup.grip_pixel_norm };
+    });
+    assert.equal(pick.gen && pick.gen.kind, 'snapshot', 'picker provenance from the snapshot headers: ' + JSON.stringify(pick));
+    assert.equal(pick.gen.instance_id, (await fake.get()).generation.instance_id);
+    assert.deepEqual(pick.stored, [0.52, 0.61], 'grip point stored by armd: ' + JSON.stringify(pick));
+    // a grasp dry-run on a box from a real detection frame (generation from the frame) is not refused for camera reasons
+    const dry = await page.evaluate(async () => {
+      const d = await detTriggerReq(1500, ['yolo']); const gen = camoFrameGen(d);
+      try { const r = await commandRPC('/api/v1/action/grasp', { label: 'cup', box_norm: [0.4, 0.4, 0.6, 0.6], ts_ms: Date.now(), tag: 'cockpit', dry_run: true, ...camoGenBody(gen) }, true, 8000); return { ok: true, r, gen }; }
+      catch (e) { return { ok: false, code: e.code, msg: e.message, gen }; }
+    });
+    assert.ok(dry.gen && dry.gen.instance_id && Number.isSafeInteger(dry.gen.frame_seq), 'box from a frame with provenance: ' + JSON.stringify(dry.gen));
+    assert.ok(!['CALIBRATION_ORIENTATION_MISMATCH', 'CAMERA_GENERATION_REQUIRED', 'CAMERA_GENERATION_CHANGED', 'CAMERA_ORIENTATION_UNSUPPORTED', 'VISION_UNAVAILABLE'].includes(dry.code), 'dry-run not refused for camera reasons: ' + JSON.stringify(dry));
+    console.log('note: grasp dry-run at 180 after the recalibration: ' + (dry.ok ? 'ok ' + JSON.stringify(dry.r).slice(0, 160) : dry.code + ' ' + (dry.msg || '').slice(0, 160)));
     assert.deepEqual(errors, [], 'page errors');
     await context.close();
   } finally {
@@ -787,7 +814,7 @@ const REAL = process.env.CAMO_REAL === '1';
     vision = await startVision(confPath);
     const cmd = path.join(dir, 'restart-vision.sh');
     fs.writeFileSync(cmd, `#!/bin/sh\nexec curl -s -X POST http://127.0.0.1:${vision.port}/restart\n`, { mode: 0o755 });
-    env = { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_VISION_RESTART_TIMEOUT_S: '4' };
+    env = { ARMD_CAMERA_ORIENTATION: 'on', ARMD_CAMERA_CONF: confPath, ARMD_VISION_RESTART_CMD: cmd, ARMD_DETECTOR_URL: `http://127.0.0.1:${vision.port}`, ARMD_SNAPSHOT_PORT: String(vision.port), ARMD_VISION_RESTART_TIMEOUT_S: '4' };
     mk = () => makeReal(port, vision, confPath);
     console.log(`real armd: ${ARMD_BIN}, camera.conf ${confPath}, fake vision :${vision.port}`);
   }
@@ -809,7 +836,7 @@ const REAL = process.env.CAMO_REAL === '1';
         await realMismatchScenario(browser, imgs, w, l, true);
         pass(`real armd, legacy calibration without a record (${w} px ${l}): console turn -> unknown orientation, only Remove and recalibrate, also from the wizard (take control, WS retire) -> calibration absent`);
         await realMismatchScenario(browser, imgs, w, l);
-        pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it (take control, WS retire, POST), recalibration at 180 (real captures + preview + apply, faked solve, no hover) -> {present, 180}, geometry available`);
+        pass(`real armd, calibrated at 0° (${w} px ${l}): console turn -> mismatch (calibration in GET/WS, gate, jog fence, 409 {0, 180}), turn back keeps it, cockpit turn retires it (take control, WS retire, POST), recalibration at 180 (real captures + preview + apply, faked solve, no hover) -> {present, 180}, geometry available, grip pick write + grasp dry-run with generation`);
       }
       return;
     }

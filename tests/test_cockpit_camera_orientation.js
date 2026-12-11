@@ -171,7 +171,9 @@ run(`reset();
   ev({ type: 'post', target: 180 }); ev({ type: 'postErr', code: 'CAMERA_ORIENTATION_BUSY', status: 409 });
   assert.equal(view().why, 'other');
   ev({ type: 'post', target: 180 }); ev({ type: 'postErr', code: 'VISION_BUSY', status: 409 });
-  v = view(); assert.equal(v.state, 'busy'); assert.equal(v.why, 'vision', 'VISION_BUSY is its own message, not a write failure');`);
+  v = view(); assert.equal(v.state, 'busy'); assert.equal(v.why, 'vision', 'VISION_BUSY is its own message, not a write failure');
+  ev({ type: 'post', target: 180 }); ev({ type: 'postErr', code: 'CALIBRATION_BUSY', status: 409 });
+  v = view(); assert.equal(v.state, 'busy'); assert.equal(v.why, 'calib', 'CALIBRATION_BUSY (camera-setup reservation) is busy, not a write failure');`);
 pass('busy: live action, MOTION_BUSY race (pending dropped, toast), CAMERA_ORIENTATION_BUSY, VISION_BUSY');
 
 run(`reset('mirrored', 1);
@@ -563,7 +565,7 @@ async function opFlow(unlock) {
 
   // every contract code has words in both languages (restart and write errors are never shown as raw codes)
   for (const c of ['INVALID_CAMERA_ORIENTATION', 'OPERATOR_REQUIRED', 'MOTION_BUSY', 'CAMERA_ORIENTATION_BUSY', 'VISION_UNAVAILABLE', 'CAMERA_CONFIG_WRITE_FAILED',
-    'CAMERA_CONFIG_DURABILITY_UNKNOWN', 'VISION_BUSY', 'VISION_RESTART_TIMEOUT', 'CONNECTION', 'VISION_TOO_OLD', 'CALIBRATION_ORIENTATION_MISMATCH', 'CALIBRATION_WOULD_BE_RETIRED', 'other']) {
+    'CAMERA_CONFIG_DURABILITY_UNKNOWN', 'VISION_BUSY', 'VISION_RESTART_TIMEOUT', 'CONNECTION', 'VISION_TOO_OLD', 'CALIBRATION_ORIENTATION_MISMATCH', 'CALIBRATION_WOULD_BE_RETIRED', 'CALIBRATION_BUSY', 'other']) {
     assert.equal((html.match(new RegExp(`'camo\\.e\\.${c}': '`, 'g')) || []).length, 2, 'EN + ZH camo.e.' + c);
   }
   assert.match(html, /function camoErrText\(code\) \{ const k = 'camo\.e\.' \+ code; return I18N\.zh\[k\] !== undefined \? t\(k\) : t\('camo\.e\.other', \{ c: code \}\); \}/);
