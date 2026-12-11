@@ -716,6 +716,8 @@ pub struct PreparedGraspSetup {
     pub base_revision: u64,
     pub setup: GraspSetup,
     pub write: Option<crate::persist::PendingWrite>,
+    /// Held until the update is committed (dropped with it; fix11 5).
+    pub camera_setup: Option<std::sync::Arc<crate::vision_detector::CameraSetupGuard>>,
 }
 
 /// Step 1 of atomic persist-before-commit for `/api/v1/grasp/setup`.
@@ -793,7 +795,7 @@ pub fn prepare_setup_update(
     }
     let width_patched = patch.contains_key("max_grasp_width_m");
     // the same image-space rules as the WS path (generation, view, record; fix10 7)
-    let (setup, _camera_setup) = crate::camera_orientation::image_setup_write(inner.calibration.as_ref(), &base, &mut patch)?;
+    let (setup, camera_setup) = crate::camera_orientation::image_setup_write(inner.calibration.as_ref(), &base, &mut patch)?;
     // a new max_grasp_width_m beyond the jaw curve is refused; other edits keep a stored width
     // (grasps are clamped to the curve), and without a curve the width stays unverified
     match inner.grasp_width_check(setup.max_grasp_width_m) {
@@ -819,6 +821,7 @@ pub fn prepare_setup_update(
         base_revision: inner.grasp_setup_revision,
         setup,
         write,
+        camera_setup: camera_setup.map(std::sync::Arc::new),
     })
 }
 

@@ -811,6 +811,7 @@ pub fn measure_in_flight() -> MeasureGuard {
 /// the provider) holds the vision provider, refusing with `409 VISION_BUSY` otherwise.
 /// A camera calibration or image-space setup write in progress: a camera restart (orientation
 /// POST) is refused meanwhile, and the write is refused while a restart runs (fix8 5).
+#[derive(Debug)]
 pub struct CameraSetupGuard(());
 
 impl Drop for CameraSetupGuard {

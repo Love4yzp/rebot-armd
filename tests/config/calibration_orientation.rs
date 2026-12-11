@@ -566,6 +566,11 @@ async fn update_setup_follows_the_image_space_rules() {
     assert!(format!("{e:?}").contains("CAMERA_GENERATION_REQUIRED"), "{e:?}");
     let s = grasp::update_setup(&mut inner, &json!({"grip_pixel_norm": [0.5, 0.7], "generation": {"instance_id": "x", "frame_seq": 1}})).unwrap();
     assert_eq!(s.image_orientation, Some(0));
+    // fix11 5: the prepared update holds the camera-setup use until it is committed or dropped
+    let prepared = grasp::prepare_setup_update(&inner, &json!({"grip_pixel_norm": [0.5, 0.65], "generation": {"instance_id": "x", "frame_seq": 2}}), None, false).unwrap();
+    assert!(matches!(armd::vision_detector::camera_restart_busy(), Some(armd::vision_detector::CameraRestartBusy::CameraSetup)));
+    grasp::commit_setup_update(&mut inner, prepared).unwrap();
+    assert!(armd::vision_detector::camera_restart_busy().is_none());
     armd::camera_orientation::disable_gate();
 }
 
