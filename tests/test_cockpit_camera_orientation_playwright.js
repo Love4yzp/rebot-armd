@@ -740,7 +740,12 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
       assert.deepEqual(g.calibration, { present: false, orientation: null }, 'retired through the real WS command: ' + JSON.stringify(g));
       // amendment 9: retire resets the camera fields of rebot-vision's intrinsics (principal point, distortion), fx/fy may stay
       assert.ok(vision.intrPuts >= 1 && vision.intr.cx === 320 && vision.intr.cy === 180 && vision.intr.k1 === 0 && vision.intr.fx === 505.2, 'vision intrinsics reset: ' + JSON.stringify(vision.intr));
-      assert.ok(await page.evaluate(() => camoViewReady()), 'no calibration: camera geometry available');
+      // fix 13 (8): the retire reloads the camera mount; jog stays fenced until the mount of the retired state is installed
+      await waitFor(page, () => camoViewReady() && CAMO.mountWait == null && Array.isArray(CFG.view.Rec), null, 10000)
+        .catch(async () => { throw new Error('mount reload: ' + JSON.stringify(await page.evaluate(() => ({ wait: CAMO.mountWait, ready: camoViewReady(), q: CFG.view.qEndCam })))); });
+      const qAfter = await page.evaluate(() => CFG.view.qEndCam);
+      console.log('note: mount after the retire: q_end_cam ' + JSON.stringify(qAfter));
+      assert.notDeepEqual(qAfter, [0.5, 0.5, 0.5, 0.5], 'Rec from the reloaded mount, not the retired quaternion');
       assert.deepEqual(errors, [], 'page errors');
       return;
     }
@@ -817,7 +822,9 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
     assert.equal(recal.droppedText, '', 'no dropped overrides: success text unchanged');
     await waitFor(page, () => CAMO.srv.calibration && CAMO.srv.calibration.present && CAMO.srv.calibration.orientation === 180, null, 15000);
     assert.deepEqual((await fake.get()).calibration, { present: true, orientation: 180 }, 'record written with the camera calibration');
-    assert.ok(await page.evaluate(() => !camoMismatch() && camoViewReady() && camoGateWhy() == null && Array.isArray(CFG.view.Rec)), 'geometry available at 180');
+    await waitFor(page, () => !camoMismatch() && camoViewReady() && camoGateWhy() == null && Array.isArray(CFG.view.Rec), null, 10000); // after the mount reload (fix 13: 8)
+    const mnt = await page.evaluate(async () => ({ q: CFG.view.qEndCam, sc: (await (await fetch('/api/v1/observation/schema')).json()).camera_mount, seq: schemaLoadSeq }));
+    assert.deepEqual(mnt.q, [0.5, 0.5, 0.5, 0.5], 'mount of the new calibration installed: ' + JSON.stringify(mnt));
     const m2 = await page.evaluate(async () => { const x = await fetch('/api/v1/grasp/measure', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ label: 'cup' }) }); return { status: x.status, body: await x.json().catch(() => null) }; });
     assert.ok(!['CALIBRATION_ORIENTATION_MISMATCH', 'CAMERA_ORIENTATION_UNSUPPORTED', 'VISION_UNAVAILABLE'].includes(m2.body && m2.body.code), 'armd admits camera geometry after the recalibration: ' + JSON.stringify(m2));
     console.log('note: measure after the recalibration (no object in the fake camera): ' + m2.status + ' ' + (m2.body && m2.body.code));

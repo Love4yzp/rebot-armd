@@ -712,6 +712,47 @@ async function opFlow(unlock) {
     assert.equal(vm.runInContext(`t('cw.app.readback') + cwDropped()`, dw), 'cw.app.readback camo.dropped:cup.camera_tilt_deg');
   }
   pass('fix 11 (8): read-back warning keeps the dropped-overrides text');
+  // fix 13 (8): after a calibration change the camera mount is reloaded; camera-view jog stays fenced until the mount of
+  // the current calibration is installed, and Rec comes from the reloaded mount, not the cached one
+  {
+    const mc = vm.createContext({ JSON });
+    vm.runInContext(`${['camoDeg', 'camoCal', 'camoMismatch', 'camoViewReady', 'camoJogWhy', 'camoMountReload', 'camoMountLoaded'].map(fnSource).join('\n')}
+      ${constSource('camMountNow')}
+      var CAMO = { srv: { state: 'ready', applied: 'deg180', effective: 'deg180', calibration: { present: true, orientation: 180 }, generation: { instance_id: 'i1' } }, apply: null, mountWait: null };
+      const camoAvail = () => true, camoImageDeg = () => 180, camoMixed = () => false;
+      const Q1 = [0.1, 0.7, 0.1, 0.7]; // a calibrated (non-preset) mount
+      var CFG = { view: { camFlip: false, camRotDeg: 0, qEndCam: Q1, Rec: null } };
+      const VIK = { camMount: (f, r, q, qe) => 'R' + JSON.stringify(qe) }, toModel6 = (x) => x, restJoints = () => [];
+      var schemaLoadSeq = 0, loads = [], changed = 0, flushed = 0;
+      const loadSchema = () => { const seq = ++schemaLoadSeq; loads.push(seq); };
+      // what verify.js loadSchema does with a reply: install the mount, then tell camera_orientation.js
+      const reply = (seq, qEnd) => { if (JSON.stringify(qEnd) !== JSON.stringify(CFG.view.qEndCam || null)) { CFG.view.qEndCam = qEnd; camMountNow(); } camoMountLoaded(seq); };
+      const camoViewChanged = () => { changed++; }, camoFlush = () => { flushed++; };
+      camMountNow();`, mc);
+    const M = (c) => vm.runInContext(c, mc);
+    assert.equal(M('CFG.view.Rec'), 'R[0.1,0.7,0.1,0.7]', 'before: Rec from the cached calibrated mount');
+    // retire succeeded (camoRetireWs calls camoMountReload): jog fenced, a schema load started
+    M('camoMountReload()');
+    assert.equal(M('CFG.view.Rec'), null, 'Rec null while the reload is pending');
+    assert.equal(M('camoViewReady()'), false, 'jog refused while the reload is pending (browser IK and WASM check camoViewReady / Rec)');
+    assert.equal(M('camoJogWhy()'), 'camo.mount.jog');
+    assert.deepEqual(JSON.parse(M('JSON.stringify(loads)')), [1]); assert.equal(M('changed'), 1, 'goals of the old mount dropped');
+    // a load that started before the change answers late with the old mount: still fenced
+    M('reply(0, Q1)'); assert.equal(M('CFG.view.Rec'), null, 'an older load does not lift the fence');
+    // the reload answers: the retired calibration has no q_end_cam (preset mount) -> Rec from it, not from Q1
+    M('reply(1, null)');
+    assert.equal(M('CAMO.mountWait'), null); assert.equal(M('camoViewReady()'), true);
+    assert.equal(M('CFG.view.Rec'), 'Rnull', 'Rec from the reloaded mount (preset), not the cached quaternion');
+    // apply of a new calibration with another quaternion: fenced again until its mount arrives
+    M('camoMountReload()'); assert.equal(M('CFG.view.Rec'), null);
+    M('reply(2, [0.5, 0.5, 0.5, 0.5])'); assert.equal(M('CFG.view.Rec'), 'R[0.5,0.5,0.5,0.5]');
+  }
+  assert.match(html, /\n  if \(typeof camoMountReload === 'function'\) camoMountReload\(\); \/\/ the retired calibration's mount \(fix 13: 8\)\n  return \{ ok: true, data: d \|\| \{\} \};/, 'retire reloads the mount');
+  assert.match(html, /if \(typeof camoMountReload === 'function'\) camoMountReload\(\); else if \(cwFine\(\)\) loadSchema\(\); \/\/ the mount/, 'wizard apply (camera-only too) reloads the mount');
+  assert.match(html, /cwDropped\(r\), 'ok'\);\n    if \(typeof camoMountReload === 'function'\) camoMountReload\(\); else if \(cwFine\(\)\) loadSchema\(\);/, 'restore reloads the mount');
+  assert.match(html, /CFG\.view\.qEndCam = qEnd; camMountNow\(\); V3\.key = ''; \}\n      if \(typeof camoMountLoaded === 'function'\) camoMountLoaded\(seq\);/, 'loadSchema reports the installed mount');
+  assert.match(html, /if \(CAMO\.srv && ck !== CAMO\.calKey\) \{ const first = CAMO\.calKey == null; CAMO\.calKey = ck; if \(!first\) camoMountReload\(\); \}/, 'a calibration change elsewhere reloads too');
+  pass('fix 13 (8): calibration change -> mount reload; jog fenced until the reloaded mount is installed; Rec from it');
   // fix 9 (9): wizard mismatch text: ArUco poses off only with stamped intrinsics
   {
     const wz = vm.createContext({ console, JSON });
