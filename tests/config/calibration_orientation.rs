@@ -541,7 +541,7 @@ async fn retire_without_hand_eye_calibration_keeps_the_touched_table_height() {
 }
 
 #[tokio::test]
-async fn a_feature_off_image_space_write_clears_the_record() {
+async fn a_feature_off_image_space_write_marks_the_record_unknown() {
     use armd::camera_orientation as co;
     let mut r = rig().await;
     co::set_gate_for_test(180);
@@ -549,7 +549,8 @@ async fn a_feature_off_image_space_write_clears_the_record() {
     assert_eq!(r.sup.published_config().await.unwrap().grasp_setup().unwrap().image_orientation, Some(180));
     co::disable_gate(); // the feature off
     assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.6]})).await["type"], "command_ack");
-    assert_eq!(r.sup.published_config().await.unwrap().grasp_setup().unwrap().image_orientation, None, "fix10 6");
+    // CO-D5 (replaces fix10 6's None): unknown, never a legacy record
+    assert_eq!(r.sup.published_config().await.unwrap().grasp_setup().unwrap().image_orientation, Some(co::UNKNOWN_RECORD));
 }
 
 #[tokio::test]
@@ -569,10 +570,14 @@ async fn update_setup_follows_the_image_space_rules() {
 #[tokio::test]
 async fn an_apply_at_0_keeps_legacy_task_overrides() {
     use armd::camera_orientation as co;
-    let mut r = rig().await;
+    // a task override from before 1.6.8 (the setup file has no record), before the one-time migration
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy_setup.json");
+    std::fs::write(&path, json!({"tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.7]}}}}).to_string()).unwrap();
+    let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+    grasp::load_into(&sup, &path).await;
+    let mut r = rig_sup(Arc::new(sup), |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
     assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    // a task override written before the record existed (feature off): no orientation recorded
-    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.7]}}}})).await["type"], "command_ack");
     co::set_gate_for_test(0);
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await;
     assert_eq!((reply["type"].as_str(), reply["dropped_task_overrides"].clone()), (Some("command_ack"), json!([])), "{reply}");
@@ -646,4 +651,69 @@ async fn a_cross_tool_restore_resets_a_grip_point_its_camera_cannot_place() {
     // fix10 1: the planned aim is not the old pick
     assert_eq!(plan(&r, grasp_body(json!({}))).await.expect("planned").grip_pixel_norm, [0.5, 0.5]);
     co::disable_gate();
+}
+
+#[tokio::test]
+async fn a_feature_off_edit_makes_the_set_unknown_across_the_off_on_transition() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(180);
+    let w = json!({"grip_pixel_norm": [0.5, 0.78], "tasks": {"cup": {"overrides": {"grip_pixel_norm": [0.5, 0.8]}}}, "generation": {"instance_id": "x", "frame_seq": 1}});
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", w).await["type"], "command_ack");
+    // the feature off, the image turned to 0°, only the base grip point edited
+    co::disable_gate();
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.6]})).await["type"], "command_ack");
+    // CO-D5: re-enabled at 0°, the untouched 180° task override is not read as legacy 0°
+    co::set_gate_for_test(0);
+    let e = plan(&r, grasp_body(json!({"task": "cup"}))).await.unwrap_err();
+    assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}");
+    let e = plan(&r, grasp_body(json!({}))).await.unwrap_err();
+    assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}");
+    co::disable_gate();
+}
+
+#[tokio::test]
+async fn a_corrupt_setup_stamp_loads_as_unknown_and_keeps_the_table_height() {
+    use armd::camera_orientation as co;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grasp_setup.json");
+    std::fs::write(&path, json!({"grip_pixel_norm": [0.5, 0.78], "table_z_m": 0.031, "image_orientation": "upside down"}).to_string()).unwrap();
+    let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+    grasp::load_into(&sup, &path).await;
+    let g = sup.inner().read().await.grasp_setup().unwrap();
+    assert_eq!((g.table_z_m, g.image_orientation), (0.031, Some(co::UNKNOWN_RECORD)), "independent field kept, stamp unknown");
+    // planned at 0°: refused (an absent stamp would have been legacy 0°)
+    let mut r = rig_sup(Arc::new(sup), |d| (d.join("calibration.json"), d.join("grasp_setup.json"))).await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    let pc = r.sup.published_config().await.unwrap();
+    // the loaded pick counts as camera calibration also after the RT executor took over (the
+    // detached shell no longer resets the profile grip point)
+    assert!(pc.camera_calibration_present());
+    let e = plan(&r, grasp_body(json!({}))).await.unwrap_err();
+    assert!(e.contains("CALIBRATION_ORIENTATION_MISMATCH"), "{e}");
+    co::disable_gate();
+}
+
+#[tokio::test]
+async fn the_one_time_migration_records_0_then_a_missing_record_is_unknown() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let dir = tempfile::tempdir().unwrap();
+    let (cal, setup) = (dir.path().join("calibration.json"), dir.path().join("grasp_setup.json"));
+    std::fs::write(&cal, serde_json::to_string(&calib_file(q_tilt(-15.0))).unwrap()).unwrap(); // no record
+    std::fs::write(&setup, json!({"grip_pixel_norm": [0.5, 0.7]}).to_string()).unwrap(); // a legacy pick, no record
+    let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+    grasp::load_into(&sup, &setup).await;
+    calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
+    co::migrate::migrate_on_start(&sup, &cal, &setup, true).await;
+    // first start at 0°: both records written, the marker exists
+    assert!(co::migrate::marker_path(&cal).exists() && co::migrate::migrated());
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&cal).unwrap()).unwrap();
+    let gs: Value = serde_json::from_str(&std::fs::read_to_string(&setup).unwrap()).unwrap();
+    assert_eq!((file["orientation"].clone(), gs["image_orientation"].clone()), (json!(0), json!(0)));
+    // after the migration a missing record is unknown, also at 0°
+    assert_eq!(co::resolve_record(None, 0), None);
+    assert_eq!(co::calibration_info(None, true, 0).orientation, None);
 }

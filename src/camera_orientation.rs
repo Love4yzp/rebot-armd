@@ -36,6 +36,7 @@ pub use bound::{action_check, bind_action, bind_view, check_frame, BoundSource, 
 mod service;
 #[cfg(not(target_arch = "wasm32"))]
 mod setup_write;
+pub mod migrate;
 #[cfg(not(target_arch = "wasm32"))]
 pub use setup_write::image_setup_write;
 #[cfg(not(target_arch = "wasm32"))]
@@ -329,7 +330,22 @@ pub fn set_profile_grip(p: Option<[f64; 2]>, tilt_deg: Option<f64>) {
 /// existed: valid at 0, unknown at 180 (it may have been made in a turned image).
 pub fn calibration_info(record: Option<u16>, calibrated: bool, rotation_deg: u16) -> CalibrationInfo {
     if !calibrated { return CalibrationInfo { present: false, orientation: None }; }
-    CalibrationInfo { present: true, orientation: record.or((rotation_deg == 0).then_some(0)) }
+    CalibrationInfo { present: true, orientation: resolve_record(record, rotation_deg) }
+}
+
+/// A stored record that is not a known orientation (corrupt, or written with the feature off):
+/// unknown, never legacy (CO-D5).
+pub const UNKNOWN_RECORD: u16 = 1;
+
+/// The orientation a stored set is valid in: its record when it is 0 or 180; any other value is
+/// unknown; no record is the legacy case, 0° at a 0° image only until the one-time migration has
+/// run (CO-D5: afterwards no record with image-space data = unknown).
+pub fn resolve_record(record: Option<u16>, rotation_deg: u16) -> Option<u16> {
+    match record {
+        Some(r @ (0 | 180)) => Some(r),
+        Some(_) => None,
+        None => (!migrate::migrated() && rotation_deg == 0).then_some(0),
+    }
 }
 
 /// The stored calibration (from the same config snapshot as the camera model) is valid for

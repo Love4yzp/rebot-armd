@@ -685,6 +685,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e).into());
     }
+    // after both loads: the one-time camera orientation record migration (CO-D5)
+    if !pending_calib_commit {
+        let deg0 = armd::camera_orientation::conf::load(&armd::camera_orientation::Settings::from_env().conf_path).is_ok_and(|(b, _)| b.effective() == armd::camera_orientation::Orientation::Deg0);
+        armd::camera_orientation::migrate::migrate_on_start(&supervisor, &calib_path, &grasp_setup_path, deg0).await;
+    }
     // after the calibration: legacy episodes are adopted with the joint zero in effect;
     // skip adoption during quarantined startup so fallback zeros are never stamped onto sidecars.
     if !pending_calib_commit {

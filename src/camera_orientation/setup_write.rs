@@ -31,8 +31,9 @@ pub fn image_setup_write(
     let image = touches_image_space(patch);
     let mut setup = base.patched_arm(&Value::Object(patch.clone()))?;
     if !image { return Ok((setup, None)); }
-    // feature off: the record would describe an older pick; it goes (fix10 6)
-    if !super::gate_active() { setup.image_orientation = None; return Ok((setup, None)); }
+    // feature off: the stored set is of an unknown orientation from now on (CO-D5: re-enabling
+    // never reads it as legacy 0°)
+    if !super::gate_active() { setup.image_orientation = Some(super::UNKNOWN_RECORD); return Ok((setup, None)); }
     let guard = crate::vision_detector::try_begin_camera_setup()?;
     let v = view()?;
     bind_frame(&v, generation.as_ref())?;

@@ -330,7 +330,7 @@ impl GraspSetup {
             "lift_height_m must be at least grasp_height_m + 0.02 and at most 0.4 m")?;
         check(self.grip_pixel_norm.iter().all(|v| (0.0..=1.0).contains(v)), "grip_pixel_norm must be in [0, 1]")?;
         check(self.camera_tilt_deg.abs() <= 60.0, "camera_tilt_deg must be in [-60, 60]")?;
-        check(self.image_orientation.is_none_or(|r| r == 0 || r == 180), "image_orientation must be 0 or 180")?;
+        check(self.image_orientation.is_none_or(|r| r == 0 || r == 180 || r == crate::camera_orientation::UNKNOWN_RECORD), "image_orientation must be 0 or 180")?;
         check(self.image_size_px.iter().all(|v| *v >= 16.0 && *v <= 8192.0), "image_size_px must be in [16, 8192]")?;
         check(self.fx_px > 10.0 && self.fy_px > 10.0 && self.fx_px < 1e5 && self.fy_px < 1e5, "fx_px / fy_px must be in (10, 1e5)")?;
         check(self.cx_px.is_none_or(|c| c.is_finite() && c > 0.0 && c < self.image_size_px[0])
@@ -604,6 +604,8 @@ fn salvage(base: &GraspSetup, value: &Value, why: String) -> (GraspSetup, LoadOu
             Err(_) => true,
         });
     }
+    // a stamp that does not load is an unknown record, never an absent (legacy) one (CO-D5)
+    if left.iter().any(|k| k.as_str() == "image_orientation") { cur.image_orientation = Some(crate::camera_orientation::UNKNOWN_RECORD); }
     if left.is_empty() { return (cur, LoadOutcome::Loaded); }
     if left.len() == obj.len() { return (base.clone(), LoadOutcome::Invalid(why)); } // nothing loaded: whole-file fallback
     let dropped: Vec<String> = left.iter().map(|k| (*k).clone()).collect();

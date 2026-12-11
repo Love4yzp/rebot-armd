@@ -1423,9 +1423,9 @@ fn after_state_from_published(
         ..base
     };
     // image-space task overrides of another (or an unknown) orientation do not survive the new record (fix9 3)
-    // a set without a record counts as 0° (R2): recalibrating at 0° keeps legacy overrides (fix10 5)
-    let new_rec = Some(crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone()))));
-    crate::camera_orientation::keep_overrides_for_record(&mut setup, crate::camera_orientation::record_of(pub_cfg.calibration.as_ref(), pub_cfg.config.grasp.as_ref()).or((new_rec == Some(0)).then_some(0)), new_rec);
+    // a set without a record counts as 0° before the one-time migration (CO-D5, fix10 5)
+    let new_rot = crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())));
+    crate::camera_orientation::keep_overrides_for_record(&mut setup, crate::camera_orientation::resolve_record(crate::camera_orientation::record_of(pub_cfg.calibration.as_ref(), pub_cfg.config.grasp.as_ref()), new_rot), Some(new_rot));
     let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
     // a grip point the new camera model cannot place in the image is reset (never the old

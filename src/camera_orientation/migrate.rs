@@ -1,0 +1,54 @@
+//! One-time migration of the camera orientation record (CO-D5). The first start with the feature
+//! on writes record 0 for image-space data stored without one while the image is at 0° (the
+//! legacy case), then a marker next to calibration.json. From then on a missing record with
+//! image-space data present is unknown at any orientation.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Marker file name, next to calibration.json.
+pub const MARKER: &str = "camera-orientation-migrated";
+
+static MIGRATED: AtomicBool = AtomicBool::new(false);
+
+/// The migration has run (or its marker exists): a missing record is unknown.
+pub fn migrated() -> bool { MIGRATED.load(Ordering::Acquire) }
+
+/// Tests: set the migration state of this process.
+pub fn set_migrated(on: bool) { MIGRATED.store(on, Ordering::Release); }
+
+pub fn marker_path(calibration_path: &Path) -> PathBuf { calibration_path.with_file_name(MARKER) }
+
+/// At start (feature on, after the calibration and grasp setup loads): run the migration once.
+/// `image_deg0`: the configured image is 0° (camera.conf). Without the feature nothing happens.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn migrate_on_start(sup: &crate::supervisor::ArmSupervisor, calibration_path: &Path, setup_path: &Path, image_deg0: bool) {
+    if !super::enabled_from_env() { return; }
+    let marker = marker_path(calibration_path);
+    if marker.exists() { set_migrated(true); return; }
+    let mut inner = sup.inner().write().await;
+    if image_deg0 {
+        if let Some(mut c) = inner.calibration.clone().filter(|c| c.orientation.is_none() && super::calibration_present(Some(c), None)) {
+            c.orientation = Some(0);
+            let text = serde_json::to_string_pretty(&c).unwrap_or_default();
+            if let Err(e) = crate::persist::write_atomic(calibration_path, &text) {
+                tracing::warn!("camera orientation migration: {} not written ({e}); retried at the next start", calibration_path.display());
+                return;
+            }
+            inner.set_calibration(Some(c));
+        }
+        if let Some(mut g) = inner.grasp_setup().filter(|g| g.image_orientation.is_none() && super::calibration_present(None, Some(g))) {
+            g.image_orientation = Some(0);
+            let text = crate::grasp::serialize_setup_for_tool(&g, &inner.config.active_tool);
+            if let Err(e) = crate::persist::write_atomic(setup_path, &text) {
+                tracing::warn!("camera orientation migration: {} not written ({e}); retried at the next start", setup_path.display());
+                return;
+            }
+            inner.set_grasp_setup(g);
+        }
+    }
+    match crate::persist::write_atomic(&marker, "1\n") {
+        Ok(()) => { set_migrated(true); tracing::info!("camera orientation: legacy records migrated (image {})", if image_deg0 { "0°: record 0" } else { "not 0°: unknown" }); }
+        Err(e) => tracing::warn!("camera orientation migration marker {} not written ({e})", marker.display()),
+    }
+}

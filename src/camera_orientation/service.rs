@@ -565,8 +565,8 @@ impl Service {
         // camera calibration is retired first (WS /api/v1/calibration/retire, lease + operator:
         // calibration transactions are lease-bound), then the image turns
         // turning back to the recorded orientation needs no retirement (the calibration fits again)
-        let fits = |c: &crate::rt_core::requests::config::PublishedConfig| super::record_of(c.calibration.as_ref(), c.config.grasp.as_ref())
-            .or_else(|| (st_rot(&self.lock()) == 0).then_some(0)) == Some(rotation);
+        let fits = |c: &crate::rt_core::requests::config::PublishedConfig|
+            super::resolve_record(super::record_of(c.calibration.as_ref(), c.config.grasp.as_ref()), st_rot(&self.lock())) == Some(rotation);
         // busy refusals first (fix5 J), then the calibration check under the camera restart
         // reservation, which calibration writes also take (fix8 5): none can commit in between; a
         // config read failure refuses
