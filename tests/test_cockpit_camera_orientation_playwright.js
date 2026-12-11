@@ -157,7 +157,7 @@ async function startVision(confPath) {
     // rebot-vision's video server: the JPEG snapshot armd proxies (ARMD_SNAPSHOT_PORT points here)
     if (req.url.startsWith('/snapshot.jpg')) {
       if (!v.up) { res.writeHead(503); res.end(); return; }
-      res.writeHead(200, { 'content-type': 'image/jpeg' }); res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9])); return;
+      res.writeHead(200, { 'content-type': 'image/jpeg' }); res.end((v.imgs && v.imgs[v.latched]) || Buffer.from([0xff, 0xd8, 0xff, 0xd9])); return; // the scene picture (the grip picker shows it)
     }
     // rebot-vision's ArUco intrinsics (armd's calibration apply / retire read and write them)
     if (req.url === '/api/calibration/intrinsics') {
@@ -619,6 +619,8 @@ async function scenario(browser, armdPort, imgs, width, lang, mk = makeFake) {
     const w1 = await page.evaluate(() => window.__gw[0]);
     assert.deepEqual(w1.g, g2, 'write bound to the picture tapped in');
     assert.ok(w1.p.grip_pixel_norm.every((v) => v > 0.3 && v < 0.7), 'tap position in the picture: ' + JSON.stringify(w1.p));
+    await sleep(300);
+    if (await visible(page, '#take-modal')) await page.click('#take-cancel'); // real armd: the write needs control (stored in the calibrated scenario)
     await waitFor(page, () => !document.getElementById('gset').hidden, null, 10000);
     await page.evaluate(() => gsetOpen(false));
     // wizard place step: board-arrow cue, button preselects the other value
@@ -667,6 +669,7 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
   // legacy: no orientation record (a calibration from before 1.6.8); else the record made at 0°
   fs.writeFileSync(calPath, JSON.stringify({ camera_mount: { offset_m: [-0.0728, 0.0012, 0.0655], q_end_cam: [0.5, 0.5, 0.5, 0.5] }, solved_at: '2026-12-01T00:00:00Z', ...(legacy ? {} : { orientation: 0 }) }));
   const vision = await startVision(confPath);
+  vision.imgs = imgs;
   const cmd = path.join(dir, 'restart-vision.sh');
   fs.writeFileSync(cmd, `#!/bin/sh\nexec curl -s -X POST http://127.0.0.1:${vision.port}/restart\n`, { mode: 0o755 });
   const port = await freePort();
@@ -785,19 +788,25 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
     assert.ok(!['CALIBRATION_ORIENTATION_MISMATCH', 'CAMERA_ORIENTATION_UNSUPPORTED', 'VISION_UNAVAILABLE'].includes(m2.body && m2.body.code), 'armd admits camera geometry after the recalibration: ' + JSON.stringify(m2));
     console.log('note: measure after the recalibration (no object in the fake camera): ' + m2.status + ' ' + (m2.body && m2.body.code));
     shots.push(await shot(page, 'real-recalibrated-180', width, lang));
-    // grip-point picker write at 180 (fix 8 / amendment 10): the image-space write carries a root generation (here from
-    // the snapshot provenance armd adds; no detection on screen) and armd stores it
-    const pick = await page.evaluate(async () => {
-      await graspLoadSetup(true); S.detLastReceivedAt = 0;
-      const gen = await camoSetupGen({ grip_pixel_norm: [0.52, 0.61] });
-      let err = null;
-      try { await gsetWrite({ grip_pixel_norm: [0.52, 0.61] }); } catch (e) { err = { code: e.code, msg: e.message }; }
-      await graspLoadSetup(true);
-      return { gen, err, stored: GR.setup && GR.setup.grip_pixel_norm };
-    });
-    assert.equal(pick.gen && pick.gen.kind, 'snapshot', 'picker provenance from the snapshot headers: ' + JSON.stringify(pick));
+    // grip-point picker at 180 (fix 9: 8): the picker shows armd's stamped snapshot, the tap is bound to that picture's
+    // generation {instance_id, camera_epoch, kind: "snapshot"} and armd stores the point
+    if (await visible(page, '#sset')) await page.click('#sset-close'); // Settings drawer of the earlier steps
+    await page.evaluate(async () => { await graspLoadSetup(true); window.__gw = []; const w = gsetWrite; window.gsetWrite = (p, g) => { window.__gw.push({ p, g }); return w(p, g); }; gpStart(); });
+    await waitFor(page, () => GP.state === 'shown' && document.getElementById('grip-snap').naturalWidth > 0, null, 10000)
+      .catch(async (e) => { throw new Error('picker: ' + JSON.stringify(await page.evaluate(() => ({ GP: { state: GP.state, err: GP.err, gen: GP.gen }, ready: camoViewReady(), key: camoViewKey(), srv: CAMO.srv && CAMO.srv.generation })))); });
+    const ib = await page.$eval('#grip-snap', (e) => { const r = e.getBoundingClientRect(), k = Math.min(r.width / e.naturalWidth, r.height / e.naturalHeight);
+      const x0 = r.x + (r.width - e.naturalWidth * k) / 2, y0 = r.y + (r.height - e.naturalHeight * k) / 2; return { x: x0 + 0.52 * e.naturalWidth * k, y: y0 + 0.61 * e.naturalHeight * k }; });
+    const hit = await page.evaluate((p) => { const e = document.elementFromPoint(p.x, p.y); return e && (e.id || e.className); }, ib);
+    await page.mouse.click(ib.x, ib.y);
+    await waitFor(page, () => window.__gw.length === 1 && !document.getElementById('gset').hidden, null, 10000)
+      .catch(async () => { throw new Error('picker write (hit ' + hit + '): ' + JSON.stringify(await page.evaluate((ib) => ({ gw: window.__gw, GP: { state: GP.state, err: GP.err }, pick: GR.pickGrip, gset: !document.getElementById('gset').hidden, take: !document.getElementById('take-modal').hidden, top: (() => { const r = document.getElementById('grip-snap').getBoundingClientRect(); const e = document.elementFromPoint(r.x + r.width * 0.52, r.y + r.height * 0.61); return e && (e.id || e.className); })(), pt: gpPoint({ clientX: ib.x, clientY: ib.y }), same: GP.view === camoViewKey(), ready: camoViewReady() }), ib))); });
+    const pick = await page.evaluate(async () => { await graspLoadSetup(true); return { gen: window.__gw[0].g, sent: window.__gw[0].p.grip_pixel_norm, stored: GR.setup && GR.setup.grip_pixel_norm }; });
+    await page.evaluate(() => gsetOpen(false));
+    assert.equal(pick.gen && pick.gen.kind, 'snapshot', 'picker provenance from the shown picture: ' + JSON.stringify(pick));
+    assert.ok(Number.isSafeInteger(pick.gen.camera_epoch));
     assert.equal(pick.gen.instance_id, (await fake.get()).generation.instance_id);
-    assert.deepEqual(pick.stored, [0.52, 0.61], 'grip point stored by armd: ' + JSON.stringify(pick));
+    assert.ok(pick.sent.every((v, i) => Math.abs(v - [0.52, 0.61][i]) < 0.01), 'tap position: ' + JSON.stringify(pick));
+    assert.deepEqual(pick.stored, pick.sent, 'grip point stored by armd: ' + JSON.stringify(pick));
     // a grasp dry-run on a box from a real detection frame (generation from the frame) is not refused for camera reasons
     const dry = await page.evaluate(async () => {
       const d = await detTriggerReq(1500, ['yolo']); const gen = camoFrameGen(d);
@@ -857,6 +866,7 @@ const REAL = process.env.CAMO_REAL === '1';
   const browser = await chromium.launch();
   try {
     const imgs = await sceneImages(browser);
+    if (vision) vision.imgs = imgs;
     if (REAL) {
       const sc = await (await fetch(`http://127.0.0.1:${port}/api/v1/observation/schema`)).json();
       assert.ok(sc.capabilities && sc.capabilities.camera_orientation, 'real armd advertises camera_orientation');
