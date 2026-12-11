@@ -9,6 +9,7 @@ use super::ApiError;
 /// camera-down (`crate::grasp::camera_down_mode`; then `grip_pixel_norm` is not the centring
 /// aim); null with `camera_down_error` when the setting cannot be served. `width_check` compares
 /// `max_grasp_width_m` with the jaw curve (`crate::grasp::grasp_width_check_json`).
+/// `setup.image_orientation` is left out without the camera orientation feature.
 pub async fn get_grasp_setup(
     State(supervisor): State<Arc<ArmSupervisor>>,
     axum::Extension(deps): axum::Extension<crate::grasp::GraspDeps>,
@@ -23,6 +24,10 @@ pub async fn get_grasp_setup(
         Some(s) => {
             let mut v = serde_json::json!({"supported": true, "setup": s, "path": path, "revision": revision,
                 "width_check": width_check});
+            // without the feature the reply keeps the 1.6.7 shape: no orientation record (fix12 6)
+            if !crate::camera_orientation::gate_active() {
+                if let Some(o) = v["setup"].as_object_mut() { o.remove("image_orientation"); }
+            }
             let invalid_tasks = s.invalid_tasks();
             if !invalid_tasks.is_empty() {
                 v["invalid_tasks"] = serde_json::json!(invalid_tasks);

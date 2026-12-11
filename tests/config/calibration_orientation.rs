@@ -801,6 +801,25 @@ async fn a_feature_off_cross_tool_restore_keeps_the_principal_point() {
 }
 
 #[tokio::test]
+async fn without_the_feature_get_grasp_setup_has_no_orientation_record() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::disable_gate();
+    assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.78]})).await["type"], "command_ack");
+    // the unknown mark is kept (memory and file) for a later feature-on start ...
+    assert_eq!(r.sup.published_config().await.unwrap().grasp_setup().unwrap().image_orientation, Some(co::UNKNOWN_RECORD));
+    // ... but the reply has the 1.6.7 shape (fix12 6)
+    let get = || async { reqwest::get(format!("http://{}/api/v1/grasp/setup", r.addr)).await.unwrap().json::<Value>().await.unwrap() };
+    let v = get().await;
+    assert!(v["setup"].get("image_orientation").is_none(), "{}", v["setup"]);
+    assert_eq!(v["setup"]["grip_pixel_norm"], json!([0.5, 0.78]));
+    co::set_gate_for_test(0);
+    assert_eq!(get().await["setup"]["image_orientation"], json!(co::UNKNOWN_RECORD), "shown with the feature");
+    co::disable_gate();
+}
+
+#[tokio::test]
 async fn the_migration_does_not_rewrite_a_partly_loaded_grasp_setup() {
     use armd::camera_orientation as co;
     std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
