@@ -668,9 +668,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pending_marker_state,
         armd::calibration::PendingMarkerState::Absent
     );
-    if !pending_calib_commit {
-        armd::grasp::load_into(&supervisor, &grasp_setup_path).await;
-    }
+    let setup_file_ok = !pending_calib_commit && armd::grasp::load_into(&supervisor, &grasp_setup_path).await;
     // after the grasp setup: the calibration wins for camera_mount and camera_tilt_deg
     // (when a pending calibration/zero commit marker is present or unreadable,
     // calibration::load_into_with_marker_state quarantines startup into Reconciling without
@@ -690,7 +688,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let image_deg0 = armd::camera_orientation::conf::load(&armd::camera_orientation::Settings::from_env().conf_path)
         .ok()
         .map(|(b, _)| b.effective() == armd::camera_orientation::Orientation::Deg0);
-    armd::camera_orientation::migrate::migrate_on_start(&supervisor, &calib_path, &grasp_setup_path, image_deg0, !pending_calib_commit).await;
+    armd::camera_orientation::migrate::migrate_on_start(&supervisor, &calib_path, &grasp_setup_path, image_deg0, !pending_calib_commit, setup_file_ok).await;
     // after the calibration: legacy episodes are adopted with the joint zero in effect;
     // skip adoption during quarantined startup so fallback zeros are never stamped onto sidecars.
     if !pending_calib_commit {

@@ -717,7 +717,7 @@ async fn the_one_time_migration_records_0_then_a_missing_record_is_unknown() {
     let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
     grasp::load_into(&sup, &setup).await;
     calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
-    co::migrate::migrate_on_start(&sup, &cal, &setup, Some(true), true).await;
+    co::migrate::migrate_on_start(&sup, &cal, &setup, Some(true), true, true).await;
     // first start at 0°: both records written, the marker exists
     assert!(co::migrate::marker_path(&cal).exists() && co::migrate::migrated());
     let file: Value = serde_json::from_str(&std::fs::read_to_string(&cal).unwrap()).unwrap();
@@ -740,7 +740,7 @@ async fn legacy_start(image_deg0: Option<bool>, stamps_allowed: bool, fault_mark
     grasp::load_into(&sup, &setup).await;
     calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
     if fault_marker { armd::persist::arm_test_atomic_dir_sync_eio(co::migrate::marker_path(&cal)); }
-    co::migrate::migrate_on_start(&sup, &cal, &setup, image_deg0, stamps_allowed).await;
+    co::migrate::migrate_on_start(&sup, &cal, &setup, image_deg0, stamps_allowed, true).await;
     (dir, cal, setup)
 }
 
@@ -777,6 +777,27 @@ async fn a_quarantined_start_writes_nothing_and_a_missing_record_is_unknown() {
     assert!(file["orientation"].is_null());
     assert!(co::migrate::migrated());
     assert_eq!(co::resolve_record(None, 0), None);
+}
+
+#[tokio::test]
+async fn the_migration_does_not_rewrite_a_partly_loaded_grasp_setup() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let dir = tempfile::tempdir().unwrap();
+    let (cal, setup) = (dir.path().join("calibration.json"), dir.path().join("grasp_setup.json"));
+    std::fs::write(&cal, serde_json::to_string(&calib_file(q_tilt(-15.0))).unwrap()).unwrap();
+    let text = json!({"grip_pixel_norm": [0.5, 0.7], "table_z_m": "high"}).to_string(); // one field does not load
+    std::fs::write(&setup, &text).unwrap();
+    let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+    let whole = grasp::load_into(&sup, &setup).await;
+    assert!(!whole);
+    calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
+    co::migrate::migrate_on_start(&sup, &cal, &setup, Some(true), true, whole).await;
+    assert_eq!(std::fs::read_to_string(&setup).unwrap(), text, "the file keeps the dropped field for the user");
+    assert_eq!(sup.inner().read().await.grasp_setup().unwrap().image_orientation, None);
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&cal).unwrap()).unwrap();
+    assert_eq!(file["orientation"], json!(0), "the calibration is still migrated");
+    assert!(co::migrate::marker_path(&cal).exists());
 }
 
 #[tokio::test]
@@ -873,7 +894,7 @@ async fn migration_neither_stamps_a_feature_off_pick_nor_a_feature_off_apply() {
         let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
         grasp::load_into(&sup, &setup).await;
         calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
-        co::migrate::migrate_on_start(&sup, &cal, &setup, Some(true), true).await;
+        co::migrate::migrate_on_start(&sup, &cal, &setup, Some(true), true, true).await;
         let file: Value = serde_json::from_str(&std::fs::read_to_string(&cal).unwrap()).unwrap();
         (Arc::new(sup), file, dir)
     };

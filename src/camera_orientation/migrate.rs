@@ -21,14 +21,15 @@ pub fn marker_path(calibration_path: &Path) -> PathBuf { calibration_path.with_f
 
 /// At start (feature on, after the calibration and grasp setup loads): run the migration once.
 /// `image_deg0`: camera.conf says the image is 0° (None: it could not be read); `stamps_allowed`:
-/// no pending calibration commit (a quarantined start writes nothing).
+/// no pending calibration commit (a quarantined start writes nothing); `setup_file_ok`: the grasp
+/// setup file loaded whole or is missing (a partly loaded or invalid file is not rewritten).
 /// Without the feature nothing happens. In every other case legacy inference ends here for this
 /// process (fix12 3): runtime never reads a missing record as 0°; a start that could not finish
 /// writes no marker and tries again next time.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn migrate_on_start(
     sup: &crate::supervisor::ArmSupervisor, calibration_path: &Path, setup_path: &Path,
-    image_deg0: Option<bool>, stamps_allowed: bool,
+    image_deg0: Option<bool>, stamps_allowed: bool, setup_file_ok: bool,
 ) {
     if !super::enabled_from_env() { return; }
     set_migrated(true);
@@ -51,7 +52,7 @@ pub async fn migrate_on_start(
             }
             inner.set_calibration(Some(c));
         }
-        if let Some(mut g) = inner.grasp_setup().filter(|g| g.image_orientation.is_none() && super::calibration_present(None, Some(g))) {
+        if let Some(mut g) = inner.grasp_setup().filter(|g| setup_file_ok && g.image_orientation.is_none() && super::calibration_present(None, Some(g))) {
             g.image_orientation = Some(0);
             let text = crate::grasp::serialize_setup_for_tool(&g, &inner.config.active_tool);
             if let Err(e) = crate::persist::write_atomic(setup_path, &text) {

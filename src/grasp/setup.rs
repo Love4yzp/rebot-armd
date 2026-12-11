@@ -612,10 +612,11 @@ fn salvage(base: &GraspSetup, value: &Value, why: String) -> (GraspSetup, LoadOu
     (cur, LoadOutcome::Partial(format!("{why}; kept the other fields, dropped {left:?}"), dropped))
 }
 
-/// Load the persisted setup into the supervisor at startup (logs the outcome).
-pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
+/// Load the persisted setup into the supervisor at startup (logs the outcome). True when the
+/// file loaded whole or is missing (the startup migration may then rewrite it).
+pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) -> bool {
     let mut inner = supervisor.inner().write().await;
-    let Some(base) = inner.grasp_setup() else { return; };
+    let Some(base) = inner.grasp_setup() else { return true; };
     let (setup, outcome) = load_setup_for_tool(path, &base, &inner.config.active_tool);
     let mut needs_camera_sync = CameraSync::Nothing;
     match &outcome {
@@ -642,6 +643,7 @@ pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
     }
     inner.grasp_setup_needs_camera_sync = needs_camera_sync;
     inner.set_grasp_setup(setup);
+    matches!(outcome, LoadOutcome::Loaded | LoadOutcome::Missing)
 }
 
 /// Warn when `max_w` cannot be verified (no jaw curve on a physical follower) or exceeds the jaw
