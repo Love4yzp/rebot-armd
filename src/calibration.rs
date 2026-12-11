@@ -1064,6 +1064,10 @@ struct ArmdState {
     /// outside the image (then `grip_pixel_norm` is reset to the image centre).
     #[serde(skip)]
     grip_pixel_model: Option<[f64; 2]>,
+    /// Image-space task overrides this transaction's orientation strip dropped (apply, cross-tool
+    /// restore, feature on; reply `dropped_task_overrides`, fix11 3).
+    #[serde(skip)]
+    dropped_overrides: Option<Vec<String>>,
 }
 
 pub(crate) fn mount_summary(m: &CameraMount) -> Value {
@@ -1388,7 +1392,7 @@ fn armd_state_from_published(
         grasp_setup: pub_cfg.config.grasp.clone(),
         tool_id: Some(pub_cfg.config.active_tool.id.clone()),
         tool_config_digest: Some(pub_cfg.config.active_tool.config_digest.clone()),
-        grip_pixel_model: None,
+        grip_pixel_model: None, dropped_overrides: None,
     }
 }
 
@@ -1425,7 +1429,7 @@ fn after_state_from_published(
     // image-space task overrides of another (or an unknown) orientation do not survive the new record (fix9 3)
     // a set without a record counts as 0° before the one-time migration (CO-D5, fix10 5)
     let new_rot = crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())));
-    crate::camera_orientation::keep_overrides_for_record(&mut setup, crate::camera_orientation::resolve_record(crate::camera_orientation::record_of(pub_cfg.calibration.as_ref(), pub_cfg.config.grasp.as_ref()), new_rot), Some(new_rot));
+    let dropped_overrides = crate::camera_orientation::keep_overrides_for_record(&mut setup, crate::camera_orientation::resolve_record(crate::camera_orientation::record_of(pub_cfg.calibration.as_ref(), pub_cfg.config.grasp.as_ref()), new_rot), Some(new_rot));
     let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
     // a grip point the new camera model cannot place in the image is reset (never the old
@@ -1585,7 +1589,7 @@ fn after_state_from_published(
         grasp_setup: Some(setup),
         tool_id: Some(pub_cfg.config.active_tool.id.clone()),
         tool_config_digest: Some(pub_cfg.config.active_tool.config_digest.clone()),
-        grip_pixel_model,
+        grip_pixel_model, dropped_overrides,
     })
 }
 
@@ -1929,6 +1933,7 @@ async fn run_executor_calibration_txn(
     };
 
     let txn_id = guard.txn_id();
+    let dropped_overrides = after.dropped_overrides.clone(); // reply: what the orientation strip dropped (fix11 3)
     // Validate the complete Vision before-image and revision BEFORE writing intent or touching Vision.
     let vision_before_validated = match validate_intrinsics(&vision_before) {
         Ok(m) => m,
@@ -2243,10 +2248,9 @@ async fn run_executor_calibration_txn(
                 "kinematics_correction": pub_after.config.arm_model.correction(),
                 "grasp": pub_after.grasp_setup().map(|s| grasp_fields(&s)),
                 "grasp_revision": pub_after.grasp_setup_revision,
-                // image-space task overrides this transaction dropped ("task.field", fix10 5)
-                "dropped_task_overrides": crate::camera_orientation::dropped_overrides(before.grasp_setup.as_ref(), pub_after.grasp_setup().as_ref()),
                 "durability_confirmed": outcome.durability_confirmed,
             });
+            if let Some(d) = &dropped_overrides { out["dropped_task_overrides"] = json!(d); }
             if let Some(warn) = outcome.durability_warning {
                 out["durability_warning"] = json!(warn);
             }
@@ -2654,7 +2658,7 @@ pub(crate) async fn restore_executor_with_guard(
                         &pub_cfg.config.tcp_offset,
                     );
                     // the live tasks' image-space overrides meet the backup's record (fix9 3)
-                    crate::camera_orientation::keep_overrides_for_record(&mut live_b, crate::camera_orientation::record_of(before.calibration.as_ref(), before.grasp_setup.as_ref()), target.calibration.as_ref().and_then(|c| c.orientation));
+                    target.dropped_overrides = crate::camera_orientation::keep_overrides_for_record(&mut live_b, crate::camera_orientation::record_of(before.calibration.as_ref(), before.grasp_setup.as_ref()), target.calibration.as_ref().and_then(|c| c.orientation));
                     // a grip point the backup's camera cannot place is reset as an apply does (fix10 1)
                     if !placed && crate::camera_orientation::gate_active() { live_b.grip_pixel_norm = [0.5, 0.5]; }
                     if let Err(e) = live_b.validate() {

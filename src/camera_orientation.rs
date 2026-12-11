@@ -293,8 +293,14 @@ pub fn dropped_overrides(before: Option<&crate::grasp::GraspSetup>, after: Optio
 /// With the feature on: when the stored set's orientation (`old`, None = unknown) is not the new
 /// calibration record `new`, the image-space task overrides go (fix9 3).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn keep_overrides_for_record(g: &mut crate::grasp::GraspSetup, old: Option<u16>, new: Option<u16>) {
-    if gate_active() && (old.is_none() || old != new) { strip_image_overrides(g); }
+pub fn keep_overrides_for_record(g: &mut crate::grasp::GraspSetup, old: Option<u16>, new: Option<u16>) -> Option<Vec<String>> {
+    if !gate_active() { return None; }
+    if old.is_none() || old != new {
+        let before = g.clone();
+        strip_image_overrides(g);
+        return Some(dropped_overrides(Some(&before), Some(g)));
+    }
+    Some(Vec::new())
 }
 
 /// The orientation record of the stored camera set: the calibration's, else the one armd recorded

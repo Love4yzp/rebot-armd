@@ -105,6 +105,7 @@ async fn retiring_resets_only_the_camera_calibration_and_keeps_the_kinematic_cor
     // the archive restores the calibrated values
     let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": reply["backup_id"]})).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert!(reply.get("dropped_task_overrides").is_none(), "fix11 3: a same-tool restore strips nothing: {reply}");
     let live = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
     assert_eq!((live.fx_px, live.fy_px, live.table_z_m), (831.5, 829.0, 0.012));
     armd::camera_orientation::disable_gate();
@@ -249,6 +250,7 @@ async fn without_the_orientation_feature_apply_and_sessions_behave_as_before() {
     r.mock.lock().unwrap().strict_keys = true; // a vision provider that refuses unknown fields (rebot-sim)
     let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     assert_eq!(reply["type"], "command_ack", "no capture_rotation_deg in the PUT: {reply}");
+    assert!(reply.get("dropped_task_overrides").is_none(), "fix11 3: no key with the feature off");
     assert!(r.mock.lock().unwrap().values.get("capture_rotation_deg").is_none_or(|v| v == 0), "stamp not written");
     // calibration.json and the preview carry no stamp either; a `capture` is not validated (fix7 4)
     assert!(reply["calibration"]["intrinsics"].get("capture_rotation_deg").is_none(), "{reply}");
@@ -648,6 +650,7 @@ async fn a_cross_tool_restore_resets_a_grip_point_its_camera_cannot_place() {
     std::fs::write(backup.join("manifest.json"), m.to_string()).unwrap();
     let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": backup.file_name().unwrap().to_str().unwrap()})).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert!(reply["dropped_task_overrides"].is_array(), "fix11 3: a cross-tool restore reports its strip: {reply}");
     // fix10 1: the planned aim is not the old pick
     assert_eq!(plan(&r, grasp_body(json!({}))).await.expect("planned").grip_pixel_norm, [0.5, 0.5]);
     co::disable_gate();
