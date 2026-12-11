@@ -776,6 +776,7 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
       const out = { capture: body.capture };
       try { out.dry = await commandRPC('/api/v1/calibration/apply', { ...body, dry_run: true }, true, 15000); } catch (e) { out.dryErr = { code: e.code, msg: e.message }; }
       try { out.apply = await commandRPC('/api/v1/calibration/apply', { ...cwApplyBody(), dry_run: false }, true, 30000); } catch (e) { out.applyErr = { code: e.code, msg: e.message }; }
+      out.droppedText = out.apply ? camoDroppedText(out.apply) : null;
       return out;
     });
     const inst = (await fake.get()).generation.instance_id;
@@ -783,6 +784,9 @@ async function realMismatchScenario(browser, imgs, width, lang, legacy = false) 
     assert.ok(recal.capture.generations.length === 3 && recal.capture.generations.every((g) => g.instance_id === inst && Number.isSafeInteger(g.frame_seq)), 'every view carries the ready instance and its frame_seq: ' + JSON.stringify(recal.capture));
     assert.ok(!recal.dryErr, 'preview (dry run) accepted: ' + JSON.stringify(recal.dryErr));
     assert.ok(!recal.applyErr, 'apply accepted: ' + JSON.stringify(recal.applyErr));
+    // fix 10: the apply reply lists the image-space task overrides it dropped (none here: no task overrides)
+    assert.deepEqual(recal.apply.dropped_task_overrides, [], 'apply reply dropped_task_overrides: ' + JSON.stringify(recal.apply).slice(0, 300));
+    assert.equal(recal.droppedText, '', 'no dropped overrides: success text unchanged');
     await waitFor(page, () => CAMO.srv.calibration && CAMO.srv.calibration.present && CAMO.srv.calibration.orientation === 180, null, 15000);
     assert.deepEqual((await fake.get()).calibration, { present: true, orientation: 180 }, 'record written with the camera calibration');
     assert.ok(await page.evaluate(() => !camoMismatch() && camoViewReady() && camoGateWhy() == null && Array.isArray(CFG.view.Rec)), 'geometry available at 180');

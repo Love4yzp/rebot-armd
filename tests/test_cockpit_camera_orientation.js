@@ -648,6 +648,17 @@ async function opFlow(unlock) {
     assert.match(html, /if \(GR\.pickGrip\) \{ gpTap\(e\); return; \}/, 'picker taps go to the picture before any video point');
     pass('fix 9 (8): grip picker binds the tap to the stamped picture; a stale pick (view changed) is not sent');
   }
+  // fix 10: apply / restore success text names the dropped image-space task overrides (EN + ZH keys checked below)
+  {
+    const dc = vm.createContext({ JSON });
+    vm.runInContext(`${fnSource('camoDroppedText')} const t = (k, p) => k + ':' + p.l;`, dc);
+    assert.equal(vm.runInContext(`camoDroppedText({ dropped_task_overrides: ['cup.grip_pixel_norm', 'box.cx_px'] })`, dc), ' camo.dropped:cup.grip_pixel_norm, box.cx_px');
+    assert.equal(vm.runInContext(`camoDroppedText({ dropped_task_overrides: [] })`, dc), '', 'empty: nothing');
+    assert.equal(vm.runInContext(`camoDroppedText({})`, dc), '', 'older armd: nothing');
+    assert.match(html, /cwSetStatus\(t\('cw\.app\.ok'\) \+ \(typeof camoDroppedText === 'function' \? camoDroppedText\(CWZ\.applied\) : ''\), 'ok'\);/);
+    assert.match(html, /cwSetStatus\(t\('cw\.app\.restored', \{ b: name \}\) \+ \(typeof camoDroppedText === 'function' \? camoDroppedText\(r\) : ''\), 'ok'\);/);
+    pass('fix 10: apply / restore success names dropped_task_overrides when non-empty');
+  }
   // fix 9 (9): wizard mismatch text: ArUco poses off only with stamped intrinsics
   {
     const wz = vm.createContext({ console, JSON });
