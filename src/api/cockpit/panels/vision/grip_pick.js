@@ -59,7 +59,10 @@ function gpPoint(e) {
   return u >= 0 && u <= 1 && v >= 0 && v <= 1 ? [u, v] : null;
 }
 function gpTap(e) {
-  if (GP.state === '' && !camoAvail()) { const pt = graspVideoPoint(e); if (pt) gpSave(pt, null); return; }
+  if (GP.state === '') {
+    if (camoAvail()) { gpSnap(); return; } // picker opened before the capability was known: take the picture, no live-video pick
+    const pt = graspVideoPoint(e); if (pt) gpSave(pt, null); return;
+  }
   if (GP.state !== 'shown') return;
   const pt = gpPoint(e);
   if (pt) gpSave(pt, GP);

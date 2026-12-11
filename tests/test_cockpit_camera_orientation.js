@@ -637,6 +637,12 @@ async function opFlow(unlock) {
     // a snapshot without armd's epoch header: no picture, the error is shown
     G("snapHdr = { 'x-camera-instance-id': 'i7' }; gpSnap()"); await new Promise((r) => setImmediate(r));
     assert.equal(G('GP.state'), 'failed'); assert.equal(G('GP.err'), 'gset.grip.snap.nogen');
+    // fix 10 (9): picker opened before the capability was known (state ''), capability now on: a tap takes the picture
+    G("GP.seq++; gpDrop(); GP.state = ''; GR.pickGrip = true; sent.length = 0; snapHdr = { 'x-camera-instance-id': 'i7', 'x-camera-epoch': '30' }; key = 'k5'");
+    const fs0 = G('fetches'); G('gpTap({ clientX: 1, clientY: 1 })'); await new Promise((r) => setImmediate(r));
+    assert.equal(G('fetches'), fs0 + 1, 'tap in state "" with the capability fetches a snapshot');
+    assert.equal(G('sent.length'), 0, 'no live-video write'); assert.equal(G('GP.state'), 'shown');
+    assert.deepEqual(J('GP.gen'), { instance_id: 'i7', camera_epoch: 30, kind: 'snapshot' });
     // camoViewChanged drops a shown picture
     assert.match(html, /if \(typeof GP !== 'undefined' && \(GP\.state === 'shown' \|\| GP\.state === 'loading'\)\) gpChanged\(\);/);
     assert.match(html, /if \(GR\.pickGrip\) \{ gpTap\(e\); return; \}/, 'picker taps go to the picture before any video point');
