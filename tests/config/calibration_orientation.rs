@@ -717,7 +717,7 @@ async fn the_one_time_migration_records_0_then_a_missing_record_is_unknown() {
     let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
     grasp::load_into(&sup, &setup).await;
     calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
-    co::migrate::migrate_on_start(&sup, &cal, &setup, true).await;
+    co::migrate::migrate_on_start(&sup, &cal, &setup, Some(true), true).await;
     // first start at 0°: both records written, the marker exists
     assert!(co::migrate::marker_path(&cal).exists() && co::migrate::migrated());
     let file: Value = serde_json::from_str(&std::fs::read_to_string(&cal).unwrap()).unwrap();
@@ -726,6 +726,57 @@ async fn the_one_time_migration_records_0_then_a_missing_record_is_unknown() {
     // after the migration a missing record is unknown, also at 0°
     assert_eq!(co::resolve_record(None, 0), None);
     assert_eq!(co::calibration_info(None, true, 0).orientation, None);
+}
+
+/// fix12 3: a legacy start whose migration does not finish leaves no marker, and for the rest of
+/// that process a missing record is unknown (never legacy 0°).
+async fn legacy_start(image_deg0: Option<bool>, stamps_allowed: bool, fault_marker: bool) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    use armd::camera_orientation as co;
+    let dir = tempfile::tempdir().unwrap();
+    let (cal, setup) = (dir.path().join("calibration.json"), dir.path().join("grasp_setup.json"));
+    std::fs::write(&cal, serde_json::to_string(&calib_file(q_tilt(-15.0))).unwrap()).unwrap(); // no record
+    std::fs::write(&setup, json!({"grip_pixel_norm": [0.5, 0.7]}).to_string()).unwrap();
+    let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+    grasp::load_into(&sup, &setup).await;
+    calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
+    if fault_marker { armd::persist::arm_test_atomic_dir_sync_eio(co::migrate::marker_path(&cal)); }
+    co::migrate::migrate_on_start(&sup, &cal, &setup, image_deg0, stamps_allowed).await;
+    (dir, cal, setup)
+}
+
+#[tokio::test]
+async fn a_failed_marker_write_leaves_no_marker_and_a_missing_record_unknown() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let (_d, cal, _) = legacy_start(Some(true), true, true).await;
+    assert!(!co::migrate::marker_path(&cal).exists(), "the next start retries");
+    assert!(co::migrate::migrated(), "legacy inference ended with the start");
+    assert_eq!(co::resolve_record(None, 0), None);
+}
+
+#[tokio::test]
+async fn an_unreadable_camera_conf_writes_nothing_and_a_missing_record_is_unknown() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let (_d, cal, setup) = legacy_start(None, true, false).await;
+    assert!(!co::migrate::marker_path(&cal).exists());
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&cal).unwrap()).unwrap();
+    let gs: Value = serde_json::from_str(&std::fs::read_to_string(&setup).unwrap()).unwrap();
+    assert!(file["orientation"].is_null() && gs["image_orientation"].is_null(), "no stamp");
+    assert!(co::migrate::migrated());
+    assert_eq!(co::resolve_record(None, 0), None);
+}
+
+#[tokio::test]
+async fn a_quarantined_start_writes_nothing_and_a_missing_record_is_unknown() {
+    use armd::camera_orientation as co;
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let (_d, cal, _) = legacy_start(Some(true), false, false).await;
+    assert!(!co::migrate::marker_path(&cal).exists());
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&cal).unwrap()).unwrap();
+    assert!(file["orientation"].is_null());
+    assert!(co::migrate::migrated());
+    assert_eq!(co::resolve_record(None, 0), None);
 }
 
 #[tokio::test]
@@ -822,7 +873,7 @@ async fn migration_neither_stamps_a_feature_off_pick_nor_a_feature_off_apply() {
         let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
         grasp::load_into(&sup, &setup).await;
         calibration::load_into(&sup, &cal, Some(&setup)).await.unwrap();
-        co::migrate::migrate_on_start(&sup, &cal, &setup, true).await;
+        co::migrate::migrate_on_start(&sup, &cal, &setup, Some(true), true).await;
         let file: Value = serde_json::from_str(&std::fs::read_to_string(&cal).unwrap()).unwrap();
         (Arc::new(sup), file, dir)
     };

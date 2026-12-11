@@ -20,12 +20,24 @@ pub fn set_migrated(on: bool) { MIGRATED.store(on, Ordering::Release); }
 pub fn marker_path(calibration_path: &Path) -> PathBuf { calibration_path.with_file_name(MARKER) }
 
 /// At start (feature on, after the calibration and grasp setup loads): run the migration once.
-/// `image_deg0`: the configured image is 0° (camera.conf). Without the feature nothing happens.
+/// `image_deg0`: camera.conf says the image is 0° (None: it could not be read); `stamps_allowed`:
+/// no pending calibration commit (a quarantined start writes nothing).
+/// Without the feature nothing happens. In every other case legacy inference ends here for this
+/// process (fix12 3): runtime never reads a missing record as 0°; a start that could not finish
+/// writes no marker and tries again next time.
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn migrate_on_start(sup: &crate::supervisor::ArmSupervisor, calibration_path: &Path, setup_path: &Path, image_deg0: bool) {
+pub async fn migrate_on_start(
+    sup: &crate::supervisor::ArmSupervisor, calibration_path: &Path, setup_path: &Path,
+    image_deg0: Option<bool>, stamps_allowed: bool,
+) {
     if !super::enabled_from_env() { return; }
+    set_migrated(true);
     let marker = marker_path(calibration_path);
-    if marker.exists() { set_migrated(true); return; }
+    if marker.exists() || !stamps_allowed { return; }
+    let Some(image_deg0) = image_deg0 else {
+        tracing::warn!("camera orientation migration: camera.conf unreadable; legacy records stay unknown, retried at the next start");
+        return;
+    };
     let mut inner = sup.inner().write().await;
     // a set the feature-off mark says is unknown is never stamped (fix12 1)
     let marked = inner.grasp_setup().and_then(|g| g.image_orientation).is_some_and(|r| r != 0 && r != 180);
@@ -50,7 +62,11 @@ pub async fn migrate_on_start(sup: &crate::supervisor::ArmSupervisor, calibratio
         }
     }
     match crate::persist::write_atomic(&marker, "1\n") {
-        Ok(()) => { set_migrated(true); tracing::info!("camera orientation: legacy records migrated (image {})", if image_deg0 { "0°: record 0" } else { "not 0°: unknown" }); }
-        Err(e) => tracing::warn!("camera orientation migration marker {} not written ({e})", marker.display()),
+        Ok(()) => tracing::info!("camera orientation: legacy records migrated (image {})", if image_deg0 { "0°: record 0" } else { "not 0°: unknown" }),
+        Err(e) => {
+            // the rename may have landed before the sync failed: no marker, so the next start retries
+            let _ = std::fs::remove_file(&marker);
+            tracing::warn!("camera orientation migration marker {} not written ({e}); retried at the next start", marker.display());
+        }
     }
 }
