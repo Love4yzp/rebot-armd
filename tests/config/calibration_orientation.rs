@@ -737,3 +737,26 @@ async fn retire_keeps_a_table_height_touched_after_the_calibration() {
     assert_eq!((s.table_z_m, s.fx_px), (0.031, profile.fx_px));
     co::disable_gate();
 }
+
+#[tokio::test]
+async fn a_cross_tool_restore_of_a_backup_without_camera_calibration_leaves_no_principal_point() {
+    use armd::camera_orientation as co;
+    let mut r = rig().await;
+    assert_eq!(cmd(&mut r, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
+    co::set_gate_for_test(0);
+    // the first apply's backup holds the state before it: no camera calibration
+    let reply = cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await;
+    let backup = std::path::PathBuf::from(reply["backup"].as_str().unwrap());
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(backup.join("manifest.json")).unwrap()).unwrap();
+    m["tool_id"] = json!("another-tool");
+    m["tool_config_digest"] = json!("v1:another");
+    std::fs::write(backup.join("manifest.json"), m.to_string()).unwrap();
+    let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": backup.file_name().unwrap().to_str().unwrap()})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    assert_eq!((g.cx_px, g.cy_px), (None, None), "fix11 4");
+    // nothing image-space left that a 180° image would refuse as unknown
+    co::set_gate_for_test(180);
+    assert!(plan(&r, grasp_body(json!({}))).await.is_ok());
+    co::disable_gate();
+}

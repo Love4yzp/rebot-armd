@@ -2661,6 +2661,8 @@ pub(crate) async fn restore_executor_with_guard(
                     target.dropped_overrides = crate::camera_orientation::keep_overrides_for_record(&mut live_b, crate::camera_orientation::record_of(before.calibration.as_ref(), before.grasp_setup.as_ref()), target.calibration.as_ref().and_then(|c| c.orientation));
                     // a grip point the backup's camera cannot place is reset as an apply does (fix10 1)
                     if !placed && crate::camera_orientation::gate_active() { live_b.grip_pixel_norm = [0.5, 0.5]; }
+                    // a backup without camera calibration: no calibrated principal point (fix11 4)
+                    if !target.calibration.as_ref().is_some_and(CalibrationFile::has_camera) { (live_b.cx_px, live_b.cy_px) = (None, None); }
                     if let Err(e) = live_b.validate() {
                         guard.release().await;
                         return Err(CalibError::invalid(format!(
