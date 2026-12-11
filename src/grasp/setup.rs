@@ -747,7 +747,8 @@ pub fn prepare_setup_update(
         refuse_calibrated_fields(&base, &patch, "")?;
     }
     let width_patched = patch.contains_key("max_grasp_width_m");
-    let setup = base.patched_arm(&Value::Object(patch))?;
+    // the same image-space rules as the WS path (generation, view, record; fix10 7)
+    let (setup, _camera_setup) = crate::camera_orientation::image_setup_write(inner.calibration.as_ref(), &base, &mut patch)?;
     // a new max_grasp_width_m beyond the jaw curve is refused; other edits keep a stored width
     // (grasps are clamped to the curve), and without a curve the width stays unverified
     match inner.grasp_width_check(setup.max_grasp_width_m) {

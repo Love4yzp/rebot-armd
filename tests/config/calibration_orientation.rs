@@ -550,3 +550,17 @@ async fn a_feature_off_image_space_write_clears_the_record() {
     assert_eq!(cmd(&mut r, "/api/v1/grasp/setup", json!({"grip_pixel_norm": [0.5, 0.6]})).await["type"], "command_ack");
     assert_eq!(r.sup.published_config().await.unwrap().grasp_setup().unwrap().image_orientation, None, "fix10 6");
 }
+
+#[tokio::test]
+async fn update_setup_follows_the_image_space_rules() {
+    let sup = ArmSupervisor::new(ArmConfig::rebot_dm());
+    let mut inner = sup.inner().write().await;
+    // fix10 7: the record is armd's, also on this path
+    assert!(grasp::update_setup(&mut inner, &json!({"image_orientation": 180})).is_err());
+    armd::camera_orientation::set_gate_for_test(0);
+    let e = grasp::update_setup(&mut inner, &json!({"grip_pixel_norm": [0.5, 0.7]})).unwrap_err();
+    assert!(format!("{e:?}").contains("CAMERA_GENERATION_REQUIRED"), "{e:?}");
+    let s = grasp::update_setup(&mut inner, &json!({"grip_pixel_norm": [0.5, 0.7], "generation": {"instance_id": "x", "frame_seq": 1}})).unwrap();
+    assert_eq!(s.image_orientation, Some(0));
+    armd::camera_orientation::disable_gate();
+}
