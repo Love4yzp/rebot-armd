@@ -106,7 +106,7 @@ function camoReduce(m, ev) {
       m.result = null; m.note = null; m.retire = false; m.notice = null;
       return m;
     }
-    case 'cancel': m.pending = null; return m;
+    case 'cancel': m.pending = null; m.retire = false; return m;
     case 'post': {
       const g = m.srv && m.srv.generation;
       m.apply = { target: ev.target, from: m.srv ? camoDeg(m.srv.effective) : null, rev: null, posting: true, at: now, prePlaying: !!ev.playing,
@@ -239,7 +239,7 @@ async function camoPost(path, body) {
 // operator dialog when needed and sends it again after the unlock
 async function camoRetireWs() {
   let d;
-  try { d = await commandRPC(CAMO_RETIRE, {}, true, 15000); }
+  try { d = await commandRPC(CAMO_RETIRE, { confirm: true }, true, 15000); }
   catch (e) { return { ok: false, code: (e && e.code) || 'error', cancelled: typeof isCancelledErr === 'function' && isCancelledErr(e) }; }
   if (typeof camoMountReload === 'function') camoMountReload(); // the retired calibration's mount (fix 13: 8)
   return { ok: true, data: d || {} };

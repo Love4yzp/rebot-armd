@@ -537,24 +537,31 @@ async function opFlow(unlock) {
   vm.runInContext(`
     ${['camoRetireWs', 'camoRetire', 'camoPost', 'camoApply'].map(fnSource).join('\n')} ${constSource('CAMO_PATH')}${constSource('CAMO_RETIRE')}
     var CAMO = {}; var order = [], rpcReply = [], opened = 0, toasts = [], events = [];
-    const commandRPC = async (path, body) => { order.push(['ws', path]); const r = rpcReply.shift(); if (r.err) throw r.err; return r.ok; };
+    const commandRPC = async (path, body) => { order.push(['ws', path, body]); const r = rpcReply.shift(); if (r.err) throw r.err; return r.ok; };
     const isCancelledErr = (e) => !!(e && e.cancelled);
     const fetch = async (path, init) => { order.push(['post', path, JSON.parse(init.body)]); return { ok: true, status: 202, json: async () => ({ revision: 2, state: 'restarting' }) }; };
     const toast = (m) => toasts.push(m); const t = (k) => k; const camoGet = () => {}; const camoFlush = () => {}; const ssetOpen = () => {}; const cwOpen = () => { opened++; };
     const camoDispatch = (e) => events.push(e.type + (e.cancelled ? ':cancelled' : e.retireFail ? ':retireFail' : '')); const camoPlaying = () => true; const camoVideoDown = () => {}; const opRequire = async () => false;
   `, rt);
+  run(`reset('deg0', 1); ev({ type: 'post', target: 180 });
+    ev({ type: 'postErr', code: 'CALIBRATION_WOULD_BE_RETIRED', status: 409 });
+    assert.equal(view().retire, true); ev({ type: 'cancel' });
+    assert.equal(m.pending, null); assert.equal(m.retire, false); assert.equal(m.apply, null);`);
+  await vm.runInContext('camoApply(180)', rt);
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(order)', rt)), [['post', '/api/v1/vision/orientation', { rotation: 180 }]], 'a turn without confirmation never retires');
+  vm.runInContext('order.length = 0', rt);
   await vm.runInContext(`rpcReply.push({ ok: { backup_id: 'b1' } }); camoRetire()`, rt);
-  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order, opened, toasts])', rt)), [[['ws', '/api/v1/calibration/retire']], 1, ['camo.mm.retired']]); // t() stub: key only
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order, opened, toasts])', rt)), [[['ws', '/api/v1/calibration/retire', { confirm: true }]], 1, ['camo.mm.retired']]); // t() stub: key only
   await vm.runInContext(`order.length = 0; rpcReply.push({ err: { code: 'CANCELLED', cancelled: true } }); camoRetire()`, rt);
   assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order.length, CAMO.retireErr, opened])', rt)), [1, null, 1], 'take-control dialog: no error text, no wizard');
   await vm.runInContext(`order.length = 0; rpcReply.push({ ok: { backup_id: 'b2' } }); camoApply(180, { retire: true })`, rt);
-  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(order)', rt)), [['ws', '/api/v1/calibration/retire'], ['post', '/api/v1/vision/orientation', { rotation: 180 }]], 'confirm -> WS retire -> POST (no flag)');
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(order)', rt)), [['ws', '/api/v1/calibration/retire', { confirm: true }], ['post', '/api/v1/vision/orientation', { rotation: 180 }]], 'confirm -> WS retire -> POST (no flag)');
   // fix 5 I/J: the backup id reaches the success state; a POST refused after the retire names it
   await vm.runInContext(`order.length = 0; events.length = 0; rpcReply.push({ ok: { backup_id: 'b9' } }); camoApply(180, { retire: true })`, rt);
   assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(events)', rt)), ['post', 'retired', 'postOk']);
   assert.ok(JSON.parse(vm.runInContext('JSON.stringify(toasts)', rt)).includes('camo.mm.retired'), 'backup toast right after the retire (fix 6)');
   await vm.runInContext(`order.length = 0; events.length = 0; rpcReply.push({ err: { code: 'LEASE_BUSY' } }); camoApply(180, { retire: true })`, rt);
-  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order, events])', rt)), [[['ws', '/api/v1/calibration/retire']], ['post', 'postErr:retireFail']], 'retire refused: the image is not turned');
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([order, events])', rt)), [[['ws', '/api/v1/calibration/retire', { confirm: true }]], ['post', 'postErr:retireFail']], 'retire refused: the image is not turned');
   assert.match(html, /\|\| path === '\/api\/v1\/calibration\/retire';/, 'sent again after the operator unlock (opCanRetry)');
   run(`reset(); ev({ type: 'post', target: 180, retire: true }); ev({ type: 'retired', backup: 'b7' }); ev({ type: 'postOk', revision: 2, state: 'restarting' });
     snap('deg180', 2, { applied: 'deg180', state: 'ready', generation: gen('i2', 1) }); camoReduce(m, { type: 'tick', now: ${NOW} + 100, playing: true });

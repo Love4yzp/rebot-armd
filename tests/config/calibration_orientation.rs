@@ -49,12 +49,72 @@ async fn a_recalibration_clears_the_mismatch_end_to_end() {
 }
 
 #[tokio::test]
+async fn retire_requires_explicit_confirmation_before_staging_or_mutation() {
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let mut r = rig().await;
+    armd::camera_orientation::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    let calib = std::fs::read(&r.deps.path).unwrap();
+    let setup = std::fs::read(r.deps.setup_path.as_ref().unwrap()).unwrap();
+    let live = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    let vision = mock_fx(&r);
+    let archived = calibration::list_backups(&r.deps);
+    let entries = backups(&r);
+    assert_eq!(entries, 1);
+    for body in [json!({}), json!({"confirm": false}), json!({"confirm": "true"}), json!({"confirm": 1}), json!({"confirm": null})] {
+        let reply = cmd(&mut r, "/api/v1/calibration/retire", body).await;
+        assert_eq!((reply["type"].as_str(), reply["status"].as_u64(), reply["code"].as_str()),
+            (Some("command_reject"), Some(400), Some("INVALID_COMMAND")), "{reply}");
+        assert_eq!(backups(&r), entries);
+        assert_eq!(calibration::list_backups(&r.deps), archived);
+        assert_eq!(std::fs::read(&r.deps.path).unwrap(), calib);
+        assert_eq!(std::fs::read(r.deps.setup_path.as_ref().unwrap()).unwrap(), setup);
+        assert_eq!(mock_fx(&r), vision);
+        let current = r.sup.published_config().await.unwrap();
+        assert!(current.camera_calibrated());
+        assert_eq!(json!(current.grasp_setup().unwrap()), json!(live));
+    }
+    armd::camera_orientation::disable_gate();
+}
+
+#[tokio::test]
+async fn retire_backup_failure_preserves_the_live_calibration_and_releases_the_transaction() {
+    std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
+    let mut r = rig().await;
+    armd::camera_orientation::set_gate_for_test(0);
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
+    let calib = std::fs::read(&r.deps.path).unwrap();
+    let path = r.deps.setup_path.clone().unwrap();
+    let setup = std::fs::read(&path).unwrap();
+    let vision = mock_fx(&r);
+    let archived = calibration::list_backups(&r.deps);
+    // Staging succeeds, then the archive cannot read this file as UTF-8.
+    std::fs::write(&path, [0xff]).unwrap();
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
+    assert_eq!((reply["type"].as_str(), reply["code"].as_str(), reply["step"].as_str()),
+        (Some("command_reject"), Some("PERSIST_FAILED"), Some("backup")), "{reply}");
+    assert_eq!(std::fs::read(&r.deps.path).unwrap(), calib);
+    assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+    assert_eq!(mock_fx(&r), vision);
+    assert!(r.sup.published_config().await.unwrap().camera_calibrated());
+    assert_eq!(calibration::list_backups(&r.deps), archived);
+    assert!(staging_dirs(&r).is_empty());
+
+    std::fs::write(&path, setup).unwrap();
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert!(reply["backup_id"].is_string());
+    assert!(!r.sup.published_config().await.unwrap().camera_calibrated());
+    armd::camera_orientation::disable_gate();
+}
+
+#[tokio::test]
 async fn retiring_archives_the_calibration_and_its_backup_restores_with_the_record() {
     std::env::set_var("ARMD_CAMERA_ORIENTATION", "on"); // own process (nextest)
     let mut r = rig().await;
     armd::camera_orientation::set_gate_for_test(0);
     assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
-    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     let backup_id = reply["backup_id"].as_str().expect("backup_id").to_string();
     // no camera calibration remains (the file held nothing else, so it is gone)
@@ -77,7 +137,7 @@ async fn retiring_resets_only_the_camera_calibration_and_keeps_the_kinematic_cor
     let reply = cmd(&mut r, "/api/v1/calibration/apply", with_kin(apply_at(0), kin_value())).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     assert_model(&r, Some(kin_correction())).await;
-    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     // calibration.json stays with the correction; the camera part and what is bound to it are gone
     let file: CalibrationFile = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
@@ -136,7 +196,7 @@ async fn a_retire_leaves_no_staging_and_the_backup_list_names_only_real_backups(
     assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
     // the restore transaction fails at the vision write: nothing changes, the staging is gone
     { let mut m = r.mock.lock().unwrap(); m.fail_put = Some(m.puts + 1); }
-    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
     assert_eq!(reply["type"], "command_reject", "{reply}");
     assert!(staging_dirs(&r).is_empty(), "{:?}", staging_dirs(&r));
     // success (a fresh rig: the failed vision write leaves the first one reconciling): the archive
@@ -144,7 +204,7 @@ async fn a_retire_leaves_no_staging_and_the_backup_list_names_only_real_backups(
     drop(r);
     let mut r = rig().await;
     assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
-    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     assert!(staging_dirs(&r).is_empty(), "{:?}", staging_dirs(&r));
     let v: Value = reqwest::get(format!("http://{}/api/v1/calibration", r.addr)).await.unwrap().json().await.unwrap();
@@ -213,7 +273,7 @@ async fn retire_is_unknown_without_the_camera_orientation_feature() {
     let mut r = rig().await;
     armd::camera_orientation::set_gate_for_test(0);
     assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
-    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
     assert_eq!((reply["type"].as_str(), reply["status"].as_u64(), reply["code"].as_str()), (Some("command_reject"), Some(404), Some("UNSUPPORTED")), "{reply}");
     assert!(r.sup.published_config().await.unwrap().camera_calibrated(), "nothing retired");
     armd::camera_orientation::disable_gate();
@@ -228,7 +288,7 @@ fn calibration_apply_retire_and_restore_run_on_a_1_mib_worker_stack() {
             let mut r = rig().await;
             armd::camera_orientation::set_gate_for_test(0);
             assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", apply_at(0)).await["type"], "command_ack");
-            let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+            let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
             assert_eq!(reply["type"], "command_ack", "{reply}");
             let reply = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": reply["backup_id"]})).await;
             assert_eq!(reply["type"], "command_ack", "{reply}");
@@ -331,7 +391,7 @@ async fn a_picked_grip_point_counts_as_camera_calibration_and_retire_resets_it()
     // turning the image would use it mirrored: the turn is refused until it is retired
     let e = svc.apply(&r.sup, 180).await.map(|_| ()).expect_err("refused");
     assert!(format!("{e:?}").contains("CALIBRATION_WOULD_BE_RETIRED"), "{e:?}");
-    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     let live = r.sup.published_config().await.unwrap();
     assert_eq!(live.grasp_setup().unwrap().grip_pixel_norm, profile_grip, "the grasp plan uses the profile's grip point again");
@@ -360,7 +420,7 @@ async fn feature_on_vision_writes_need_a_producer_and_the_commit_its_camera_epoc
     assert_eq!(cmd(&mut r, "/api/v1/calibration/apply", body()).await["type"], "command_ack");
     let puts = r.mock.lock().unwrap().revision;
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
-    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({})).await;
+    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
     assert_eq!((reply["type"].as_str(), reply["code"].as_str()), (Some("command_reject"), Some("CAMERA_GENERATION_CHANGED")), "{reply}");
     assert_eq!(r.mock.lock().unwrap().revision, puts, "no intrinsics write");
     fail.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -414,7 +474,7 @@ async fn an_image_space_task_override_counts_and_retire_clears_it() {
     assert!(r.sup.published_config().await.unwrap().camera_calibration_present(), "an image-space task override is camera calibration");
     let e = svc.apply(&r.sup, 180).await.map(|_| ()).expect_err("refused");
     assert!(format!("{e:?}").contains("CALIBRATION_WOULD_BE_RETIRED"), "{e:?}");
-    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({})).await["type"], "command_ack");
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await["type"], "command_ack");
     let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
     assert!(!g.tasks["cup"].overrides.contains_key("grip_pixel_norm"), "retire cleared the override: {:?}", g.tasks["cup"]);
     assert!(!r.sup.published_config().await.unwrap().camera_calibration_present());
@@ -641,7 +701,7 @@ async fn the_calibration_revision_moves_with_each_apply_in_observation_and_schem
     assert_eq!((s1, s2), (o1, o2), "the schema's mount is of the observed revision");
     assert_ne!(m1, m2);
     // a retire moves it as well
-    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({})).await["type"], "command_ack");
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await["type"], "command_ack");
     let (o3, s3, _) = revs(&r).await;
     assert!(o3 > o2 && s3 == o3, "{o3} {s3}");
     // without the feature too
@@ -695,7 +755,7 @@ async fn retire_without_hand_eye_calibration_keeps_the_touched_table_height() {
     // table height set directly (as "Use current TCP height" does), grip point picked
     let w = cmd(&mut r, "/api/v1/grasp/setup", json!({"table_z_m": 0.031, "grip_pixel_norm": [0.5, 0.78], "generation": {"instance_id": "x", "frame_seq": 1}})).await;
     assert_eq!(w["type"], "command_ack", "{w}");
-    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({})).await["type"], "command_ack");
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await["type"], "command_ack");
     let g = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
     let profile = armd::ArmConfig::rebot_dm().grasp.unwrap_or_default();
     // fix10 2: no calibration produced the table height or the focal lengths: they stay
@@ -1036,7 +1096,7 @@ async fn retire_keeps_a_table_height_touched_after_the_calibration() {
     assert_eq!(touch["type"], "command_ack", "{touch}");
     let touched = touch["setup"]["table_z_m"].as_f64().unwrap();
     assert!((touched - 0.012).abs() > 1e-3, "the touch differs from the board table: {touched}");
-    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({})).await["type"], "command_ack");
+    assert_eq!(cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await["type"], "command_ack");
     // fix11 2: the planned contact height is the touched one; the calibration's focal lengths went
     let s = plan(&r, grasp_body(json!({}))).await.expect("planned");
     let profile = cfg.grasp.unwrap_or_default();

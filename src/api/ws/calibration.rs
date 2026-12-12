@@ -462,6 +462,16 @@ pub(super) async fn handle_executor_calibration_ws(
             ),
         ));
     }
+    if retire && body.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Some(calibration_reject(
+            &request_id,
+            &crate::calibration::CalibError::new(
+                400,
+                "INVALID_COMMAND",
+                "Removing camera calibration requires explicit confirmation (confirm: true)",
+            ),
+        ));
+    }
     if !retire { if let Err(e) = crate::calibration::refuse_retire_staging(&body) { return Some(calibration_reject(&request_id, &e)); } }
     let txn_id = crate::rt_core::requests::config::next_calibration_txn_id();
     let pre_guard = crate::calibration::ExecutorTxnGuard::new(recv_supervisor.clone(), txn_id);
