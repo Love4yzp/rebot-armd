@@ -11,6 +11,7 @@ mod commit_gate;
 mod executor_gate;
 #[cfg(not(target_arch = "wasm32"))]
 mod executor_loop;
+mod input;
 mod legacy_loop;
 mod prepared;
 mod residual;

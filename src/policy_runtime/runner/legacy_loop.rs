@@ -5,16 +5,14 @@ use crate::safety::SafetyState;
 use crate::supervisor::ArmSupervisor;
 
 use super::super::manifest::{validate_chunking_horizon, VisionStalePolicy};
-use super::super::vision::{
-    embedding_hub_for_supervisor, evaluate_vision_frame, EmbeddingSampleDecision,
-    PolicyVisionSource, VisionFeatureCollector, VisionStepDecision,
-};
+use super::super::vision::{embedding_hub_for_supervisor, PolicyVisionSource, VisionFeatureCollector};
 use super::super::PolicyError;
 use super::{runner_fps, UnbindGuard};
-use super::chunk_ring::{ChunkFreshnessLimits, ChunkRunContext, ChunkSource};
+use super::chunk_ring::ChunkRunContext;
+use super::input::{InputRefusal, InputSampler, StepInput};
 use super::commit_gate::{
     active_run_lease_generation, evaluate_final_commit_gate, verify_embedding_release_gate,
-    FinalCommitGateOutcome, InferenceTicket, TicketVerificationContext,
+    FinalCommitGateOutcome,
 };
 use super::prepared::PreparedPolicy;
 use super::types::{
@@ -120,11 +118,19 @@ pub fn spawn_policy_runner(
         } else {
             None
         };
-        let run_started_at = Instant::now();
-        let mut locked_generation: Option<u64> = None;
-        let mut locked_continuity_epoch: Option<u64> = embedding_hub
-            .as_ref()
-            .and_then(|h| h.active_continuity_epoch());
+        let mut sampler = InputSampler {
+            action_id,
+            embedding_spec: video_embedding_spec.as_ref(),
+            embedding_hub: embedding_hub.as_deref(),
+            emb_run_started_ms,
+            detector: vision_spec.as_ref().zip(collector.as_ref()),
+            run_started_at: Instant::now(),
+            locked_generation: None,
+            locked_continuity_epoch: embedding_hub.as_ref().and_then(|h| h.active_continuity_epoch()),
+            max_source_joint_age_ms,
+            max_source_vision_age_ms,
+            horizon_ms,
+        };
 
         let interval_origin = tokio::time::Instant::now();
         let interval_origin_std = interval_origin.into_std();
@@ -202,143 +208,25 @@ pub fn spawn_policy_runner(
             prepared.sync_run_context(run_ctx);
             let base_input_age_ms = prop_age_range_ms.map(|(_, max_prop)| max_prop);
 
-            let (
+            let StepInput {
                 vision_features,
-                vision_captured_at,
                 vision_frame_id,
-                vision_target,
-                emb_ticket,
                 emb_mapped_and_unc_ms,
-            ) = if let (Some(emb_spec), Some(hub)) = (&video_embedding_spec, &embedding_hub) {
-                let Some(lease_gen) = snap_lease_gen else {
+                chunk_source,
+                freshness_limits,
+            } = match sampler.sample(snap_lease_gen, oldest_input_at, captured_at, prop_age_range_ms) {
+                Ok(input) => input,
+                Err(InputRefusal::Hold) => {
+                    prepared.clear_chunk_buffer();
+                    supervisor.inner().write().await.hold_policy_run(action_id);
+                    continue;
+                }
+                Err(InputRefusal::Stop(reason, message)) => {
                     prepared.clear_chunk_buffer();
                     let mut inner = supervisor.inner().write().await;
-                    inner.fail_policy_run(
-                        action_id,
-                        "LEASE_LOST",
-                        "Control lease lost or expired before embedding step",
-                    );
+                    inner.fail_policy_run(action_id, reason, message);
                     break;
-                };
-                match hub.sample_window_with_continuity(
-                    emb_spec,
-                    emb_run_started_ms,
-                    locked_continuity_epoch,
-                ) {
-                    EmbeddingSampleDecision::Ready(win) => {
-                        locked_continuity_epoch.get_or_insert(win.handshake_continuity_epoch);
-                        let ticket = InferenceTicket::new(
-                            action_id,
-                            lease_gen,
-                            win.producer_epoch,
-                            win.model_generation,
-                            win.invalidation_generation,
-                            win.clock_handshake_generation,
-                            win.clock_handshake_expires_at_ms,
-                            win.window_newest_deadline_ms,
-                            win.window_oldest_deadline_ms,
-                        );
-                        (
-                            Some(win.features),
-                            None,
-                            Some(win.newest_frame_id),
-                            None,
-                            Some(ticket),
-                            Some((win.newest_oldest_mapped_at_ms, win.effective_uncertainty_ms)),
-                        )
-                    }
-                    EmbeddingSampleDecision::Hold => {
-                        prepared.clear_chunk_buffer();
-                        supervisor.inner().write().await.hold_policy_run(action_id);
-                        continue;
-                    }
-                    EmbeddingSampleDecision::Stop { reason, message } => {
-                        prepared.clear_chunk_buffer();
-                        let mut inner = supervisor.inner().write().await;
-                        inner.fail_policy_run(action_id, reason, message);
-                        break;
-                    }
                 }
-            } else if let (Some(spec), Some(col)) = (&vision_spec, &collector) {
-                let frame = col.latest();
-                let now = Instant::now();
-                let prop_elapsed_ms = now
-                    .saturating_duration_since(captured_at)
-                    .as_millis()
-                    .min(u64::MAX as u128) as u64;
-                let synced_prop_age_range_ms = prop_age_range_ms.map(|(lo, hi)| {
-                    (
-                        lo.saturating_add(prop_elapsed_ms),
-                        hi.saturating_add(prop_elapsed_ms),
-                    )
-                });
-                match evaluate_vision_frame(
-                    frame.as_ref(),
-                    spec,
-                    run_started_at,
-                    now,
-                    synced_prop_age_range_ms,
-                    &mut locked_generation,
-                ) {
-                    VisionStepDecision::Ready {
-                        features,
-                        vision_age_ms: _,
-                        frame_id,
-                        target_identity,
-                    } => (
-                        Some(features.to_vec()),
-                        frame.as_ref().and_then(|f| f.captured_at),
-                        Some(frame_id),
-                        Some(target_identity),
-                        None,
-                        None,
-                    ),
-                    VisionStepDecision::Hold => {
-                        prepared.clear_chunk_buffer();
-                        supervisor.inner().write().await.hold_policy_run(action_id);
-                        continue;
-                    }
-                    VisionStepDecision::Stop { reason, message } => {
-                        prepared.clear_chunk_buffer();
-                        let mut inner = supervisor.inner().write().await;
-                        inner.fail_policy_run(action_id, reason, message);
-                        break;
-                    }
-                }
-            } else {
-                (None, None, None, None, None, None)
-            };
-
-            let live_ticket_ctx = embedding_hub.as_ref().map(|hub| {
-                let guard = hub.lock_for_commit();
-                let live_hub = guard.live_ticket_state();
-                TicketVerificationContext {
-                    policy_instance_id: live_hub.policy_instance_id,
-                    lease_generation: snap_lease_gen,
-                    producer_epoch: live_hub.producer_epoch,
-                    model_generation: live_hub.model_generation,
-                    invalidation_generation: live_hub.invalidation_generation,
-                    clock_handshake_generation: live_hub.clock_handshake_generation,
-                    now_armd_ms: live_hub.now_armd_ms,
-                }
-            });
-            let chunk_source = ChunkSource {
-                joint_captured_at: oldest_input_at,
-                joint_base_age_ms: None,
-                vision_captured_at,
-                vision_generation: locked_generation,
-                vision_target,
-                embedding_ticket: emb_ticket,
-                infer_seq: 0,
-            };
-            let freshness_limits = ChunkFreshnessLimits {
-                now: Instant::now(),
-                max_source_joint_age_ms,
-                max_source_vision_age_ms,
-                horizon_ms,
-                vision_generation: locked_generation,
-                vision_target,
-                live_ticket_ctx,
             };
 
             let infer_handle = tokio::task::spawn_blocking(move || {
@@ -463,12 +351,12 @@ pub fn spawn_policy_runner(
                     _hub_guard.as_ref(),
                     live_lease,
                     collector.as_ref(),
-                    locked_generation,
+                    chunk_source.vision_generation,
                     base_input_age_ms,
                     captured_at,
-                    vision_captured_at,
-                    vision_target,
-                    emb_ticket.as_ref(),
+                    chunk_source.vision_captured_at,
+                    chunk_source.vision_target,
+                    chunk_source.embedding_ticket.as_ref(),
                     emb_mapped_and_unc_ms,
                 ) {
                     FinalCommitGateOutcome::Submit {

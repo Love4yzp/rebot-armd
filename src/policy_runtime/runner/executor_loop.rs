@@ -3,16 +3,12 @@ use std::time::{Duration, Instant};
 use crate::safety::SafetyState;
 
 use super::super::manifest::validate_chunking_horizon;
-use super::super::vision::{
-    embedding_hub_for_supervisor, evaluate_vision_frame, EmbeddingSampleDecision,
-    VisionFeatureCollector, VisionStepDecision,
-};
+use super::super::vision::{embedding_hub_for_supervisor, VisionFeatureCollector};
 use super::super::PolicyError;
 use super::{runner_fps, UnbindGuard};
-use super::chunk_ring::{ChunkFreshnessLimits, ChunkRunContext, ChunkSource};
-use super::commit_gate::{
-    verify_embedding_release_gate, InferenceTicket, TicketVerificationContext,
-};
+use super::chunk_ring::ChunkRunContext;
+use super::input::{InputRefusal, InputSampler, StepInput};
+use super::commit_gate::verify_embedding_release_gate;
 use super::executor_gate::{
     executor_commit_gate, send_executor_end_policy, ExecutorCommitOutcome, ExecutorPolicyRunParams,
 };
@@ -209,11 +205,19 @@ pub fn spawn_executor_policy_runner(params: ExecutorPolicyRunParams) -> tokio::t
         } else {
             None
         };
-        let run_started_at = Instant::now();
-        let mut locked_generation: Option<u64> = None;
-        let mut locked_continuity_epoch: Option<u64> = embedding_hub
-            .as_ref()
-            .and_then(|h| h.active_continuity_epoch());
+        let mut sampler = InputSampler {
+            action_id,
+            embedding_spec: video_embedding_spec.as_ref(),
+            embedding_hub: embedding_hub.as_deref(),
+            emb_run_started_ms,
+            detector: vision_spec.as_ref().zip(collector.as_ref()),
+            run_started_at: Instant::now(),
+            locked_generation: None,
+            locked_continuity_epoch: embedding_hub.as_ref().and_then(|h| h.active_continuity_epoch()),
+            max_source_joint_age_ms,
+            max_source_vision_age_ms,
+            horizon_ms,
+        };
 
         let interval_origin = tokio::time::Instant::now();
         let interval_origin_std = interval_origin.into_std();
@@ -414,15 +418,35 @@ pub fn spawn_executor_policy_runner(params: ExecutorPolicyRunParams) -> tokio::t
             }
             last_auth_gen = Some(snap_auth_gen);
 
-            let (
+            let StepInput {
                 vision_features,
-                vision_captured_at,
                 vision_frame_id,
-                vision_target,
-                emb_ticket,
                 emb_mapped_and_unc_ms,
-            ) = if let (Some(emb_spec), Some(hub)) = (&video_embedding_spec, &embedding_hub) {
-                let Some(lease_gen) = snap_lease_gen else {
+                chunk_source,
+                freshness_limits,
+            } = match sampler.sample(snap_lease_gen, oldest_input_at, captured_at, prop_age_range_ms) {
+                Ok(input) => input,
+                Err(InputRefusal::Hold) => {
+                    prepared.clear_chunk_buffer();
+                    let _ = authorization.revoke_for_action(action_id);
+                    let _ = send_executor_end_policy(
+                        &handle,
+                        &supervisor,
+                        client,
+                        &mut client_seq,
+                        lease_generation,
+                        epoch_id,
+                        &token_guard,
+                        EndPolicySpec::Hold {
+                            action_id,
+                            load_token,
+                            lease_generation,
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                Err(InputRefusal::Stop(reason, message)) => {
                     prepared.clear_chunk_buffer();
                     if send_executor_end_policy(
                         &handle,
@@ -436,10 +460,8 @@ pub fn spawn_executor_policy_runner(params: ExecutorPolicyRunParams) -> tokio::t
                             action_id,
                             load_token,
                             lease_generation,
-                            reason: HolderLabel::new("LEASE_LOST"),
-                            message: HolderLabel::new(
-                                "Control lease lost or expired before embedding step",
-                            ),
+                            reason: HolderLabel::new(reason),
+                            message: HolderLabel::new(&message),
                             final_steps: shadow_steps,
                             final_stats: step_stats.report(),
                         },
@@ -449,196 +471,7 @@ pub fn spawn_executor_policy_runner(params: ExecutorPolicyRunParams) -> tokio::t
                         token_guard.disarm();
                     }
                     break;
-                };
-                match hub.sample_window_with_continuity(
-                    emb_spec,
-                    emb_run_started_ms,
-                    locked_continuity_epoch,
-                ) {
-                    EmbeddingSampleDecision::Ready(win) => {
-                        locked_continuity_epoch.get_or_insert(win.handshake_continuity_epoch);
-                        let ticket = InferenceTicket::new(
-                            action_id,
-                            lease_gen,
-                            win.producer_epoch,
-                            win.model_generation,
-                            win.invalidation_generation,
-                            win.clock_handshake_generation,
-                            win.clock_handshake_expires_at_ms,
-                            win.window_newest_deadline_ms,
-                            win.window_oldest_deadline_ms,
-                        );
-                        (
-                            Some(win.features),
-                            None,
-                            Some(win.newest_frame_id),
-                            None,
-                            Some(ticket),
-                            Some((win.newest_oldest_mapped_at_ms, win.effective_uncertainty_ms)),
-                        )
-                    }
-                    EmbeddingSampleDecision::Hold => {
-                        prepared.clear_chunk_buffer();
-                        let _ = authorization.revoke_for_action(action_id);
-                        let _ = send_executor_end_policy(
-                            &handle,
-                            &supervisor,
-                            client,
-                            &mut client_seq,
-                            lease_generation,
-                            epoch_id,
-                            &token_guard,
-                            EndPolicySpec::Hold {
-                                action_id,
-                                load_token,
-                                lease_generation,
-                            },
-                        )
-                        .await;
-                        continue;
-                    }
-                    EmbeddingSampleDecision::Stop { reason, message } => {
-                        prepared.clear_chunk_buffer();
-                        if send_executor_end_policy(
-                            &handle,
-                            &supervisor,
-                            client,
-                            &mut client_seq,
-                            lease_generation,
-                            epoch_id,
-                            &token_guard,
-                            EndPolicySpec::Fail {
-                                action_id,
-                                load_token,
-                                lease_generation,
-                                reason: HolderLabel::new(reason),
-                                message: HolderLabel::new(&message),
-                                final_steps: shadow_steps,
-                                final_stats: step_stats.report(),
-                            },
-                        )
-                        .await
-                        {
-                            token_guard.disarm();
-                        }
-                        break;
-                    }
                 }
-            } else if let (Some(spec), Some(col)) = (&vision_spec, &collector) {
-                let frame = col.latest();
-                let now = Instant::now();
-                let prop_elapsed_ms = now
-                    .saturating_duration_since(captured_at)
-                    .as_millis()
-                    .min(u64::MAX as u128) as u64;
-                let synced_prop_age_range_ms = prop_age_range_ms.map(|(lo, hi)| {
-                    (
-                        lo.saturating_add(prop_elapsed_ms),
-                        hi.saturating_add(prop_elapsed_ms),
-                    )
-                });
-                match evaluate_vision_frame(
-                    frame.as_ref(),
-                    spec,
-                    run_started_at,
-                    now,
-                    synced_prop_age_range_ms,
-                    &mut locked_generation,
-                ) {
-                    VisionStepDecision::Ready {
-                        features,
-                        vision_age_ms: _,
-                        frame_id,
-                        target_identity,
-                    } => (
-                        Some(features.to_vec()),
-                        frame.as_ref().and_then(|f| f.captured_at),
-                        Some(frame_id),
-                        Some(target_identity),
-                        None,
-                        None,
-                    ),
-                    VisionStepDecision::Hold => {
-                        prepared.clear_chunk_buffer();
-                        let _ = authorization.revoke_for_action(action_id);
-                        let _ = send_executor_end_policy(
-                            &handle,
-                            &supervisor,
-                            client,
-                            &mut client_seq,
-                            lease_generation,
-                            epoch_id,
-                            &token_guard,
-                            EndPolicySpec::Hold {
-                                action_id,
-                                load_token,
-                                lease_generation,
-                            },
-                        )
-                        .await;
-                        continue;
-                    }
-                    VisionStepDecision::Stop { reason, message } => {
-                        prepared.clear_chunk_buffer();
-                        if send_executor_end_policy(
-                            &handle,
-                            &supervisor,
-                            client,
-                            &mut client_seq,
-                            lease_generation,
-                            epoch_id,
-                            &token_guard,
-                            EndPolicySpec::Fail {
-                                action_id,
-                                load_token,
-                                lease_generation,
-                                reason: HolderLabel::new(reason),
-                                message: HolderLabel::new(&message),
-                                final_steps: shadow_steps,
-                                final_stats: step_stats.report(),
-                            },
-                        )
-                        .await
-                        {
-                            token_guard.disarm();
-                        }
-                        break;
-                    }
-                }
-            } else {
-                (None, None, None, None, None, None)
-            };
-
-            let live_ticket_ctx = embedding_hub.as_ref().map(|hub| {
-                let guard = hub.lock_for_commit();
-                let live_hub = guard.live_ticket_state();
-                TicketVerificationContext {
-                    policy_instance_id: live_hub.policy_instance_id,
-                    lease_generation: snap_lease_gen,
-                    producer_epoch: live_hub.producer_epoch,
-                    model_generation: live_hub.model_generation,
-                    invalidation_generation: live_hub.invalidation_generation,
-                    clock_handshake_generation: live_hub.clock_handshake_generation,
-                    now_armd_ms: live_hub.now_armd_ms,
-                }
-            });
-            let chunk_source = ChunkSource {
-                joint_captured_at: oldest_input_at,
-                joint_base_age_ms: None,
-                vision_captured_at,
-                vision_generation: locked_generation,
-                vision_target,
-                embedding_ticket: emb_ticket,
-                infer_seq: 0,
-            };
-            let freshness_limits = ChunkFreshnessLimits {
-                now: Instant::now(),
-                max_source_joint_age_ms,
-                max_source_vision_age_ms,
-                horizon_ms,
-                vision_generation: locked_generation,
-                vision_target,
-                live_ticket_ctx,
             };
 
             let infer_permit = {
@@ -806,7 +639,7 @@ pub fn spawn_executor_policy_runner(params: ExecutorPolicyRunParams) -> tokio::t
                 vision_spec.as_ref(),
                 embedding_hub.as_ref(),
                 collector.as_ref(),
-                locked_generation,
+                chunk_source.vision_generation,
                 verified_release_gate.as_ref(),
                 sandbox.as_ref(),
                 snap_authority,
@@ -816,10 +649,10 @@ pub fn spawn_executor_policy_runner(params: ExecutorPolicyRunParams) -> tokio::t
                 oldest_input_at,
                 base_input_age_ms,
                 captured_at,
-                vision_captured_at,
+                chunk_source.vision_captured_at,
                 vision_frame_id,
-                vision_target,
-                emb_ticket.as_ref(),
+                chunk_source.vision_target,
+                chunk_source.embedding_ticket.as_ref(),
                 emb_mapped_and_unc_ms,
                 infer_us,
                 step_us,
