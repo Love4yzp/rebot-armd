@@ -88,6 +88,10 @@ async fn retire_backup_failure_preserves_the_live_calibration_and_releases_the_t
     let setup = std::fs::read(&path).unwrap();
     let vision = mock_fx(&r);
     let archived = calibration::list_backups(&r.deps);
+    let root = r.deps.backup_dir.clone();
+    let paths = || std::fs::read_dir(&root).unwrap()
+        .map(|e| e.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+    let entries = paths();
     // Staging succeeds, then the archive cannot read this file as UTF-8.
     std::fs::write(&path, [0xff]).unwrap();
     let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
@@ -99,12 +103,17 @@ async fn retire_backup_failure_preserves_the_live_calibration_and_releases_the_t
     assert!(r.sup.published_config().await.unwrap().camera_calibrated());
     assert_eq!(calibration::list_backups(&r.deps), archived);
     assert!(staging_dirs(&r).is_empty());
+    assert_eq!(paths(), entries);
 
     std::fs::write(&path, setup).unwrap();
     let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     assert!(reply["backup_id"].is_string());
     assert!(!r.sup.published_config().await.unwrap().camera_calibrated());
+    let restored = cmd(&mut r, "/api/v1/calibration/restore", json!({"backup": reply["backup_id"]})).await;
+    assert_eq!(restored["type"], "command_ack", "{restored}");
+    assert!(r.sup.published_config().await.unwrap().camera_calibrated());
+    assert_eq!(record(&r), json!(0));
     armd::camera_orientation::disable_gate();
 }
 

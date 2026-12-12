@@ -83,9 +83,12 @@ async fn stage_retire_target(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps) -
     let dir = deps.backup_dir.join(&name);
     let manifest = serde_json::to_string_pretty(&target).map_err(|e| CalibError::new(500, "INTERNAL", e.to_string()))?;
     blocking(move || {
-        std::fs::create_dir_all(&dir)?;
-        crate::persist::write_atomic(&dir.join("manifest.json"), &manifest)?;
-        crate::persist::write_atomic(&dir.join("vision_intrinsics.json"), &serde_json::to_string_pretty(&vision).unwrap_or_default())
+        std::fs::create_dir_all(dir.parent().expect("staging under backup root"))?;
+        super::backup::build_dir(&dir, || {
+            crate::persist::write_atomic(&dir.join("vision_intrinsics.json"), &serde_json::to_string_pretty(&vision)?)?;
+            crate::persist::write_atomic(&dir.join("manifest.json"), &manifest)?;
+            Ok(crate::persist::PublishOutcome::Published)
+        })
     }).await.map_err(|e| CalibError::new(500, "PERSIST_FAILED", e))?;
     Ok(json!({"backup": name}))
 }

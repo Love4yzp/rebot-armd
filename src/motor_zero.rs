@@ -130,42 +130,10 @@ async fn write_zero_backup_with_companions(
     let (root, calib) = (deps.backup_dir.clone(), deps.path.clone());
     let manifest = json!({"created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "reason": reason, "joint_zero_offsets": offsets});
     crate::calibration::blocking(move || {
-        let durable_root = calib.parent().filter(|p| p.is_dir());
-        crate::persist::create_dir_all_durable_under(&root, durable_root)?;
-        let dir = root.join(crate::calibration::backup_name(&root));
-        std::fs::create_dir(&dir)?;
-        let mut files = vec!["manifest.json"];
-        if let Some(t) = crate::calibration::read_if_file(&calib)? {
-            crate::persist::write_atomic(&dir.join("calibration.json"), &t)?;
-            files.push("calibration.json");
-        }
-        if let Some(p) = poses_path.as_deref() {
-            if let Some(t) = crate::calibration::read_if_file(p)? {
-                crate::persist::write_atomic(&dir.join("poses.json"), &t)?;
-                files.push("poses.json");
-            }
-        }
-        if let Some(g) = gripper_calib_path.as_deref() {
-            if let Some(t) = crate::calibration::read_if_file(g)? {
-                crate::persist::write_atomic(&dir.join("gripper_calib.json"), &t)?;
-                files.push("gripper_calib.json");
-            }
-        }
-        let mut manifest = manifest;
-        manifest["files"] = json!(files);
-        let manifest_path = dir.join("manifest.json");
-        crate::persist::write_atomic(&manifest_path, &serde_json::to_string_pretty(&manifest).unwrap_or_default())?;
-        if let crate::persist::PublishOutcome::PublishedDurabilityUnconfirmed(w) =
-            crate::persist::PendingDirSync::for_path(&manifest_path).sync_parent_dir()
-        {
-            return Err(std::io::Error::other(format!("zero backup dir fsync failed: {w}")));
-        }
-        if let crate::persist::PublishOutcome::PublishedDurabilityUnconfirmed(w) =
-            crate::persist::PendingDirSync::for_path(&dir).sync_parent_dir()
-        {
-            return Err(std::io::Error::other(format!("zero backup root fsync failed: {w}")));
-        }
-        Ok(dir)
+        crate::calibration::backup::archive(&root, &calib, manifest, None, &[
+            ("poses.json", poses_path.as_deref()),
+            ("gripper_calib.json", gripper_calib_path.as_deref()),
+        ])
     }).await
 }
 
@@ -1352,7 +1320,7 @@ pub(crate) async fn restore_executor_with_guard(
                     if manifest.get("reason").and_then(Value::as_str) != Some("software_zero") {
                         return Err(invalid(format!("backup {name_c} is not a software zero backup")));
                     }
-                    match crate::calibration::read_if_file(&dir.join("calibration.json")) {
+                    match crate::calibration::backup::read_zero_calibration(&dir, &manifest) {
                         Ok(None) => Ok(None),
                         Ok(Some(t)) => Ok(serde_json::from_str::<crate::calibration::CalibrationFile>(&t)
                             .map_err(|e| invalid(format!("backup {name_c}: calibration.json: {e}")))?

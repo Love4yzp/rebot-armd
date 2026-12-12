@@ -42,6 +42,7 @@ use crate::kinematics::Correction;
 use crate::model::CameraMount;
 use crate::supervisor::{ArmSupervisor, SupervisorInner};
 
+pub(crate) mod backup;
 mod fingerprint;
 mod intrinsics;
 mod retire;
@@ -1117,11 +1118,6 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Res
     }
 }
 
-pub(crate) fn read_if_file(path: &Path) -> std::io::Result<Option<String>> {
-    if !path.is_file() { return Ok(None); }
-    std::fs::read_to_string(path).map(Some)
-}
-
 /// Backup directory name: UTC time, unique within `root`.
 pub(crate) fn backup_name(root: &Path) -> String {
     let base = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
@@ -1142,34 +1138,7 @@ async fn write_backup(deps: &CalibrationDeps, reason: &str, vision: &Value, stat
         "tool_id": state.tool_id, "tool_config_digest": state.tool_config_digest});
     let vision = vision.clone();
     blocking(move || {
-        let durable_root = calib.parent().filter(|p| p.is_dir());
-        crate::persist::create_dir_all_durable_under(&root, durable_root)?;
-        let dir = root.join(backup_name(&root));
-        std::fs::create_dir(&dir)?;
-        let mut files = vec!["vision_intrinsics.json", "manifest.json"];
-        crate::persist::write_atomic(&dir.join("vision_intrinsics.json"), &serde_json::to_string_pretty(&vision).unwrap_or_default())?;
-        if let Some(t) = read_if_file(&calib)? { crate::persist::write_atomic(&dir.join("calibration.json"), &t)?; files.push("calibration.json"); }
-        if let Some(t) = setup.as_deref().map(read_if_file).transpose()?.flatten() {
-            crate::persist::write_atomic(&dir.join("grasp_setup.json"), &t)?;
-            files.push("grasp_setup.json");
-        }
-        let mut manifest = manifest;
-        manifest["files"] = json!(files);
-        let manifest_path = dir.join("manifest.json");
-        crate::persist::write_atomic(&manifest_path, &serde_json::to_string_pretty(&manifest).unwrap_or_default())?;
-        // Durably fsync the backup directory and backup root so references from a pending commit
-        // marker survive power loss.
-        if let crate::persist::PublishOutcome::PublishedDurabilityUnconfirmed(w) =
-            crate::persist::PendingDirSync::for_path(&manifest_path).sync_parent_dir()
-        {
-            return Err(std::io::Error::other(format!("backup dir fsync failed: {w}")));
-        }
-        if let crate::persist::PublishOutcome::PublishedDurabilityUnconfirmed(w) =
-            crate::persist::PendingDirSync::for_path(&dir).sync_parent_dir()
-        {
-            return Err(std::io::Error::other(format!("backup root fsync failed: {w}")));
-        }
-        Ok(dir)
+        backup::archive(&root, &calib, manifest, Some(&vision), &[("grasp_setup.json", setup.as_deref())])
     }).await
 }
 

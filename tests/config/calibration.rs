@@ -470,10 +470,43 @@ async fn apply_vision_failure_changes_nothing() {
     assert_unchanged(&r).await;
 }
 
+// Only fail the commit after the backup is published. A directory present at
+// admission is an unreadable input and must prevent the first vision PUT.
+fn obstruct_commit(r: &Rig, path: PathBuf, damage_backup: bool) {
+    let root = r.deps.backup_dir.clone();
+    let first = std::sync::Once::new();
+    r.mock.lock().unwrap().on_put = Some(Arc::new(move || first.call_once(|| {
+        let dir = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        assert!(dir.join("manifest.json").is_file());
+        std::fs::create_dir(&path).unwrap();
+        if damage_backup {
+            let copy = dir.join("calibration.json");
+            std::fs::remove_file(&copy).unwrap();
+            std::fs::create_dir(copy).unwrap();
+        }
+    })));
+}
+
+#[tokio::test]
+async fn backup_rejects_a_directory_before_any_vision_write() {
+    for setup in [false, true] {
+        let mut r = rig().await;
+        let path = if setup { r.deps.setup_path.clone().unwrap() } else { r.deps.path.clone() };
+        std::fs::create_dir(&path).unwrap();
+        let rej = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
+        assert_eq!((rej["code"].as_str(), rej["step"].as_str()), (Some("PERSIST_FAILED"), Some("backup")), "{rej}");
+        assert_eq!(r.mock.lock().unwrap().puts, 0);
+        assert_eq!(backups(&r), 0);
+        assert!(path.is_dir());
+        assert_unchanged(&r).await;
+    }
+}
+
 #[tokio::test]
 async fn apply_calibration_file_failure_reverts_vision() {
     // calibration.json is a directory: the rename fails
-    let mut r = rig_with(|d| { std::fs::create_dir(d.join("cal")).unwrap(); (d.join("cal"), d.join("grasp_setup.json")) }).await;
+    let mut r = rig().await;
+    obstruct_commit(&r, r.deps.path.clone(), false);
     let rej = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     assert_eq!((rej["code"].as_str(), rej["step"].as_str(), rej["reverted"].as_bool()), (Some("PERSIST_FAILED"), Some("calibration_file"), Some(true)), "{rej}");
     assert_eq!(mock_fx(&r), (824.0, 2), "PUT, then the revert PUT with the new revision");
@@ -482,7 +515,8 @@ async fn apply_calibration_file_failure_reverts_vision() {
 
 #[tokio::test]
 async fn apply_grasp_setup_failure_reverts_file_live_state_and_vision() {
-    let mut r = rig_with(|d| { std::fs::create_dir(d.join("gs")).unwrap(); (d.join("calibration.json"), d.join("gs")) }).await;
+    let mut r = rig().await;
+    obstruct_commit(&r, r.deps.setup_path.clone().unwrap(), false);
     let rej = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     // Executor commits calibration.json + grasp_setup.json as a batch; failing on the second rename
     // enters fail-closed Reconciling (outcome: "uncertain") rather than speculative rollback.
@@ -493,7 +527,8 @@ async fn apply_grasp_setup_failure_reverts_file_live_state_and_vision() {
 
 #[tokio::test]
 async fn failed_revert_reports_calibration_inconsistent() {
-    let mut r = rig_with(|d| { std::fs::create_dir(d.join("cal")).unwrap(); (d.join("cal"), d.join("grasp_setup.json")) }).await;
+    let mut r = rig().await;
+    obstruct_commit(&r, r.deps.path.clone(), false);
     r.mock.lock().unwrap().fail_put = Some(2);
     let rej = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     assert_eq!((rej["code"].as_str(), rej["step"].as_str()), (Some("CALIBRATION_INCONSISTENT"), Some("calibration_file")), "{rej}");
@@ -945,32 +980,10 @@ async fn revert_preserves_calibration_file_when_backup_read_fails() {
     let mut r = rig_with(|d| {
         let cal = d.join("calibration.json");
         std::fs::write(&cal, serde_json::to_string(&calib_file(v8_q())).unwrap()).unwrap();
-        let setup_dir = d.join("grasp_setup_dir");
-        std::fs::create_dir_all(&setup_dir).unwrap();
-        (cal, setup_dir)
-    })
-    .await;
-    // Let write_backup create the backup directory, then slow vision PUT enough for the test to
-    // replace <backup>/calibration.json with a directory (triggering EISDIR != NotFound on revert).
-    r.mock.lock().unwrap().slow_reply_after_apply = Some((1, 250));
-    let id = send_cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        assert!(tokio::time::Instant::now() < deadline, "backup calibration.json never appeared");
-        if let Ok(rd) = std::fs::read_dir(&r.deps.backup_dir) {
-            if let Some(bak_cal) = rd
-                .flatten()
-                .map(|e| e.path().join("calibration.json"))
-                .find(|p| p.is_file())
-            {
-                std::fs::remove_file(&bak_cal).unwrap();
-                std::fs::create_dir(&bak_cal).unwrap();
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let rej = reply_for(&mut r, id).await;
+        (cal, d.join("grasp_setup_dir"))
+    }).await;
+    obstruct_commit(&r, r.deps.setup_path.clone().unwrap(), true);
+    let rej = cmd(&mut r, "/api/v1/calibration/apply", apply_body(false)).await;
     // Executor commits calibration.json + grasp_setup.json as a batch; failing on grasp_setup_dir
     // enters fail-closed Reconciling while preserving calibration.json on disk.
     assert_eq!(rej["code"], "PERSIST_FAILED", "{rej}");
@@ -1170,7 +1183,8 @@ async fn zero_and_stale_restore_invalidate_the_hover_table_height() {
 
 #[tokio::test]
 async fn failed_hover_apply_rolls_the_floor_back() {
-    let mut r = rig_with(|d| { std::fs::create_dir(d.join("gs")).unwrap(); (d.join("calibration.json"), d.join("gs")) }).await;
+    let mut r = rig().await;
+    obstruct_commit(&r, r.deps.setup_path.clone().unwrap(), false);
     let (x_fp, fp) = candidate_fingerprints(&mut r).await;
     let rej = cmd(&mut r, "/api/v1/calibration/apply", hover_body(&x_fp, &fp, 0.0098)).await;
     assert_eq!((rej["code"].as_str(), rej["reconciling"].as_bool()), (Some("PERSIST_FAILED"), Some(true)), "{rej}");
