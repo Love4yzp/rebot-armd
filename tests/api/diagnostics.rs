@@ -72,6 +72,64 @@ async fn disabled_diagnostics_answer_with_empty_lists() {
     assert_eq!(v["enabled"], false);
 }
 
+#[test]
+fn blackbox_stops_at_first_out_of_window_record_across_rotations() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = DiagnosticsState { blackbox_dir: Some(dir.path().into()), boot: 5 };
+    std::fs::write(dir.path().join("bb.jsonl.2"), r#"{"boot":4,"t_ms":1800}"#).unwrap();
+    std::fs::write(dir.path().join("bb.jsonl.1"), r#"{"boot":4,"t_ms":1600}
+{"boot":4,"t_ms":999}
+{"t_ms":1000, "boot":4}"#).unwrap();
+    std::fs::write(dir.path().join(blackbox::BB_FILE), r#"{"boot":4,"t_ms":3000}
+{"boot":4,"t_ms":2000}
+ {"boot":4,"t_ms":9000}
+{"boot":5,"t_ms":0}
+{"boot":4,"t_ms":"#).unwrap();
+    let body = armd::diagnostics::blackbox_body(&state, 1, true);
+    assert!(body.ends_with(r#""records":[{"t_ms":1000, "boot":4},{"boot":4,"t_ms":3000},{"boot":4,"t_ms":2000}]}"#));
+}
+
+#[test]
+fn shadow_all_boots_with_prev_preserves_header_and_skips_derived_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = DiagnosticsState { blackbox_dir: Some(dir.path().into()), boot: 5 };
+    std::fs::write(dir.path().join("bb_shadow.jsonl.1"), r#"{"boot":3,"t_ms":9}
+{"boot":4,"t_ms":8,"tail_unverifiable":true}"#).unwrap();
+    std::fs::write(dir.path().join("bb_shadow.jsonl"), r#"{"boot":5,"t_ms":7}"#).unwrap();
+    let query = |all| serde_json::from_str::<serde_json::Value>(
+        &armd::diagnostics::shadow_blackbox_body(&state, true, all),
+    ).unwrap();
+    let all = query(true);
+    assert_eq!(all["boot"], 4);
+    assert_eq!(all["current_boot"], 5);
+    assert_eq!(all["all_boots"], true);
+    assert!(all.get("tail_unverifiable").is_none());
+    assert_eq!(all["records"], serde_json::json!([
+        {"boot":3,"t_ms":9}, {"boot":4,"t_ms":8,"tail_unverifiable":true}, {"boot":5,"t_ms":7}
+    ]));
+    let prev = query(false);
+    assert_eq!(prev["tail_unverifiable"], true);
+    assert_eq!(prev["records"], serde_json::json!([{"boot":4,"t_ms":8,"tail_unverifiable":true}]));
+}
+
+#[test]
+fn blackbox_response_budget_includes_one_separator_per_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = DiagnosticsState { blackbox_dir: Some(dir.path().into()), boot: 1 };
+    let old = |pad: &str| format!(r#"{{"boot":1,"t_ms":0,"pad":"{pad}"}}"#);
+    let new = r#"{"boot":1,"t_ms":1}"#;
+    let padding = armd::diagnostics::MAX_RESPONSE_BYTES - 256 - old("").len() - new.len() - 2;
+    for extra in [0, 1] {
+        let padded = old(&"x".repeat(padding + extra));
+        std::fs::write(dir.path().join(blackbox::BB_FILE), format!("{padded}\n{new}\n")).unwrap();
+        let body = armd::diagnostics::blackbox_body(&state, 1, false);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["truncated"], extra == 1);
+        assert_eq!(v["records"].as_array().unwrap().len(), 2 - extra);
+        assert_eq!(v["records"][0]["t_ms"], extra);
+    }
+}
+
 struct Slow;
 impl blackbox::Sink for Slow {
     fn write_line(&mut self, _: &[u8], _: bool) -> std::io::Result<()> {

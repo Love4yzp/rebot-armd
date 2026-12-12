@@ -123,6 +123,50 @@ struct Stamp {
     t_ms: u64,
 }
 
+/// Scan newest first across rotations. The last matching record anchors the window.
+/// Keep the original JSON and return the retained suffix in file order.
+fn read_records(
+    path: &Path,
+    keep: usize,
+    target: Option<u64>,
+    seconds: Option<u64>,
+) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut from = None;
+    let mut bytes = 0usize;
+    'files: for p in files_oldest_first(path, keep).iter().rev() {
+        let Ok(text) = std::fs::read_to_string(p) else { continue };
+        for line in text.lines().rev() {
+            if !line.starts_with('{') {
+                continue;
+            }
+            let Ok(s) = serde_json::from_str::<Stamp>(line) else { continue };
+            if let Some(boot) = target {
+                if s.boot > boot {
+                    continue;
+                }
+                if s.boot < boot {
+                    break 'files;
+                }
+            }
+            if let Some(seconds) = seconds {
+                let start = from.get_or_insert_with(|| s.t_ms.saturating_sub(seconds.saturating_mul(1000)));
+                if s.t_ms < *start {
+                    break 'files;
+                }
+            }
+            if bytes > MAX_RESPONSE_BYTES {
+                break 'files;
+            }
+            bytes += line.len() + 1;
+            lines.push(line.to_string());
+        }
+    }
+    lines.reverse();
+    let truncated = cap_newest(&mut lines);
+    (lines, truncated)
+}
+
 /// JSON body of `GET /api/v1/diagnostics/blackbox`: the last `seconds` of records of this
 /// start (`prev` false) or of the previous one (`prev` true), oldest first.
 pub fn blackbox_body(state: &DiagnosticsState, seconds: u64, prev: bool) -> String {
@@ -131,38 +175,9 @@ pub fn blackbox_body(state: &DiagnosticsState, seconds: u64, prev: bool) -> Stri
     let Some(dir) = &state.blackbox_dir else {
         return body(head(false, false), "records", &[]);
     };
-    // Newest file first, each read backwards, stopping at the start of the window, at an
-    // older start, or once more than a response's worth is collected, so a short window
-    // reads about one file.
-    let mut chunks: Vec<Vec<String>> = Vec::new();
-    let mut last: Option<u64> = None;
-    let mut bytes = 0usize;
-    for p in files_oldest_first(&dir.join(blackbox::BB_FILE), blackbox::BB_KEEP).iter().rev() {
-        let Ok(text) = std::fs::read_to_string(p) else { continue };
-        let mut kept = Vec::new();
-        let mut done = false;
-        for l in text.lines().rev() {
-            // A line cut by a power loss does not parse and is skipped.
-            let Some(s) = l.starts_with('{').then(|| serde_json::from_str::<Stamp>(l).ok()).flatten() else { continue };
-            if s.boot > target {
-                continue;
-            }
-            let from = last.get_or_insert(s.t_ms).saturating_sub(seconds.saturating_mul(1000));
-            if s.boot < target || s.t_ms < from || bytes > MAX_RESPONSE_BYTES {
-                done = true;
-                break;
-            }
-            bytes += l.len() + 1;
-            kept.push(l.to_string());
-        }
-        kept.reverse();
-        chunks.push(kept);
-        if done {
-            break;
-        }
-    }
-    let mut lines: Vec<String> = chunks.into_iter().rev().flatten().collect();
-    let truncated = cap_newest(&mut lines);
+    let (lines, truncated) = read_records(
+        &dir.join(blackbox::BB_FILE), blackbox::BB_KEEP, Some(target), Some(seconds),
+    );
     body(head(true, truncated), "records", &lines)
 }
 
@@ -288,44 +303,9 @@ fn shadow_blackbox_body_inner(
     let Some(dir) = &state.blackbox_dir else {
         return body(head(false, false, extra.as_ref()), "records", &[]);
     };
-    let mut chunks: Vec<Vec<String>> = Vec::new();
-    let mut bytes = 0usize;
-    for p in files_oldest_first(&dir.join("bb_shadow.jsonl"), 2).iter().rev() {
-        let Ok(text) = std::fs::read_to_string(p) else { continue };
-        let mut kept = Vec::new();
-        let mut done = false;
-        for l in text.lines().rev() {
-            let Some(s) = l
-                .starts_with('{')
-                .then(|| serde_json::from_str::<Stamp>(l).ok())
-                .flatten()
-            else {
-                continue;
-            };
-            if !all_boots {
-                if s.boot > target {
-                    continue;
-                }
-                if s.boot < target {
-                    done = true;
-                    break;
-                }
-            }
-            if bytes > MAX_RESPONSE_BYTES {
-                done = true;
-                break;
-            }
-            bytes += l.len() + 1;
-            kept.push(l.to_string());
-        }
-        kept.reverse();
-        chunks.push(kept);
-        if done {
-            break;
-        }
-    }
-    let mut lines: Vec<String> = chunks.into_iter().rev().flatten().collect();
-    let truncated = cap_newest(&mut lines);
+    let (lines, truncated) = read_records(
+        &dir.join("bb_shadow.jsonl"), 2, (!all_boots).then_some(target), None,
+    );
     let derived_prev = (extra.is_none() && prev && !all_boots)
         .then(|| summarize_shadow_boot_counters(&lines))
         .flatten();
