@@ -49,6 +49,33 @@ use armd::{create_router, ArmConfig, ArmSupervisor, OperatorAuth, SafetyState, S
 use common::{controller, rpc, send, ws_reply, TestSocket, INSPECT};
 use mit_support::FakeBus;
 
+async fn wait_for_expected_reply<T, F>(
+    handle: &RtExecutorHandle,
+    rx: &mut tokio::sync::oneshot::Receiver<T>,
+    label: &str,
+    expected: F,
+) -> T
+where
+    T: std::fmt::Debug,
+    F: Fn(&T) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match rx.try_recv() {
+            Ok(reply) if expected(&reply) => return reply,
+            Ok(reply) => panic!("{label} returned unexpected reply: {reply:?}"),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                panic!("{label} reply channel closed before the expected reply")
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline, "timed out waiting for {label} reply");
+                handle.pump_broker_replies();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    }
+}
+
 fn dm_limits() -> Vec<DamiaoLimits> {
     ArmConfig::rebot_dm()
         .damiao_ranges
@@ -586,15 +613,12 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
         )
         .unwrap();
     // Wait for ACK so the slow motion is actively running on RT.
-    let ack1 = loop {
-        handle.pump_broker_replies();
-        if let Ok(r) = ack_rx1.try_recv() {
-            break r.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    };
+    let ack1 = wait_for_expected_reply(&handle, &mut ack_rx1, "ClientId(101) action ACK", |r| {
+        matches!(r, Ok(Reply::Ack { action: Some(_), .. }))
+    })
+    .await;
     let aid1 = match ack1 {
-        Reply::Ack { action: Some(id), .. } => id,
+        Ok(Reply::Ack { action: Some(id), .. }) => id,
         other => panic!("expected Ack with ActionId, got {other:?}"),
     };
 
@@ -696,15 +720,12 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
             None,
         )
         .unwrap();
-    let ack2 = loop {
-        handle.pump_broker_replies();
-        if let Ok(r) = ack_rx2.try_recv() {
-            break r.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    };
+    let ack2 = wait_for_expected_reply(&handle, &mut ack_rx2, "ClientId(102) action ACK", |r| {
+        matches!(r, Ok(Reply::Ack { action: Some(_), .. }))
+    })
+    .await;
     let aid2 = match ack2 {
-        Reply::Ack { action: Some(id), .. } => id,
+        Ok(Reply::Ack { action: Some(id), .. }) => id,
         other => panic!("expected Ack for c102, got {other:?}"),
     };
     let dl = Instant::now() + Duration::from_secs(5);
@@ -788,18 +809,19 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
                 None,
             )
             .unwrap();
-        let aid = loop {
-            handle.pump_broker_replies();
-            if let Ok(Ok(Reply::Ack { action: Some(id), .. })) = rx.try_recv() {
-                break id;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        let ack = wait_for_expected_reply(&handle, &mut rx, "ClientId(201) action ACK", |r| {
+            matches!(r, Ok(Reply::Ack { action: Some(_), .. }))
+        })
+        .await;
+        let aid = match ack {
+            Ok(Reply::Ack { action: Some(id), .. }) => id,
+            other => panic!("expected ACK with ActionId, got {other:?}"),
         };
         // Internal FinishMacro RPC must NOT be blocked by external saturation!
         let mut fin_auth = snap.owner.authority;
         fin_auth.parent_generation = aid.0;
         let fin = FinishMacroSpec::done(aid, handle.boot());
-        let (_fr, mut frx) = handle
+        let (fr, mut frx) = handle
             .submit_internal_action(
                 ClientId(201),
                 seq + 10,
@@ -808,14 +830,11 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
                 ActionSubmit::FinishMacro(fin),
             )
             .unwrap();
-        let fin_reply = loop {
-            handle.pump_broker_replies();
-            if let Ok(r) = frx.try_recv() {
-                break r;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        };
-        assert!(matches!(fin_reply, Reply::Ack { .. }), "FinishMacro refused: {fin_reply:?}");
+        let fin_reply = wait_for_expected_reply(&handle, &mut frx, "ClientId(201) FinishMacro ACK", |r| {
+            matches!(r, Reply::Ack { request, action: Some(action), .. } if *request == fr && *action == aid)
+        })
+        .await;
+        assert!(matches!(fin_reply, Reply::Ack { request, action: Some(action), .. } if request == fr && action == aid));
         c201_expected.push((req, aid));
     }
 
@@ -860,16 +879,17 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
             None,
         )
         .unwrap();
-    let aid_202 = loop {
-        handle.pump_broker_replies();
-        if let Ok(Ok(Reply::Ack { action: Some(id), .. })) = rx_202.try_recv() {
-            break id;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
+    let ack_202 = wait_for_expected_reply(&handle, &mut rx_202, "ClientId(202) action ACK", |r| {
+        matches!(r, Ok(Reply::Ack { action: Some(_), .. }))
+    })
+    .await;
+    let aid_202 = match ack_202 {
+        Ok(Reply::Ack { action: Some(id), .. }) => id,
+        other => panic!("expected ACK with ActionId, got {other:?}"),
     };
     let mut fin_auth_202 = snap_202.owner.authority;
     fin_auth_202.parent_generation = aid_202.0;
-    let (_, mut frx_202) = handle
+    let (fr_202, mut frx_202) = handle
         .submit_internal_action(
             ClientId(202),
             2,
@@ -878,10 +898,14 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
             ActionSubmit::FinishMacro(FinishMacroSpec::done(aid_202, handle.boot())),
         )
         .unwrap();
+    let fin_reply_202 = wait_for_expected_reply(&handle, &mut frx_202, "ClientId(202) FinishMacro ACK", |r| {
+        matches!(r, Reply::Ack { request, action: Some(action), .. } if *request == fr_202 && *action == aid_202)
+    })
+    .await;
+    assert!(matches!(fin_reply_202, Reply::Ack { request, action: Some(action), .. } if request == fr_202 && action == aid_202));
     let dl202 = Instant::now() + Duration::from_secs(3);
     while Instant::now() < dl202 {
         handle.pump_broker_replies();
-        let _ = frx_202.try_recv();
         if !c202_replies.lock().unwrap().is_empty() {
             break;
         }
