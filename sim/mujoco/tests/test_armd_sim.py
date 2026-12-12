@@ -91,8 +91,8 @@ class Client:
             if msg["type"] in kinds:
                 return msg
 
-    def observation(self) -> dict:
-        with urllib.request.urlopen(self.base + "/api/v1/observation", timeout=2) as r:
+    def observation(self, timeout: float = 2.0) -> dict:
+        with urllib.request.urlopen(self.base + "/api/v1/observation", timeout=timeout) as r:
             return json.loads(r.read())
 
     def command(self, path: str, body: dict) -> dict:
@@ -138,6 +138,8 @@ def rig(tmp_path):
                             "--hold-start-pose"],
                            stdout=open(tmp_path / "sim.log", "w"), stderr=subprocess.STDOUT)
     env = dict(os.environ, ARMD_POSES=str(tmp_path / "poses.json"), ARMD_KEEPOUT=str(tmp_path / "keepout.json"),
+               ARMD_GRIPPER_CALIB=str(tmp_path / "gripper_calib.json"),
+               ARMD_GRIPPER_BASELINE=str(tmp_path / "gripper_baseline.json"),
                ARMD_GRASP_SETUP=str(tmp_path / "grasp.json"), RUST_LOG="armd=info")
     armd = subprocess.Popen([str(armd_binary()), "--follower", "sim", "--follower-port", f"udp://127.0.0.1:{udp}",
                              "--config", str(PROFILE), "--port", str(http), "--log-dir", "off", "--blackbox-dir", "off"],
@@ -230,16 +232,84 @@ def test_armd_on_simulator(rig):
 
     # 6. kill the simulator: armd must latch BUS_LOSS
     sim.kill()
-    sim.wait()
-    t0 = time.time()
-    while time.time() - t0 < 3.0:
-        obs = client.observation()
-        if obs.get("fault"):
-            break
-        time.sleep(0.05)
-    print(f"after simulator kill ({time.time() - t0:.2f} s): safety={obs['safety_state']} fault={obs.get('fault')} feedback_valid={obs['feedback_valid']}")
-    assert obs.get("fault") and obs["fault"]["code"] == "BUS_LOSS"
+    started = time.monotonic()
+    sim.wait(timeout=3.0)
+    wait_for_bus_loss(client.observation, started)
     print("simulator log tail:\n" + "".join((logs / "sim.log").read_text().splitlines(True)[-3:]))
+
+
+def wait_for_bus_loss(observe, started, *, clock=time.monotonic, sleep=time.sleep):
+    # The primary code can change as more faults latch (control_safety_contract.md).
+    # A stalled TX never substitutes for BUS_LOSS, and cannot clear without a reset.
+    deadline = started + 3.0
+    stalled = "CAN_TX_STALLED"
+    saw_stall = False
+    previous = None
+    while (remaining := deadline - clock()) > 0:
+        obs = observe(timeout=min(2.0, remaining))
+        now = clock()
+        assert now < deadline, "observation arrived at or beyond the 3 s BUS_LOSS deadline"
+        fault, codes, valid = obs["fault"], obs["faults"], obs["feedback_valid"]
+        code = None if fault is None else fault["code"]
+        state = (code, codes, valid)
+        if state != previous:
+            print(f"after simulator kill ({now - started:.3f} s): fault={fault} faults={codes} feedback_valid={valid}")
+            previous = state
+        if fault is None:
+            assert not saw_stall and codes == [], state
+        elif code == stalled:
+            assert codes == [stalled] and valid is False, state
+            saw_stall = True
+        else:
+            assert code == "BUS_LOSS" and valid is False, state
+            assert codes == ["BUS_LOSS", stalled] or (not saw_stall and codes == ["BUS_LOSS"]), state
+            return
+        sleep(min(0.05, max(0.0, deadline - clock())))
+    pytest.fail(f"BUS_LOSS missing after 3 s, last observation: {previous}")
+
+
+def replay_faults(samples, response_delay=0.0):
+    now = 0.0
+    stream = iter(samples)
+
+    def advance(dt):
+        nonlocal now
+        now += dt
+
+    def observe(*, timeout):
+        assert 0 < timeout <= 2.0
+        advance(response_delay)
+        codes, valid = next(stream, samples[-1])
+        fault = {"code": codes[0], "message": "test", "recoverable": False} if codes else None
+        return {"fault": fault, "faults": codes, "feedback_valid": valid}
+
+    wait_for_bus_loss(observe, now, clock=lambda: now, sleep=advance)
+
+
+def test_bus_loss_direct_or_after_stalled_tx():
+    replay_faults([([], True), (["BUS_LOSS"], False)])
+    replay_faults([(["BUS_LOSS", "CAN_TX_STALLED"], False)])
+    replay_faults([(["CAN_TX_STALLED"], False), (["BUS_LOSS", "CAN_TX_STALLED"], False)])
+
+
+@pytest.mark.parametrize("samples", [
+    [(["THERMAL_TRIP"], False)],
+    [(["BUS_LOSS", "WATCHDOG_TIMEOUT"], False)],
+    [(["BUS_LOSS"], True)],
+    [(["CAN_TX_STALLED"], True)],
+    [(["CAN_TX_STALLED"], False), ([], False)],
+    [(["CAN_TX_STALLED"], False), (["BUS_LOSS"], False)],
+])
+def test_bus_loss_rejects_invalid_transition(samples):
+    with pytest.raises(AssertionError):
+        replay_faults(samples + [(["BUS_LOSS", "CAN_TX_STALLED"], False)])
+
+
+def test_bus_loss_deadline():
+    with pytest.raises(pytest.fail.Exception, match="BUS_LOSS missing"):
+        replay_faults([(["CAN_TX_STALLED"], False)])
+    with pytest.raises(AssertionError, match="arrived at or beyond"):
+        replay_faults([(["BUS_LOSS"], False)], response_delay=3.0)
 
 
 def enable_at_home(client) -> dict:
