@@ -74,6 +74,16 @@ test-group = "timing"
 filter = "binary(=test_startup_shutdown) | binary(=test_arm_profile)"
 test-group = "armd-process"
 
+# Reserve the configured test-thread budget for wall-clock-sensitive integration tests.
+[[profile.default.overrides]]
+filter = """
+(binary(=test_grasp) & test(=task_models_switch_before_the_grasp_once))
+| (binary(=test_rt_adapter4_gravity_mit) & (test(=executor_watchdog_continuity_exit_failed_and_tracking_rejection_zero_alloc)
+    | test(=executor_whole_release_and_wake_zero_alloc_lock_stalled_consumers_gravity_mit)))
+"""
+threads-required = "num-test-threads"
+retries = 0
+
 [[profile.ci.overrides]]
 filter = """
 (binary(=drivers) & test(/^damiao_smoothness::/)) | (binary(=runtime) & test(/^obs_rate::/)) | (binary(=model) & test(/^kincal_timing::/))
