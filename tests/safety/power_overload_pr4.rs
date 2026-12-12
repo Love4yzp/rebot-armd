@@ -271,6 +271,28 @@ impl CanTransport for FakeBus {
     fn flush(&mut self) -> Result<(), TransportError> {
         Ok(())
     }
+
+    // Transmit commits immediately. A concurrent mock-clock step cannot delay a flush.
+    fn flush_is_noop(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn fake_bus_commits_and_timestamps_feedback_before_flush() {
+    let (mut bus, clock) = FakeBus::new(&b601_limits());
+    assert!(bus.flush_is_noop());
+    assert!(!bus.with(|s| s.motors[3].enabled));
+    let sent = clock.now();
+    bus.transmit(&CanFrame::new_standard(0x104, &damiao::CMD_ENABLE).unwrap()).unwrap();
+    clock.advance(ms(10));
+    assert!(bus.with(|s| s.motors[3].enabled));
+    let (feedback, timestamp) = bus.receive_timestamped().unwrap();
+    assert_eq!(feedback.id, 0x14);
+    assert_eq!(feedback.data[0], 0x14); // Enabled, motor 4.
+    assert_eq!(timestamp, Some(sent));
+    bus.flush().unwrap();
+    assert!(matches!(bus.receive(), Err(TransportError::WouldBlock)));
 }
 
 fn b601dm_config() -> ArmConfig {
@@ -993,6 +1015,13 @@ async fn m13_rt_executor_diagnostics_power_reads_live_state_hub() {
             break pwr;
         }
     };
+    let snap = sup.hub().latest().expect("RT published StateHub snapshot");
+    assert!(
+        snap.obs.fault.is_none() && snap.obs.faults.is_empty(),
+        "M13: unexpected fault {:?}, latched {:?}", snap.obs.fault, snap.obs.faults
+    );
+    assert!(snap.rt.torque_backoff.trips_total >= 1);
+    assert_eq!(snap.rt.torque_backoff.latest().map(|rec| rec.joint), Some(3));
     assert_eq!(pwr["enabled"], true, "RT /diagnostics/power: {pwr}");
     let trips = pwr["torque_backoff"]["trips_total"].as_u64().unwrap_or(0);
     assert!(
