@@ -66,6 +66,15 @@ impl Owner {
         }
     }
 
+    fn release_trace(&mut self) -> (u16, u64, [u16; AXES]) {
+        let before = self.bus.wire.lock().unwrap().goals_by_axis;
+        let written = self.tick();
+        let isolated = self.core.driver.as_ref().unwrap()
+            .with_ref(|d| d.rt_ext().unwrap().isolated_axis_mask()).unwrap();
+        let after = self.bus.wire.lock().unwrap().goals_by_axis;
+        (written, isolated, std::array::from_fn(|i| after[i] - before[i]))
+    }
+
     fn assert_goal(&self, axis: usize, radians: f32) {
         let wire = self.bus.wire.lock().unwrap();
         let offset = usize::from(REG_GOAL_POSITION);
@@ -370,12 +379,13 @@ fn owner_suspended_motion_reports_partial_hold_for_isolated_axis() {
     use armd::driver::JointHoldStatus;
     let mut owner = Owner::new();
     owner.install(Reference::Quintic(quintic(2.0)));
-    assert_eq!(owner.tick(), AXES as u16);
-    owner.bus.wire.lock().unwrap().silent_mask = 1 << 2;
-    for _ in 1..6 {
-        assert_eq!(owner.tick(), 0);
+    assert_eq!(owner.release_trace(), (AXES as u16, 0, [1; AXES]));
+    let silent = 1 << 2;
+    owner.bus.wire.lock().unwrap().silent_mask = silent;
+    for (i, mask) in [0, 0, 0, silent as u64, silent as u64].into_iter().enumerate() {
+        assert_eq!(owner.release_trace(), (0, mask, [0; AXES]), "release {}", i + 1);
     }
-    assert_eq!(owner.tick(), (AXES - 1) as u16);
+    assert_eq!(owner.release_trace(), ((AXES - 1) as u16, silent as u64, [1, 1, 0, 1, 1, 1]));
     assert!((owner.elapsed() - 0.04).abs() < 1e-12);
     for (j, status) in owner.core.joint_hold_status().iter().enumerate() {
         let expected = if j == 2 { JointHoldStatus::UnheldNoFreshFeedback } else { JointHoldStatus::Held };
