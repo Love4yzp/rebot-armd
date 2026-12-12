@@ -1306,31 +1306,16 @@ pub(crate) async fn restore_executor_with_guard(
             let run_res = async {
                 let dir = deps_w.backup_dir.join(&name);
                 let name_c = name.clone();
+                let dof = sup_w.published_config().await.map_err(CalibError::from)?.config.dof;
                 let target: Option<crate::joint_zero::JointZero> = tokio::task::spawn_blocking(move || {
-                    let manifest: Value = std::fs::read_to_string(dir.join("manifest.json"))
-                        .ok()
-                        .and_then(|t| serde_json::from_str(&t).ok())
-                        .ok_or_else(|| {
-                            CalibError::new(
-                                404,
-                                "BACKUP_NOT_FOUND",
-                                format!("backup {name_c}: no manifest.json"),
-                            )
-                        })?;
+                    let (_, manifest) = crate::calibration::backup::read_manifest(&dir, &name_c)?;
                     if manifest.get("reason").and_then(Value::as_str) != Some("software_zero") {
                         return Err(invalid(format!("backup {name_c} is not a software zero backup")));
                     }
-                    match crate::calibration::backup::read_zero_calibration(&dir, &manifest) {
-                        Ok(None) => Ok(None),
-                        Ok(Some(t)) => Ok(serde_json::from_str::<crate::calibration::CalibrationFile>(&t)
-                            .map_err(|e| invalid(format!("backup {name_c}: calibration.json: {e}")))?
-                            .joint_zero),
-                        Err(e) => Err(CalibError::new(
-                            500,
-                            "PERSIST_FAILED",
-                            format!("backup {name_c}: {e}"),
-                        )),
-                    }
+                    let text = crate::calibration::backup::read_zero_calibration(&dir, &manifest)
+                        .map_err(|e| CalibError::new(500, "PERSIST_FAILED", format!("backup {name_c}: {e}")))?;
+                    crate::calibration::backup::checked_zero(&manifest, text.as_deref(), Some(dof))
+                        .map_err(|e| invalid(format!("backup {name_c}: {e}")))
                 })
                 .await
                 .map_err(|e| CalibError::new(500, "INTERNAL", format!("restore read task: {e}")))??;
@@ -1338,11 +1323,10 @@ pub(crate) async fn restore_executor_with_guard(
                 let _ = sample_zero_state_executor(&sup_w, &auth, Some(txn_id), "restore", true, true).await?;
                 let pub_cfg = sup_w.published_config().await.map_err(CalibError::from)?;
                 let n = pub_cfg.config.dof;
-                let new = target.as_ref().map_or_else(|| vec![0.0; n], |z| z.offsets());
-                if let Some(z) = &target {
-                    z.validate(Some(n))
-                        .map_err(|e| invalid(format!("backup {name}: {e}")))?;
+                if n != dof {
+                    return Err(invalid("profile dimension changed during zero restore"));
                 }
+                let new = target.as_ref().map_or_else(|| vec![0.0; n], |z| z.offsets());
                 let old = pub_cfg.joint_zero_offsets.clone();
                 let backup = write_zero_backup_with_companions(
                     &deps_w,

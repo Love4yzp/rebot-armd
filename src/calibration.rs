@@ -1130,12 +1130,16 @@ pub(crate) fn backup_name(root: &Path) -> String {
 /// Write a backup: `vision_intrinsics.json` (rebot-vision's GET body), copies of
 /// `calibration.json` and `grasp_setup.json` when they exist, and `manifest.json` (the live
 /// armd state: camera mount, calibration, grasp setup). Returns its directory.
-async fn write_backup(deps: &CalibrationDeps, reason: &str, vision: &Value, state: &ArmdState) -> Result<PathBuf, String> {
+async fn write_backup(deps: &CalibrationDeps, reason: &str, vision: &Value, snapshot: &crate::rt_core::requests::config::PublishedConfig) -> Result<PathBuf, String> {
+    if snapshot.joint_zero_offsets.len() != snapshot.config.dof {
+        return Err("published joint zero dimension differs from profile".into());
+    }
+    let state = armd_state_from_published(snapshot);
     let root = deps.backup_dir.clone();
     let (calib, setup) = (deps.path.clone(), deps.setup_path.clone());
     let manifest = json!({"created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "reason": reason,
         "camera_mount": state.camera_mount, "calibration": state.calibration, "grasp_setup": state.grasp_setup,
-        "tool_id": state.tool_id, "tool_config_digest": state.tool_config_digest});
+        "tool_id": state.tool_id, "tool_config_digest": state.tool_config_digest, "joint_zero_offsets": snapshot.joint_zero_offsets});
     let vision = vision.clone();
     blocking(move || {
         backup::archive(&root, &calib, manifest, Some(&vision), &[("grasp_setup.json", setup.as_deref())])
@@ -1900,7 +1904,7 @@ async fn run_executor_calibration_txn(
     auth: ExecutorCalibAuth,
     mut guard: ExecutorTxnGuard,
     reason: &'static str,
-    before: ArmdState,
+    before: Arc<crate::rt_core::requests::config::PublishedConfig>,
     after: ArmdState,
     vision_before: Value,
     vision_values: Map<String, Value>,
@@ -1940,6 +1944,11 @@ async fn run_executor_calibration_txn(
         .at("vision"));
     };
 
+    let pub_grasp = match backup::published_setup(&after, before.config.grasp.as_ref()) {
+        Ok(g) => g,
+        Err(e) => { guard.release().await; return Err(e); }
+    };
+    let next_grasp = after.grasp_setup.as_ref().and(pub_grasp.clone());
     let backup = match write_backup(&deps, reason, &vision_before, &before).await {
         Ok(b) => b,
         Err(e) => {
@@ -2054,10 +2063,6 @@ async fn run_executor_calibration_txn(
     };
     let expected_poses_revision = next_pose_list.as_ref().map(|_| pub_cfg.poses.revision);
 
-    let next_grasp = after.grasp_setup.clone().map(|mut g| {
-        g.camera_tilt_deg = f64::from(after.camera_mount.tilt_deg);
-        g
-    });
     let expected_grasp_setup_revision = next_grasp.as_ref().map(|_| pub_cfg.grasp_setup_revision);
 
     let effective_floor = pub_cfg.profile_floor_z_m.map(|profile| {
@@ -2139,7 +2144,6 @@ async fn run_executor_calibration_txn(
     let pub_mount = after.camera_mount.clone();
     let pub_arm_model = arm_model.clone();
     let pub_poses = next_pose_list.clone();
-    let pub_grasp = next_grasp.clone();
     let pub_floor = effective_floor;
 
     let plan = ConfigCommitPlan {
@@ -2191,13 +2195,8 @@ async fn run_executor_calibration_txn(
             if let Some(pl) = pub_poses {
                 cfg.poses.list = pl;
             }
-            if let Some(g) = pub_grasp {
-                cfg.config.camera_mount.tilt_deg = g.camera_tilt_deg as f32;
-                cfg.config.grasp = Some(g);
-                cfg.grasp_setup_revision = act.grasp_setup_revision;
-            } else if let Some(g) = cfg.config.grasp.as_mut() {
-                g.camera_tilt_deg = f64::from(cfg.config.camera_mount.tilt_deg);
-            }
+            cfg.config.grasp = pub_grasp;
+            cfg.grasp_setup_revision = act.grasp_setup_revision;
             if let Some((eff, src)) = pub_floor {
                 cfg.floor_source = src;
                 if let Some(ws) = cfg.config.workspace.as_mut() {
@@ -2391,7 +2390,6 @@ pub(crate) async fn apply_executor_with_guard(
                     return Err(CalibError::from(e));
                 }
             };
-            let before = armd_state_from_published(&pub_cfg);
             let after = match after_state_from_published(&pub_cfg, &req) {
                 Ok(a) => a,
                 Err(e) => {
@@ -2417,7 +2415,7 @@ pub(crate) async fn apply_executor_with_guard(
                 auth,
                 guard,
                 "apply",
-                before,
+                pub_cfg,
                 after,
                 vision_before,
                 req.intrinsics,
@@ -2530,63 +2528,22 @@ pub(crate) async fn restore_executor_with_guard(
             };
             let dir = deps_w.backup_dir.join(&name);
             let name_c = name.clone();
-            let loaded = tokio::task::spawn_blocking(move || -> Result<(ArmdState, Map<String, Value>, (Option<String>, Option<String>)), CalibError> {
-                let read = |f: &str| -> Result<Value, CalibError> {
-                    let t = std::fs::read_to_string(dir.join(f)).map_err(|e| {
-                        CalibError::new(404, "BACKUP_NOT_FOUND", format!("backup {name_c}: {f}: {e}"))
-                    })?;
-                    serde_json::from_str(&t)
-                        .map_err(|e| CalibError::invalid(format!("backup {name_c}: {f}: {e}")))
-                };
-                let manifest = read("manifest.json")?;
-                let vision_target = read("vision_intrinsics.json")?;
-                let target: ArmdState = serde_json::from_value(manifest).map_err(|e| {
-                    CalibError::invalid(format!("backup {name_c}: manifest.json: {e}"))
-                })?;
-                let vision_values = validate_intrinsics(&vision_target).map_err(|e| {
-                    CalibError::invalid(format!("backup {name_c}: vision_intrinsics.json: {e}"))
-                })?;
-                if let Some(c) = &target.calibration {
-                    c.validate().map_err(CalibError::invalid)?;
-                }
-                if let Some(g) = &target.grasp_setup {
-                    g.validate()
-                        .map_err(|e| CalibError::invalid(format!("backup {name_c}: grasp setup: {e}")))?;
-                }
-                let backup_tool = if target.tool_id.is_some() || target.tool_config_digest.is_some() {
-                    (target.tool_id.clone(), target.tool_config_digest.clone())
-                } else if let Some(gs_val) = std::fs::read_to_string(dir.join("grasp_setup.json"))
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                {
-                    (
-                        gs_val.get("tool_id").and_then(Value::as_str).map(str::to_string),
-                        gs_val
-                            .get("tool_config_digest")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    )
-                } else {
-                    (None, None)
-                };
-                Ok((target, vision_values, backup_tool))
-            })
-            .await
-            .map_err(|e| CalibError::new(500, "INTERNAL", format!("restore read task: {e}")));
-
-            let (mut target, vision_values, (backup_tool_id, backup_tool_digest)) = match loaded {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) | Err(e) => {
-                    guard.release().await;
-                    return Err(e);
-                }
-            };
-
             let pub_cfg = match sup_w.published_config().await {
                 Ok(p) => p,
                 Err(e) => {
                     guard.release().await;
                     return Err(CalibError::from(e));
+                }
+            };
+            let dof = pub_cfg.config.dof;
+            let loaded = tokio::task::spawn_blocking(move || backup::read_camera(&dir, &name_c, dof))
+                .await
+                .map_err(|e| CalibError::new(500, "INTERNAL", format!("restore read task: {e}")));
+            let (mut target, vision_values) = match loaded {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) | Err(e) => {
+                    guard.release().await;
+                    return Err(e);
                 }
             };
             if let Some(k) = target.calibration.as_ref().and_then(|c| c.kinematics.as_ref()) {
@@ -2620,13 +2577,17 @@ pub(crate) async fn restore_executor_with_guard(
             if let Some(c) = target.calibration.as_mut() {
                 strip_mismatched_tool_records(c, &active_tool);
             }
+            if let Err(e) = backup::merge_live_records(&mut target, before.calibration.as_ref()) {
+                guard.release().await;
+                return Err(e);
+            }
             let tool_matches =
-                active_tool.matches_record(backup_tool_id.as_deref(), backup_tool_digest.as_deref());
+                active_tool.matches_record(target.tool_id.as_deref(), target.tool_config_digest.as_deref());
             if !tool_matches {
                 if target.grasp_setup.is_some() {
                     tracing::warn!(
                         "Calibration restore {name}: stripping tool-scoped grasp_setup for {:?}/{:?} (active tool is '{}' / '{}')",
-                        backup_tool_id, backup_tool_digest, active_tool.id, active_tool.config_digest
+                        target.tool_id, target.tool_config_digest, active_tool.id, active_tool.config_digest
                     );
                     target.grasp_setup = None;
                 }
@@ -2662,25 +2623,6 @@ pub(crate) async fn restore_executor_with_guard(
                     target.tool_config_digest = Some(active_tool.config_digest.clone());
                 }
             }
-            let live_zero = before.calibration.as_ref().and_then(|c| c.joint_zero.clone());
-            let live_mit = before
-                .calibration
-                .as_ref()
-                .and_then(|c| c.mit_qualification.clone());
-            match target.calibration.as_mut() {
-                Some(c) => {
-                    c.joint_zero = live_zero;
-                    c.mit_qualification = live_mit;
-                }
-                None if live_zero.is_some() || live_mit.is_some() => {
-                    target.calibration = Some(CalibrationFile {
-                        joint_zero: live_zero,
-                        mit_qualification: live_mit,
-                        ..Default::default()
-                    });
-                }
-                None => {}
-            }
             let producer = crate::camera_orientation::producer_instance().await; // fix6 3: writes go to this rebot-vision only
             let vision_before = match vision_get(&deps_w).await {
                 Ok(v) => v,
@@ -2695,7 +2637,7 @@ pub(crate) async fn restore_executor_with_guard(
                 auth,
                 guard,
                 "restore",
-                before,
+                pub_cfg,
                 target,
                 vision_before,
                 vision_values,

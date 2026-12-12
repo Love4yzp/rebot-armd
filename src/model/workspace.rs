@@ -311,6 +311,14 @@ pub fn unit_quaternion(q: &[f64; 4]) -> Result<[f64; 4], String> {
 pub const CAMERA_BODY_DEFAULT_M: [f32; 3] = [0.055, 0.047, 0.040];
 
 impl CameraMount {
+    /// Shared by profile admission and calibration archive validation.
+    pub(crate) fn validate_body_size(&self) -> Result<(), String> {
+        if self.body_size_m.is_some_and(|b| !b.iter().all(|v| v.is_finite() && *v > 0.0 && *v <= 0.2)) {
+            return Err("camera_mount.body_size_m must be three sizes in (0, 0.2] m".into());
+        }
+        Ok(())
+    }
+
     /// The body box size in use.
     pub fn body_size(&self) -> [f32; 3] { self.body_size_m.unwrap_or(CAMERA_BODY_DEFAULT_M) }
 

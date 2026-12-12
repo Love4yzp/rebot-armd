@@ -21,9 +21,7 @@ impl ArmConfig {
                 self.profile_version
             ));
         }
-        if self.camera_mount.body_size_m.is_some_and(|b| !b.iter().all(|v| v.is_finite() && *v > 0.0 && *v <= 0.2)) {
-            return Err("camera_mount.body_size_m must be three sizes in (0, 0.2] m".into());
-        }
+        self.camera_mount.validate_body_size()?;
         if self.dof == 0 {
             return Err("DOF cannot be zero".into());
         }

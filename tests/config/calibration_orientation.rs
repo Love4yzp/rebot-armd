@@ -92,20 +92,28 @@ async fn retire_backup_failure_preserves_the_live_calibration_and_releases_the_t
     let paths = || std::fs::read_dir(&root).unwrap()
         .map(|e| e.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
     let entries = paths();
-    // Staging succeeds, then the archive cannot read this file as UTF-8.
-    std::fs::write(&path, [0xff]).unwrap();
-    let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
-    assert_eq!((reply["type"].as_str(), reply["code"].as_str(), reply["step"].as_str()),
-        (Some("command_reject"), Some("PERSIST_FAILED"), Some("backup")), "{reply}");
-    assert_eq!(std::fs::read(&r.deps.path).unwrap(), calib);
-    assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
-    assert_eq!(mock_fx(&r), vision);
-    assert!(r.sup.published_config().await.unwrap().camera_calibrated());
-    assert_eq!(calibration::list_backups(&r.deps), archived);
-    assert!(staging_dirs(&r).is_empty());
-    assert_eq!(paths(), entries);
-
-    std::fs::write(&path, setup).unwrap();
+    // Each failed archive must leave both the original bytes and the in-memory setup intact.
+    let live = r.sup.published_config().await.unwrap().grasp_setup().unwrap();
+    let calibration_path = r.deps.path.clone();
+    for (source, original) in [(&path, &setup), (&calibration_path, &calib)] {
+        for bad in [&[0xff][..], b"{", b"[]"] {
+            std::fs::write(source, bad).unwrap();
+            let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
+            assert_eq!((reply["type"].as_str(), reply["code"].as_str(), reply["step"].as_str()),
+                (Some("command_reject"), Some("PERSIST_FAILED"), Some("backup")), "{reply}");
+            assert_eq!(std::fs::read(source).unwrap(), bad);
+            let (other, expected) = if source == &path { (&calibration_path, &calib) } else { (&path, &setup) };
+            assert_eq!(&std::fs::read(other).unwrap(), expected);
+            assert_eq!(mock_fx(&r), vision);
+            let current = r.sup.published_config().await.unwrap();
+            assert!(current.camera_calibrated());
+            assert_eq!(json!(current.grasp_setup().unwrap()), json!(live));
+            assert_eq!(calibration::list_backups(&r.deps), archived);
+            assert!(staging_dirs(&r).is_empty());
+            assert_eq!(paths(), entries);
+        }
+        std::fs::write(source, original).unwrap();
+    }
     let reply = cmd(&mut r, "/api/v1/calibration/retire", json!({"confirm": true})).await;
     assert_eq!(reply["type"], "command_ack", "{reply}");
     assert!(reply["backup_id"].is_string());
@@ -1237,4 +1245,3 @@ async fn migration_neither_stamps_a_feature_off_pick_nor_a_feature_off_apply() {
     assert!(plan(&r, grasp_body(json!({}))).await.unwrap_err().contains("CALIBRATION_ORIENTATION_MISMATCH"));
     co::disable_gate();
 }
-

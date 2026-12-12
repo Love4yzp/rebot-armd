@@ -1243,6 +1243,12 @@ async fn mit_qualification_survives_apply_and_restore_and_a_zero_invalidates_it(
     assert_eq!(r.sup.published_config().await.unwrap().calibration.as_ref().unwrap().mit_record().unwrap().as_ref(), Some(&rec));
     let file: CalibrationFile = serde_json::from_str(&std::fs::read_to_string(&r.deps.path).unwrap()).unwrap();
     assert_eq!(file.mit_record().unwrap().as_ref(), Some(&rec));
+    let restarted = ArmSupervisor::new(ArmConfig::rebot_dm());
+    calibration::load_into(&restarted, &r.deps.path, None).await.unwrap();
+    let inner = restarted.inner().read().await;
+    assert!(inner.calibration_load_error.is_none());
+    assert_eq!(inner.calibration.as_ref().unwrap().mit_record().unwrap().as_ref(), Some(&rec));
+    drop(inner);
     // a zero of another joint leaves it; a zero of J4 invalidates it (file and live)
     let z2 = cmd(&mut r, armd::motor_zero::PATH, json!({"joints": [2], "method": "motor"})).await;
     assert_eq!(z2["type"], "command_ack", "{z2}");
@@ -1301,3 +1307,9 @@ async fn invalid_mit_record_keeps_joint_zero_and_camera_calibration() {
 // camera orientation record, retire, provenance (CO-D4 and later review rounds)
 #[path = "calibration_orientation.rs"]
 mod orientation;
+
+#[path = "zero_backup.rs"]
+mod zero_backup;
+
+#[path = "unified_backup.rs"]
+mod unified_backup;
