@@ -94,3 +94,108 @@ async fn terminal_barrier_defers_copy_until_drain_without_another_publication() 
     assert_eq!(telemetry.clones, 1);
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 }
+
+thread_local! {
+    pub(super) static BASE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn done(id: u64) -> ActionStatus {
+    let mut action = ActionStatus::blank();
+    action.id = id;
+    action.state = crate::model::HolderLabel::new("done");
+    action
+}
+
+#[test]
+fn base_copy_count_scales_with_drains_not_subscribers_or_terminals() {
+    let base = SupervisorInner::new(ArmConfig::rebot_dm()).current_observation();
+    for sinks in [0, 1, 4] {
+        let tb = TerminalBroadcaster::default();
+        for _ in 0..sinks {
+            tb.subscribe(Box::new(|_| true));
+        }
+        for id in 1..=3 {
+            assert_eq!(
+                tb.record_finished_with_seq(id, done(id), None, Some(5)),
+                sinks > 0
+            );
+        }
+        assert_eq!(tb.pending_total(), 3 * sinks);
+        assert_eq!(tb.lookup_finished_entry(3).unwrap().action.id, 3);
+        tb.set_dispatch_paused(true);
+        assert!(!tb.drain_all(&base, 5));
+        assert!(tb.drain_before_action_id(&base, 5, 4));
+        tb.set_dispatch_paused(false);
+        assert!(tb.drain_before_action_id(&base, 4, 1));
+        assert_eq!(tb.drain_all(&base, 4), sinks > 0);
+        assert_eq!(tb.pending_total(), 3 * sinks);
+        assert_eq!(BASE_CLONES.get(), 0);
+        assert!(!tb.drain_all(&base, 5));
+        assert_eq!(tb.pending_total(), 0);
+        let copies = BASE_CLONES.replace(0);
+        eprintln!("sinks={sinks} actions=3 base_clones={copies}");
+        assert_eq!(copies, usize::from(sinks > 0));
+    }
+}
+
+#[test]
+fn mixed_terminals_retry_per_sink_and_respect_owner_and_snapshot_barriers() {
+    let mut base = SupervisorInner::new(ArmConfig::rebot_dm()).current_observation();
+    base.timestamp = 10.0;
+    base.previous_action = Some(done(99));
+    let mut captured = base.clone();
+    captured.timestamp = 20.0;
+    let tb = TerminalBroadcaster::default();
+    let slow = Arc::new(AtomicBool::new(true));
+    let logs = [0, 1].map(|i| {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let out = Arc::clone(&log);
+        let slow = Arc::clone(&slow);
+        tb.subscribe(Box::new(move |obs| {
+            let id = obs.action.as_ref().unwrap().id;
+            assert!(obs.previous_action.is_none());
+            if i == 0 && id == 2 && slow.load(Ordering::Relaxed) {
+                return false;
+            }
+            out.lock().unwrap().push((id, obs.timestamp));
+            true
+        }));
+        log
+    });
+    assert!(tb.record_finished_with_seq(1, done(1), None, Some(5)));
+    assert!(tb.record_finished_with_seq(2, done(2), Some(captured), Some(100)));
+    assert!(tb.record_finished_with_seq(3, done(u64::MAX), None, Some(6)));
+    assert!(!tb.record_finished_with_seq(4, done(2), None, Some(7)));
+    assert_eq!(
+        tb.lookup_finished_entry(2).unwrap().required_publish_seq,
+        Some(7)
+    );
+    assert_eq!(tb.pending_total(), 6);
+    assert!(!tb.drain_before_action_id(&base, 4, u64::MAX));
+    assert!(!tb.drain_before_action_id(&base, 5, u64::MAX));
+    assert_eq!(tb.pending_total(), 3);
+    assert_eq!(tb.max_fifo_len.load(Ordering::Acquire), 2);
+    assert_eq!(*logs[0].lock().unwrap(), [(1, 10.0)]);
+    assert_eq!(*logs[1].lock().unwrap(), [(1, 10.0), (2, 20.0)]);
+    assert_eq!(BASE_CLONES.replace(0), 1);
+    assert!(tb.drain_all(&base, 5));
+    assert_eq!(tb.pending_total(), 3);
+    assert!(!tb.drain_all(&base, 6));
+    assert_eq!(tb.pending_total(), 2);
+    assert_eq!(BASE_CLONES.replace(0), 1);
+    slow.store(false, Ordering::Relaxed);
+    assert!(tb.drain_before_action_id(&base, 5, u64::MAX));
+    assert_eq!(BASE_CLONES.get(), 0);
+    assert_eq!(tb.pending_total(), 1);
+    assert!(!tb.drain_all(&base, 6));
+    assert_eq!(tb.pending_total(), 0);
+    assert_eq!(tb.max_fifo_len.load(Ordering::Acquire), 0);
+    for log in logs {
+        assert_eq!(
+            *log.lock().unwrap(),
+            [(1, 10.0), (2, 20.0), (u64::MAX, 10.0)]
+        );
+    }
+    assert_eq!(BASE_CLONES.replace(0), 1);
+    assert_eq!(base.previous_action.unwrap().id, 99);
+}

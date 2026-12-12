@@ -279,6 +279,12 @@ impl Default for TerminalBroadcaster {
     }
 }
 
+#[derive(Default)]
+struct DrainBlocked {
+    on_seq: bool,
+    on_sink: bool,
+}
+
 impl TerminalBroadcaster {
     fn recompute_atomics(&self, g: &TerminalBroadcasterInner) {
         self.subscriber_count.store(g.sinks.len(), Ordering::Release);
@@ -407,12 +413,13 @@ impl TerminalBroadcaster {
             return false;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let action_id = action.id;
         let queued = QueuedTerminal {
-            action: action.clone(),
-            obs_override: obs_override.clone(),
+            action,
+            obs_override,
             required_publish_seq,
         };
-        if let Some(existing) = g.recent_finished.iter_mut().find(|e| e.action.id == action.id) {
+        if let Some(existing) = g.recent_finished.iter_mut().find(|e| e.action.id == action_id) {
             *existing = queued.clone();
         } else {
             if g.recent_finished.len() >= 64 {
@@ -429,7 +436,7 @@ impl TerminalBroadcaster {
             if terminal_seq != 0 && terminal_seq <= q.min_terminal_seq {
                 continue;
             }
-            if q.seen.contains(&action.id) {
+            if q.seen.contains(&action_id) {
                 continue;
             }
             // Never drop or skip a finished action's terminal even if `q.fifo.len() >= cap`:
@@ -439,7 +446,7 @@ impl TerminalBroadcaster {
             if q.seen.len() >= seen_cap {
                 q.seen.pop_front();
             }
-            q.seen.push_back(action.id);
+            q.seen.push_back(action_id);
             q.fifo.push_back(queued.clone());
             enqueued = true;
         }
@@ -489,39 +496,7 @@ impl TerminalBroadcaster {
     /// whenever an entry relies on `base_obs`. Returns `true` if any subscriber FIFO stopped at a
     /// head entry waiting for a newer snapshot (`base_seq < required_publish_seq`).
     pub(crate) fn drain_all(&self, base_obs: &ArmObservation, base_seq: u64) -> bool {
-        if self.dispatch_paused.load(Ordering::Acquire)
-            || self.pending_total.load(Ordering::Acquire) == 0
-        {
-            return false;
-        }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut blocked_on_seq = false;
-        // Pop a terminal ONLY after its sink confirms a successful enqueue. On failure
-        // (e.g., outbound queue full -> fatal close triggered) or when `base_seq < required_publish_seq`,
-        // keep the terminal at the head of the FIFO to preserve strict FIFO order and snapshot parity.
-        for q in &mut g.sinks {
-            while let Some(entry) = q.fifo.front() {
-                if let Some(req_seq) = entry.required_publish_seq {
-                    if entry.obs_override.is_none() && base_seq < req_seq {
-                        blocked_on_seq = true;
-                        break;
-                    }
-                }
-                let mut obs = match entry.obs_override.as_ref() {
-                    Some(captured) => captured.clone(),
-                    None => base_obs.clone(),
-                };
-                obs.action = Some(entry.action.clone());
-                obs.previous_action = None;
-                if (q.sink)(&obs) {
-                    q.fifo.pop_front();
-                } else {
-                    break;
-                }
-            }
-        }
-        self.recompute_atomics(&g);
-        blocked_on_seq
+        self.drain_ready(base_obs, base_seq, None).on_seq
     }
 
     /// Drains queued observer terminals with `action.id < max_exclusive_id` (enforcing
@@ -534,40 +509,55 @@ impl TerminalBroadcaster {
         base_seq: u64,
         max_exclusive_id: u64,
     ) -> bool {
-        if self.dispatch_paused.load(Ordering::Acquire)
-            || self.pending_total.load(Ordering::Acquire) == 0
-        {
-            return true;
+        let blocked = self.drain_ready(base_obs, base_seq, Some(max_exclusive_id));
+        !blocked.on_seq && !blocked.on_sink
+    }
+
+    fn drain_ready(
+        &self,
+        base_obs: &ArmObservation,
+        base_seq: u64,
+        max_exclusive_id: Option<u64>,
+    ) -> DrainBlocked {
+        let mut blocked = DrainBlocked::default();
+        if !self.has_pending() {
+            return blocked;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all_earlier_flushed = true;
+        // Sinks borrow only during the call. Reuse one base copy across all eligible entries.
+        let mut base = None;
         for q in &mut g.sinks {
             while let Some(entry) = q.fifo.front() {
-                if entry.action.id >= max_exclusive_id {
+                if max_exclusive_id.is_some_and(|limit| entry.action.id >= limit) {
                     break;
                 }
-                if let Some(req_seq) = entry.required_publish_seq {
-                    if entry.obs_override.is_none() && base_seq < req_seq {
-                        all_earlier_flushed = false;
+                let mut captured;
+                let obs = match &entry.obs_override {
+                    Some(snapshot) => {
+                        captured = snapshot.clone();
+                        &mut captured
+                    }
+                    None if entry.required_publish_seq.is_some_and(|seq| base_seq < seq) => {
+                        blocked.on_seq = true;
                         break;
                     }
-                }
-                let mut obs = match entry.obs_override.as_ref() {
-                    Some(captured) => captured.clone(),
-                    None => base_obs.clone(),
+                    None => base.get_or_insert_with(|| {
+                        #[cfg(test)]
+                        tests::BASE_CLONES.set(tests::BASE_CLONES.get() + 1);
+                        base_obs.clone()
+                    }),
                 };
                 obs.action = Some(entry.action.clone());
                 obs.previous_action = None;
-                if (q.sink)(&obs) {
-                    q.fifo.pop_front();
-                } else {
-                    all_earlier_flushed = false;
+                if !(q.sink)(obs) {
+                    blocked.on_sink = true;
                     break;
                 }
+                q.fifo.pop_front();
             }
         }
         self.recompute_atomics(&g);
-        all_earlier_flushed
+        blocked
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -1200,13 +1190,10 @@ impl ArmSupervisor {
         if !self.terminals.has_pending() {
             return true;
         }
-        let base = self
-            .hub
-            .latest()
-            .map(|s| s.obs.clone())
-            .unwrap_or_else(|| (*self.template_obs).clone());
+        let latest = self.hub.latest();
+        let base = latest.as_ref().map_or(self.template_obs.as_ref(), |s| &s.obs);
         self.terminals
-            .drain_before_action_id(&base, base_seq, max_exclusive_id)
+            .drain_before_action_id(base, base_seq, max_exclusive_id)
     }
 
     /// True if `action_id` has been emitted via a synthetic post-publish terminal (`obs_override`)
