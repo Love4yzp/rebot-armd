@@ -398,6 +398,10 @@ async fn phase_b_dry_run_parity_and_lease_free_executor() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase_b_revalidation_and_revision_fencing_both_owners() {
+    Box::pin(phase_b_revalidation_and_revision_fencing_both_owners_impl()).await;
+}
+
+async fn phase_b_revalidation_and_revision_fencing_both_owners_impl() {
     for owner in Owner::BOTH {
         let (cfg, setup) = fast_mounted_config();
         let gp = cfg.gripper_policy.clone().unwrap();
