@@ -32,6 +32,10 @@ name = "mview-replay"
 path = "src/bin/mview_replay.rs"
 required-features = ["mview-replay"]
 
+[[example]]
+name = "rdp1_bench"
+required-features = ["policy-runtime"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
