@@ -513,25 +513,9 @@ fn submit_broker_transition(handle: &RtExecutorHandle, seq: u64, op: TransitionO
     b.submit(ClientId(1), seq, snap.authority, deadline, Submit::Transition(op)).unwrap()
 }
 
-fn wait_broker_terminal(handle: &RtExecutorHandle, req: RequestId, timeout: Duration) -> Outcome {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let mut found = None;
-        handle.broker().lock().unwrap().poll(|_, r| {
-            if let Reply::Terminal { request, outcome, .. } = r {
-                if request == req {
-                    found = Some(outcome);
-                }
-            }
-            true
-        });
-        if let Some(o) = found {
-            return o;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    panic!("broker request {req:?} did not reach terminal within {timeout:?}");
-}
+#[path = "../common/broker_wait.rs"]
+mod broker_wait;
+use broker_wait::wait_broker_terminal;
 
 // ============================================================================
 // 1. Single bus writer, no Tokio entry during release, and handoff lifecycle

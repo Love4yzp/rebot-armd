@@ -135,37 +135,9 @@ fn submit_broker_transition(handle: &RtExecutorHandle, seq: u64, op: TransitionO
         .unwrap()
 }
 
-fn wait_broker_reply(
-    handle: &RtExecutorHandle,
-    req: RequestId,
-    deadline: Instant,
-    mut accept: impl FnMut(Reply) -> Option<Reply>,
-) -> Reply {
-    while Instant::now() < deadline {
-        let mut found = None;
-        handle.broker().lock().unwrap().poll(|_, r| {
-            let matches_req = r.request() == req;
-            if matches_req && found.is_none() {
-                found = accept(r);
-            }
-            true
-        });
-        if let Some(reply) = found {
-            return reply;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    panic!("broker request {req:?} did not receive expected reply before deadline");
-}
-
-fn wait_broker_terminal(handle: &RtExecutorHandle, req: RequestId, deadline: Instant) -> Outcome {
-    match wait_broker_reply(handle, req, deadline, |r| {
-        matches!(r, Reply::Terminal { .. }).then_some(r)
-    }) {
-        Reply::Terminal { outcome, .. } => outcome,
-        other => unreachable!("unexpected reply: {other:?}"),
-    }
-}
+#[path = "../common/broker_wait.rs"]
+mod broker_wait;
+use broker_wait::{wait_broker_reply, wait_broker_terminal_until as wait_broker_terminal};
 
 fn submit_joint_quintic(
     sup: &ArmSupervisor,

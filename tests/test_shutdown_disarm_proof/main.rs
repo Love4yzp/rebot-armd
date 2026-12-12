@@ -15,7 +15,7 @@ use armd::driver::{
 };
 use armd::model::{ArmConfig, JointState};
 use armd::protocol::damiao::{self, DamiaoLimits};
-use armd::rt_core::broker::{ClientId, Outcome, Reply, RequestId, Submit, TransitionOp};
+use armd::rt_core::broker::{ClientId, Outcome, RequestId, Submit, TransitionOp};
 use armd::rt_core::executor::{ExecutorConfig, PanicPolicy, RtExecutorHandle};
 use armd::safety::SafetyState;
 use armd::supervisor::{ArmSupervisor, PanicDisableOutcome};
@@ -493,28 +493,9 @@ fn submit_broker_transition(handle: &RtExecutorHandle, seq: u64, op: TransitionO
         .unwrap()
 }
 
-fn wait_broker_terminal(handle: &RtExecutorHandle, req: RequestId, timeout: Duration) -> Outcome {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let mut found = None;
-        handle.broker().lock().unwrap().poll(|_, r| {
-            if let Reply::Terminal {
-                request, outcome, ..
-            } = r
-            {
-                if request == req {
-                    found = Some(outcome);
-                }
-            }
-            true
-        });
-        if let Some(o) = found {
-            return o;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    panic!("broker request {req:?} did not reach terminal within {timeout:?}");
-}
+#[path = "../common/broker_wait.rs"]
+mod broker_wait;
+use broker_wait::wait_broker_terminal;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_enabled_at_rest_then_disabled_sigterm_clean() {

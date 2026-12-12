@@ -69,27 +69,29 @@ fn submit_broker_transition(handle: &RtExecutorHandle, seq: u64, op: TransitionO
         .expect("submit transition")
 }
 
-fn wait_broker_terminal(handle: &RtExecutorHandle, req_id: RequestId, timeout: Duration) -> Outcome {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let mut found = None;
-        {
-            let mut broker = handle.broker().lock().unwrap();
-            broker.poll(|_, reply| {
-                if let Reply::Terminal { request, outcome, .. } = reply {
-                    if request == req_id {
-                        found = Some(outcome);
-                    }
-                }
-                true
-            });
-        }
-        if let Some(outcome) = found {
-            return outcome;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for broker terminal for req {req_id:?}");
-        thread::sleep(Duration::from_millis(2));
-    }
+#[path = "../common/broker_wait.rs"]
+mod broker_wait;
+use broker_wait::wait_broker_terminal;
+
+#[test]
+fn broker_reply_selection_preserves_refusals_and_ignores_other_requests() {
+    use armd::rt_core::broker::{ActionId, CommandRefusalDetail};
+    use broker_wait::select_reply;
+
+    let request = RequestId(3);
+    let terminal = |r: Reply| matches!(r, Reply::Terminal { .. }).then_some(r);
+    let refused = Reply::Refused {
+        request, code: "PLAN_STALE", detail: Some(CommandRefusalDetail::StartDrifted),
+    };
+    let ack = Reply::Ack { request, commit_seq: 7, action: Some(ActionId(2)) };
+    let done = Reply::Terminal { request, action: ActionId(2), outcome: Outcome::Completed, children: 0 };
+    assert_eq!(select_reply(request, ack, terminal), None);
+    assert_eq!(select_reply(request, done, terminal), Some(Ok(done)));
+    assert_eq!(select_reply(RequestId(4), done, terminal), None);
+    assert_eq!(select_reply(RequestId(4), refused, terminal), None);
+    assert_eq!(select_reply(request, refused, terminal), Some(Err(refused)));
+    assert_eq!(select_reply(request, refused, Some), Some(Ok(refused)));
+    assert_eq!(select_reply(request, ack, Some), Some(Ok(ack)));
 }
 
 /// Clock wrapper that optionally triggers a hook (e.g., latching E-stop) inside `sleep()`.
