@@ -33,3 +33,15 @@ with matching inputs and JUnit evidence, and every previously passed test must
 still pass. Review fixture or lock changes separately before collecting a new
 baseline. New passing IDs are allowed. A local pass does not qualify hardware,
 cross builds or cockpit behavior.
+
+For a separate run with limited nextest concurrency, specify a positive integer.
+
+```sh
+uv run --no-project python scripts/sim_regression.py --full --test-threads 8 --out /tmp/armd-full-8
+```
+
+The runner clears inherited `NEXTEST_*` variables and sets `NEXTEST_TEST_THREADS`
+only when requested. The manifest records `test_threads` as the requested count
+or `null` for default concurrency. Older baselines without this field remain
+comparable. Keep and report any default-concurrency failures even if a limited
+run passes.

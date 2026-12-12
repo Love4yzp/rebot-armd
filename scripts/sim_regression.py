@@ -204,14 +204,20 @@ def main(argv=None):
     cli.add_argument("--out", required=True, type=Path)
     cli.add_argument("--baseline", type=Path)
     cli.add_argument("--full", action="store_true")
+    cli.add_argument("--test-threads", type=int, metavar="N", help="run nextest with N test threads")
     args = cli.parse_args(argv)
+    if args.test_threads is not None and args.test_threads < 1:
+        cli.error("--test-threads must be a positive integer")
     out = args.out.absolute()
     try:
         out.mkdir(parents=True, exist_ok=False)
     except OSError as error:
         cli.error(str(error))
     env = environment()
-    data = {"schema": 1, "scope": "full" if args.full else "focused", "success": False}
+    if args.test_threads is not None:
+        env["NEXTEST_TEST_THREADS"] = str(args.test_threads)
+    data = {"schema": 1, "scope": "full" if args.full else "focused", "success": False,
+            "test_threads": args.test_threads}
 
     def output(*args):
         return subprocess.check_output(args, env=env, cwd=ROOT, text=True, timeout=20).strip()

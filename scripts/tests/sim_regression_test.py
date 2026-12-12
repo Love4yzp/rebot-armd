@@ -123,10 +123,38 @@ class RegressionTest(unittest.TestCase):
         with patch.object(runner, "collect", side_effect=lambda d, *_: reports(d)), \
                 patch.object(subprocess, "check_output", return_value="version"), \
                 contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(runner.main(["--out", str(out), "--baseline", str(self.base)]), 1)
+            self.assertEqual(runner.main(["--out", str(out), "--baseline", str(self.base),
+                                          "--test-threads", "3"]), 1)
         data = json.loads((out / "manifest.json").read_text())
         self.assertFalse(data["success"])
+        self.assertEqual(data["test_threads"], 3)
         self.assertIn("rust/armd::api/diagnostics::extra", data["error"])
+
+    def test_thread_selection_with_legacy_baseline(self):
+        for count in (None, 8):
+            out = self.root / str(count)
+            args = ["--out", str(out), "--baseline", str(self.base)]
+            if count is not None:
+                args.extend(["--test-threads", str(count)])
+            with self.subTest(count=count), patch.dict(os.environ, NEXTEST_TEST_THREADS="99"), \
+                    patch.object(subprocess, "check_output", return_value="version"), \
+                    patch.object(runner, "collect", return_value=self.data["results"]) as collect, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(runner.main(args), 0)
+                env = collect.call_args.args[2]
+                self.assertEqual(env.get("NEXTEST_TEST_THREADS"), str(count) if count else None)
+                data = json.loads((out / "manifest.json").read_text())
+                self.assertTrue(data["success"])
+                self.assertEqual(data["test_threads"], count)
+
+    def test_invalid_test_threads(self):
+        out = self.root / "invalid"
+        for value in ("0", "-1", "1.5", "abc"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    runner.main(["--out", str(out), "--test-threads", value])
+                self.assertEqual(error.exception.code, 2)
+                self.assertFalse(out.exists())
 
     def test_old_directory(self):
         before = self.manifest.read_bytes()
