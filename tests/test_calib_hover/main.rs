@@ -321,4 +321,3 @@ async fn hover_of_another_camera_start_is_refused_and_a_change_before_the_first_
     assert_eq!(r.triggers.load(Ordering::SeqCst), 0, "no capture");
     co::disable_gate();
 }
-

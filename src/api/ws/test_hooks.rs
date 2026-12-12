@@ -275,4 +275,3 @@ pub fn maybe_before_action_submit() {
     let hook = TEST_WS_BEFORE_ACTION_SUBMIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(h) = hook { h(); }
 }
-
