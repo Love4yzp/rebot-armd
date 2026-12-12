@@ -100,6 +100,7 @@ async fn scene(contact: bool) -> (Arc<ArmSupervisor>, Arc<IbvsCamera>, Value) {
 enum Case {
     Normal,
     Stop,
+    Fault,
     UnsettledDescent(Option<bool>),
     ContactRetreat,
     UnsettledLift,
@@ -137,6 +138,8 @@ async fn interrupt(
     }
     if case == Case::Stop {
         assert!(inner.authorized_stop());
+    } else if case == Case::Fault {
+        inner.test_latch_watchdog_fault();
     } else if case == Case::ContactRetreat && contact_seq.is_none() {
         assert!(run.child.guard.is_some());
         assert!(inner.end_macro_motion_at_measured(id));
@@ -183,7 +186,11 @@ async fn run(case: Case) {
     stop.store(true, Ordering::Relaxed);
     ticker.await.unwrap();
     let inner = sup.inner().read().await;
-    assert_eq!(faults.load(Ordering::Relaxed), 0, "{status:?}");
+    if case == Case::Fault {
+        assert!(inner.safety.fault_code().is_some());
+    } else {
+        assert_eq!(faults.load(Ordering::Relaxed), 0, "{status:?}");
+    }
     let preopen = opening.lock().unwrap().unwrap();
     assert!(preopen < OBJECT_J7);
     if case == Case::Normal {
@@ -198,6 +205,8 @@ async fn run(case: Case) {
     }
     let expected = if case == Case::Stop {
         ("cancelled", Some("STOPPED"))
+    } else if case == Case::Fault {
+        ("failed", Some("WATCHDOG"))
     } else {
         ("failed", Some("NOT_SETTLED"))
     };
@@ -247,4 +256,64 @@ async fn ibvs_contact_requires_settled_retreat_before_closure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ibvs_unsettled_lift_cannot_publish_held() {
     run(Case::UnsettledLift).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibvs_watchdog_during_descent_stays_latched_without_closure() {
+    run(Case::Fault).await;
+}
+
+// Hold the owner lock across completion and injection so the macro sees
+// a wider completion value followed by a narrower measured jaw.
+#[tokio::test]
+async fn ibvs_jaw_narrows_after_child_completion_never_descends() {
+    let (sup, camera, body) = scene(false).await;
+    let (id, _) = grasp::start(&sup, sup.capture_admission_stamp(), camera, &body)
+        .await
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut preopen = None;
+    let mut injected = false;
+    loop {
+        assert!(Instant::now() < until);
+        {
+            let mut inner = sup.inner().write().await;
+            if let Some(run) = inner.macro_run.as_ref().filter(|m| m.sub == SubState::Running) {
+                let ticket = run.ticket().unwrap();
+                assert_eq!(ticket.parent.0, id);
+                if let Some(bound) = preopen {
+                    assert_eq!(ticket, bound, "unexpected motion after preopen");
+                } else if run.phase.as_deref() == Some("preopen") {
+                    preopen = Some(ticket);
+                }
+            }
+            inner.tick(0.02);
+            let action = inner.last_action.as_ref().unwrap();
+            assert_eq!(action.id, id);
+            assert!(inner.held.is_none());
+            if !action.is_running() {
+                assert!(injected, "{action:?}");
+                assert_eq!(
+                    (action.state.as_str(), action.code.as_deref()),
+                    ("failed", Some("OPENING")),
+                    "{action:?}"
+                );
+                assert_eq!(action.phase.as_deref(), Some("preopen"));
+                assert_ne!(action.holding, Some(true));
+                // A protective hold may match the injected position, never close past it.
+                assert!(inner.commanded_positions[6] <= OBJECT_J7);
+                return;
+            }
+            if let Some(ticket) = preopen {
+                assert_eq!(inner.macro_run.as_ref().unwrap().ticket(), Some(ticket));
+                if let Some(SubState::Done(done)) = inner.macro_child_state(ticket) {
+                    let closed = inner.config.gripper_policy.as_ref().unwrap().closed_rad;
+                    assert!(closed - done.gripper_gap_rad.unwrap() < OBJECT_J7);
+                    injected = true;
+                    inner.measured_positions[6] = OBJECT_J7;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }

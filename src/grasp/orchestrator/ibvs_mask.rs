@@ -848,9 +848,14 @@ async fn move_settled(
     require_settled(phase, done)
 }
 
-async fn move_centring(orch: &Orchestrator, dest: Pose) -> Result<Instant, Stop> {
+async fn move_centring(
+    orch: &Orchestrator,
+    planned: &PlannedGrasp,
+    dest: Pose,
+) -> Result<(Instant, Option<Pose>), Stop> {
     let done = move_settled(orch, "centring", dest, orch.setup.approach_speed_mps).await?;
-    Ok(done.at + Duration::from_secs_f64(orch.setup.settle_delay_s))
+    let pose = evidence::settled_pose(orch, planned, &dest, done.at).await?;
+    Ok((done.at + Duration::from_secs_f64(orch.setup.settle_delay_s), Some(pose)))
 }
 
 fn poses_within(a: &Pose, b: &Pose, position_m: f64, angle_rad: f64) -> bool {
@@ -955,6 +960,7 @@ pub(super) async fn execute(
     };
     let mut after = req.frame_id;
     let mut not_before = Instant::now();
+    let mut expected = None;
     let lost_timeout = Duration::from_secs_f64(s.lost_timeout_s);
     let mut lost_at = not_before + lost_timeout;
     let mut previous: Option<(Pose, IbvsFeature)> = None;
@@ -967,17 +973,17 @@ pub(super) async fn execute(
     loop {
         orch.set_mask_focus(focus.label.clone(), focus.box_norm, focus.ttl_ms)
             .await;
-        let frame = orch
-            .next_mask_frame(&mut after, &focus, not_before, lost_at)
-            .await?;
-        let snap = orch.snapshot(orch.deadline).await?;
-        let input = snap.plan_input_in(GoalFrame::EndLink).map_err(arm_fail)?;
-        let pose = input.arm.fk_f32(&snap.measured_positions).ok_or_else(|| {
-            fail(
-                "OBSERVATION_UNAVAILABLE",
-                "Invalid measured joints for mask tracking",
-            )
-        })?;
+        let (frame, input, pose) = evidence::exposure(
+            orch,
+            planned,
+            &mut after,
+            &focus,
+            not_before,
+            lost_at,
+            expected.as_ref(),
+        )
+        .await?;
+        expected = Some(pose);
         let estimated = previous.map(|(prev_pose, prev)| {
             let (u, v, area) =
                 predict_ibvs_feature(&prev_pose, &pose, &prev, &orch.cam, s.table_z_m + 0.02);
@@ -1035,7 +1041,7 @@ pub(super) async fn execute(
             if Instant::now() >= lost_at {
                 return Err(target_lost());
             }
-            not_before = move_centring(orch, back_pose).await?;
+            (not_before, expected) = move_centring(orch, planned, back_pose).await?;
             progress.iter += 1;
             progress.backtracked(pose.p[2], back_pose.p[2]);
             previous = Some((back_pose, back_feat));
@@ -1065,7 +1071,7 @@ pub(super) async fn execute(
         .map_err(|e| fail("INTERNAL", format!("IBVS planner failed: {e}")))??;
         match motion {
             NextMotion::Center(dest) => {
-                not_before = move_centring(orch, dest).await?;
+                (not_before, expected) = move_centring(orch, planned, dest).await?;
                 progress.iter += 1;
                 lost_at = not_before + lost_timeout;
                 progress.damped_after_backtrack = false;
@@ -1110,9 +1116,8 @@ async fn descend(
     let s = &orch.setup;
     orch.phase("align", 0.55).await?;
     let aligned = move_settled(orch, "align", pivot, s.approach_speed_mps).await?;
-    let settled = evidence::settled_pose(orch, planned, &pivot, aligned).await?;
-    aperture::verify_preopen(orch, planned, policy, max_w, view, bottom, settled).await?;
-    evidence::verify_pose(orch, planned, &pivot, aligned.at).await?;
+    let settled = evidence::settled_pose(orch, planned, &pivot, aligned.at).await?;
+    aperture::verify_preopen(orch, planned, policy, max_w, view, bottom, [pivot, settled]).await?;
     let speed = s.descend_speed_mps.min(0.025);
     let contact = s.descend_contact_stop_nm.map(|limit| {
         let mut max_residual_nm = [0.0; crate::rt_core::mailbox::MAX_DOF];
@@ -1139,23 +1144,14 @@ async fn descend(
         )
         .await?;
     if watch.contact_joint.is_some() {
-        let snap = orch.snapshot(orch.deadline).await?;
-        let mut retreat = snap
-            .env
-            .config
-            .arm_model
-            .fk_f32(&snap.measured_positions)
-            .ok_or_else(|| {
-                fail(
-                    "OBSERVATION_UNAVAILABLE",
-                    "Invalid measured pose after contact",
-                )
-            })?;
+        let mut retreat = evidence::contact_pose(orch, planned, done.at).await?;
         retreat.p[2] += 0.006;
         // Contact ends descent early. Only a settled retreat permits closure.
-        move_settled(orch, "micro_lift", retreat, speed).await?;
+        let lifted = move_settled(orch, "micro_lift", retreat, speed).await?;
+        evidence::settled_pose(orch, planned, &retreat, lifted.at).await?;
     } else {
         require_settled("descend", done)?;
+        evidence::settled_pose(orch, planned, &bottom, done.at).await?;
     }
     Ok(())
 }

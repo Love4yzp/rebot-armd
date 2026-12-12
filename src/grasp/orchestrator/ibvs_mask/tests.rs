@@ -93,7 +93,7 @@ impl DetectionSource for MaskSequence {
         _: u64,
     ) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
         Box::pin(async move {
-            let inner = self.sup.inner().read().await;
+            let mut inner = self.sup.inner().write().await;
             let pose = inner
                 .config
                 .arm_model
@@ -106,6 +106,9 @@ impl DetectionSource for MaskSequence {
             let mut f = frame(item.get("untrusted").cloned().unwrap_or_else(|| item.clone()));
             if item.get("untrusted").is_some() {
                 f.policy_captured_at = None;
+            }
+            if item.get("moving").is_some() {
+                inner.measured_velocities[5] = 0.5;
             }
             f.frame_id = after.unwrap_or(0) + 1;
             f.instance_id = Some("sim".into());
@@ -206,6 +209,19 @@ async fn execution_keeps_travel_opening_and_stops_at_configured_lost_frames() {
     );
     assert_eq!(source.poses.lock().unwrap().len(), 2);
     assert_eq!(inner.commanded_positions, q);
+}
+
+#[tokio::test]
+async fn motion_during_first_exposure_refuses_before_any_target_or_hold() {
+    let q = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0, -3.0];
+    let frames = vec![json!({"moving":true})];
+    let source = run_mask_sequence(frames, ArmConfig::rebot_dm(), &q).await;
+    let inner = source.sup.inner().read().await;
+    let action = inner.last_action.as_ref().unwrap();
+    assert_eq!((action.state.as_str(), action.code.as_deref()), ("failed", Some("NO_WIDTH_EVIDENCE")));
+    assert_eq!(source.poses.lock().unwrap().len(), 1);
+    assert_eq!(inner.commanded_positions, q);
+    assert!(inner.held.is_none());
 }
 
 #[tokio::test]

@@ -54,8 +54,9 @@ pub(super) async fn verify_preopen(
     max_opening: f64,
     view: View,
     bottom: Pose,
-    settled: Pose,
+    alignment: [Pose; 2],
 ) -> Result<(), Stop> {
+    let [_, settled] = alignment;
     let s = &orch.setup;
     let span = HeightSpan::unbounded(s.table_z_m, s.approach_height_m, s.grasp_height_m);
     let limit = orch.max_grasp_width().await;
@@ -76,5 +77,10 @@ pub(super) async fn verify_preopen(
         .await?;
     let width = preopen_target(&pass, s.pre_open_margin_m)?;
     let done = gripper_move_phase(orch, policy, width, "preopen", 0.65).await?;
-    verify_feedback(&pass, policy, width, done)
+    let j7 = evidence::preopened_jaw(orch, planned, &alignment, done).await?;
+    let measured = f64::from(policy.opening_m(j7));
+    if !measured.is_finite() {
+        return Err(fail("NO_WIDTH_EVIDENCE", "Invalid measured pre-open width"));
+    }
+    verify_feedback(&pass, policy, width.min(measured), done)
 }
