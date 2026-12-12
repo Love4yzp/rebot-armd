@@ -1448,7 +1448,7 @@ impl SupervisorInner {
         self.fence_tick_targets_rt(fenced_before_intake);
 
         // 0.1 Gripper stall protection state machine
-        self.tick_gripper_stall(dt);
+        let protected_seek = self.tick_gripper_stall(dt);
 
         // 0.2 Compute gravity torques if gravity compensation is enabled, driver feedback is valid, and measured positions available
         let driver_feedback_ok = self.hardware_feedback_fresh(Duration::from_millis(250));
@@ -1785,7 +1785,7 @@ impl SupervisorInner {
         let mut deferred_done: Option<DeferredActionDone> = None;
         let (tick::RefStep { reference_stepped, time_scale }, mut candidate) =
             self.tick_reference_for_release(
-                rx.feetech_schedule, servo_dt, dt, driver_feedback_ok, &mut deferred_done,
+                rx.feetech_schedule, servo_dt, dt, driver_feedback_ok, protected_seek, &mut deferred_done,
             );
 
         let feedback_fresh = self.feedback_numeric_valid && bus_feedback_fresh;

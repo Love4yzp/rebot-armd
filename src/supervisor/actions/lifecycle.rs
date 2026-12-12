@@ -807,6 +807,7 @@ impl SupervisorInner {
                     _ => crate::rt_core::session::SessionTerminalReason::Failed(
                         match code {
                             Some("GRIPPER_TIMEOUT") => "GRIPPER_TIMEOUT",
+                            Some("FEEDBACK_UNAVAILABLE") => "FEEDBACK_UNAVAILABLE",
                             Some("J7_FEEDBACK_STALE") => "J7_FEEDBACK_STALE",
                             Some("ESTOP_ACTIVE") => "ESTOP_ACTIVE",
                             _ => "FAILED",

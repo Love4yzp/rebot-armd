@@ -124,13 +124,24 @@ impl SupervisorInner {
         servo_dt: f64,
         dt: f64,
         feedback_fresh: bool,
+        protected_seek: Option<u64>,
         done: &mut Option<DeferredActionDone>,
     ) -> (RefStep, Option<AcceptedStep>) {
         self.jog_rt.stream_output_attempted = false;
-        if schedule.is_none() && self.feetech_motion_baseline.is_none() {
+        let scheduled = schedule.is_some() || self.feetech_motion_baseline.is_some();
+        if scheduled {
+            self.retire_feetech_inhibited_motion();
+        }
+        // A skipped slot must not carry this hold into a fresh tick as evidence of a stop.
+        if protected_seek.is_some_and(|id| self.fail_protected_seek(id)) {
+            if scheduled {
+                self.feetech_motion_baseline = Some(MotionBaseline::from_owner(self));
+            }
+            return (RefStep { reference_stepped: true, time_scale: self.motion_time_scale() }, None);
+        }
+        if !scheduled {
             return (self.tick_step_reference(servo_dt, dt, feedback_fresh, done), None);
         }
-        self.retire_feetech_inhibited_motion();
         let Some(schedule) = schedule else {
             let reference_stepped = self.active_trajectory.is_some();
             return (RefStep { reference_stepped, time_scale: self.motion_time_scale() }, None);
@@ -567,3 +578,6 @@ impl SupervisorInner {
         timestamp
     }
 }
+
+#[cfg(test)]
+mod protected_seek;

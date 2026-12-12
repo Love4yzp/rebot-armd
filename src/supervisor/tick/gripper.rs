@@ -4,7 +4,9 @@
 use super::super::*;
 
 impl SupervisorInner {
-    pub(in crate::supervisor) fn tick_gripper_stall(&mut self, dt: f64) {
+    /// The shared stall latch also represents real stops. Report a feedback hold only
+    /// for the Seek that caused it, before the latch loses that distinction.
+    pub(in crate::supervisor) fn tick_gripper_stall(&mut self, dt: f64) -> Option<u64> {
         if self.active_trajectory.is_some() || self.macro_run.is_some() || self.pending_normal_unload
             || self.gravity_comp.is_some() || self.last_motion_frame.elapsed() > self.motion_frame_timeout {
             // stream end: no further advance, the last command stays (it may hold a grip)
@@ -217,6 +219,9 @@ impl SupervisorInner {
             self.gripper_over_cap_prev = over_cap;
 
             if force_cap.is_some() && closing && self.is_torqued && (!is_bus_fresh || !has_torque_feedback) {
+                let protected_seek = active_gripper_motion
+                    .filter(|gm| gm.request.command == GripperCommand::Seek)
+                    .and_then(|_| self.active_trajectory.as_ref()?.action_id);
                 if !(self.gripper_stalled && self.gripper_force_capped) {
                     if self.rt_executor_owned {
                         crate::rt_core::ops::gripper_force_diag()
@@ -254,6 +259,7 @@ impl SupervisorInner {
                 }
                 self.gripper_motion_hold = Some((hold_q, close_dir));
                 self.note_motion_limit(MotionLimitReason::GripperForce, Some(g_idx));
+                return protected_seek;
             } else if !is_bus_fresh {
                 self.gripper_high_torque_ticks = 0;
                 self.gripper_low_torque_ticks = 0;
@@ -472,6 +478,7 @@ impl SupervisorInner {
                 self.gripper_stall_window.reset();
             }
         }
+        None
     }
 }
 

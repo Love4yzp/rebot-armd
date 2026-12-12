@@ -16,7 +16,48 @@ enum Stepped {
 
 type GripperLearning = (Option<u64>, crate::gripper_baseline::MoveRecord, f64, f32);
 
+impl J7PosForceGate {
+    /// Reuse the command buffers and prefer the native J7 freeze when both guards trip.
+    fn feedback_failure(self, out: &mut StepOut, commands: &[f32], g: usize, progress: f32) {
+        copy_into(&mut out.positions, commands);
+        out.velocities.clear();
+        out.velocities.resize(commands.len(), 0.0);
+        if let (Some(q), Some(freeze)) = (out.positions.get_mut(g), self.freeze_pos) {
+            *q = freeze;
+        }
+        out.progress = progress;
+        out.clear_gripper_stall = false;
+        let (code, message) = if self.stale {
+            ("J7_FEEDBACK_STALE", "Gripper (J7) position-force feedback became stale (> 100 ms)")
+        } else {
+            ("FEEDBACK_UNAVAILABLE", "Gripper zero check stopped: torque feedback unavailable or stale")
+        };
+        out.status = StepStatus::Failed { code, message: crate::motion::StepErrorText::new(message) };
+    }
+}
+
 impl SupervisorInner {
+    fn fail_protected_seek(&mut self, id: u64) -> bool {
+        let Some(active) = self.active_trajectory.as_ref().filter(|a| a.action_id == Some(id)) else {
+            return false;
+        };
+        let Reference::Gripper(grip) = &active.reference else { return false };
+        if grip.request.command != GripperCommand::Seek {
+            return false;
+        }
+        let progress = self.last_action.as_ref().map_or(0.0, |a| a.progress);
+        let mut out = std::mem::take(&mut self.scratch.step_out);
+        self.reference_j7_gate().feedback_failure(&mut out, &self.commanded_positions, grip.gripper_index, progress);
+        self.servo_stream_active = false;
+        self.gripper_ref_done = false;
+        self.gripper_ref_holding = false;
+        let completion = self.apply_action_step(Some(id), out);
+        debug_assert!(completion.is_none());
+        self.commanded_accelerations.fill(0.0);
+        self.last_commanded_velocities.fill(0.0);
+        true
+    }
+
     pub(in crate::supervisor) fn tick_step_reference(
         &mut self,
         servo_dt: f64,
@@ -127,7 +168,7 @@ impl SupervisorInner {
         } else {
             (true, false) // Default in simulation / without physical driver
         };
-        let J7PosForceGate { stale: j7_pf_stale_before_step, freeze_pos: j7_pf_freeze_pos } = j7;
+        let j7_pf_stale_before_step = j7.stale;
         let last_action_progress = self.last_action.as_ref().map_or(0.0, |a| a.progress);
         let cap_k = self.gripper_cap_ramp.map(|r| r.k_est);
         self.active_trajectory.as_mut().map(|active| {
@@ -158,23 +199,7 @@ impl SupervisorInner {
                 Reference::Gripper(grip) => {
                     if j7_pf_stale_before_step {
                         let g = grip.gripper_index;
-                        step_buf.positions.clear();
-                        step_buf.positions.extend_from_slice(&self.commanded_positions);
-                        step_buf.velocities.clear();
-                        step_buf.velocities.resize(self.commanded_velocities.len(), 0.0);
-                        if let Some(fp) = j7_pf_freeze_pos {
-                            if g < step_buf.positions.len() {
-                                step_buf.positions[g] = fp;
-                            }
-                        }
-                        step_buf.progress = last_action_progress;
-                        step_buf.clear_gripper_stall = false;
-                        step_buf.status = StepStatus::Failed {
-                            code: "J7_FEEDBACK_STALE",
-                            message: crate::motion::StepErrorText::new(
-                                "Gripper (J7) position-force feedback became stale (> 100 ms)",
-                            ),
-                        };
+                        j7.feedback_failure(step_buf, &self.commanded_positions, g, last_action_progress);
                         Stepped::Action(std::mem::take(step_buf))
                     } else {
                         grip.set_cap_stiffness(cap_k);
@@ -188,23 +213,7 @@ impl SupervisorInner {
                 }
                 Reference::Replay(replay) => {
                     if let Some(g) = replay.gripper_idx.filter(|_| j7_pf_stale_before_step && replay.gripper) {
-                        step_buf.positions.clear();
-                        step_buf.positions.extend_from_slice(&self.commanded_positions);
-                        step_buf.velocities.clear();
-                        step_buf.velocities.resize(self.commanded_velocities.len(), 0.0);
-                        if let Some(fp) = j7_pf_freeze_pos {
-                            if g < step_buf.positions.len() {
-                                step_buf.positions[g] = fp;
-                            }
-                        }
-                        step_buf.progress = last_action_progress;
-                        step_buf.clear_gripper_stall = false;
-                        step_buf.status = StepStatus::Failed {
-                            code: "J7_FEEDBACK_STALE",
-                            message: crate::motion::StepErrorText::new(
-                                "Gripper (J7) position-force feedback became stale (> 100 ms)",
-                            ),
-                        };
+                        j7.feedback_failure(step_buf, &self.commanded_positions, g, last_action_progress);
                         Stepped::Replay(std::mem::take(step_buf), replay.phase_name(), replay.t_s())
                     } else {
                         replay.step_into(&ctx, step_buf);
