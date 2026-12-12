@@ -700,6 +700,60 @@ impl ArmSupervisor {
         }
     }
 
+    fn map_lease_prepare_err(e: crate::rt_core::requests::lease::LeasePrepareError) -> ArmError {
+        use crate::rt_core::requests::lease::LeasePrepareError;
+        match e {
+            LeasePrepareError::InvalidClientId => ArmError::Rejected {
+                status: 400,
+                code: "INVALID_CLIENT_ID".into(),
+                message: "client_id must be 1..=128 bytes".into(),
+            },
+            LeasePrepareError::InvalidConnection => ArmError::Rejected {
+                status: 400,
+                code: "INVALID_CONNECTION".into(),
+                message: "Invalid connection handle".into(),
+            },
+            LeasePrepareError::SnapshotUnavailable => observation_unavailable(),
+        }
+    }
+
+    async fn dispatch_lease_ws(
+        &self,
+        client: crate::rt_core::broker::ClientId,
+        client_seq: u64,
+        authority: crate::rt_core::broker::Authority,
+        deadline: Instant,
+        request: crate::rt_core::requests::lease::LeaseRequest,
+    ) -> Result<crate::rt_core::requests::lease::LeaseOutcome, ArmError> {
+        use crate::rt_core::broker::Reply;
+        use crate::rt_core::requests::lease::{LeaseOutcome, LeaseRequest};
+
+        let handle = self.executor_handle().ok_or_else(executor_unavailable)?;
+        match handle
+            .submit_lease_async(client, client_seq, authority, deadline, request)
+            .await
+            .map_err(Self::map_broker_dispatch_err)?
+        {
+            Reply::Lease { outcome, .. } => {
+                match (request, outcome) {
+                    (LeaseRequest::Preempt(_), LeaseOutcome::Granted { evicted_generation, .. })
+                        if evicted_generation > 0 => handle.close_servo(evicted_generation),
+                    (LeaseRequest::Release(_), LeaseOutcome::Released { displaced_generation, .. })
+                        if displaced_generation > 0 => handle.close_servo(displaced_generation),
+                    _ => {}
+                }
+                Ok(outcome)
+            }
+            Reply::Refused { code, .. } => Err(Self::map_lease_install_err(code)),
+            _ => Err(ArmError::Internal(match request {
+                LeaseRequest::Acquire(_) => "Unexpected broker reply for LeaseAcquire",
+                LeaseRequest::Preempt(_) => "Unexpected broker reply for LeasePreempt",
+                LeaseRequest::Release(_) => "Unexpected broker reply for LeaseRelease",
+                LeaseRequest::Disconnect(_) => "Unexpected broker reply for LeaseDisconnect",
+            }.into())),
+        }
+    }
+
     /// Unified owner-routed WS `acquire_lease` (`force == false`): off-lock preparation from
     /// published snapshot + single owner-side [`install_lease_acquire`].
     pub async fn acquire_lease_ws(
@@ -708,28 +762,15 @@ impl ArmSupervisor {
         label: &str,
         client_seq: u64,
     ) -> Result<crate::rt_core::requests::lease::LeaseOutcome, ArmError> {
-        use crate::rt_core::broker::Reply;
         use crate::rt_core::requests::lease::{
-            install_lease_acquire, prepare_lease_acquire, LeaseInstallCtx, LeasePrepareError,
+            install_lease_acquire, prepare_lease_acquire, LeaseInstallCtx,
             LeaseRequest, DEFAULT_LEASE_REQUEST_DEADLINE,
         };
         let snap = self.fresh_snapshot(None).await?;
         let now = Instant::now();
         let deadline = now + DEFAULT_LEASE_REQUEST_DEADLINE;
         let prep = prepare_lease_acquire(&snap.owner, conn, label, client_seq, now, deadline)
-            .map_err(|e| match e {
-                LeasePrepareError::InvalidClientId => ArmError::Rejected {
-                    status: 400,
-                    code: "INVALID_CLIENT_ID".into(),
-                    message: "client_id must be 1..=128 bytes".into(),
-                },
-                LeasePrepareError::InvalidConnection => ArmError::Rejected {
-                    status: 400,
-                    code: "INVALID_CONNECTION".into(),
-                    message: "Invalid connection handle".into(),
-                },
-                LeasePrepareError::SnapshotUnavailable => observation_unavailable(),
-            })?;
+            .map_err(Self::map_lease_prepare_err)?;
 
         match self.owner_mode() {
             OWNER_LEGACY => {
@@ -751,26 +792,13 @@ impl ArmSupervisor {
                     .map_err(Self::map_lease_install_err)?;
                 Ok(out)
             }
-            OWNER_EXECUTOR => {
-                let Some(handle) = self.executor_handle() else {
-                    return Err(executor_unavailable());
-                };
-                match handle
-                    .submit_lease_async(
-                        prep.client,
-                        prep.client_seq,
-                        prep.authority,
-                        prep.deadline,
-                        LeaseRequest::Acquire(prep.request),
-                    )
-                    .await
-                    .map_err(Self::map_broker_dispatch_err)?
-                {
-                    Reply::Lease { outcome, .. } => Ok(outcome),
-                    Reply::Refused { code, .. } => Err(Self::map_lease_install_err(code)),
-                    _ => Err(ArmError::Internal("Unexpected broker reply for LeaseAcquire".into())),
-                }
-            }
+            OWNER_EXECUTOR => self.dispatch_lease_ws(
+                prep.client,
+                prep.client_seq,
+                prep.authority,
+                prep.deadline,
+                LeaseRequest::Acquire(prep.request),
+            ).await,
             _ => Err(executor_unavailable()),
         }
     }
@@ -784,9 +812,8 @@ impl ArmSupervisor {
         operator: crate::auth::OperatorGrant,
         client_seq: u64,
     ) -> Result<crate::rt_core::requests::lease::LeaseOutcome, ArmError> {
-        use crate::rt_core::broker::Reply;
         use crate::rt_core::requests::lease::{
-            install_lease_preempt, prepare_lease_preempt, LeaseInstallCtx, LeasePrepareError,
+            install_lease_preempt, prepare_lease_preempt, LeaseInstallCtx,
             LeaseRequest, DEFAULT_LEASE_REQUEST_DEADLINE,
         };
         let snap = self.fresh_snapshot(None).await?;
@@ -794,19 +821,7 @@ impl ArmSupervisor {
         let deadline = now + DEFAULT_LEASE_REQUEST_DEADLINE;
         let prep =
             prepare_lease_preempt(&snap.owner, conn, label, operator, client_seq, now, deadline)
-                .map_err(|e| match e {
-                    LeasePrepareError::InvalidClientId => ArmError::Rejected {
-                        status: 400,
-                        code: "INVALID_CLIENT_ID".into(),
-                        message: "client_id must be 1..=128 bytes".into(),
-                    },
-                    LeasePrepareError::InvalidConnection => ArmError::Rejected {
-                        status: 400,
-                        code: "INVALID_CONNECTION".into(),
-                        message: "Invalid connection handle".into(),
-                    },
-                    LeasePrepareError::SnapshotUnavailable => observation_unavailable(),
-                })?;
+                .map_err(Self::map_lease_prepare_err)?;
 
         match self.owner_mode() {
             OWNER_LEGACY => {
@@ -828,37 +843,13 @@ impl ArmSupervisor {
                     .map_err(Self::map_lease_install_err)?;
                 Ok(out)
             }
-            OWNER_EXECUTOR => {
-                let Some(handle) = self.executor_handle() else {
-                    return Err(executor_unavailable());
-                };
-                match handle
-                    .submit_lease_async(
-                        prep.client,
-                        prep.client_seq,
-                        prep.authority,
-                        prep.deadline,
-                        LeaseRequest::Preempt(prep.request),
-                    )
-                    .await
-                    .map_err(Self::map_broker_dispatch_err)?
-                {
-                    Reply::Lease { outcome, .. } => {
-                        if let crate::rt_core::requests::lease::LeaseOutcome::Granted {
-                            evicted_generation,
-                            ..
-                        } = outcome
-                        {
-                            if evicted_generation > 0 {
-                                handle.close_servo(evicted_generation);
-                            }
-                        }
-                        Ok(outcome)
-                    }
-                    Reply::Refused { code, .. } => Err(Self::map_lease_install_err(code)),
-                    _ => Err(ArmError::Internal("Unexpected broker reply for LeasePreempt".into())),
-                }
-            }
+            OWNER_EXECUTOR => self.dispatch_lease_ws(
+                prep.client,
+                prep.client_seq,
+                prep.authority,
+                prep.deadline,
+                LeaseRequest::Preempt(prep.request),
+            ).await,
             _ => Err(executor_unavailable()),
         }
     }
@@ -870,7 +861,6 @@ impl ArmSupervisor {
         conn: crate::rt_core::requests::lease::ConnectionHandle,
         generation: u64,
     ) -> Result<crate::rt_core::requests::lease::LeaseOutcome, ArmError> {
-        use crate::rt_core::broker::Reply;
         use crate::rt_core::requests::lease::{
             install_lease_release, prepare_lease_release, LeaseInstallCtx, LeaseRequest,
             DEFAULT_LEASE_REQUEST_DEADLINE,
@@ -901,37 +891,13 @@ impl ArmSupervisor {
                     .map_err(Self::map_lease_install_err)?;
                 Ok(out)
             }
-            OWNER_EXECUTOR => {
-                let Some(handle) = self.executor_handle() else {
-                    return Err(executor_unavailable());
-                };
-                match handle
-                    .submit_lease_async(
-                        prep.client,
-                        generation,
-                        prep.authority,
-                        prep.deadline,
-                        LeaseRequest::Release(prep.request),
-                    )
-                    .await
-                    .map_err(Self::map_broker_dispatch_err)?
-                {
-                    Reply::Lease { outcome, .. } => {
-                        if let crate::rt_core::requests::lease::LeaseOutcome::Released {
-                            displaced_generation,
-                            ..
-                        } = outcome
-                        {
-                            if displaced_generation > 0 {
-                                handle.close_servo(displaced_generation);
-                            }
-                        }
-                        Ok(outcome)
-                    }
-                    Reply::Refused { code, .. } => Err(Self::map_lease_install_err(code)),
-                    _ => Err(ArmError::Internal("Unexpected broker reply for LeaseRelease".into())),
-                }
-            }
+            OWNER_EXECUTOR => self.dispatch_lease_ws(
+                prep.client,
+                generation,
+                prep.authority,
+                prep.deadline,
+                LeaseRequest::Release(prep.request),
+            ).await,
             _ => Err(executor_unavailable()),
         }
     }
