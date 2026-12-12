@@ -55,7 +55,74 @@ pub struct TerminalSubscription {
     id: u64,
 }
 
-/// The dispatcher thread: forwards each new sample to the telemetry receivers (one clone
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+struct DispatchTelemetry {
+    last: u64,
+    last_diag: u64,
+    last_action_diag: u64,
+    latest_snap: Option<Arc<crate::rt_core::publish::Snapshot>>,
+    pending_telemetry: bool,
+    #[cfg(test)]
+    clones: usize,
+}
+
+impl DispatchTelemetry {
+    fn update(&mut self, s: Arc<crate::rt_core::publish::Snapshot>) {
+        self.last = self.last.max(s.meta.seq);
+        self.last_diag = self.last_diag.max(s.policy_diag_seq);
+        self.last_action_diag = self.last_action_diag.max(s.action_diag_seq);
+        self.latest_snap = Some(s);
+        self.pending_telemetry = true;
+    }
+
+    fn forward(
+        &mut self,
+        tx: &broadcast::Sender<ArmObservation>,
+        terminal_capture: &terminal_capture::TerminalCaptureChannel,
+        terminals: &TerminalBroadcaster,
+    ) {
+        // Telemetry forwarding gate: read `terminal_capture.inflight()` (Acquire) FIRST, then
+        // `terminals.pending_total()` (Acquire) SECOND — the exact inverse of `drain_into`'s
+        // write order (`pending_total` Release -> `inflight` Release) so `(0, 0)` cannot be
+        // observed while a terminal is moving into the FIFO. Keep `pending_telemetry` across
+        // iterations so a gated snapshot is still forwarded once terminals clear without requiring
+        // another publication, while suppressing any stale `running` observation for an action
+        // already delivered via a synthetic post-publish terminal (across all consumers and
+        // diagnostic-only refreshes).
+        if terminal_capture.inflight() != 0 || terminals.pending_total() != 0 {
+            return;
+        }
+        // Consume even with no receivers. A later subscription starts at the next update.
+        if !std::mem::take(&mut self.pending_telemetry) || tx.receiver_count() == 0 {
+            return;
+        }
+        let Some(s) = self.latest_snap.as_ref() else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            self.clones += 1;
+        }
+        let mut obs = s.obs.clone();
+        if let Some(a) = obs.action.as_mut() {
+            terminal_capture.apply_sequence_overlay_off_rt(a);
+        }
+        if let Some(a) = obs.previous_action.as_mut() {
+            terminal_capture.apply_sequence_overlay_off_rt(a);
+        }
+        let stale_running = obs.action.as_ref().is_some_and(|a| {
+            a.is_running() && terminal_capture.was_synthetically_terminated(a.id)
+        });
+        if !stale_running {
+            let _ = tx.send(obs);
+        }
+    }
+}
+
+/// The dispatcher thread: forwards the latest sample to active telemetry receivers (one clone
 /// per sample, off the control thread), drains the recording ring, and drains RT executor
 /// diagnostics / E-stop acks / maintenance replies / orphaned persistence replies until
 /// the supervisor is dropped.
@@ -79,41 +146,27 @@ fn dispatch_loop(
             libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param);
         }
     }
-    let mut last = 0u64;
-    let mut last_diag = 0u64;
-    let mut last_action_diag = 0u64;
-    let mut latest_snap: Option<Arc<crate::rt_core::publish::Snapshot>> = None;
-    let mut pending_telemetry: Option<ArmObservation> = None;
+    let mut telemetry = DispatchTelemetry::default();
     while !hub.is_closed() {
         let active_sinks = sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(s) = active_sinks.as_ref() {
             s.drain_pre_broker(tick_stats);
         }
         if let Some(ring) = hub.record_ring() { ring.drain(); }
-        if hub.published_seq() != last {
-            if let Some(s) = hub.latest().filter(|s| s.meta.seq > last) {
-                last = s.meta.seq;
-                last_diag = last_diag.max(s.policy_diag_seq);
-                last_action_diag = last_action_diag.max(s.action_diag_seq);
-                pending_telemetry = Some(s.obs.clone());
-                latest_snap = Some(s);
+        if hub.published_seq() != telemetry.last {
+            if let Some(s) = hub.latest().filter(|s| s.meta.seq > telemetry.last) {
+                telemetry.update(s);
             }
-        } else if hub.policy_diag_seq() != last_diag || hub.action_diag_seq() != last_action_diag {
-            if let Some(s) = hub.latest() {
-                if s.meta.seq > last {
-                    last = s.meta.seq;
-                    last_diag = last_diag.max(s.policy_diag_seq);
-                    last_action_diag = last_action_diag.max(s.action_diag_seq);
-                    pending_telemetry = Some(s.obs.clone());
-                    latest_snap = Some(s);
-                } else if s.policy_diag_seq > last_diag || s.action_diag_seq > last_action_diag {
-                    last_diag = last_diag.max(s.policy_diag_seq);
-                    last_action_diag = last_action_diag.max(s.action_diag_seq);
-                    // Diagnostic-only overlay update (Shadow steps / timing stats / grasp diag
-                    // stream patch): forward telemetry without re-enqueuing action terminals.
-                    pending_telemetry = Some(s.obs.clone());
-                    latest_snap = Some(s);
-                }
+        } else if hub.policy_diag_seq() != telemetry.last_diag
+            || hub.action_diag_seq() != telemetry.last_action_diag
+        {
+            // Diagnostic-only refreshes forward telemetry even at the same publication sequence.
+            if let Some(s) = hub.latest().filter(|s| {
+                s.meta.seq > telemetry.last
+                    || s.policy_diag_seq > telemetry.last_diag
+                    || s.action_diag_seq > telemetry.last_action_diag
+            }) {
+                telemetry.update(s);
             }
         }
         // Single authoritative terminal ingestion path: drain ready SPSC capture records into
@@ -122,24 +175,20 @@ fn dispatch_loop(
         let _ = terminal_capture.drain_into(
             terminals,
             hub,
-            latest_snap.as_deref(),
+            telemetry.latest_snap.as_deref(),
             &[],
             template_obs,
             true,
         );
         // If a new publication landed concurrently while draining, refresh `latest_snap` once so a
         // waiting `publish_seq`-gated capture consumes against the matching snapshot immediately.
-        if hub.published_seq() != last {
-            if let Some(s) = hub.latest().filter(|s| s.meta.seq > last) {
-                last = s.meta.seq;
-                last_diag = last_diag.max(s.policy_diag_seq);
-                last_action_diag = last_action_diag.max(s.action_diag_seq);
-                pending_telemetry = Some(s.obs.clone());
-                latest_snap = Some(s);
+        if hub.published_seq() != telemetry.last {
+            if let Some(s) = hub.latest().filter(|s| s.meta.seq > telemetry.last) {
+                telemetry.update(s);
                 let _ = terminal_capture.drain_into(
                     terminals,
                     hub,
-                    latest_snap.as_deref(),
+                    telemetry.latest_snap.as_deref(),
                     &[],
                     template_obs,
                     true,
@@ -156,24 +205,20 @@ fn dispatch_loop(
         // BEFORE forwarding telemetry so a newer telemetry snapshot can never overtake earlier
         // terminals on the wire.
         if terminals.has_pending() {
-            let (base, base_seq) = match latest_snap.as_ref() {
+            let (base, base_seq) = match telemetry.latest_snap.as_ref() {
                 Some(s) => (&s.obs, s.meta.seq),
-                None => (pending_telemetry.as_ref().unwrap_or(template_obs), 0),
+                None => (template_obs, 0),
             };
             if terminals.drain_all(base, base_seq) {
                 // At least one terminal is gated on `required_publish_seq > base_seq` (e.g., an
                 // off-tick Legacy drain moved a terminal into the broadcaster while `latest_snap`
                 // was still at N). Refresh `latest_snap` once so it pairs with the matching snapshot.
-                if let Some(s) = hub.latest().filter(|s| s.meta.seq > last) {
-                    last = s.meta.seq;
-                    last_diag = last_diag.max(s.policy_diag_seq);
-                    last_action_diag = last_action_diag.max(s.action_diag_seq);
-                    pending_telemetry = Some(s.obs.clone());
-                    latest_snap = Some(s);
+                if let Some(s) = hub.latest().filter(|s| s.meta.seq > telemetry.last) {
+                    telemetry.update(s);
                     let _ = terminal_capture.drain_into(
                         terminals,
                         hub,
-                        latest_snap.as_deref(),
+                        telemetry.latest_snap.as_deref(),
                         &[],
                         template_obs,
                         true,
@@ -181,37 +226,13 @@ fn dispatch_loop(
                     if let Some(s) = active_sinks.as_ref() {
                         s.drain_post_terminal(true);
                     }
-                    if let Some(s_ref) = latest_snap.as_ref() {
+                    if let Some(s_ref) = telemetry.latest_snap.as_ref() {
                         let _ = terminals.drain_all(&s_ref.obs, s_ref.meta.seq);
                     }
                 }
             }
         }
-        // Telemetry forwarding gate: read `terminal_capture.inflight()` (Acquire) FIRST, then
-        // `terminals.pending_total()` (Acquire) SECOND — the exact inverse of `drain_into`'s
-        // write order (`pending_total` Release -> `inflight` Release) so `(0, 0)` cannot be
-        // observed while a terminal is moving into the FIFO. Keep `pending_telemetry` across
-        // iterations so a gated snapshot is still forwarded once terminals clear without requiring
-        // another publication, while suppressing any stale `running` observation for an action
-        // already delivered via a synthetic post-publish terminal (across all consumers and
-        // diagnostic-only refreshes).
-        if terminal_capture.inflight() == 0 && terminals.pending_total() == 0 {
-            if let Some(mut obs) = pending_telemetry.take() {
-                if let Some(a) = obs.action.as_mut() {
-                    terminal_capture.apply_sequence_overlay_off_rt(a);
-                }
-                if let Some(a) = obs.previous_action.as_mut() {
-                    terminal_capture.apply_sequence_overlay_off_rt(a);
-                }
-                let stale_running = obs
-                    .action
-                    .as_ref()
-                    .is_some_and(|a| a.is_running() && terminal_capture.was_synthetically_terminated(a.id));
-                if !stale_running && tx.receiver_count() > 0 {
-                    let _ = tx.send(obs);
-                }
-            }
-        }
+        telemetry.forward(tx, terminal_capture, terminals);
         std::thread::park_timeout(Duration::from_millis(50));
     }
     // Final drain on supervisor close so no retired/diagnostic/reply/terminal items are stranded,
@@ -220,7 +241,7 @@ fn dispatch_loop(
     if let Some(ring) = hub.record_ring() { ring.drain(); }
     let _ = terminal_capture
         .wait_for_sequence_commit_idle_until(Instant::now() + Duration::from_secs(5));
-    let final_snap = hub.latest().or(latest_snap);
+    let final_snap = hub.latest().or(telemetry.latest_snap);
     terminal_capture.drain_into(
         terminals,
         hub,
