@@ -6,6 +6,29 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod close_torque;
+#[cfg(feature = "ibvs-mask")]
+mod ibvs;
+
+#[cfg(not(feature = "ibvs-mask"))]
+#[test]
+fn ibvs_disabled_rejects_aliases_and_does_not_change_setup() {
+    for name in ["ibvs", "ibvs_mask"] {
+        assert!(Planner::resolve(&json!({"strategy":name}), None, None).is_err());
+        assert!(serde_json::from_value::<Planner>(json!(name)).is_err());
+        assert!(GraspSetup::default().patched(&json!({"tasks":{"pick":{"planner":name}}})).is_err());
+    }
+    for body in [
+        json!({"point_norm":[0.5,0.5]}),
+        json!({"label":"cup","point_norm":[0.5,0.5]}),
+        json!({"strategy":"ibvs_mask","label":"cup","box_norm":[0.1,0.2,0.3,0.4]}),
+    ] {
+        assert!(grasp::parse_grasp(&body, &GraspSetup::default()).is_err(), "{body}");
+    }
+    let setup = serde_json::to_value(GraspSetup::default()).unwrap();
+    assert!(!setup.as_object().unwrap().keys().any(|f| f.starts_with("ibvs_")));
+    assert_eq!(Planner::ALL, [Planner::TopDown, Planner::Adaptive]);
+}
+
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -206,14 +229,22 @@ struct Scene {
 
 impl Scene {
     async fn start(owner: Owner, config: ArmConfig, setup: GraspSetup, q: Vec<f32>) -> Self {
+        Self::start_with_calibration(owner, config, setup, q, None).await
+    }
+
+    async fn start_with_calibration(owner: Owner, config: ArmConfig, setup: GraspSetup, q: Vec<f32>,
+        record: Option<armd::calibration::CalibrationFile>) -> Self {
         let dof = config.dof;
         let arm_dof = config.arm_dof();
         let cam = CamModel::resolved(&config.arm_model, &setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
         let q_arm: Vec<f64> = q.iter().take(arm_dof).map(|v| f64::from(*v)).collect();
         let start = config.arm_model.fk(&q_arm);
         let sup = Arc::new(ArmSupervisor::new(config));
+        #[cfg(feature = "ibvs-mask")]
+        sup.set_follower("mock").await;
         {
             let mut inner = sup.inner().write().await;
+            if let Some(record) = record { inner.set_calibration(Some(record)); }
             inner.lease_enabled = false;
             let stamp = inner.current_admission_stamp();
             let admitted = inner.check_admission(stamp).unwrap();
