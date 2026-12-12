@@ -1371,3 +1371,56 @@ fn zero_remaining_rx_still_runs_inline_watchdog_holds_and_protective_disable_ret
         "Window 2 transition wake at 0 RX must still transmit protective CMD_DISABLE retries (sent {wake_disable_tx})"
     );
 }
+
+#[test]
+fn required_refresh_error_preserves_arm_feedback_and_output() {
+    let clock = MockClock::new();
+    let (bus, mut driver, cfg) = make_bus_and_driver(Some(clock.clone()), 16, true);
+    let positions = [0.42, -0.28, -0.17, 0.36, -0.09, 0.13];
+    driver.reset_pos_force_boot_state();
+    bus.with(|s| {
+        s.rx.clear();
+        for (motor, q) in s.motors[..6].iter_mut().zip(positions) {
+            motor.q = q;
+        }
+        s.motors[6].mute_feedback = true;
+        s.push_all_feedback();
+        s.tx_step = Duration::from_millis(5);
+        s.fail_tx_ids.push(0x7ff);
+    });
+    bus.clear_log();
+
+    let mut core = SupervisorInner::new(cfg).with_driver(Box::new(driver));
+    core.lease_enabled = false;
+    core.is_torqued = true;
+    core.torque_intent = armd::TorqueIntent::On;
+    core.safety.set_torque(true).unwrap();
+    let (mut fixture, _, _, _) = ReleaseFixture::new(core, BOOT, Capacities::default());
+    let start = clock.now();
+    fixture.step_with_clock(|| clock.now());
+
+    assert!(fixture.core.feedback_numeric_valid);
+    // A 16-bit position sample rounds to the nearest step over each motor's range.
+    for (axis, (q, limits)) in positions.into_iter().zip(b601_limits()).enumerate() {
+        let half_step = (limits.p_max - limits.p_min) / (2.0 * f32::from(u16::MAX));
+        let measured = fixture.core.measured_positions[axis];
+        assert!((measured - q).abs() <= half_step + 2e-6, "J{}: expected {q}, got {measured}", axis + 1);
+    }
+    let budget = fixture.last_release_budget().unwrap();
+    assert_eq!((budget.rx_used(), budget.tx_used()), (6, 2));
+    bus.with(|s| {
+        // FakeBus records completion after each 5 ms transmit, including failed attempts.
+        assert_eq!(s.tx_log.iter().map(|f| f.id).collect::<Vec<_>>(), [0x7ff, 0x101]);
+        assert_eq!(s.tx_log[0].dlc, 8);
+        assert_eq!(s.tx_log[0].data, [7, 0, 0xcc, 0, 0, 0, 0, 0]);
+        // The J1 POS_VEL hold must use this release's feedback and the 2 rad/s limit.
+        let hold = &s.tx_log[1];
+        assert_eq!(hold.dlc, 8);
+        assert_eq!(f32::from_le_bytes(hold.data[..4].try_into().unwrap()), fixture.core.measured_positions[0]);
+        assert_eq!(f32::from_le_bytes(hold.data[4..].try_into().unwrap()), 2.0);
+        assert_eq!(
+            s.tx_times,
+            [Some(start + Duration::from_millis(5)), Some(start + Duration::from_millis(10))]
+        );
+    });
+}
