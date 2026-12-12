@@ -9,7 +9,7 @@ const TIDY_MAX_DRIFT = 0.04;
 const TIDY_BG_CAP = 200;
 const TIDY_SCAN_SECONDS = 120;
 const TIDY_MAX_CYCLES = 20;
-const TIDY = { running: null, busy: false, pickedCount: 0, status: 'tidy.idle', vars: {}, liveTimer: null,
+const TIDY = { running: null, busy: false, hold: null, get unreleased() { return !!this.hold?.claims.length; }, pickedCount: 0, status: 'tidy.idle', vars: {}, liveTimer: null,
   dropRules: [], bgSamples: [], bgSuppressed: [], sizeSkipped: [] };
 
 function tidyAvailable() {
@@ -23,6 +23,7 @@ function tidyAvailable() {
 
 function tidyVisibility() {
   const available = tidyAvailable();
+  if (available && !TIDY.hold) tidyRememberHold();
   $('btn-tidy').hidden = !available;
   $('gset-ibvs').hidden = !available || !tidyHasOffsets(GR.setup);
   $('grasp-place-row').hidden = !available || GR.strategy !== 'ibvs_mask' || !!graspTaskCur() || !GR.sel || !!TIDY.running || !!graspRunningAction();
@@ -452,8 +453,8 @@ function tidyRender() {
   }
   $('tidy-inspect-test').disabled = busy || !inspectOk;
   $('tidy-drop-test').disabled = busy || !drop || !!drop.stale;
-  $('tidy-start').disabled = busy || !inspectOk || reversed || (autoGrasp && (!drop || !!drop.stale || !!badRule));
-  $('tidy-bg-learn').disabled = busy || !inspectOk || reversed;
+  $('tidy-start').disabled = busy || TIDY.unreleased || !inspectOk || reversed || (autoGrasp && (!drop || !!drop.stale || !!badRule));
+  $('tidy-bg-learn').disabled = busy || TIDY.unreleased || !inspectOk || reversed;
   $('tidy-width-filter').disabled = busy || !autoGrasp;
   const angles = TIDY.bgSamples.map((s) => s.j4);
   $('tidy-bg-clear').disabled = busy || !angles.length;
@@ -492,7 +493,8 @@ function tidyRender() {
   setText(inspectInfo, !inspectName && presetJ4 != null ? 'J4 ' + presetJ4.toFixed(1) + '°' : tidyPoseInfo('inspect', inspect));
   setText(dropInfo, !autoGrasp && !drop ? '' : tidyPoseInfo('drop', drop));
   setText($('tidy-bounds'), t('tidy.bounds', { n: TIDY_MAX_CYCLES, seconds: TIDY_SCAN_SECONDS }));
-  const status = t(TIDY.status, TIDY.vars);
+  const status = tidyMessage(t(TIDY.status, TIDY.vars));
+  $('tidy-status').classList.toggle('bad', TIDY.unreleased && !run);
   setText($('tidy-status'), status);
   setText($('tidy-count'), String(TIDY.pickedCount));
   setText($('tidy-bar-status'), t('tidy.progress', { phase: status, n: TIDY.pickedCount }));
@@ -546,9 +548,55 @@ function tidyIntentCurrent(run) {
     && run.calibration === S.obs?.calibration_revision;
 }
 
+// An observation may precede command_ack. Until the ACK binds the ID we may see only the
+// preceding terminal or one new action of the requested kind. No frame or next command
+// may leave on the strength of a candidate alone. Terminal observations cannot regress.
+function tidySameAction(a, b) {
+  if (a == null || b == null) return a == null && b == null;
+  return a.id === b.id && a.kind === b.kind && a.state === b.state && a.holding === b.holding
+    && a.settled === b.settled && a.gripper_gap_rad === b.gripper_gap_rad && a.code === b.code;
+}
+
+function tidyCheckAction(run) {
+  const { current, request } = run.action;
+  const { action, previous_action: previous, epoch_id: epoch } = S.obs;
+  const interrupted = () => new Error(t('tidy.interrupted'));
+  if (!Number.isSafeInteger(epoch) || epoch !== run.snap.epoch || epoch !== S.epoch) throw interrupted();
+  if (action != null && (!Number.isSafeInteger(action.id) || action.id <= 0 || !action.kind
+      || !['running', 'done', 'failed', 'cancelled'].includes(action.state))) throw interrupted();
+  if (previous && (!Number.isSafeInteger(previous.id) || previous.id <= 0 || !action || previous.id >= action.id)) throw interrupted();
+  if (tidySameAction(current, action)) {
+    if (request?.seen || action?.state === 'running') throw interrupted();
+    return;
+  }
+  if (!request) throw interrupted();
+  const prior = current?.id ?? 0, seen = request.seen;
+  if (!action || action.id <= prior || action.kind !== request.kind || (previous && previous.id > prior)
+      || (request.id != null && request.id !== action.id) || (seen && seen.id !== action.id)
+      || (seen && seen.state !== 'running' && !tidySameAction(seen, action))) throw interrupted();
+  if (!seen || seen.state === 'running') request.seen = { ...action };
+}
+
+// The last servo has no action ID. Its predecessor's terminal cannot establish
+// standstill. Check every observation, including ones between the 50 ms polls.
+function tidyCheckStandstill(run) {
+  const scan = run.scanning;
+  if (run.action.request || (scan && scan.after == null)) return;
+  const velocities = S.obs.velocities;
+  const still = S.state === 'Armed' && !presetArmdBusy() && !S.presetRunning
+    && Array.isArray(velocities) && velocities.length === S.dof
+    && velocities.every(v => Number.isFinite(v) && Math.abs(v) < 0.05);
+  if (scan) {
+    if (!still || S.obsAt <= scan.after) scan.since = null;
+    else if (scan.since == null) scan.since = S.obsAt;
+  } else if (!still) throw new Error(t('tidy.unsettled'));
+}
+
 function tidyCheck(run) {
   if (run !== TIDY.running) throw cancelledError();
   tidyCheckFence(run);
+  tidyCheckAction(run);
+  tidyCheckStandstill(run);
 }
 
 function tidyCheckFence(run) {
@@ -570,15 +618,17 @@ function tidyStopOwned(run) {
 }
 
 function tidyObserve() {
+  tidyRememberHold();
   const run = TIDY.running;
   if (!run) return;
   try { tidyCheck(run); } catch (e) { tidyFail(run, e); }
 }
 
 function tidyWatchRun(run) {
+  run.action = { current: S.obs.action ? { ...S.obs.action } : null };
   TIDY.running = run;
   // Also watch while an RPC, camera request or board read is pending.
-  run.watch = setInterval(tidyObserve, 50);
+  run.watch = setInterval(() => { if (run === TIDY.running) tidyObserve(); }, 50);
   tidyStatus('tidy.check');
 }
 
@@ -586,6 +636,7 @@ function tidyEnd(key, vars = {}, stop = false) {
   const run = TIDY.running;
   if (!run) return;
   TIDY.running = null;
+  if (TIDY.hold?.opening?.source === run) TIDY.hold.opening = null;
   tidyClearScanDiagnostics();
   clearInterval(run.watch);
   tidyStatus(key, vars);
@@ -595,7 +646,7 @@ function tidyEnd(key, vars = {}, stop = false) {
 function tidyFail(run, e) {
   if (run !== TIDY.running) return;
   tidyEnd('tidy.error', { why: e.message }, true);
-  toast(e.message, 'err', e.code || '');
+  toast(tidyMessage(e.message), 'err', e.code || '');
 }
 
 // The shared Stop, E-stop, disconnect, epoch change and background handlers all invalidate control intents.
@@ -607,7 +658,7 @@ holdCancels.push(() => {
   else if (reason === 'reconnect') tidyEnd('tidy.disconnected');
   else if (isStopped()) tidyEnd('tidy.error', { why: lockReason() });
   else if (!isSameLease(TIDY.running.snap)) tidyEnd('tidy.controlLost');
-  else tidyEnd('tidy.stopped');
+  else tidyEnd('tidy.cancelled');
 });
 
 async function tidyWait(run, read, timeout = 120000, timeoutKey = 'tidy.actionTimeout') {
@@ -634,27 +685,32 @@ const TIDY_ACTIONS = new Map([
   ['/api/v1/action/grasp', { kind: 'grasp', requireHolding: true }],
 ]);
 
-async function tidyAction(run, path, body) {
+async function tidyAction(run, path, body, tidyOpen = null) {
   tidyCheck(run);
+  const slot = run.action;
+  if (slot.request) throw new Error(t('tidy.busy'));
   const rule = TIDY_ACTIONS.get(path);
   if (!rule) throw new Error(t('tidy.noAction'));
+  const { kind } = rule;
+  if (kind === 'grasp') tidyRequireEmpty();
+  const request = slot.request = { kind, id: null, seen: null };
   run.moved = true;
   // An automatic continuation must never reacquire the lease or retry after an operator prompt.
-  const pending = commandRPCOnce(path, body, false, 2000, { controlSnap: run.snap });
+  const pending = commandRPCOnce(path, body, false, 2000, { controlSnap: run.snap, tidyOpen });
   run.intent = motionIntentSeq;
-  const id = (await pending)?.action_id;
+  const ack = await pending;
   tidyCheck(run);
-  if (!Number.isSafeInteger(id) || id <= 0) throw new Error(t('tidy.noAction'));
-  const result = await tidyWait(run, () => {
-    const action = [S.obs.action, S.obs.previous_action].find((a) => a?.id === id);
-    if (!action) return null;
-    if (action.kind !== rule.kind) throw new Error(t('tidy.noAction'));
-    return action.state === 'running' ? null : action;
-  }, 120000);
+  if (ack?.type !== 'command_ack' || ack.status !== 'accepted' || ack.epoch_id !== run.snap.epoch
+      || !Number.isSafeInteger(ack.action_id) || ack.action_id <= (slot.current?.id ?? 0)) throw new Error(t('tidy.noAction'));
+  request.id = ack.action_id;
+  const result = await tidyWait(run, () => request.seen && request.seen.state !== 'running' && request.seen);
   tidyCheck(run);
+  slot.current = result;
+  slot.request = null;
+  tidyRememberHold();
   if (result.state !== 'done') {
     if (result.state === 'failed' && rule.kind === 'grasp' && !run.manual && run.cfg?.autoGrasp === true
-        && (result.holding === false || result.holding === null) && (result.settled === null || result.settled === true)
+        && result.holding === false && (result.settled === null || result.settled === true)
         && ['TARGET_LOST', 'NOT_HOLDING'].includes(result.code)) return result;
     throw new Error(graspCodeText(result.code, result.message || result.state, result));
   }
@@ -665,7 +721,8 @@ async function tidyAction(run, path, body) {
 
 function tidyMotionReply(reply) {
   const run = TIDY.running;
-  if (run?.scanning && reply.type === 'servo_reject') {
+  if (!run) return;
+  if (run.scanning && reply.type === 'servo_reject' && (reply.epoch_id == null || reply.epoch_id === run.snap.epoch)) {
     tidyFail(run, new Error(graspCodeText(reply.code, reply.message || reply.reason, reply)));
   }
 }
@@ -694,7 +751,11 @@ function tidyDefaultInspectTarget(cfg = null, raw = presetTarget('inspect')) {
 
 async function tidyInspect(run, forScan = true) {
   tidyStatus('tidy.inspect');
-  if (forScan) await tidyAction(run, '/api/v1/action/gripper', { command: 'open', tag: 'tidy' });
+  if (forScan) {
+    tidyRequireEmpty();
+    await tidyAction(run, '/api/v1/action/gripper', { command: 'open', tag: 'tidy' });
+    tidyRequireEmpty();
+  }
   tidyCheck(run);
   let target;
   if (run.inspectPose) {
@@ -763,14 +824,14 @@ async function tidySweep(run, target, advance) {
 
   const cfg = run.cfg, { up, down } = tidyScanLimits(cfg);
   tidyStatus(run.learning ? 'tidy.bgLearning' : 'tidy.scan', { up: Math.round(up * DEG), down: Math.round(down * DEG) });
-  run.scanning = true;
+  const scan = run.scanning = { after: null, since: null };
   run.moved = true;
   const q = toModel6(target);
   const span = Math.max(0, down - up);
   const omega = span > 1e-6 ? Math.min(span / cfg.sweepSec, TIDY_MAX_OMEGA) : Math.min(0.25, TIDY_MAX_OMEGA);
   const startQ3 = q[3], envLo = Math.min(up, startQ3), envHi = Math.max(down, startQ3);
   let lastDetAt = start, lastTick = null, lastFrame = -1;
-  return tidyWait(run, () => {
+  const result = await tidyWait(run, () => {
     const now = performance.now(), at = tidyLiveFrame();
     const fresh = at > lastDetAt && S.detections.gen.frame_seq > lastFrame;
     if (fresh) { lastDetAt = at; lastFrame = S.detections.gen.frame_seq; run.lastFrame = lastFrame; }
@@ -785,12 +846,18 @@ async function tidySweep(run, target, advance) {
     const next = goal >= q[3] ? Math.min(goal, q[3] + omega * dt) : Math.max(goal, q[3] - omega * dt);
     q[3] = clamp(next, measured - CFG.maxLead, measured + CFG.maxLead);
     const positions = clampTarget([...toMotor6(q), target[GRIP]]);
+    tidyCheck(run);
     if (!armSendFrame({ type: 'servo', positions, sequence_id: ++S.sequenceId, epoch_id: S.epoch,
       client_id: CLIENT_ID, generation: run.snap.leaseGen }, { via: 'b601', tidy: run })) throw new Error(t('tidy.scanFailed'));
     run.intent = motionIntentSeq;
     S.lastIntentAt = Date.now();
     return done;
   }, TIDY_SCAN_SECONDS * 1000, 'tidy.scanTimeout');
+  scan.after = S.obsAt;
+  await tidyWait(run, () => scan.since != null && S.obsAt - scan.since >= 300, 15000, 'tidy.unsettled');
+  run.scanning = null;
+  tidyCheck(run);
+  return result;
 }
 
 function tidyClearScanDiagnostics() {
@@ -821,9 +888,6 @@ async function tidyScan(run, target) {
     const holding = tracking.holdFrames > 0 && tracking.holdFrames <= cfg.stableFrames + 2;
     return { goal: holding || confirmed ? pitch : dir === 1 ? down : up, done: confirmed };
   });
-  await tidySettle(run, 300);
-  tidyCheck(run);
-  run.scanning = false;
   tidyClearScanDiagnostics();
   return tidyReacquire(run, locked);
 }
@@ -901,8 +965,9 @@ async function tidyPlace(run, dropName) {
   tidyStatus('tidy.place', { name: dropName });
   await tidyAction(run, '/api/v1/action/move_to_pose', tidyPoseMoveBody(dropName, run.cfg, 'tidy'));
   await tidySettle(run, 200);
-  await tidyAction(run, '/api/v1/action/gripper', { command: 'open', tag: 'tidy' });
+  await tidyAction(run, '/api/v1/action/gripper', { command: 'open', tag: 'tidy' }, run);
   tidyCheck(run);
+  if (!tidyConfirmRelease(run)) throw new Error(t('tidy.releaseUnknown'));
   TIDY.pickedCount++;
   tidyRender();
 }
@@ -912,6 +977,7 @@ async function tidyManualGrasp(sel, place, task) {
   let run;
   try {
     tidyMoveReady();
+    tidyRequireEmpty();
     if (!tidyBox(sel.box) || !tidyNamed(sel.label) || sel.gen?.instance_id !== CAMO.srv.generation.instance_id
         || sel.gen?.revision !== CAMO.srv.revision || !Number.isSafeInteger(sel.gen.frame_seq)
         || !(performance.now() - sel.seenAt <= 800)) throw new Error(t('grasp.code.TARGET_LOST'));
@@ -924,6 +990,7 @@ async function tidyManualGrasp(sel, place, task) {
     const name = place && tidyDropForTarget(locked, run);
     if (place) tidyValidatePose('drop', name);
     const target = await tidyReacquire(run, locked);
+    tidyCheck(run);
     if (GR.sel !== sel || (graspTaskCur() || null) !== (task || null)
         || (task ? graspTasks()[task].planner : GR.strategy) !== 'ibvs_mask'
         || (place && (task || !$('grasp-auto-place').checked))) throw cancelledError();
@@ -949,8 +1016,8 @@ async function tidyLoop(run) {
   for (let cycle = 0; cycle < TIDY_MAX_CYCLES; cycle++) {
     const inspect = await tidyInspect(run);
     const target = await tidyScan(run, inspect);
+    tidyCheck(run);
     if (!run.cfg.autoGrasp) {
-      tidyCheck(run);
       const vars = { label: target.label };
       tidyEnd('tidy.foundStopped', vars);
       const now = performance.now();
@@ -998,7 +1065,7 @@ async function tidyBegin(learning) {
   try {
     const cfg = tidyConfig();
     function validate() {
-      if (S.obs?.action?.kind === 'grasp' && S.obs.action.holding === true) throw new Error(t('tidy.openWarning'));
+      tidyRequireEmpty();
       if (tidyLimitsReversed()) throw new Error(t('tidy.limitError'));
       tidyValidatePose('inspect', inspectPose);
       if (!learning && cfg.autoGrasp) {
@@ -1181,5 +1248,5 @@ for (const kind of ['inspect', 'drop']) {
   $('tidy-' + kind + '-test').addEventListener('click', () => tidyPoseCommand(kind, false));
 }
 $('tidy-start').addEventListener('click', tidyStart);
-for (const id of ['tidy-stop', 'tidy-bar-stop']) bindStopButton($(id), {}, () => tidyEnd('tidy.stopped'), () => tidyCanStop(TIDY.running));
+for (const id of ['tidy-stop', 'tidy-bar-stop']) bindStopButton($(id), {}, null, () => tidyCanStop(TIDY.running));
 i18nHooks.push(() => { tidyFillRules(); tidyFillPoses(); });

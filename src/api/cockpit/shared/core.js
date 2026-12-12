@@ -834,7 +834,8 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
   // Every settlement goes through the ledger's completion path, which reduces it before the promise settles.
   const lg = lgDispatch(opts && opts.ledger, { request_id, enable, op: opts && opts.op, retried: !!(opts && opts.retried) });
   return new Promise((resolve0, reject0) => {
-    const resolve = (v) => { lgTerminal(lg, v, null); resolve0(v); };
+    let onGripAck;
+    const resolve = (v) => { if (onGripAck) onGripAck(v); lgTerminal(lg, v, null); resolve0(v); };
     const reject = (e) => reject0(lgTerminal(lg, e && e.reply, e) || e);
     const timer = setTimeout(() => {
       pendingCommands.delete(request_id);
@@ -842,7 +843,11 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
     }, timeoutMs);
     pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch, keepAcrossEpoch: !!(opts && opts.keepAcrossEpoch) });
     try { ws.send(JSON.stringify({ type: 'command', request_id, path, body: body || {}, generation: S.leaseGeneration, epoch_id: S.epoch, client_id: CLIENT_ID })); if (isMotionStartingCommand(path, body)) motionIntentSeq++; }
-    catch (error) { clearTimeout(timer); pendingCommands.delete(request_id); lg.done = true; reject0(error); } // never dispatched
+    catch (error) { clearTimeout(timer); pendingCommands.delete(request_id); lg.done = true; reject0(error); return; } // never dispatched
+    // Only a successful WS send can create evidence. A refusal, dry-run or throw above cannot.
+    if (typeof tidyDispatched === 'function' && (path === '/api/v1/action/grasp' || opts?.tidyOpen)) {
+      onGripAck = tidyDispatched(path, body, opts?.tidyOpen, request_id);
+    }
   });
 }
 async function api(path, body, { quiet = false, method = 'POST', directLease = false, ledger = null, arm = null } = {}) {

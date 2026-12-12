@@ -35,7 +35,7 @@ function gcGrip(dir) {
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   gcGripDir = dir;
   S.grip = dir > 0 ? 0 : 1; S.gripCmdAt = Date.now();
-  commandRPC('/api/v1/action/gripper', dir > 0 ? { command: 'close' } : { command: 'open' })
+  commandRPC('/api/v1/action/gripper', dir > 0 ? { command: 'close' } : { command: 'open' }, true, 2000, dir < 0 ? { tidyOpen: 'guide' } : null)
     .then((r) => syncEpoch(r.epoch_id))
     .catch((e) => { if (!isCancelledErr(e) && e.code !== 'MOTION_BUSY') toast(e.message, 'err', e.code); });
 }
