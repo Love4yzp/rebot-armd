@@ -75,6 +75,14 @@ fn ingress_calib_reject(
     }
 }
 
+fn calib_check_reject(request_id: &Value, epoch: u64, e: &crate::calibration::CalibError) -> Value {
+    if e.code == "LEASE_LOST" {
+        ingress_calib_reject(request_id, epoch, crate::rt_core::requests::config::ConfigError::LeaseLost)
+    } else {
+        calibration_reject(request_id, e)
+    }
+}
+
 /// Forward a detached calibration worker's `JoinHandle<Value>` to `ack_tx`, ensuring a worker
 /// panic or join failure still produces the legacy deferred `500 INTERNAL` reply while the WS
 /// connection stays open.
@@ -237,16 +245,7 @@ pub(super) async fn handle_executor_calibration_ws(
                 forward_deferred_calib_job(worker_tasks, job, request_id, tx);
                 return None;
             }
-            Err(e) => {
-                if e.code == "LEASE_LOST" {
-                    return Some(ingress_calib_reject(
-                        &request_id,
-                        epoch,
-                        crate::rt_core::requests::config::ConfigError::LeaseLost,
-                    ));
-                }
-                return Some(calibration_reject(&request_id, &e));
-            }
+            Err(e) => return Some(calib_check_reject(&request_id, epoch, &e)),
         }
     }
 
@@ -273,16 +272,7 @@ pub(super) async fn handle_executor_calibration_ws(
                 forward_deferred_calib_job(worker_tasks, job, request_id, tx);
                 return None;
             }
-            Err(e) => {
-                if e.code == "LEASE_LOST" {
-                    return Some(ingress_calib_reject(
-                        &request_id,
-                        epoch,
-                        crate::rt_core::requests::config::ConfigError::LeaseLost,
-                    ));
-                }
-                return Some(calibration_reject(&request_id, &e));
-            }
+            Err(e) => return Some(calib_check_reject(&request_id, epoch, &e)),
         }
     }
 
@@ -312,16 +302,7 @@ pub(super) async fn handle_executor_calibration_ws(
                 forward_deferred_calib_job(worker_tasks, job, request_id, tx);
                 return None;
             }
-            Err(e) => {
-                if e.code == "LEASE_LOST" {
-                    return Some(ingress_calib_reject(
-                        &request_id,
-                        epoch,
-                        crate::rt_core::requests::config::ConfigError::LeaseLost,
-                    ));
-                }
-                return Some(calibration_reject(&request_id, &e));
-            }
+            Err(e) => return Some(calib_check_reject(&request_id, epoch, &e)),
         }
     }
 
@@ -348,16 +329,7 @@ pub(super) async fn handle_executor_calibration_ws(
                 forward_deferred_calib_job(worker_tasks, job, request_id, tx);
                 return None;
             }
-            Err(e) => {
-                if e.code == "LEASE_LOST" {
-                    return Some(ingress_calib_reject(
-                        &request_id,
-                        epoch,
-                        crate::rt_core::requests::config::ConfigError::LeaseLost,
-                    ));
-                }
-                return Some(calibration_reject(&request_id, &e));
-            }
+            Err(e) => return Some(calib_check_reject(&request_id, epoch, &e)),
         }
     }
 
@@ -540,4 +512,22 @@ pub(super) fn calibration_reject(request_id: &Value, e: &crate::calibration::Cal
     let mut reply = json!({"type":"command_reject", "request_id":request_id});
     for (k, v) in e.reply_fields() { reply[k] = v; }
     reply
+}
+
+#[test]
+fn calib_check_reject_preserves_ingress_and_ordinary_envelopes() {
+    let id = json!("check-7");
+    let mut err = crate::calibration::CalibError::new(409, "LEASE_LOST", "detail").at("check");
+    err.extra.insert("backup".into(), json!("saved"));
+    assert_eq!(calib_check_reject(&id, 42, &err), json!({
+        "type": "command_reject", "request_id": "check-7", "status": 409,
+        "code": "LEASE_LOST", "error": "LEASE_LOST", "epoch_id": 42,
+        "message": "This connection does not own an active lease",
+    }));
+    err.code = "CONFIG_BUSY".into();
+    assert_eq!(calib_check_reject(&id, 42, &err), json!({
+        "type": "command_reject", "request_id": "check-7", "status": 409,
+        "code": "CONFIG_BUSY", "error": "CONFIG_BUSY", "message": "detail",
+        "step": "check", "backup": "saved",
+    }));
 }
