@@ -1511,31 +1511,20 @@ impl SupervisorInner {
     /// Why the workspace rule may not change now: a motion, macro, stream or park is
     /// running (each was checked against the current rule). Zero-allocation static variant.
     pub(crate) fn workspace_change_blocker_static(&self) -> Option<&'static str> {
-        if self.macro_run.is_some() { return Some("a macro action is running"); }
-        if self.pending_normal_unload || self.park_continuation.is_some() || self.park_disable_in_flight() {
-            return Some("a park is running");
-        }
-        self.busy_reason_static()
+        self.workspace_macro_or_park().or_else(|| self.busy_reason_without_macro())
     }
 
     /// Same as [`Self::workspace_change_blocker_static`], excluding `self.calibration_busy`
     /// for checks made by the active calibration transaction that already owns `calibration_busy`.
     pub(crate) fn workspace_change_blocker_for_calibration_static(&self) -> Option<&'static str> {
+        self.workspace_macro_or_park().or_else(|| self.busy_reason_after_calibration())
+    }
+
+    fn workspace_macro_or_park(&self) -> Option<&'static str> {
         if self.macro_run.is_some() { return Some("a macro action is running"); }
         if self.pending_normal_unload || self.park_continuation.is_some() || self.park_disable_in_flight() {
             return Some("a park is running");
         }
-        if self.macro_run.as_ref().is_some_and(|m| m.finishing) {
-            return Some("macro finishing hold pending bus acceptance");
-        }
-        if self.zero_check_persisting.is_some() { return Some("gripper calibration is being persisted"); }
-        #[cfg(feature = "policy-runtime")]
-        if self.policy_loading { return Some("a policy is loading"); }
-        #[cfg(feature = "policy-runtime")]
-        if self.policy_run.is_some() { return Some("a policy run is active"); }
-        if self.active_trajectory.is_some() { return Some("a trajectory is running"); }
-        if self.servo_target.is_some() { return Some("servo streaming is active"); }
-        if self.commanded_velocities.iter().any(|v| v.abs() >= 1e-3) { return Some("the arm is still moving"); }
         None
     }
 
@@ -1548,6 +1537,10 @@ impl SupervisorInner {
 
     fn busy_reason_without_macro(&self) -> Option<&'static str> {
         if self.calibration_busy { return Some("a calibration apply is running"); }
+        self.busy_reason_after_calibration()
+    }
+
+    fn busy_reason_after_calibration(&self) -> Option<&'static str> {
         if self.zero_check_persisting.is_some() { return Some("gripper calibration is being persisted"); }
         #[cfg(feature = "policy-runtime")]
         if self.policy_loading { return Some("a policy is loading"); }
@@ -1653,33 +1646,9 @@ impl SupervisorInner {
     pub(crate) fn check_prepared_fresh_static(&self, epoch: u64) -> Result<(), &'static str> {
         if self.is_doc_based_unqualified() { return Err("ADAPTER_UNQUALIFIED"); }
         if self.safety.epoch_id() != epoch { return Err("PLAN_STALE"); }
-        if self.handover_settling_since.is_some() { return Err("REJECTED"); }
-        if self.e_stop_latched.load(Ordering::SeqCst) { return Err("ESTOP_ACTIVE"); }
-        match self.safety.state() {
-            SafetyState::EStop => return Err("ESTOP_ACTIVE"),
-            SafetyState::Fault(_) => return Err("FAULT_ACTIVE"),
-            s if !s.is_operational() => return Err("NOT_ARMED"),
-            _ => {}
-        }
-        if self.pending_rearm || self.pending_normal_unload {
-            return Err("NOT_ARMED");
-        }
-        if self.collision.hold.is_some() { return Err("COLLISION_HOLD"); }
-        if self.core.motion_inhibited_by_config() { return Err("CONFIG_BUSY"); }
+        self.check_motion_state_static()?;
         if self.macro_run.as_ref().is_some_and(|m| m.finishing) { return Err("MOTION_BUSY"); }
-        if self.mit_motion_blocked() { return Err("PLAN_STALE"); }
-        if self.calibration_busy
-            || self.zero_check_persisting.is_some()
-            || self.active_trajectory.is_some()
-            || self.servo_target.is_some()
-            || self.commanded_velocities.iter().any(|v| v.abs() >= 1e-3)
-        {
-            return Err("PLAN_STALE");
-        }
-        #[cfg(feature = "policy-runtime")]
-        if self.policy_loading || self.policy_run.is_some() {
-            return Err("PLAN_STALE");
-        }
+        if self.mit_motion_blocked() || self.has_busy_reason() { return Err("PLAN_STALE"); }
         Ok(())
     }
 

@@ -1015,6 +1015,13 @@ impl SupervisorInner {
         if self.is_doc_based_unqualified() {
             return Err(crate::supervisor::bench_gate::ADAPTER_UNQUALIFIED_CODE);
         }
+        self.check_motion_state_static()?;
+        if self.mit_motion_blocked() || self.has_busy_reason() { return Err("MOTION_BUSY"); }
+        Ok(())
+    }
+
+    /// Common RT checks after adapter and optional epoch validation, before caller-specific busy codes.
+    pub(in crate::supervisor) fn check_motion_state_static(&self) -> Result<(), &'static str> {
         if self.handover_settling_since.is_some() { return Err("REJECTED"); }
         if self.e_stop_latched.load(Ordering::SeqCst) { return Err("ESTOP_ACTIVE"); }
         match self.safety.state() {
@@ -1028,8 +1035,6 @@ impl SupervisorInner {
         }
         if self.collision.hold.is_some() { return Err("COLLISION_HOLD"); }
         if self.core.motion_inhibited_by_config() { return Err("CONFIG_BUSY"); }
-        if self.mit_motion_blocked() { return Err("MOTION_BUSY"); }
-        if self.has_busy_reason() { return Err("MOTION_BUSY"); }
         Ok(())
     }
 
