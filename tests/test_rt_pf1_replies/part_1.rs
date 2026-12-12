@@ -53,14 +53,15 @@ async fn wait_for_expected_reply<T, F>(
     handle: &RtExecutorHandle,
     rx: &mut tokio::sync::oneshot::Receiver<T>,
     label: &str,
+    deadline: Instant,
     expected: F,
 ) -> T
 where
     T: std::fmt::Debug,
     F: Fn(&T) -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        assert!(Instant::now() < deadline, "timed out waiting for {label} reply");
         match rx.try_recv() {
             Ok(reply) if expected(&reply) => return reply,
             Ok(reply) => panic!("{label} returned unexpected reply: {reply:?}"),
@@ -68,7 +69,6 @@ where
                 panic!("{label} reply channel closed before the expected reply")
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                assert!(Instant::now() < deadline, "timed out waiting for {label} reply");
                 handle.pump_broker_replies();
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
@@ -613,7 +613,7 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
         )
         .unwrap();
     // Wait for ACK so the slow motion is actively running on RT.
-    let ack1 = wait_for_expected_reply(&handle, &mut ack_rx1, "ClientId(101) action ACK", |r| {
+    let ack1 = wait_for_expected_reply(&handle, &mut ack_rx1, "ClientId(101) action ACK", Instant::now() + Duration::from_secs(5), |r| {
         matches!(r, Ok(Reply::Ack { action: Some(_), .. }))
     })
     .await;
@@ -720,7 +720,7 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
             None,
         )
         .unwrap();
-    let ack2 = wait_for_expected_reply(&handle, &mut ack_rx2, "ClientId(102) action ACK", |r| {
+    let ack2 = wait_for_expected_reply(&handle, &mut ack_rx2, "ClientId(102) action ACK", Instant::now() + Duration::from_secs(5), |r| {
         matches!(r, Ok(Reply::Ack { action: Some(_), .. }))
     })
     .await;
@@ -809,7 +809,7 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
                 None,
             )
             .unwrap();
-        let ack = wait_for_expected_reply(&handle, &mut rx, "ClientId(201) action ACK", |r| {
+        let ack = wait_for_expected_reply(&handle, &mut rx, "ClientId(201) action ACK", Instant::now() + Duration::from_secs(5), |r| {
             matches!(r, Ok(Reply::Ack { action: Some(_), .. }))
         })
         .await;
@@ -830,7 +830,7 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
                 ActionSubmit::FinishMacro(fin),
             )
             .unwrap();
-        let fin_reply = wait_for_expected_reply(&handle, &mut frx, "ClientId(201) FinishMacro ACK", |r| {
+        let fin_reply = wait_for_expected_reply(&handle, &mut frx, "ClientId(201) FinishMacro ACK", Instant::now() + Duration::from_secs(5), |r| {
             matches!(r, Reply::Ack { request, action: Some(action), .. } if *request == fr && *action == aid)
         })
         .await;
@@ -879,7 +879,7 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
             None,
         )
         .unwrap();
-    let ack_202 = wait_for_expected_reply(&handle, &mut rx_202, "ClientId(202) action ACK", |r| {
+    let ack_202 = wait_for_expected_reply(&handle, &mut rx_202, "ClientId(202) action ACK", Instant::now() + Duration::from_secs(5), |r| {
         matches!(r, Ok(Reply::Ack { action: Some(_), .. }))
     })
     .await;
@@ -898,12 +898,12 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
             ActionSubmit::FinishMacro(FinishMacroSpec::done(aid_202, handle.boot())),
         )
         .unwrap();
-    let fin_reply_202 = wait_for_expected_reply(&handle, &mut frx_202, "ClientId(202) FinishMacro ACK", |r| {
+    let dl202 = Instant::now() + Duration::from_secs(3);
+    let fin_reply_202 = wait_for_expected_reply(&handle, &mut frx_202, "ClientId(202) FinishMacro ACK", dl202, |r| {
         matches!(r, Reply::Ack { request, action: Some(action), .. } if *request == fr_202 && *action == aid_202)
     })
     .await;
     assert!(matches!(fin_reply_202, Reply::Ack { request, action: Some(action), .. } if request == fr_202 && action == aid_202));
-    let dl202 = Instant::now() + Duration::from_secs(3);
     while Instant::now() < dl202 {
         handle.pump_broker_replies();
         if !c202_replies.lock().unwrap().is_empty() {
@@ -911,6 +911,7 @@ async fn pf1_races_disconnect_reconnect_slot_reuse_and_capacity_saturation() {
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    assert!(Instant::now() < dl202, "timed out waiting for ClientId(202) terminal reply");
     assert_eq!(c202_replies.lock().unwrap().len(), 1);
     assert!(matches!(
         c202_replies.lock().unwrap()[0],
