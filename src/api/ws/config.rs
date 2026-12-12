@@ -1077,7 +1077,7 @@ async fn commit_prepared_config(
             policy: crate::model::GripperPolicy,
         },
         PosesSave {
-            pose: crate::poses::NamedPose,
+            pose: Box<crate::poses::NamedPose>,
             next_list: crate::poses::PoseList,
         },
         PosesDelete {
@@ -1090,7 +1090,7 @@ async fn commit_prepared_config(
             next_file: crate::sequences::SequenceFile,
         },
         GraspSetup {
-            setup: crate::grasp::GraspSetup, _camera_setup: Option<crate::vision_detector::CameraSetupGuard>, // held until the commit ends (fix8 5)
+            setup: Box<crate::grasp::GraspSetup>, _camera_setup: Option<crate::vision_detector::CameraSetupGuard>, // held until the commit ends (fix8 5)
         },
         ToolCommissioning {
             confirmed_at: String,
@@ -1149,7 +1149,7 @@ async fn commit_prepared_config(
             ConfigCandidate::Poses {
                 next_list: next_list.clone(),
             },
-            AckMeta::PosesSave { pose, next_list },
+            AckMeta::PosesSave { pose: Box::new(pose), next_list },
         ),
         PreparedPayload::PosesDelete {
             pose_name,
@@ -1199,7 +1199,7 @@ async fn commit_prepared_config(
                 setup: setup.clone(),
                 ws_eval_bufs,
             },
-            AckMeta::GraspSetup { setup, _camera_setup: camera_setup },
+            AckMeta::GraspSetup { setup: Box::new(setup), _camera_setup: camera_setup },
         ),
         PreparedPayload::ToolCommissioning {
             tool_id,
@@ -1351,9 +1351,10 @@ async fn commit_prepared_config(
                 }
                 AckMeta::GraspSetup { setup, .. } => {
                     cfg.config.camera_mount.tilt_deg = setup.camera_tilt_deg as f32;
-                    cfg.config.grasp = Some(setup.clone());
+                    let reply = crate::camera_orientation::setup_reply(&setup);
+                    cfg.config.grasp = Some(*setup);
                     cfg.grasp_setup_revision = act.revision;
-                    vec![("setup", crate::camera_orientation::setup_reply(&setup)), ("revision", json!(act.revision))]
+                    vec![("setup", reply), ("revision", json!(act.revision))]
                 }
                 AckMeta::ToolCommissioning { confirmed_at } => {
                     cfg.config.active_tool.commissioning_required = false;

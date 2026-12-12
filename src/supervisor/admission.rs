@@ -969,9 +969,27 @@ impl SupervisorInner {
         op.execute(admitted)
     }
 
+    #[cfg(feature = "ibvs-mask")]
+    pub(crate) fn ibvs_simulation(&self) -> bool {
+        let simulator = self.driver.as_ref().map(|slot| {
+            slot.try_with_ref(|driver| driver.is_simulator()).unwrap_or(false)
+        });
+        Self::ibvs_source_allowed(self.follower.as_deref(), self.policy_live_allowed(), simulator)
+    }
+
+    // None means no driver. A busy, poisoned or unrecognised driver is never a simulator.
+    #[cfg(feature = "ibvs-mask")]
+    pub(crate) fn ibvs_source_allowed(follower: Option<&str>, live: bool, simulator: Option<bool>) -> bool {
+        live && matches!((follower, simulator), (Some("mock"), None) | (Some("sim"), Some(true)))
+    }
+
     /// Observation schema: profile capabilities plus the parts that depend on the driver.
     pub fn schema(&self) -> ObservationSchema {
         let mut schema = ObservationSchema::from_config(&self.config);
+        #[cfg(feature = "ibvs-mask")]
+        if self.ibvs_simulation() {
+            schema.capabilities.enable_ibvs_simulation(&self.config);
+        }
         schema.calibration_revision = self.calibration_revision;
         schema.capabilities.gravity_comp = self.gravity_comp_support().is_ok();
         let torque_feedback = self.driver.is_some() && self.driver_has_torque_feedback;

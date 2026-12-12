@@ -1,4 +1,9 @@
 mod adaptive;
+mod close;
+#[cfg(feature = "ibvs-mask")]
+pub(super) mod ibvs_mask;
+mod outcome;
+use outcome::GraspOutcome;
 pub mod gate;
 mod multiview;
 mod probes;
@@ -311,6 +316,24 @@ impl Orchestrator {
         contact: Option<Vec3>,
         scan_fallback: Option<&View>,
     ) -> Result<JawGatePass, Stop> {
+        self.run_jaw_gate_at(None, planned, views, span, open_width_m,
+            gripper_uncalibrated, max_w_cap, stage, contact, scan_fallback).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_jaw_gate_at(
+        &self,
+        settled_tcp: Option<kinematics::Pose>,
+        planned: &PlannedGrasp,
+        views: &[View],
+        span: HeightSpan,
+        open_width_m: f64,
+        gripper_uncalibrated: bool,
+        max_w_cap: Option<f64>,
+        stage: &'static str,
+        contact: Option<Vec3>,
+        scan_fallback: Option<&View>,
+    ) -> Result<JawGatePass, Stop> {
         if !self.lens_known {
             if planned.tool_tilt_deg > 0.0 {
                 return Err(fail("NO_WIDTH_EVIDENCE", "tilted insertion requires a calibrated lens centre"));
@@ -329,7 +352,10 @@ impl Orchestrator {
                 open_width_m,
             );
         }
-        let tcp_now = self.tcp_pose().await;
+        let tcp_now = match settled_tcp {
+            Some(pose) => pose,
+            None => self.tcp_pose().await,
+        };
         let u3 = kinematics::column(&tcp_now.r, 1);
         let jaw = if contact.is_some() { u3 } else { [u3[0], u3[1], 0.0] };
         let p = contact.unwrap_or(tcp_now.p);
@@ -392,7 +418,7 @@ impl Orchestrator {
     }
 
     /// Dispatches suction, Phase B adaptive execution, or legacy visual-servo execution.
-    async fn run_selected(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
+    async fn run_selected(&self, planned: &PlannedGrasp) -> Result<GraspOutcome, Stop> {
         self.report_multiview_evidence(planned).await;
         if let Some(gate) = planned
             .fresh_target_gate
@@ -404,14 +430,19 @@ impl Orchestrator {
                 .await
                 .map_err(crate::macro_action::arm_fail)?;
         }
-        if planned.suction {
+        #[cfg(feature = "ibvs-mask")]
+        if planned.request.planner == super::Planner::IbvsMask {
+            return Box::pin(ibvs_mask::execute(self, planned)).await;
+        }
+        let result = if planned.suction {
             self.run_suction(planned).await
         } else if let Some(pa) = planned.adaptive.as_ref() {
             self.report_tool_tilt(planned.tool_tilt_deg).await;
             self.run_adaptive(planned, pa).await
         } else {
             self.run(planned).await
-        }
+        }?;
+        Ok(GraspOutcome::new(result, &planned.request.label, &planned.request.setup))
     }
 
     async fn run(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
@@ -937,61 +968,7 @@ impl Orchestrator {
             self.phase("descend", 0.75).await?;
         }
         self.descend(&gate_pass, close_h, planned.request.approach, contact).await?;
-        let closed = self.gripper_phase_with_torque("close", 0.8, GripperCommand::Close, planned.request.close_torque_nm).await?;
-        if let Some(w) = self.held_width_m().await {
-            self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::HeldWidth { held_width_m: w });
-            self.update_action_if_legacy(|a| a.held_width_m = Some(w)).await;
-        }
-        let holding = closed.holding == Some(true);
-        let lift_to = |p: Vec3| GoalSpec::Absolute { p: [p[0], p[1], s.table_z_m + s.lift_height_m], r: None };
-        if !holding {
-            self.gripper_phase("release", 0.85, GripperCommand::Open).await?;
-            self.phase("lift", 0.9).await?;
-            let p = self.tcp_pose().await.p;
-            self.move_arm_in(GoalFrame::Tcp, "lift", lift_to(p), s.descend_speed_mps).await?;
-            return Err(fail("NOT_HOLDING", format!("Jaws closed without holding the object (gap {:.2} rad)", closed.gripper_gap_rad.unwrap_or(0.0))));
-        }
-        self.phase("lift", 0.9).await?;
-        let p = self.tcp_pose().await.p;
-        self.move_arm_in(GoalFrame::Tcp, "lift", lift_to(p), s.descend_speed_mps).await?;
-        let r_lift = self.pose().await.r;
-        let tool_z = kinematics::column(&r_lift, 2)[2];
-        let tilt = (-tool_z).clamp(-1.0, 1.0).acos().to_degrees();
-        tracing::info!("Grasp {}: lift tilt {:.2}°", self.id, tilt);
-        // the object may slip out while lifting. Under position control the jaw settles on its
-        // hold target and the grip torque fades when the object only shifted or turned in the
-        // jaws, so a failed torque rule is decided by a re-grip: a close with grasp detection
-        // stops on the object (holding) or runs to closed (dropped)
-        let (held, gap) = self.holding_now().await?;
-        if held {
-            self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::PostLift {
-                kind: crate::rt_core::action_diag::PostLiftKind::Held,
-                gripper_gap_rad: None,
-            });
-            self.update_action_if_legacy(|a| a.post_lift = Some("held".into())).await;
-            return Ok((true, closed.gripper_gap_rad));
-        }
-        tracing::info!("Grasp {}: grip torque gone after the lift (gap {gap:.2} rad), re-gripping", self.id);
-        let regrip = self.gripper_phase_with_torque("regrip", 0.95, GripperCommand::Close, planned.request.close_torque_nm).await?;
-        let gap = regrip.gripper_gap_rad.unwrap_or(gap);
-        if regrip.holding == Some(true) {
-            if let Some(w) = self.held_width_m().await {
-                self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::HeldWidth { held_width_m: w });
-                self.update_action_if_legacy(|a| a.held_width_m = Some(w)).await;
-            }
-            self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::PostLift {
-                kind: crate::rt_core::action_diag::PostLiftKind::Regripped,
-                gripper_gap_rad: None,
-            });
-            self.update_action_if_legacy(|a| a.post_lift = Some("regripped".into())).await;
-            return Ok((true, Some(gap)));
-        }
-        self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::PostLift {
-            kind: crate::rt_core::action_diag::PostLiftKind::Dropped,
-            gripper_gap_rad: Some(gap),
-        });
-        self.update_action_if_legacy(|a| { a.post_lift = Some("dropped".into()); a.gripper_gap_rad = Some(gap); }).await;
-        Err(fail("DROPPED", format!("Object no longer held after the lift: the re-grip closed to {gap:.2} rad from closed")))
+        self.close_and_lift(planned).await
     }
 
     /// `holding` after `post_lift_settle_ms` from the measured gripper joint, with the gripper policy's rule
@@ -1217,6 +1194,14 @@ pub(in crate::grasp) async fn run(
         sup.inner().read().await.config.effective_physical_contact_end_m()
     };
     let base_envelope = envelope_with_contact(planned.input.ws.as_ref(), &planned.input.cam, &cam.rec, contact_end_m);
+    #[cfg(feature = "ibvs-mask")]
+    let base_envelope = {
+        let mut points = base_envelope;
+        if planned.request.planner == super::Planner::IbvsMask && !points.contains(&planned.input.tcp_offset) {
+            points.push(planned.input.tcp_offset);
+        }
+        points
+    };
     let (envelope, rigid_envelope) = if planned.suction {
         let spec = setup.suction_spec();
         (
@@ -1303,21 +1288,7 @@ pub(in crate::grasp) async fn run(
     } };
     let _ = source.set_mask_focus(None, [0.0; 4], 0).await;
     match result {
-        Ok((holding, gap)) => {
-            let held = if holding {
-                let spill_safe = planned
-                    .request
-                    .setup
-                    .spill_safe_labels
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(&planned.request.label));
-                HeldUpdate::Set {
-                    label: crate::model::HolderLabel::new(&planned.request.label),
-                    spill_safe,
-                }
-            } else {
-                HeldUpdate::Unchanged
-            };
+        Ok(GraspOutcome { holding, gap, held }) => {
             let adaptive_rev = planned.adaptive.as_ref().map(|pa| pa.revisions);
             if let Err(refusal_code) = orch
                 .ctx

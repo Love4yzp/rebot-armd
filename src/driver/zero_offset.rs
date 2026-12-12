@@ -79,6 +79,9 @@ impl ZeroOffsetDriver {
 }
 
 impl ArmDriver for ZeroOffsetDriver {
+    #[cfg(feature = "ibvs-mask")]
+    fn is_simulator(&self) -> bool { self.inner.is_simulator() }
+
     fn can_observation(&self) -> Option<crate::model::CanObservation> { self.inner.can_observation() }
 
     fn capabilities(&self) -> DriverCapabilities { self.inner.capabilities() }

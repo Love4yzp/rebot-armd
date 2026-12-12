@@ -480,6 +480,9 @@ pub enum CarryoverMotorClearOutcome {
 }
 
 pub trait ArmDriver: Send {
+    #[cfg(feature = "ibvs-mask")]
+    fn is_simulator(&self) -> bool { false }
+
     fn can_observation(&self) -> Option<crate::model::CanObservation> { None }
 
     fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }

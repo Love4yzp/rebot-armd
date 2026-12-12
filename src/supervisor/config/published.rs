@@ -124,6 +124,8 @@ enum CapturedDriverCaps {
     None,
     Poisoned,
     Live {
+        #[cfg(feature = "ibvs-mask")]
+        simulator: bool,
         doc_based_unqualified: bool,
         supports_nonblocking_mode_switch: bool,
         torque_feedback: bool,
@@ -140,6 +142,8 @@ enum CapturedDriverCaps {
 fn read_driver_caps(drv: &dyn crate::driver::ArmDriver) -> CapturedDriverCaps {
     let caps = drv.capabilities();
     CapturedDriverCaps::Live {
+        #[cfg(feature = "ibvs-mask")]
+        simulator: drv.is_simulator(),
         doc_based_unqualified: drv.is_doc_based_unqualified(),
         supports_nonblocking_mode_switch: drv.mode_switch().supports_nonblocking_mode_switch(),
         torque_feedback: caps.torque_feedback,
@@ -453,6 +457,12 @@ impl PublishedConfigCapture {
                 false
             }
         };
+        #[cfg(feature = "ibvs-mask")]
+        let ibvs_simulation = SupervisorInner::ibvs_source_allowed(
+            this.follower.as_deref(),
+            policy_live_allowed,
+            has_driver.then_some(matches!(this.driver_caps, CapturedDriverCaps::Live { simulator: true, .. })),
+        );
         let (
             driver_supports_nonblocking_mode_switch,
             driver_torque_feedback,
@@ -515,6 +525,8 @@ impl PublishedConfigCapture {
             torque_guard_thresholds,
             effective_planned_close_speed,
             policy_live_allowed,
+            #[cfg(feature = "ibvs-mask")]
+            ibvs_simulation,
             #[cfg(feature = "policy-runtime")]
             policy_ledger_path: this.policy_ledger_path,
             fallback_measured_positions: this.fallback_measured_positions,

@@ -200,6 +200,8 @@ pub struct PublishedConfig {
     pub torque_guard_thresholds: Vec<Option<f32>>,
     pub effective_planned_close_speed: f64,
     pub policy_live_allowed: bool,
+    #[cfg(feature = "ibvs-mask")]
+    pub(crate) ibvs_simulation: bool,
     #[cfg(feature = "policy-runtime")]
     pub policy_ledger_path: Option<PathBuf>,
     pub fallback_measured_positions: Vec<f32>,
@@ -463,6 +465,10 @@ impl PublishedConfig {
 
     pub fn capabilities(&self) -> Capabilities {
         let mut caps = Capabilities::from_config(&self.config);
+        #[cfg(feature = "ibvs-mask")]
+        if self.ibvs_simulation {
+            caps.enable_ibvs_simulation(&self.config);
+        }
         caps.gravity_comp = self.gravity_comp_supported;
         caps.collision_guard = self.collision_available();
         caps.torque_guard &= self.driver_torque_feedback;

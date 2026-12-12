@@ -25,6 +25,59 @@ fn adaptive_trigger_timeout_ms(remaining_ms: u64, trigger_ms: u64) -> u64 {
 }
 
 impl Orchestrator {
+    #[cfg(feature = "ibvs-mask")]
+    /// Read one fresh exposure from either a streaming or triggered provider.
+    pub(super) async fn next_mask_frame(
+        &self,
+        after: &mut Option<u64>,
+        focus: &MaskFocus,
+        not_before: Instant,
+        lost_at: Instant,
+    ) -> Result<DetectionFrame, Stop> {
+        let until = self.deadline.min(lost_at);
+        let read = async {
+            tokio::time::sleep_until(not_before.into()).await;
+            loop {
+                self.check().await?;
+                let frame = if self.triggered {
+                    self.trigger_tracking_frame(*after, focus, not_before, until, false).await
+                } else {
+                    self.source.next_frame_strict(*after, 200).await
+                }.map_err(|e| fail("DETECTION_UNAVAILABLE", e))?;
+                if let Some(frame) = frame {
+                    if self.generation.is_none() || self.generation != frame.model_generation
+                        || self.instance_id.is_none() || self.instance_id != frame.instance_id
+                        || frame.image_size_px != self.cam.size
+                    {
+                        return Err(fail("DETECTION_UNAVAILABLE", "vision provider or model changed during grasp"));
+                    }
+                    if Instant::now() >= until {
+                        return Err(fail("TARGET_LOST", "IBVS lost_timeout_s elapsed"));
+                    }
+                    if after.is_none_or(|id| frame.frame_id > id) {
+                        *after = Some(frame.frame_id);
+                        // Receipt time cannot prove that a mask was captured after settling.
+                        let now = Instant::now();
+                        let fresh = frame.policy_captured_at.is_some_and(|at| at >= not_before && at <= frame.captured_at);
+                        if fresh && frame.captured_at <= now {
+                            self.check().await?;
+                            return Ok(frame);
+                        }
+                    }
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            result = read => result,
+            _ = tokio::time::sleep_until(until.into()) => {
+                self.check().await?;
+                Err(fail("TARGET_LOST", self.no_frame_message("No fresh detection frame")))
+            }
+            stop = async { loop { tokio::time::sleep(POLL).await; self.check().await?; } } => stop,
+        }
+    }
+
     /// Next fresh frame (captured after `since` + settle delay) containing the target.
     /// TARGET_LOST when: frames keep arriving but all predate the settle time, `lost_timeout_s`
     /// after max(now, settle time) (stale frames do not extend it); no frame arrives for

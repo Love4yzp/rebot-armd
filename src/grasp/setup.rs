@@ -30,6 +30,22 @@ pub struct GraspSetup {
     pub grasp_height_m: f64,
     /// TCP height above the table after the lift (m).
     pub lift_height_m: f64,
+    /// Base offset along the arm heading at the IBVS pre-descent pivot (m).
+    #[cfg(feature = "ibvs-mask")]
+    #[serde(default = "default_ibvs_forward_offset_m")]
+    pub ibvs_forward_offset_m: f64,
+    /// Lateral offset at the pivot (m), positive to the left of the arm heading.
+    #[cfg(feature = "ibvs-mask")]
+    #[serde(default = "f64::default")]
+    pub ibvs_lateral_offset_m: f64,
+    /// Signed directional offset at 90 degrees of roll (m), scaled by |sin(roll)|.
+    #[cfg(feature = "ibvs-mask")]
+    #[serde(default = "default_ibvs_roll_offset_m")]
+    pub ibvs_roll_offset_m: f64,
+    /// Roll direction and axis for the IBVS directional offset.
+    #[cfg(feature = "ibvs-mask")]
+    #[serde(default = "default_ibvs_roll_offset_dir")]
+    pub ibvs_roll_offset_dir: String,
     /// Normalised image point [x, y] where the table point under the jaw tips appears at
     /// approach height, looking down.
     pub grip_pixel_norm: [f64; 2],
@@ -234,6 +250,13 @@ pub enum AcquireCameraDown {
 /// `acquire_camera_down: auto` turns camera-down acquisition on above this mount tilt (deg).
 pub const CAMERA_DOWN_AUTO_TILT_DEG: f64 = 5.0;
 
+#[cfg(feature = "ibvs-mask")]
+fn default_ibvs_forward_offset_m() -> f64 { 0.005 }
+#[cfg(feature = "ibvs-mask")]
+fn default_ibvs_roll_offset_m() -> f64 { 0.010 }
+#[cfg(feature = "ibvs-mask")]
+fn default_ibvs_roll_offset_dir() -> String { "ccw_inner".into() }
+
 impl Default for GraspSetup {
     fn default() -> Self {
         Self {
@@ -241,6 +264,14 @@ impl Default for GraspSetup {
             approach_height_m: 0.15,
             grasp_height_m: 0.015,
             lift_height_m: 0.12,
+            #[cfg(feature = "ibvs-mask")]
+            ibvs_forward_offset_m: default_ibvs_forward_offset_m(),
+            #[cfg(feature = "ibvs-mask")]
+            ibvs_lateral_offset_m: 0.0,
+            #[cfg(feature = "ibvs-mask")]
+            ibvs_roll_offset_m: default_ibvs_roll_offset_m(),
+            #[cfg(feature = "ibvs-mask")]
+            ibvs_roll_offset_dir: default_ibvs_roll_offset_dir(),
             grip_pixel_norm: [0.5, 0.5],
             camera_tilt_deg: 0.0,
             image_size_px: [640.0, 360.0],
@@ -313,6 +344,21 @@ impl GraspSetup {
         let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(msg.to_string()) };
         check((0.0..=20.0).contains(&self.max_tool_tilt_deg), "max_tool_tilt_deg must be in [0, 20]")?;
         check((-0.5..=0.5).contains(&self.table_z_m), "table_z_m must be in [-0.5, 0.5] m")?;
+        #[cfg(feature = "ibvs-mask")]
+        {
+            for (field, offset) in [
+                ("ibvs_forward_offset_m", self.ibvs_forward_offset_m),
+                ("ibvs_lateral_offset_m", self.ibvs_lateral_offset_m),
+                ("ibvs_roll_offset_m", self.ibvs_roll_offset_m),
+            ] {
+                if !(-0.05..=0.05).contains(&offset) {
+                    return Err(format!("{field} must be finite and in [-0.05, 0.05] m"));
+                }
+            }
+            check(matches!(self.ibvs_roll_offset_dir.as_str(),
+                "off" | "ccw_inner" | "cw_inner" | "both_inner" | "ccw_left" | "ccw_right"),
+                "ibvs_roll_offset_dir must be off, ccw_inner, cw_inner, both_inner, ccw_left or ccw_right")?;
+        }
         // >= TABLE_CLEARANCE_M for rigid jaws; suction allows down to 0.0 m (thin sheets/PCBs)
         // because compliant bellows compress onto the top surface under rigid/lip floor splitting.
         let min_grasp_h = if self.suction.is_some() { 0.0 } else { TABLE_CLEARANCE_M };

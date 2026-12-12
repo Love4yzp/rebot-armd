@@ -7,7 +7,7 @@ use crate::kinematics::{self, Mat3, Pose, Vec3};
 use crate::motion::{self, GoalFrame, MotionError, PlanInput};
 use crate::supervisor::{ArmError, ArmSupervisor};
 
-use super::backend::{body_requests_adaptive, check_availability, parse_explicit_strategy};
+use super::backend::{body_requests_adaptive, check_availability, parse_explicit_planner};
 use super::{
     box_centre, camera_down_mode, camera_down_pose, check_static_task_requirements, look_down,
     refuse_calibrated_request, run_preflight, CamModel, DetectionSource, GraspSetup,
@@ -20,6 +20,10 @@ use super::{
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraspRequest {
     pub label: String,
+    #[cfg(feature = "ibvs-mask")]
+    pub anonymous_click: bool,
+    #[cfg(feature = "ibvs-mask")]
+    pub point_norm: Option<[f64; 2]>,
     pub box_norm: [f64; 4],
     pub frame_id: Option<u64>,
     pub close_torque_nm: Option<f32>,
@@ -50,80 +54,8 @@ pub struct GraspRequest {
     pub view: crate::camera_orientation::CamView,
 }
 
-/// Body of `/api/v1/action/grasp`: `{label, box_norm, frame_id?, ts_ms?, task?, overrides?, tag?, close_torque_nm?}`.
-/// The setup is `base`, then the overrides of `task`, then `overrides`.
-pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, MotionError> {
-    let bad = |m: &str| MotionError::InvalidCommand(m.to_string());
-    let label = body.get("label").and_then(Value::as_str).filter(|l| !l.is_empty() && l.len() <= 64)
-        .ok_or_else(|| bad("label must be a non-empty string of at most 64 bytes"))?.to_string();
-    let b = body.get("box_norm").and_then(Value::as_array).filter(|b| b.len() == 4)
-        .ok_or_else(|| bad("box_norm must be [x0, y0, x1, y1] in [0, 1]"))?;
-    let mut box_norm = [0.0; 4];
-    for (o, v) in box_norm.iter_mut().zip(b) {
-        *o = v.as_f64().filter(|x| (0.0..=1.0).contains(x)).ok_or_else(|| bad("box_norm must be [x0, y0, x1, y1] in [0, 1]"))?;
-    }
-    if box_norm[2] <= box_norm[0] || box_norm[3] <= box_norm[1] { return Err(bad("box_norm needs x0 < x1 and y0 < y1")); }
-    let frame_id = match body.get("frame_id") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_u64().ok_or_else(|| bad("frame_id must be a non-negative integer"))?),
-    };
-    if body.get("ts_ms").is_some_and(|v| !v.is_null() && !v.is_number()) { return Err(bad("ts_ms must be a number")); }
-    let task = match body.get("task") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => return Err(bad("task must be a string")),
-    };
-    let mut setup = base.without_tasks();
-    let mut requires = TaskRequires::default();
-    let mut models = None;
-    let mut task_planner = None;
-    if let Some(name) = &task {
-        let t = base.tasks.get(name).ok_or_else(|| bad(&format!("unknown grasp task: {name}")))?;
-        setup = setup.patched_request(&Value::Object(t.overrides.clone()))
-            .map_err(|e| MotionError::InvalidCommand(format!("grasp task {name}: {e}")))?;
-        requires = t.requires;
-        models = t.models.clone();
-        task_planner = t.planner;
-    }
-    let resolved = Planner::resolve(body, task.as_deref(), task_planner)?;
-    let mut stored_setup = Box::new(setup.clone());
-    // the selected task travels with it, so its image-space overrides count as stored camera
-    // calibration also when they equal the profile's values (fix10 4)
-    if let Some(t) = task.as_ref().and_then(|n| base.tasks.get(n).map(|t| (n, t))) { stored_setup.tasks.insert(t.0.clone(), t.1.clone()); }
-    match body.get("overrides") {
-        None | Some(Value::Null) => {}
-        Some(o) => setup = setup.patched_request(o).map_err(MotionError::InvalidCommand)?,
-    }
-    let tag = match body.get("tag") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.len() <= 64 => Some(s.clone()),
-        _ => return Err(bad("tag must be a string of at most 64 bytes")),
-    };
-    let approach = crate::backlash::parse_request(body)?;
-    let measurement_ref = super::multiview::parse_measurement_ref(body)?;
-    let close_torque_nm = match body.get("close_torque_nm") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_f64().map(|n| n as f32).filter(|n| n.is_finite() && *n > 0.0)
-            .ok_or_else(|| bad("close_torque_nm must be a positive finite number"))?),
-    };
-    Ok(GraspRequest {
-        label,
-        close_torque_nm,
-        box_norm,
-        frame_id,
-        setup,
-        stored_setup,
-        tag,
-        task,
-        requires,
-        models,
-        planner: resolved.planner,
-        planner_source: resolved.source,
-        approach,
-        measurement_ref,
-        view: crate::camera_orientation::CamView::sensor(),
-    })
-}
+mod request;
+pub use request::parse_grasp;
 
 /// Adaptive grasp preparation state captured under the owner snapshot (`strategy: "adaptive"`).
 pub struct PendingAdaptive {
@@ -536,6 +468,12 @@ fn prepare_from_env_parts(
         }
         return Ok(pending);
     }
+    #[cfg(feature = "ibvs-mask")]
+    if pending.request.planner == Planner::IbvsMask {
+        super::orchestrator::ibvs_mask::check_camera(env, &pending.request)?;
+        super::orchestrator::ibvs_mask::check_generation(body, &pending.request)?;
+        return Ok(pending);
+    }
     let state = shared_env(env, commanded_positions, &pending, body, adaptive);
     if adaptive {
         pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", source, e))?);
@@ -574,7 +512,7 @@ fn prepare_from_snapshot_inner(
     if !body.is_object() {
         return Err(MotionError::InvalidCommand("Command body must be an object".into()).into());
     }
-    let _ = parse_explicit_strategy(body)?;
+    let _ = parse_explicit_planner(body)?;
     if epoch != snap.owner.authority.epoch {
         return Err(crate::safety::SafetyError::EpochMismatch {
             expected: snap.owner.authority.epoch,
@@ -802,6 +740,10 @@ fn plan_suction_top_down(
 /// Outside the lock: estimate the target from the box-centre ray and plan the approach
 /// (legacy) or select & preflight the whole adaptive route (`strategy: "adaptive"`).
 pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
+    #[cfg(feature = "ibvs-mask")]
+    if pending.request.planner == Planner::IbvsMask {
+        return super::orchestrator::ibvs_mask::plan(pending);
+    }
     let PendingGrasp {
         input,
         request,
@@ -1306,7 +1248,7 @@ async fn dry_run_plan(
         (false, api.code.or(Some(api.error)), Some(api.message))
     };
     // Preserve 1.6.3 validation order: validate `strategy` before body/snapshot checks.
-    if let Some(Err(e)) = body.is_object().then(|| parse_explicit_strategy(body)) {
+    if let Some(Err(e)) = body.is_object().then(|| parse_explicit_planner(body)) {
         let e: ArmError = e.into();
         let (reachable, code, message) = rejected(e);
         return DryRunPlanResult {
@@ -1342,7 +1284,10 @@ async fn dry_run_plan(
         Ok(mut pending) => {
             let has_mv_ref = pending.request.measurement_ref.is_some();
             let fresh_target_gate = pending.fresh_target_gate.take();
-            let planner = (pending.request.planner_source == PlannerSource::Task).then_some(pending.request.planner);
+            let report = pending.request.planner_source == PlannerSource::Task;
+            #[cfg(feature = "ibvs-mask")]
+            let report = report || pending.request.planner == Planner::IbvsMask;
+            let planner = report.then_some(pending.request.planner);
             let preflight_spec = Some(PreflightSpec::from_request(&pending.request));
             let pa = pending.adaptive.take();
             let joined = tokio::task::spawn_blocking(move || {

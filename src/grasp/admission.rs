@@ -11,6 +11,25 @@ use super::{
     PlannedGrasp,
 };
 
+#[cfg(feature = "ibvs-mask")]
+fn require_simulation(allowed: bool) -> Result<(), ArmError> {
+    if allowed {
+        return Ok(());
+    }
+    Err(ArmError::Rejected {
+        status: 403,
+        code: "UNSUPPORTED".into(),
+        message: "ibvs_mask requires an explicit mock or sim follower and matching driver".into(),
+    })
+}
+
+#[cfg(feature = "ibvs-mask")]
+impl ArmSupervisor {
+    pub async fn require_ibvs_simulation(&self) -> Result<(), ArmError> {
+        require_simulation(self.published_config().await?.ibvs_simulation)
+    }
+}
+
 fn recheck_multiview_inner(
     inner: &SupervisorInner, supervisor: &ArmSupervisor, planned: &PlannedGrasp, epoch: u64, lease_generation: Option<u64>,
 ) -> Result<(), ArmError> {
@@ -164,6 +183,10 @@ pub fn begin_with_stamp(
     use crate::rt_core::requests::actions::{
         ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
+    #[cfg(feature = "ibvs-mask")]
+    if planned.request.planner == super::Planner::IbvsMask {
+        require_simulation(inner.ibvs_simulation())?;
+    }
     recheck_multiview_inner(inner, supervisor, &planned, stamp.estop_epoch, Some(stamp.lease_gen))?;
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
     let mut spec = begin_macro_spec(
@@ -300,6 +323,10 @@ async fn begin_executor_inner(
     use crate::rt_core::requests::actions::{ActionStamp, DEFAULT_ACTION_DEADLINE};
     if planned.suction {
         super::check_suction_tool_io_ready(supervisor)?;
+    }
+    #[cfg(feature = "ibvs-mask")]
+    if planned.request.planner == super::Planner::IbvsMask {
+        supervisor.require_ibvs_simulation().await?;
     }
     recheck_multiview_executor(supervisor, &planned, &stamp)?;
     let handle = supervisor.executor_handle().ok_or_else(|| ArmError::Rejected {

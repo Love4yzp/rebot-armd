@@ -359,6 +359,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `armd camera-conf ...`: the camera.conf writer shared with the init script (console setting)
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(String::as_str) == Some("camera-conf") {
+        #[cfg(feature = "ibvs-mask")]
+        return Err("camera-conf is unavailable in the simulation-only ibvs-mask build".into());
+        #[cfg(not(feature = "ibvs-mask"))]
         std::process::exit(armd::camera_orientation::conf::cli_main(&argv[2..]));
     }
     let _ = armd::supervisor::init_process_identity();
@@ -379,6 +382,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if cli.robot.is_some() {
         return Err("--robot is only valid with --tool-info".into());
+    }
+
+    #[cfg(feature = "ibvs-mask")]
+    if !matches!(cli.follower.as_deref(), Some("mock" | "sim")) {
+        return Err("ibvs-mask requires explicit --follower mock or --follower sim".into());
+    }
+
+    #[cfg(feature = "ibvs-mask")]
+    if armd::camera_orientation::enabled_from_env() {
+        return Err("camera orientation is unavailable in the simulation-only ibvs-mask build".into());
     }
 
     // stdout as before (the init script redirects it); a copy in a rotating file on
@@ -471,6 +484,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         resolve_follower_config_with_path(follower, cli.config.as_deref())?;
     let mut config = apply_cli_tool(config, cli.tool.as_deref())?;
     let tool_io_cfg = resolve_tool_io_config(&config, cli.tool_url.as_deref())?;
+    #[cfg(feature = "ibvs-mask")]
+    if matches!(tool_io_cfg, Some(ToolIoBackendConfig::ElectronicSucker(_))) {
+        return Err("hardware tool I/O is unavailable in the simulation-only ibvs-mask build".into());
+    }
     let active_tool_is_suction = config.active_tool.kind == "suction";
     let active_tool_id = config.active_tool.id.clone();
     let resolved_owner = armd::rt_core::executor::resolve_startup_owner_with_feetech_qualification(

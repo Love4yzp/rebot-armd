@@ -1,8 +1,5 @@
 //! Grasp planner backend selection, resolution, and device availability.
-//!
-//! A backend produces a [`super::PlannedGrasp`]; everything after `plan()` (preflight,
-//! `BeginMacro`, children, J7 intents, holding, finish) is backend-agnostic and dispatches
-//! on the route kind, never on the backend name.
+//! Planners share admission, macro-action execution and terminal publication.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,6 +18,9 @@ pub enum Planner {
     #[default]
     TopDown,
     Adaptive,
+    #[cfg(feature = "ibvs-mask")]
+    #[serde(alias = "ibvs")]
+    IbvsMask,
 }
 
 /// Where the effective [`Planner`] of a grasp request came from.
@@ -43,12 +43,17 @@ pub struct ResolvedPlanner {
 
 impl Planner {
     /// All compiled-in planners, in capability-listing order.
+    #[cfg(feature = "ibvs-mask")]
+    pub const ALL: [Planner; 3] = [Planner::TopDown, Planner::Adaptive, Planner::IbvsMask];
+    #[cfg(not(feature = "ibvs-mask"))]
     pub const ALL: [Planner; 2] = [Planner::TopDown, Planner::Adaptive];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::TopDown => "top_down",
             Self::Adaptive => "adaptive",
+            #[cfg(feature = "ibvs-mask")]
+            Self::IbvsMask => "ibvs_mask",
         }
     }
 
@@ -56,6 +61,8 @@ impl Planner {
         match name {
             "top_down" => Some(Self::TopDown),
             "adaptive" => Some(Self::Adaptive),
+            #[cfg(feature = "ibvs-mask")]
+            "ibvs_mask" | "ibvs" => Some(Self::IbvsMask),
             _ => None,
         }
     }
@@ -81,15 +88,11 @@ impl Planner {
         task_name: Option<&str>,
         task_planner: Option<Planner>,
     ) -> Result<ResolvedPlanner, MotionError> {
-        let req_strategy = parse_explicit_strategy(body)?;
+        let req_strategy = parse_explicit_planner(body)?;
         match (task_planner, req_strategy) {
-            (Some(tp), Some(rs)) => {
-                let rp = Self::from_strategy(rs);
+            (Some(tp), Some(rp)) => {
                 if tp != rp {
-                    let s_name = match rs {
-                        Strategy::Legacy => "legacy",
-                        Strategy::Adaptive => "adaptive",
-                    };
+                    let s_name = body["strategy"].as_str().unwrap_or(rp.name());
                     let task_label = task_name.unwrap_or("<unnamed>");
                     return Err(MotionError::InvalidCommand(format!(
                         "conflicting grasp planner: task {task_label:?} sets planner {:?} \
@@ -102,7 +105,7 @@ impl Planner {
             }
             (Some(tp), None) => Ok(ResolvedPlanner { planner: tp, source: PlannerSource::Task }),
             (None, Some(rs)) => Ok(ResolvedPlanner {
-                planner: Self::from_strategy(rs),
+                planner: rs,
                 source: PlannerSource::RequestStrategy,
             }),
             (None, None) => Ok(ResolvedPlanner {
@@ -122,6 +125,8 @@ impl Planner {
             && config.kinematics.is_some()
             && config.grasp.is_some();
         match self {
+            #[cfg(feature = "ibvs-mask")]
+            Self::IbvsMask => super::orchestrator::ibvs_mask::availability(config),
             Self::TopDown => {
                 if jaw_grasp || suction_grasp {
                     Ok(())
@@ -161,6 +166,14 @@ pub fn parse_explicit_strategy(body: &Value) -> Result<Option<Strategy>, MotionE
             "strategy must be \"legacy\", \"adaptive\" or null".into(),
         )),
     }
+}
+
+pub(super) fn parse_explicit_planner(body: &Value) -> Result<Option<Planner>, MotionError> {
+    #[cfg(feature = "ibvs-mask")]
+    if body.get("strategy").and_then(Value::as_str).and_then(Planner::from_name) == Some(Planner::IbvsMask) {
+        return Ok(Some(Planner::IbvsMask));
+    }
+    parse_explicit_strategy(body).map(|strategy| strategy.map(Planner::from_strategy))
 }
 
 /// True when the raw request body explicitly sets `strategy: "adaptive"`.
@@ -224,6 +237,8 @@ pub fn check_availability(request: &GraspRequest, config: &ArmConfig) -> Result<
         });
     }
     let msg = match request.planner {
+        #[cfg(feature = "ibvs-mask")]
+        Planner::IbvsMask => format!("strategy ibvs_mask {why}"),
         Planner::Adaptive => format!("strategy \"adaptive\" {why}"),
         Planner::TopDown => format!("Grasp {why}"),
     };

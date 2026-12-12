@@ -966,6 +966,9 @@ fn receiver_loop(
 }
 
 impl ArmDriver for SimArmDriver {
+    #[cfg(feature = "ibvs-mask")]
+    fn is_simulator(&self) -> bool { true }
+
     fn capabilities(&self) -> DriverCapabilities {
         if self.load_only_feedback {
             DriverCapabilities {

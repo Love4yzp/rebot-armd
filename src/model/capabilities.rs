@@ -162,6 +162,10 @@ pub struct Capabilities {
     /// and reason when unavailable. Present from capabilities version 12.
     #[serde(default)]
     pub grasp_backends: Vec<GraspBackendCapability>,
+    /// Set by the owner only when the mounted transport matches the simulation follower.
+    #[cfg(feature = "ibvs-mask")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ibvs_simulation: bool,
     /// Action `/api/v1/action/measure_multiview` (lease, operator session): motion-stereo object
     /// measurement from views around the object (`ActionStatus.measurement`); same value as `grasp`.
     /// Absent (false) from older armd.
@@ -270,6 +274,12 @@ pub struct CameraOrientationCapability {
 pub const TEACH_VERSION: u32 = 1;
 
 impl Capabilities {
+    #[cfg(all(feature = "ibvs-mask", not(target_arch = "wasm32")))]
+    pub(crate) fn enable_ibvs_simulation(&mut self, config: &ArmConfig) {
+        self.ibvs_simulation = true;
+        self.grasp_backends = crate::grasp::backend_capabilities(config);
+    }
+
     /// Capabilities that follow from the profile alone. `gravity_comp` also depends on
     /// the driver and the URDF check; this sets it from the profile only.
     pub fn from_config(config: &ArmConfig) -> Self {
@@ -287,6 +297,12 @@ impl Capabilities {
         let grasp = grasp_measure && config.gripper_policy.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let grasp_backends = crate::grasp::backend_capabilities(config);
+        #[cfg(all(feature = "ibvs-mask", not(target_arch = "wasm32")))]
+        let grasp_backends = {
+            let mut backends = grasp_backends;
+            backends.retain(|b| b.name != crate::grasp::Planner::IbvsMask.name());
+            backends
+        };
         #[cfg(target_arch = "wasm32")]
         let grasp_backends = Vec::new();
         #[cfg(all(feature = "policy-runtime", not(target_arch = "wasm32")))]
@@ -330,6 +346,8 @@ impl Capabilities {
             grasp_select: grasp && config.arm_dof() == 6,
             grasp_select_exec: grasp && config.arm_dof() == 6,
             grasp_backends,
+            #[cfg(feature = "ibvs-mask")]
+            ibvs_simulation: false,
             measure_multiview: grasp_measure,
             grasp_multiview_evidence: grasp,
             calibration_apply: grasp_measure,
