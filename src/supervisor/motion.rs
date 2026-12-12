@@ -1543,6 +1543,10 @@ impl SupervisorInner {
         if self.macro_run.as_ref().is_some_and(|m| m.finishing) {
             return Some("macro finishing hold pending bus acceptance");
         }
+        self.busy_reason_without_macro()
+    }
+
+    fn busy_reason_without_macro(&self) -> Option<&'static str> {
         if self.calibration_busy { return Some("a calibration apply is running"); }
         if self.zero_check_persisting.is_some() { return Some("gripper calibration is being persisted"); }
         #[cfg(feature = "policy-runtime")]
@@ -1561,18 +1565,9 @@ impl SupervisorInner {
         self.workspace_change_blocker_static().map(String::from)
     }
 
-    /// Zero-allocation predicate equivalent to `self.busy_reason().is_some()`.
+    /// Excludes the macro finishing hold checked by `busy_reason_static`.
     pub(crate) fn has_busy_reason(&self) -> bool {
-        if self.calibration_busy || self.zero_check_persisting.is_some() {
-            return true;
-        }
-        #[cfg(feature = "policy-runtime")]
-        if self.policy_loading || self.policy_run.is_some() {
-            return true;
-        }
-        self.active_trajectory.is_some()
-            || self.servo_target.is_some()
-            || self.commanded_velocities.iter().any(|v| v.abs() >= 1e-3)
+        self.busy_reason_without_macro().is_some()
     }
 
     pub(super) fn busy_reason(&self) -> Option<String> {
