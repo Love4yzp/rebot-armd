@@ -3098,65 +3098,8 @@ fn validate_and_write_pack<M: serde::de::DeserializeOwned + serde::Serialize>(
     ))
 }
 
-/// POST /api/v1/sandbox/scenes
-pub async fn upload_scene(
-    Extension(state): Extension<Arc<SandboxState>>,
-    permit_slot: Option<Extension<UploadPermitSlot>>,
-    Json(payload): Json<UploadSceneRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let _act_guard = state.activate_lock.lock().await;
-    {
-        let mut st = state.active.write().await;
-        if payload.id.as_ref().is_none_or(|id| id == &st.active_scene) {
-            st.cached_mjcf.clear();
-            st.committed_scene_digest = None;
-        }
-    }
-    if let Some(ref id) = payload.id {
-        state.invalidate_bundle_cache_for_scene(id).await;
-    } else {
-        state.invalidate_bundle_cache_all().await;
-    }
-    let root = state.root.clone();
-    let permit = permit_slot.and_then(|Extension(slot)| slot.0.lock().ok().and_then(|mut g| g.take()));
-    let res = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let primary_json = payload.scene_json.as_ref().map(|v| ("scene.json", v));
-        let primary_xml = payload.world_xml.as_deref().map(|v| ("world.xml", v));
-        validate_and_write_pack::<SceneManifest>(
-            &root,
-            "scene",
-            "scenes",
-            "scene.json",
-            primary_json,
-            primary_xml,
-            payload.files,
-            payload.assets,
-            payload.id,
-            Some("worldbody"),
-            |m| (&m.id, &m.world_xml, &m.assets),
-            |m, id| m.id = id,
-            None,
-        )
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("Blocking task failed: {e}")}))))?;
-
-    match res {
-        Ok((pack_id, val)) => {
-            {
-                let mut st = state.active.write().await;
-                if st.active_scene == pack_id {
-                    st.cached_mjcf.clear();
-                    st.committed_scene_digest = None;
-                }
-            }
-            state.invalidate_bundle_cache_for_scene(&pack_id).await;
-            Ok(Json(val))
-        }
-        Err((sc, code, msg)) => Err((sc, Json(serde_json::json!({"error": msg, "code": code})))),
-    }
-}
+mod pack_upload;
+pub use pack_upload::{upload_scene, upload_tool};
 
 #[derive(Debug, Deserialize)]
 pub struct UploadToolRequest {
@@ -3165,66 +3108,6 @@ pub struct UploadToolRequest {
     pub tool_json: Option<serde_json::Value>,
     pub tool_xml: Option<String>,
     pub assets: Option<HashMap<String, serde_json::Value>>,
-}
-
-/// POST /api/v1/sandbox/tools
-pub async fn upload_tool(
-    Extension(state): Extension<Arc<SandboxState>>,
-    permit_slot: Option<Extension<UploadPermitSlot>>,
-    Json(payload): Json<UploadToolRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let _act_guard = state.activate_lock.lock().await;
-    {
-        let mut st = state.active.write().await;
-        if payload.id.as_ref().is_none_or(|id| id == &st.active_tool) {
-            st.cached_mjcf.clear();
-            st.committed_tool_digest = None;
-        }
-    }
-    if let Some(ref id) = payload.id {
-        state.invalidate_bundle_cache_for_tool(id).await;
-    } else {
-        state.invalidate_bundle_cache_all().await;
-    }
-    let root = state.root.clone();
-    let permit = permit_slot.and_then(|Extension(slot)| slot.0.lock().ok().and_then(|mut g| g.take()));
-    let res = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let primary_json = payload.tool_json.as_ref().map(|v| ("tool.json", v));
-        let primary_xml = payload.tool_xml.as_deref().map(|v| ("tool.xml", v));
-        validate_and_write_pack::<ToolManifest>(
-            &root,
-            "tool",
-            "tools",
-            "tool.json",
-            primary_json,
-            primary_xml,
-            payload.files,
-            payload.assets,
-            payload.id,
-            None,
-            |m| (&m.id, &m.tool_xml, &m.assets),
-            |m, id| m.id = id,
-            Some(|m, xml| crate::mjcf_compose::validate_tool_manifest(m, xml).map(|_| ())),
-        )
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("Blocking task failed: {e}")}))))?;
-
-    match res {
-        Ok((pack_id, val)) => {
-            {
-                let mut st = state.active.write().await;
-                if st.active_tool == pack_id {
-                    st.cached_mjcf.clear();
-                    st.committed_tool_digest = None;
-                }
-            }
-            state.invalidate_bundle_cache_for_tool(&pack_id).await;
-            Ok(Json(val))
-        }
-        Err((sc, code, msg)) => Err((sc, Json(serde_json::json!({"error": msg, "code": code})))),
-    }
 }
 
 #[derive(Debug, Deserialize)]
