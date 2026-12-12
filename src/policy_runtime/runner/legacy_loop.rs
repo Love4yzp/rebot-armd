@@ -7,9 +7,10 @@ use crate::supervisor::ArmSupervisor;
 use super::super::manifest::{validate_chunking_horizon, VisionStalePolicy};
 use super::super::vision::{
     embedding_hub_for_supervisor, evaluate_vision_frame, EmbeddingSampleDecision,
-    PolicyVisionSource, VideoEmbeddingHub, VisionFeatureCollector, VisionStepDecision,
+    PolicyVisionSource, VisionFeatureCollector, VisionStepDecision,
 };
 use super::super::PolicyError;
+use super::{runner_fps, UnbindGuard};
 use super::chunk_ring::{ChunkFreshnessLimits, ChunkRunContext, ChunkSource};
 use super::commit_gate::{
     active_run_lease_generation, evaluate_final_commit_gate, verify_embedding_release_gate,
@@ -18,7 +19,6 @@ use super::commit_gate::{
 use super::prepared::PreparedPolicy;
 use super::types::{
     max_cached_chunk_source_age_ms, max_policy_input_age_ms, period_us_for_fps,
-    DEFAULT_POLICY_FPS, MAX_POLICY_FPS, MIN_POLICY_FPS,
 };
 
 /// Spawn the async policy runner task that executes inference outside the supervisor lock and
@@ -45,11 +45,7 @@ pub fn spawn_policy_runner(
         });
     }
 
-    let clamped_fps = if fps.is_finite() && fps > 0.0 {
-        fps.clamp(MIN_POLICY_FPS, MAX_POLICY_FPS)
-    } else {
-        DEFAULT_POLICY_FPS
-    };
+    let clamped_fps = runner_fps(fps);
     if let Err(err) = validate_chunking_horizon(prepared.contract().chunking, clamped_fps) {
         return tokio::spawn(async move {
             let mut inner = supervisor.inner().write().await;
@@ -71,16 +67,6 @@ pub fn spawn_policy_runner(
     let tokio_dl = deadline.map(tokio::time::Instant::from_std);
 
     tokio::spawn(async move {
-        struct UnbindGuard {
-            hub: Arc<VideoEmbeddingHub>,
-            action_id: u64,
-        }
-        impl Drop for UnbindGuard {
-            fn drop(&mut self) {
-                self.hub.unbind_policy(self.action_id);
-            }
-        }
-
         let embedding_hub = video_embedding_spec
             .as_ref()
             .map(|_| embedding_hub_for_supervisor(&supervisor));

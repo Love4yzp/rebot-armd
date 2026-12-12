@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::safety::SafetyState;
@@ -6,9 +5,10 @@ use crate::safety::SafetyState;
 use super::super::manifest::validate_chunking_horizon;
 use super::super::vision::{
     embedding_hub_for_supervisor, evaluate_vision_frame, EmbeddingSampleDecision,
-    VideoEmbeddingHub, VisionFeatureCollector, VisionStepDecision,
+    VisionFeatureCollector, VisionStepDecision,
 };
 use super::super::PolicyError;
+use super::{runner_fps, UnbindGuard};
 use super::chunk_ring::{ChunkFreshnessLimits, ChunkRunContext, ChunkSource};
 use super::commit_gate::{
     verify_embedding_release_gate, InferenceTicket, TicketVerificationContext,
@@ -18,7 +18,7 @@ use super::executor_gate::{
 };
 use super::types::{
     max_cached_chunk_source_age_ms, max_policy_input_age_ms, period_us_for_fps, PolicyMode,
-    PolicyStepStats, DEFAULT_POLICY_FPS, MAX_POLICY_FPS, MIN_POLICY_FPS,
+    PolicyStepStats,
 };
 
 /// Spawn the off-thread policy runner for `OWNER_EXECUTOR`: zero `SupervisorLock` reads,
@@ -51,11 +51,7 @@ pub fn spawn_executor_policy_runner(params: ExecutorPolicyRunParams) -> tokio::t
         policy_run_use_guard,
     } = params;
 
-    let clamped_fps = if fps.is_finite() && fps > 0.0 {
-        fps.clamp(MIN_POLICY_FPS, MAX_POLICY_FPS)
-    } else {
-        DEFAULT_POLICY_FPS
-    };
+    let clamped_fps = runner_fps(fps);
     let period = Duration::from_secs_f64(1.0 / clamped_fps);
     let is_chunked = prepared.contract().chunking.chunk_size > 1;
     let replan_every = prepared.contract().chunking.replan_every;
@@ -76,15 +72,6 @@ pub fn spawn_executor_policy_runner(params: ExecutorPolicyRunParams) -> tokio::t
         impl Drop for ClosePolicyGuard {
             fn drop(&mut self) {
                 self.handle.close_policy(self.action_id);
-            }
-        }
-        struct UnbindGuard {
-            hub: Arc<VideoEmbeddingHub>,
-            action_id: u64,
-        }
-        impl Drop for UnbindGuard {
-            fn drop(&mut self) {
-                self.hub.unbind_policy(self.action_id);
             }
         }
 

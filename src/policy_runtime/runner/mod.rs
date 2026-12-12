@@ -37,6 +37,24 @@ pub use types::{
     SPEED_GATE_PERIOD_FRACTION, WARMUP_INFERENCES, WARMUP_MAX_TOTAL,
 };
 
+struct UnbindGuard {
+    hub: std::sync::Arc<super::vision::VideoEmbeddingHub>,
+    action_id: u64,
+}
+impl Drop for UnbindGuard {
+    fn drop(&mut self) {
+        self.hub.unbind_policy(self.action_id);
+    }
+}
+
+fn runner_fps(fps: f64) -> f64 {
+    if fps.is_finite() && fps > 0.0 {
+        fps.clamp(MIN_POLICY_FPS, MAX_POLICY_FPS)
+    } else {
+        DEFAULT_POLICY_FPS
+    }
+}
+
 #[cfg(test)]
 use commit_gate::{evaluate_final_commit_gate, FinalCommitGateOutcome};
 #[cfg(all(test, not(target_arch = "wasm32")))]
