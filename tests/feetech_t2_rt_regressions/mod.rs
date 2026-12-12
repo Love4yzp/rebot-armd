@@ -16,6 +16,11 @@ mod clear_fault_proof_gate;
 #[cfg(feature = "testing")]
 mod safe_hold_schedule;
 
+// The Feetech shutdown decision record is process-wide. Take this before starting
+// each simulated executor that can request shutdown, through its last report read.
+#[cfg(feature = "testing")]
+static SHUTDOWN_RECORD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const TORQUE: usize = REG_TORQUE_ENABLE as usize;
 const OVERLOAD: u8 = 0x20;
 const THERMAL: u8 = 0x04;

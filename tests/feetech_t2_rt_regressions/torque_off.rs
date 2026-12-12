@@ -21,6 +21,7 @@ struct Arm {
     watchdog_latched: Arc<AtomicBool>,
     transition_pending: Arc<AtomicBool>,
     estop_latched: Arc<AtomicBool>,
+    _record: tokio::sync::MutexGuard<'static, ()>,
 }
 
 
@@ -153,6 +154,7 @@ impl Arm {
 
     /// With `leases`, client 1 holds lease generation 1 for the first Enable.
     async fn enabled_with(offset_rad: f32, fault_after_enable: bool, leases: bool) -> (Self, u64) {
+        let record = SHUTDOWN_RECORD.lock().await;
         let clock = ScriptedClock::new();
         let mut cfg = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
         // Scripted time runs seconds without client traffic; the lease must not expire.
@@ -312,6 +314,7 @@ impl Arm {
                 watchdog_latched,
                 transition_pending,
                 estop_latched,
+                _record: record,
             },
             lease,
         )

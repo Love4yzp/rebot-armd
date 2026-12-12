@@ -78,6 +78,7 @@ async fn exercise(
     commit_reply: Reply,
     interrupt: Interrupt,
 ) -> (u64, u64) {
+    let _record = SHUTDOWN_RECORD.lock().await;
     let clock = ScriptedClock::new();
     let mut bus = Bus::new(true);
     bus.clock = Arc::new(Clock {
