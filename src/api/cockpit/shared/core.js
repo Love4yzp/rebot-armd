@@ -318,7 +318,7 @@ function toast(msg, kind = '', code = '', opts = null) {
 }
 // Toasts never cover Stop, E-stop, Enable or the lease/status line: when the default (top) placement would,
 // the container moves to the bottom centre (.at-bottom). Re-checked on each toast, resize and scroll.
-const TOAST_KEEP_CLEAR = ['btn-stop', 'btn-estop', 'btn-enable', 'lease-status', 'fault-msg'];
+const TOAST_KEEP_CLEAR = ['btn-stop', 'btn-estop', 'btn-enable', 'lease-status', 'fault-msg', 'tidy-bar-stop'];
 let toastPlaceRaf = 0;
 function placeToasts() {
   const box = $('toasts');
@@ -917,13 +917,22 @@ const isLive = () => S.obs && Date.now() - S.obsAt < CFG.staleMs;
 // velocity, so neither the receipt time nor zero velocity says the joints are current.
 // 'ok' | 'offline' | 'invalid' (feedback_valid false) | 'old' (a joint's age missing or above the bound).
 const FEEDBACK_FRESH_MS = 250;
-function jointFeedbackState(o = S.obs) {
+function jointFeedbackState(o = S.obs, strict = false) {
   if (!o || !isLive() || !Array.isArray(o.positions)) return 'offline';
   if (o.feedback_valid === false) return 'invalid';
   const ages = o.feedback_age_ms;
+  // Automatic continuations require explicit evidence for every axis, including time since receipt.
+  const elapsed = strict ? Date.now() - S.obsAt : 0;
+  if (strict) {
+    if (o.feedback_valid !== true || !S.schemaLoaded || !Number.isInteger(S.dof) || S.dof < 1
+        || o.positions.length !== S.dof || !o.positions.every(Number.isFinite)) return 'invalid';
+    if (!Array.isArray(ages) || ages.length !== S.dof || !(elapsed >= 0)) return 'old';
+  }
   if (Array.isArray(ages) && ages.length) {
     const n = Math.min(S.dof || ages.length, ages.length);
-    for (let i = 0; i < n; i++) if (!(Number.isFinite(ages[i]) && ages[i] <= FEEDBACK_FRESH_MS)) return 'old';
+    for (let i = 0; i < n; i++) {
+      if (!Number.isFinite(ages[i]) || (strict && ages[i] < 0) || ages[i] + elapsed > FEEDBACK_FRESH_MS) return 'old';
+    }
   }
   return 'ok';
 }

@@ -1225,7 +1225,7 @@ i18nHooks.push(renderToolStatus);
 let schemaLoadSeq = 0;
 let schemaRetryTimer = null;
 async function loadSchema() {
-  const seq = ++schemaLoadSeq;
+  const seq = ++schemaLoadSeq, schemaWs = S.ws;
   if (schemaRetryTimer) { clearTimeout(schemaRetryTimer); schemaRetryTimer = null; }
   try {
     const sc = await api('/api/v1/observation/schema', undefined, { quiet: true, method: 'GET' });
@@ -1240,6 +1240,7 @@ async function loadSchema() {
       S.orientationDof = sc.orientation_dof != null ? sc.orientation_dof : (S.armDof >= 6 ? 3 : 2);
       S.jointNames = sc.joint_names || null;
       S.caps = sc.capabilities || {};
+      S.schemaWs = schemaWs; // Simulation grants belong only to the requesting connection.
       S.backlash = sc.backlash_approach || null; // same-side approach (fine calibration pre-pose, cwFinePre)
       S.zeroCheckSupported = sc.gripper_policy ? !!sc.gripper_policy.zero_check_supported : (sc.capabilities ? !!sc.capabilities.zero_check_supported : false);
       S.powerGov = (sc.power_budget && sc.power_budget.governor) || null;

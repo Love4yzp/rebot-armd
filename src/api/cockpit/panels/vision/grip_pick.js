@@ -99,10 +99,13 @@ function gpEditStale() {
   gsetRender(t('gset.tilt.stale')); // shows the stored tilt again
 }
 async function gpEditSave(patch) {
-  if (!('camera_tilt_deg' in patch) || !camoAvail()) return gsetWrite(patch);
+  const simulation = Object.keys(patch).some((key) => key.startsWith('ibvs_'));
+  const snap = simulation ? requireLeaseSyncOrPrompt() : null;
+  if (simulation && !snap) return false;
+  if (!('camera_tilt_deg' in patch) || !camoAvail()) return gsetWrite(patch, null, snap);
   const b = await GR.tiltBind;
   if (!b || !b.gen || b.view !== camoViewKey() || !camoViewReady()) { gpEditStale(); return false; }
-  return gsetWrite(patch, b.gen);
+  return gsetWrite(patch, b.gen, snap);
 }
 $('gset-grip-pick').addEventListener('click', gpStart);
 $('grasp-pick-new').addEventListener('click', gpSnap);

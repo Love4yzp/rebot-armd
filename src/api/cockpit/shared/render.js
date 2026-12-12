@@ -392,6 +392,7 @@ function renderSuctionPanel(live, ctrl) {
   if (!sPanel && !exPanel) return;
   const io = S.obs && S.obs.tool_io;
   const isSuction = !!(io || (S.activeTool && S.activeTool.kind === 'suction'));
+  if (typeof tidyVisibility === 'function') tidyVisibility();
   if (sPanel) sPanel.hidden = !isSuction;
   if (exPanel) exPanel.hidden = !isSuction;
 

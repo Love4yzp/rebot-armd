@@ -105,6 +105,7 @@ function applyObservation(o, fromWs) {
   const st = parseState(o.safety_state), wasStopped = isStopped();
   S.state = st.name; S.fault = st.detail; S.faultCode = o.fault && typeof o.fault.code === 'string' ? o.fault.code : null;
   if (isStopped() && !wasStopped) { invalidateControlIntents(); resetPoseMode(); }
+  if (typeof tidyObserve === 'function') tidyObserve();
   if (typeof wjObserveAcceptedObs === 'function') wjObserveAcceptedObs(o);
   lgObserve(); // ledger events of this accepted observation (render only projects)
   if (S.presetRunning) {
@@ -115,7 +116,7 @@ function applyObservation(o, fromWs) {
     const armdBusy = presetArmdBusy(st.name, o);
     if (st.name === 'EStop' || st.name === 'Fault' || (!armdBusy && ((st.name === 'Armed' && presetAge > 500) || (presetAge > 1000 && speedsNearZero)))) { S.presetRunning = false; S.preset = null; }
   }
-  if (fromWs && o.detections && !(performance.now() < (S.detHoldUntil || 0))) { S.detections = parseDetections(o.detections, [o.width, o.height]); if (typeof camoStampGen === 'function') camoStampGen(S.detections, o.detections); S.detSource = 'telemetry_ws'; S.detLastReceivedAt = performance.now(); }
+  if (fromWs && o.detections && !(performance.now() < (S.detHoldUntil || 0))) { S.detections = parseDetections(o.detections, [o.width, o.height]); if (typeof camoStampGen === 'function') camoStampGen(S.detections, o.detections); S.detSource = 'telemetry_ws'; S.detLastReceivedAt = performance.now(); if (typeof tidyLearnFrame === 'function') tidyLearnFrame(S.detections); }
   if (o.positions.length > GRIP && S.grip == null) S.grip = gripFrac(o.positions[GRIP]);
 }
 // armd restart detection on the first valid observation of each socket: the first boot_id the page sees is the
@@ -151,7 +152,7 @@ function acceptObservation(o, fromWs, ws = S.ws) {
   }
   S.minObsTs = Math.max(S.minObsTs, ts);
   if (!S.wsObsSeen || S.obsWs !== ws || ts > S.obsTs) { S.wsObsSeen = true; S.obsWs = ws; S.obsTs = ts; applyObservation(o, false); return 'applied'; }
-  if (ts === S.obsTs && S.obs && S.obs.lease_holder === CLIENT_ID && o.lease_holder !== CLIENT_ID) S.obs = { ...S.obs, lease_holder: o.lease_holder };
+  if (ts === S.obsTs && S.obs && S.obs.lease_holder === CLIENT_ID && o.lease_holder !== CLIENT_ID) { S.obs = { ...S.obs, lease_holder: o.lease_holder }; if (typeof tidyObserve === 'function') tidyObserve(); }
   return 'stale';
 }
 function connectWS() {
@@ -168,6 +169,7 @@ function connectWS() {
   ws.onopen = () => {
     if (S.ws !== ws) return;
     if (wsOpenedOnce) { loadAuthStatus(); loadOwnerDiagnostics(); loadSchema(); }
+    else if (S.schemaWs && S.schemaWs !== ws) loadSchema();
     wsOpenedOnce = true;
   };
   // Never acquire_lease on open: the page connects read-only until explicit Enable or operator confirmation.
@@ -175,6 +177,7 @@ function connectWS() {
     let o; try { o = JSON.parse(ev.data); } catch (_) { return; }
     if (S.ws !== ws) return;
     if (o && o.jog && typeof wjOnReply === 'function' && wjOnReply(o, ws)) return; // replies tagged jog {armed, seq} (?cart=wasm)
+    if (typeof tidyMotionReply === 'function' && o?.type === 'servo_reject') tidyMotionReply(o);
     if (o.type === 'command_ack' || o.type === 'command_reject') {
       const pending = pendingCommands.get(o.request_id);
       if (!pending || pending.ws !== ws) return;
@@ -305,9 +308,9 @@ function resetLease() {
 }
 
 /* ---------- single exclusive leaseOp lifecycle, physical-key gate & stop dispatch ---------- */
-const STOP_BTN_SEL = '#btn-stop, #btn-estop, .head-stop, .head-estop, .op-stop, .op-estop, #grasp-stop, #ms-stop, #ep-stop, #tch-stop, #tch-pick-stop, #cwiz-stop, #cwiz-find-stop';
+const STOP_BTN_SEL = '#btn-stop, #btn-estop, .head-stop, .head-estop, .op-stop, .op-estop, #tidy-stop, #tidy-bar-stop, #grasp-stop, #ms-stop, #ep-stop, #tch-stop, #tch-pick-stop, #cwiz-stop, #cwiz-find-stop';
 const isDeliberateStopTarget = (el) => !!(el && el.closest && el.closest(STOP_BTN_SEL));
-const bindStopButton = (el, opts, before = null) => { if (!el) return; const run = () => { if (before) before(); stopMotion(opts); }; el.addEventListener('pointerdown', (e) => { if (e.button === 0 || e.pointerType !== 'mouse') { e.preventDefault(); run(); } }); el.addEventListener('click', (e) => { if (e.detail === 0) run(); }); };
+const bindStopButton = (el, opts, before = null, enabled = null) => { if (!el) return; const run = () => { if (enabled && !enabled()) return; if (before) before(); stopMotion(opts); }; el.addEventListener('pointerdown', (e) => { if (e.button === 0 || e.pointerType !== 'mouse') { e.preventDefault(); run(); } }); el.addEventListener('click', (e) => { if (e.detail === 0) run(); }); };
 const bindEstopButton = (el) => { if (!el) return; el.addEventListener('pointerdown', (e) => { if (e.button === 0 || e.pointerType !== 'mouse') { e.preventDefault(); eStop(); } }); el.addEventListener('click', (e) => { if (e.detail === 0) eStop(); }); };
 const holdCancels = [], heldCodes = new Set(), suppressedCodes = new Set();
 const suppressHeldConfirmKeys = () => { for (const c of ['Enter', 'NumpadEnter']) if (heldCodes.has(c)) suppressedCodes.add(c); };
@@ -618,7 +621,7 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.code) heldCodes.add(e.code);
   if (e.code && suppressedCodes.has(e.code)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); return; }
-  if (!modalOpen) return;
+  if (!modalOpen && (e.key !== 'Tab' || !$('tidy-drawer') || $('tidy-drawer').hidden)) return;
   if (e.key === 'Escape') {
     e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); suppressedCodes.add(e.code || 'Escape');
     if (opOpen) closeOperatorModal(false); else { if (takeModalOpen()) dismissTakeModal(); if (preemptModalOpen()) dismissPreemptModal(); }
@@ -626,13 +629,15 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.repeat && (e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === 'Enter')) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); return; }
   if (e.key === 'Tab') {
-    const m = opOpen ? $('op-modal') : preemptModalOpen() ? $('preempt-modal') : $('take-modal');
-    const f = [...m.querySelectorAll('button:not([hidden]):not([disabled]), input:not([hidden]):not([disabled])')].filter((x) => x.offsetParent !== null);
+    const m = opOpen ? $('op-modal') : preemptModalOpen() ? $('preempt-modal') : takeModalOpen() ? $('take-modal') : $('tidy-drawer');
+    const f = [...m.querySelectorAll('button:enabled, input:enabled, select:enabled, summary')].filter((x) => x.offsetParent !== null);
     if (!f.length) return;
     const i = f.indexOf(document.activeElement);
-    if (i < 0) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0]).focus({ preventScroll: true }); }
-    else if (e.shiftKey && i === 0) { e.preventDefault(); f[f.length - 1].focus({ preventScroll: true }); }
-    else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus({ preventScroll: true }); }
+    if (i < 0 || (e.shiftKey ? i === 0 : i === f.length - 1)) {
+      e.preventDefault();
+      // Unlike the operator and lease dialogs, the tidy drawer can exceed the viewport.
+      (e.shiftKey ? f[f.length - 1] : f[0]).focus({ preventScroll: modalOpen });
+    }
   }
 }, true);
 window.addEventListener('keyup', (e) => { if (e.code) { heldCodes.delete(e.code); suppressedCodes.delete(e.code); } }, true);

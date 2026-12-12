@@ -358,7 +358,7 @@ function stopWhenInputsReleased() {
 }
 function handleBackgroundHide() {
   const wizNeedStop = CWZ.controlSnap ? !CWZ.controlSnap.stopped : !!CWZ.running, activeReq = hasActiveCartReq() ? C.cartReq : null;
-  const needStop = !!(wizNeedStop || S.streamActive || C.cartHoldActive || hasRunningStep() || (activeReq && !activeReq.stopPending));
+  const needStop = !!((typeof TIDY !== 'undefined' && tidyCanStop(TIDY.running)) || wizNeedStop || S.streamActive || C.cartHoldActive || hasRunningStep() || (activeReq && !activeReq.stopPending));
   if (activeReq) { activeReq.stopPending = true; activeReq.stopIntent = motionIntentSeq; } if (CWZ.controlSnap) CWZ.controlSnap.stopped = true;
   releaseAll({ sendStop: false }); invalidateControlIntents(); resetPoseMode();
   if (needStop && canSendStop()) api('/api/v1/motion/stop', {}, { quiet: true }).catch(() => {});

@@ -27,10 +27,12 @@ function armUiFromSchema(sc) {
   if (!Array.isArray(lim) || lim.length !== dof || !lim.every((l) => l && Number.isFinite(l.min_position) && Number.isFinite(l.max_position) && l.min_position < l.max_position)) return armUiInvalid('limits');
   // Jaw only with an explicit in-range index, the gripper capability and a travel inside that joint's limits.
   const g = sc.gripper_joint, gp = sc.gripper_policy;
+  const positive = (n) => Number.isFinite(n) && n > 0 ? n : null;
   const travel = gp && Number.isFinite(gp.closed_rad) && Number.isFinite(gp.open_rad) && gp.closed_rad !== gp.open_rad;
   const jaw = Number.isInteger(g) && g >= 0 && g < dof && sc.capabilities?.gripper === true && travel
     && [gp.closed_rad, gp.open_rad].every((x) => x >= lim[g].min_position - 1e-6 && x <= lim[g].max_position + 1e-6)
-    ? Object.freeze({ index: g, closed: gp.closed_rad, open: gp.open_rad }) : null;
+    ? Object.freeze({ index: g, closed: gp.closed_rad, open: gp.open_rad,
+      maxCloseTorqueNm: positive(gp.max_close_torque_nm), holdingTorqueNm: positive(gp.holding_torque_nm) }) : null;
   const ui = sc.ui && typeof sc.ui === 'object' ? sc.ui : {};
   const signs = Array.isArray(ui.jog_sign) && ui.jog_sign.length === dof && ui.jog_sign.every((x) => x === 1 || x === -1) ? ui.jog_sign : null;
   let k = 0;
@@ -166,6 +168,8 @@ function armSendFrame(frame, ctx) {
   if (why) { armRefusal(kind || 'frame', why); return false; }
   if (!S.ws || S.ws.readyState !== 1) return false;
   S.ws.send(JSON.stringify(frame));
+  // Keep the existing preset / servo counters. Other raw inputs must also interrupt automation.
+  if (typeof TIDY !== 'undefined' && TIDY.running && ctx?.tidy !== TIDY.running) tidyEnd('tidy.interrupted');
   return true;
 }
 

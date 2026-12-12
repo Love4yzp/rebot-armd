@@ -367,6 +367,7 @@ function connectDetectionWS() {
       S.detections = parsed;
       S.detSource = 'det_ws';
       S.detLastReceivedAt = performance.now();
+      if (typeof tidyLearnFrame === 'function') tidyLearnFrame(parsed);
     } catch (_) {}
   };
   ws.onclose = () => {

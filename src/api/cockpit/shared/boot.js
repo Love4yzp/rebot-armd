@@ -7,7 +7,6 @@
   const st = store('rebot.step'); setStep(st != null && /^[0-2]$/.test(st) ? Number(st) : 1);
   $('c-rmax').textContent = Math.round(CFG.cart.reachMax * 1000);
 }
-schemaReady = loadSchema();
 loadOwnerDiagnostics();
 fetch('/api/v1/safety/describe', { cache: 'no-store' })
   .then((r) => (r.ok ? r.json() : null))
@@ -21,6 +20,7 @@ loadAuthStatus();
 setInterval(() => { if (S.auth.role === 'operator') { renderOpBadge(); opCheckExpiry(); } }, 10000); // minutes left on the badge, renewal before the end of a flow
 initSandbox();
 connectWS();
+schemaReady = loadSchema();
 connectDetectionWS();
 initDetToggle();
 initVisionMode();
