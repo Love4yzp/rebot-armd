@@ -987,6 +987,7 @@ fn t5_static_no_quintic_cert_symbol_reachable_from_rt_install_paths() {
     let chain_rs = include_str!("../../src/chain.rs");
     let ws_rs = include_str!("../../src/supervisor/workspace.rs");
     let actions_rs = include_str!("../../src/rt_core/requests/actions.rs");
+    let prepare_rs = include_str!("../../src/rt_core/requests/actions/prepare.rs");
     let motion_rs = include_str!("../../src/rt_core/requests/motion.rs");
     let streams_rs = include_str!("../../src/supervisor/streams/mod.rs");
     let tracking_rs = include_str!("../../src/tracking.rs");
@@ -996,6 +997,7 @@ fn t5_static_no_quintic_cert_symbol_reachable_from_rt_install_paths() {
         ("chain.rs", chain_rs),
         ("supervisor/workspace.rs", ws_rs),
         ("requests/actions.rs", actions_rs),
+        ("requests/actions/prepare.rs", prepare_rs),
         ("requests/motion.rs", motion_rs),
         ("streams/mod.rs", streams_rs),
         ("tracking.rs", tracking_rs),
