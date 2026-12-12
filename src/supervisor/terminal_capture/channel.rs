@@ -775,6 +775,36 @@ impl TerminalCaptureChannel {
         });
     }
 
+    /// WS snapshots carry bounded worker diagnostics. Only expand a field that still
+    /// matches its mirror, since reconciliation may already have replaced or cleared it.
+    pub(crate) fn complete_terminal_text_off_rt(&self, action: &mut ActionStatus) {
+        const CAP: usize = 256;
+        // At most three spare bytes if a four-byte code point straddles CAP.
+        let candidate = |field: &Option<String>| {
+            field.as_ref().is_some_and(|s| (CAP - 3..=CAP).contains(&s.len()))
+        };
+        if action.id == 0 || action.is_running()
+            || !(candidate(&action.message) || candidate(&action.durability_warning))
+        {
+            return;
+        }
+        let cache = self.lock_rich_cache();
+        let Some(entry) = cache.iter().rev().find(|entry| entry.id == action.id) else {
+            return;
+        };
+        for (field, mirror) in [
+            (&mut action.message, entry.message.as_deref()),
+            (&mut action.durability_warning, entry.durability_warning.as_deref()),
+        ] {
+            if let (Some(text), Some(full)) = (field, mirror) {
+                let prefix = BoundedText::<CAP>::new(full);
+                if prefix.is_truncated() && !text.is_empty() && text == prefix.as_str() {
+                    text.push_str(&full[text.len()..]);
+                }
+            }
+        }
+    }
+
     fn take_rich_entry(&self, action_id: u64) -> Option<CachedRichEntry> {
         let cache = self.lock_rich_cache();
         cache.iter().find(|e| e.id == action_id).cloned()

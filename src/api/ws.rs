@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 
 // ws leaf modules (armd 1.6 RT-core foundation)
 mod boot;
+mod terminal_text;
 mod lease;
 mod wire_epoch;
 use wire_epoch::enforce_monotonic_epoch;
@@ -818,7 +819,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
         let _ = supervisor.attach_ws_reply_sink(
             conn_id,
             Arc::new(move |client: crate::rt_core::broker::ClientId, reply: crate::rt_core::broker::Reply| {
-                use crate::rt_core::broker::{DeliveryDecision, Outcome, Reply};
+                use crate::rt_core::broker::{DeliveryDecision, Reply};
                 if client.0 != conn_id || sink_tracker.is_socket_closed() {
                     return DeliveryDecision::Abandoned;
                 }
@@ -882,48 +883,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 let Some(snap) = latest_snap else {
                                     return DeliveryDecision::Backpressured;
                                 };
-                                let base = snap.obs.clone();
-                                let status = base
-                                    .action
-                                    .as_ref()
-                                    .filter(|a| a.id == action.0 && !a.is_running())
-                                    .cloned()
-                                    .or_else(|| {
-                                        base.previous_action
-                                            .as_ref()
-                                            .filter(|a| a.id == action.0 && !a.is_running())
-                                            .cloned()
-                                    })
-                                    .unwrap_or_else(|| {
-                                        let mut s = crate::motion::ActionStatus::blank();
-                                        s.id = action.0;
-                                        s.state = crate::model::HolderLabel::new(match outcome {
-                                            Outcome::Completed => "done",
-                                            Outcome::Cancelled(_)
-                                            | Outcome::Superseded
-                                            | Outcome::Stopped => "cancelled",
-                                            Outcome::Failed(_) => "failed",
-                                        });
-                                        s.code = match outcome {
-                                            Outcome::Completed => None,
-                                            Outcome::Cancelled(code) | Outcome::Failed(code) => {
-                                                Some(crate::model::HolderLabel::new(code))
-                                            }
-                                            Outcome::Superseded => {
-                                                Some(crate::model::HolderLabel::new("SUPERSEDED"))
-                                            }
-                                            Outcome::Stopped => {
-                                                Some(crate::model::HolderLabel::new("STOPPED"))
-                                            }
-                                        };
-                                        s.progress = if matches!(outcome, Outcome::Completed) {
-                                            1.0
-                                        } else {
-                                            0.0
-                                        };
-                                        s.finished_at = Some(base.timestamp);
-                                        s
-                                    });
+                                let mut base = snap.obs.clone();
+                                let status = terminal_text::owner_fallback(&sink_sup, &mut base, action.0, outcome);
                                 (base, status)
                             }
                         };
@@ -1278,7 +1239,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             if !rate.due(last_sent, stamp) { continue; }
                             last_sent = Some(stamp);
                         }
-                        writer_ack_tracker.redact_obs(&mut obs);
+                        terminal_text::prepare_telemetry(&writer_supervisor, &writer_ack_tracker, &mut obs);
                         writer_supervisor.stamp_motor_settings_publish_age(&mut obs);
                         writer_supervisor.attach_tool_io_off_rt(&mut obs);
                         writer_supervisor.hub().kin_model().filter_sampled(

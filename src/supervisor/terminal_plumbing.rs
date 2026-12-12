@@ -1182,6 +1182,10 @@ impl ArmSupervisor {
         self.terminals.lookup_finished_entry(action_id)
     }
 
+    pub(crate) fn complete_terminal_text_off_rt(&self, action: &mut ActionStatus) {
+        self.terminal_capture_channel.complete_terminal_text_off_rt(action);
+    }
+
     /// True if any captured terminal record is still in-flight in `TerminalCaptureChannel`.
     #[inline]
     pub(crate) fn terminal_capture_has_inflight(&self) -> bool {
