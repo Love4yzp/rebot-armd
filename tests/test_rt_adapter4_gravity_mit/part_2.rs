@@ -668,13 +668,17 @@ async fn dual_owner_mit_expiry_recovery_and_rule_a_prime_parity() {
         let arm_ack = ws_rpc(&mut ws, 1, gen, epoch, "/api/v1/torque", json!({"enable": true})).await;
         assert_eq!(arm_ack["type"], "command_ack", "{owner:?}: {arm_ack}");
         let dl = Instant::now() + Duration::from_secs(3);
-        while rig.bus.with(|s| s.motors[3].ctrl_mode() != damiao::CTRL_MODE_MIT) {
-            assert!(Instant::now() < dl);
+        loop {
+            let active = rig.bus.with(|s| {
+                s.motors[3].ctrl_mode() == damiao::CTRL_MODE_MIT
+                    && matches!(s.motors[3].last_cmd, Some(mit_support::MotorCmd::Mit { .. }))
+            });
+            assert!(Instant::now() < dl, "{owner:?}: timed out waiting for active MIT tracking on J4");
+            if active {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        // Let the causal post-write ModeSwitch confirmation settle into active MIT tracking
-        // before injecting a runtime J4 bus stall.
-        tokio::time::sleep(Duration::from_millis(80)).await;
 
         induce_j4_mit_expiry_fault(&rig, owner).await;
         // Wait past MIT_TRIP_HOLDOFF_MIN (250 ms) so clear_fault is past the MIT quiet period,
@@ -704,6 +708,11 @@ async fn dual_owner_mit_expiry_recovery_and_rule_a_prime_parity() {
         assert!(
             drop_code == "TORQUE_OFF_WOULD_DROP" || drop_msg.contains("resting pose"),
             "{owner:?}: Rule A′ must refuse MIT recovery away from rest pose, got {rej_drop}"
+        );
+        assert_eq!(
+            rej_drop["reason"].as_str(),
+            Some("outside_rest_pose"),
+            "{owner:?}: raised-pose recovery must be refused based on position: {rej_drop}"
         );
         let disables_away = rig.bus.with(|s| {
             s.tx_log.iter().filter(|f| f.data == damiao::CMD_DISABLE).count()
