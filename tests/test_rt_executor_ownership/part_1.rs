@@ -9,7 +9,7 @@ static ALLOC: armd::diagnostics::alloc::TimedAlloc = armd::diagnostics::alloc::T
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -1330,57 +1330,6 @@ fn single_budgeted_rx_pass_and_zero_rx_torque_begin_and_unsupported_serial() {
 // 6. Release clock across overruns (`skipped_releases`) and sub-release wakes
 // ============================================================================
 
-/// Deterministic scripted clock gating executor sleeps to an explicit virtual time ceiling
-/// (`limit_ns`) so release cadence, overruns, and sub-release wakes execute identically under
-/// arbitrary host CPU scheduling load.
-struct ScriptedExecutorClock {
-    base: Instant,
-    state: Mutex<ScriptedClockState>,
-    cv: Condvar,
-}
-
-struct ScriptedClockState {
-    now_ns: u64,
-    limit_ns: u64,
-    waiting_for_ns: Option<u64>,
-}
-
-impl ScriptedExecutorClock {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            base: Instant::now(),
-            state: Mutex::new(ScriptedClockState {
-                now_ns: 0,
-                limit_ns: 0,
-                waiting_for_ns: None,
-            }),
-            cv: Condvar::new(),
-        })
-    }
-
-    fn advance_limit_to(&self, limit_ns: u64) {
-        let mut s = self.state.lock().unwrap();
-        if limit_ns > s.limit_ns {
-            s.limit_ns = limit_ns;
-        }
-        self.cv.notify_all();
-    }
-
-    fn wait_until_parked_at(&self, target_ns: u64, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        let mut s = self.state.lock().unwrap();
-        while s.waiting_for_ns != Some(target_ns) {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !rem.is_zero(),
-                "timed out waiting for scripted executor clock to park at {} ms (now={} ms, limit={} ms, waiting_for={:?})",
-                target_ns / 1_000_000,
-                s.now_ns / 1_000_000,
-                s.limit_ns / 1_000_000,
-                s.waiting_for_ns.map(|ns| ns / 1_000_000)
-            );
-            let (next, _) = self.cv.wait_timeout(s, rem).unwrap();
-            s = next;
-        }
-    }
-}
+#[path = "../mit_support/scripted_clock.rs"]
+mod scripted_clock;
+use scripted_clock::ScriptedClock;

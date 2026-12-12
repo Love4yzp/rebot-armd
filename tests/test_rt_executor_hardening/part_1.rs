@@ -447,8 +447,14 @@ fn safety_multi_slot_off_thread_reclaim_preserves_consecutive_faults_and_fails_c
 // 4. PositionLead enable completion on a sub-release wake: 0 alloc / 0 free
 // ============================================================================
 
+#[path = "../mit_support/scripted_clock.rs"]
+mod scripted_clock;
+use scripted_clock::ScriptedClock;
+use armd::rt_core::executor::ExecutorClock;
+
 struct DelayedWakeDriver {
     dof: usize,
+    clock: Arc<ScriptedClock>,
     confirm_delay: Duration,
     states: Vec<JointState>,
     enabled: bool,
@@ -456,9 +462,10 @@ struct DelayedWakeDriver {
 }
 
 impl DelayedWakeDriver {
-    fn new(dof: usize, confirm_delay: Duration) -> Self {
+    fn new(dof: usize, clock: Arc<ScriptedClock>, confirm_delay: Duration) -> Self {
         Self {
             dof,
+            clock,
             confirm_delay,
             states: vec![
                 JointState { position: 0.0, velocity: 0.0, torque: 0.0, temperature: 30.0 };
@@ -507,7 +514,7 @@ impl ArmDriver for DelayedWakeDriver {
         Ok(())
     }
     fn begin_torque(&mut self, enabled: bool) -> Result<TorqueProgress, ArmDriverError> {
-        let ready_at = Instant::now() + self.confirm_delay;
+        let ready_at = self.clock.now() + self.confirm_delay;
         self.pending = Some((enabled, ready_at));
         Ok(TorqueProgress::Pending { wake: ready_at })
     }
@@ -518,7 +525,7 @@ impl ArmDriver for DelayedWakeDriver {
         let Some((enabled, ready_at)) = self.pending else {
             return Err(ArmDriverError::Protocol("no transition".into()));
         };
-        if Instant::now() >= ready_at {
+        if self.clock.now() >= ready_at {
             self.pending = None;
             self.enabled = enabled;
             Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
@@ -531,6 +538,7 @@ impl ArmDriver for DelayedWakeDriver {
     }
     fn torque_transition_pending(&self) -> bool { self.pending.is_some() }
     fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
+    fn clock_now(&self) -> Instant { self.clock.now() }
     fn is_feedback_valid(&self) -> bool { true }
     fn is_enabled(&self) -> bool { self.enabled }
     fn fresh_joint_positions_into(&self, joints: &[usize], max_age: Duration, out: &mut [f32]) -> bool {
@@ -551,8 +559,8 @@ impl ArmDriver for DelayedWakeDriver {
     fn feedback_all_within(&self, dof: usize, _: Duration) -> bool { dof == self.dof }
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) { out.clear(); out.resize(self.dof, Some(Duration::from_millis(1))); }
     fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) { out.clear(); out.resize(self.dof, Some(1)); }
-    fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.resize(self.dof, Some(Instant::now())); }
-    fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.resize(self.dof, Some(Instant::now())); }
+    fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.resize(self.dof, Some(self.clock.now())); }
+    fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.resize(self.dof, Some(self.clock.now())); }
     fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); }
     fn feedback_queue_bounds_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); }
     fn motor_status_into(&self, out: &mut Vec<u8>) -> bool { out.clear(); out.resize(self.dof, u8::from(self.enabled)); true }
@@ -568,35 +576,41 @@ async fn position_lead_enable_completion_on_sub_release_wake_does_zero_allocs() 
     jt.enabled = true; // PositionLead on all 6 arm joints (no MIT joints -> admitted by RT gate!)
     cfg.joint_tracking = Some(jt);
 
-    let drv = DelayedWakeDriver::new(7, Duration::from_millis(14));
+    const PERIOD_NS: u64 = 10_000_000;
+    const CONFIRM_NS: u64 = 14_000_000;
+    let clock = ScriptedClock::new();
+    let drv = DelayedWakeDriver::new(7, clock.clone(), Duration::from_nanos(CONFIRM_NS));
     let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
     sup.register_ws_connection(1).await.unwrap();
-    let mut exec_cfg = ExecutorConfig::for_tests(Duration::from_millis(10));
+    let mut exec_cfg = ExecutorConfig::for_tests(Duration::from_nanos(PERIOD_NS));
     exec_cfg.alloc_timing = true;
-    let handle = sup.start_executor(exec_cfg).await.expect("PositionLead profile admitted");
-    wait_until_async(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 4).await;
+    let hooks = PersistTestHooks { clock: Some(clock.clone()), ..Default::default() };
+    let handle = sup.start_executor_with_hooks(exec_cfg, hooks).await.expect("PositionLead profile admitted");
+    clock.advance_and_park(4 * PERIOD_NS, 5 * PERIOD_NS, Duration::from_secs(1));
+    assert_eq!(handle.stats().steps.load(Ordering::Relaxed), 4);
 
-    // Cycle 1: enable completes on sub-release wake (`TrackingRuntime::seed()` + `arm_joints()`).
-    let r1 = submit_broker_transition(&handle, 1, TransitionOp::TorqueOn);
-    assert_eq!(wait_broker_terminal(&handle, r1, Duration::from_secs(2)), Outcome::Completed);
-    assert!(handle.stats().wakes.load(Ordering::Relaxed) >= 1, "expected >= 1 real sub-release wake");
-    assert_eq!(
-        handle.stats().wake_alloc_calls.load(Ordering::Relaxed),
-        0,
-        "PositionLead enable completion wake must perform 0 alloc/free"
-    );
-
-    // Cycle 2: disable (`invalidate()` parks spare buffers) -> re-enable (`seed()` reuses spares) -> STILL 0!
-    let r2 = submit_broker_transition(&handle, 2, TransitionOp::TorqueOff);
-    assert_eq!(wait_broker_terminal(&handle, r2, Duration::from_secs(2)), Outcome::Completed);
-    let r3 = submit_broker_transition(&handle, 3, TransitionOp::TorqueOn);
-    assert_eq!(wait_broker_terminal(&handle, r3, Duration::from_secs(2)), Outcome::Completed);
-    assert_eq!(
-        handle.stats().wake_alloc_calls.load(Ordering::Relaxed),
-        0,
-        "PositionLead disable -> re-enable wake cycle must perform 0 alloc/free"
-    );
+    // Enable, invalidate the tracking buffers, then re-enable and reuse them. Stop
+    // at each 14 ms confirmation before a periodic release can complete it instead.
+    let ops = [TransitionOp::TorqueOn, TransitionOp::TorqueOff, TransitionOp::TorqueOn];
+    for (index, op) in ops.into_iter().enumerate() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let wakes = handle.stats().completed_wakes.load(Ordering::Acquire);
+        let authority = sup.hub().latest().unwrap().owner.authority_at(clock.now());
+        let req = handle.broker().lock().unwrap().submit(
+            ClientId(1), index as u64 + 1, authority,
+            clock.now() + Duration::from_secs(5), Submit::Transition(op),
+        ).unwrap();
+        let release = (5 + 2 * index as u64) * PERIOD_NS;
+        let wake = release + CONFIRM_NS;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        clock.advance_and_park(wake, release + 2 * PERIOD_NS, remaining());
+        assert_eq!(wait_broker_terminal(&handle, req, remaining()), Outcome::Completed);
+        assert!(Instant::now() < deadline, "transition {req:?} exceeded the test deadline");
+        assert_eq!(clock.now_ns(), wake, "missing sub-release wake for {req:?}");
+        assert_eq!(handle.stats().completed_wakes.load(Ordering::Acquire), wakes + 1);
+        assert_eq!(handle.stats().wake_alloc_calls.load(Ordering::Relaxed), 0, "{req:?}");
+    }
     handle.stop_and_join();
 }
 

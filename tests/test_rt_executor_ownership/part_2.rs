@@ -1,52 +1,6 @@
-
-impl ExecutorClock for ScriptedExecutorClock {
-    fn now(&self) -> Instant {
-        let ns = self.state.lock().unwrap().now_ns;
-        self.base + Duration::from_nanos(ns)
-    }
-
-    fn now_ns(&self) -> u64 {
-        self.state.lock().unwrap().now_ns
-    }
-
-    fn sleep_until_ns(&self, target_ns: u64, stop: &AtomicBool) -> bool {
-        let mut s = self.state.lock().unwrap();
-        if s.now_ns >= target_ns {
-            self.cv.notify_all();
-            return false;
-        }
-        while !stop.load(Ordering::Acquire) && s.now_ns < target_ns && s.limit_ns < target_ns {
-            s.waiting_for_ns = Some(target_ns);
-            self.cv.notify_all();
-            s = self.cv.wait(s).unwrap();
-        }
-        s.waiting_for_ns = None;
-        if !stop.load(Ordering::Acquire) && s.now_ns < target_ns {
-            s.now_ns = target_ns;
-        }
-        self.cv.notify_all();
-        true
-    }
-
-    fn sleep(&self, dur: Duration, stop: &AtomicBool) {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let mut s = self.state.lock().unwrap();
-        let add_ns = dur.as_nanos().min(u128::from(u64::MAX)) as u64;
-        s.now_ns = s.now_ns.saturating_add(add_ns);
-        self.cv.notify_all();
-    }
-
-    fn wake(&self) {
-        let _guard = self.state.lock().unwrap();
-        self.cv.notify_all();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn release_clock_tracks_skipped_releases_and_preserves_real_dt_across_wakes() {
-    let clock = ScriptedExecutorClock::new();
+    let clock = ScriptedClock::new();
     let (drv, ..) = ThreadAuditDriver::new(7);
     let drv = drv.with_clock(clock.clone());
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
@@ -64,16 +18,14 @@ async fn release_clock_tracks_skipped_releases_and_preserves_real_dt_across_wake
         .unwrap();
 
     // Let 2 clean releases run (10ms, 20ms), then inject a 45ms overrun (> 4 periods) on release 3.
-    clock.advance_limit_to(20_000_000);
-    clock.wait_until_parked_at(30_000_000, Duration::from_secs(2));
+    clock.advance_and_park(20_000_000, 30_000_000, Duration::from_secs(2));
     assert_eq!(handle.stats().steps.load(Ordering::Relaxed), 2);
 
     *delay.lock().unwrap() = Some(Duration::from_millis(45));
     let steps_before = handle.stats().steps.load(Ordering::Relaxed);
     // Release 3 starts at 30ms and overruns by 45ms -> ends at 75ms; release 4 runs immediately at
     // 75ms (skipping 40/50/60/70 -> skipped = 3, dt = 45ms), then 80ms, 90ms, 100ms realign on grid.
-    clock.advance_limit_to(100_000_000);
-    clock.wait_until_parked_at(110_000_000, Duration::from_secs(2));
+    clock.advance_and_park(100_000_000, 110_000_000, Duration::from_secs(2));
     assert!(handle.stats().steps.load(Ordering::Relaxed) >= steps_before + 3);
 
     let skipped = handle.stats().skipped_releases.load(Ordering::Relaxed);
@@ -85,21 +37,9 @@ async fn release_clock_tracks_skipped_releases_and_preserves_real_dt_across_wake
         samples.iter().map(|s| s.period_us).collect::<Vec<_>>()
     );
 
-    // Obtain current broker authority without racing the parked executor thread, then park
-    // cleanly at the next release boundary before submitting `TorqueOn`.
-    let snap_task = tokio::task::spawn_blocking({
-        let h = handle.clone();
-        move || h.planning_snapshot().unwrap()
-    });
-    let mut limit_ns = 110_000_000u64;
-    let snap = loop {
-        clock.advance_limit_to(limit_ns);
-        clock.wait_until_parked_at(limit_ns + 10_000_000, Duration::from_secs(2));
-        if snap_task.is_finished() {
-            break snap_task.await.unwrap();
-        }
-        limit_ns += 10_000_000;
-    };
+    // The executor is parked after publishing the 100 ms release. Read its authority
+    // directly instead of issuing a maintenance request that needs another release.
+    let authority = sup.hub().latest().unwrap().owner.authority_at(clock.now());
 
     // Sub-release torque confirmation wake (confirm_delay = 14ms on a 10ms period -> committed at
     // Release N with wake at N + 14ms -> fires 4ms into Release N+1 as a genuine sub-release wake!)
@@ -110,13 +50,14 @@ async fn release_clock_tracks_skipped_releases_and_preserves_real_dt_across_wake
     let req = {
         let deadline = clock.now() + Duration::from_secs(5);
         let mut b = handle.broker().lock().unwrap();
-        b.submit(ClientId(1), 1, snap.authority, deadline, Submit::Transition(TransitionOp::TorqueOn))
+        b.submit(ClientId(1), 1, authority, deadline, Submit::Transition(TransitionOp::TorqueOn))
             .unwrap()
     };
     // Advance 5 releases (+50ms): commit, poll + sub-release wake (+14ms), and 3 post-wake releases.
-    clock.advance_limit_to(limit_ns + 50_000_000);
-    assert_eq!(wait_broker_terminal(&handle, req, Duration::from_secs(2)), Outcome::Completed);
-    clock.wait_until_parked_at(limit_ns + 60_000_000, Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    clock.advance_and_park(150_000_000, 160_000_000, Duration::from_secs(2));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    assert_eq!(wait_broker_terminal(&handle, req, remaining), Outcome::Completed);
     let wakes_after = handle.stats().wakes.load(Ordering::Relaxed);
     assert!(
         wakes_after > wakes_before,

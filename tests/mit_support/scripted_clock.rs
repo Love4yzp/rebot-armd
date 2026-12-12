@@ -47,6 +47,7 @@ impl ScriptedClock {
         state.now_ns = now;
     }
 
+    #[allow(dead_code)]
     pub fn run_steps(&self, period_ns: u64, steps: u64) {
         self.run_steps_until(period_ns, steps, || false);
     }
@@ -57,7 +58,7 @@ impl ScriptedClock {
         let mut s = self.state.lock().unwrap();
         let target = s.limit_ns + period_ns * steps;
         s.limit_ns = target;
-        self.wait_for_park(s, target + period_ns, finished);
+        self.wait_for_park(s, target + period_ns, Duration::from_secs(5), finished);
     }
 
     /// Grant the entire release, including intra-release transition wakeups.
@@ -76,26 +77,33 @@ impl ScriptedClock {
         let mut s = self.state.lock().unwrap();
         let next = (s.limit_ns / period_ns + steps + 1) * period_ns;
         s.limit_ns = next - 1;
-        self.wait_for_park(s, next, finished);
+        self.wait_for_park(s, next, Duration::from_secs(5), finished);
+    }
+
+    /// Advance up to an absolute deadline, then wait for the next scheduled sleep.
+    #[allow(dead_code)]
+    pub fn advance_and_park(&self, limit_ns: u64, next_ns: u64, timeout: Duration) {
+        let mut s = self.state.lock().unwrap();
+        s.limit_ns = s.limit_ns.max(limit_ns);
+        self.wait_for_park(s, next_ns, timeout, || false);
     }
 
     fn wait_for_park(
         &self,
         mut s: std::sync::MutexGuard<'_, ClockState>,
         expect_park: u64,
+        timeout: Duration,
         finished: impl Fn() -> bool,
     ) {
         self.cv.notify_all();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
         while s.waiting_for_ns != Some(expect_park) && !finished() {
             let rem = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !rem.is_zero(),
-                "timed out waiting for scripted clock park at {expect_park} ns (now={}, limit={}, wait={:?})",
-                s.now_ns,
-                s.limit_ns,
-                s.waiting_for_ns
-            );
+            if rem.is_zero() {
+                let (now, limit, waiting) = (s.now_ns, s.limit_ns, s.waiting_for_ns);
+                drop(s); // Cleanup wakes the executor through the same mutex.
+                panic!("timed out waiting for park at {expect_park} ns (now={now}, limit={limit}, wait={waiting:?})");
+            }
             let (next, _) = self.cv.wait_timeout(s, rem.min(Duration::from_millis(2))).unwrap();
             s = next;
         }
