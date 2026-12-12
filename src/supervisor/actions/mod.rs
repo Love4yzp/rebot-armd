@@ -7,3 +7,6 @@ mod lifecycle;
 mod macros;
 
 use super::{DeferredActionDone, DeferredCompletionTarget};
+
+#[cfg(test)]
+mod admission_tests;
