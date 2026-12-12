@@ -254,6 +254,7 @@ int ArucoStage::run(const uint8_t* rgb, int width, int height, int stride, std::
         m.r_deg[1] = pitch * 180.0 / M_PI;
         m.r_deg[2] = yaw * 180.0 / M_PI;
         m.error = err;
+        m.pose = pose_enabled_;
         out.push_back(m);
 
         matd_destroy(pose.R);

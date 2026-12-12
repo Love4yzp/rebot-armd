@@ -81,6 +81,9 @@ struct MarkerOut {
     double t[3] = {0, 0, 0};
     double r_deg[3] = {0, 0, 0};
     double error = 0;
+    /** Pose valid: the intrinsics' calibration orientation is the image's (else `"pose": null`;
+     *  corners stay for a recalibration). */
+    bool pose = true;
 };
 
 /** Markers JSON array (aruco-detector field set); pixel coordinates multiplied by scale. */
@@ -94,7 +97,10 @@ constexpr size_t kMaxWsFrameBytes = 16384;
  * (header, boxes, labels, mode, markers, contours) stays within `max_frame_bytes`.
  */
 size_t ws_contours_budget(Mode mode, const std::vector<DetBox>& dets, const std::string& display_markers_json,
-                          size_t max_frame_bytes = kMaxWsFrameBytes) noexcept;
+                          size_t max_frame_bytes = kMaxWsFrameBytes, size_t provenance_bytes = 0) noexcept;
+
+/** Bytes `debug_extra` adds for `instance_id` / `frame_seq` (0 without an instance). */
+size_t ws_provenance_bytes(const std::string& instance_id) noexcept;
 
 /**
  * Contours JSON array aligned 1-to-1 with `dets`: each entry is `[[x,y],...]` normalised to
@@ -107,9 +113,11 @@ std::string contours_json(const std::vector<DetBox>& dets, const ContentRect& re
 
 /**
  * Extra members for the debug /results envelope: "mode":"...","markers":[...] (display pixels),
- * and optionally "contours":[...] (normalised to the visible image) when non-empty.
+ * optionally "contours":[...] (normalised to the visible image) when non-empty, and, with an
+ * `instance_id`, the frame's "instance_id":"...","frame_seq":N (camera generation, amendment 10).
  */
-std::string debug_extra(Mode mode, const std::string& display_markers_json, const std::string& contours_json = {});
+std::string debug_extra(Mode mode, const std::string& display_markers_json, const std::string& contours_json = {},
+                        const std::string& instance_id = {}, uint64_t frame_seq = 0);
 
 }  // namespace rv
 

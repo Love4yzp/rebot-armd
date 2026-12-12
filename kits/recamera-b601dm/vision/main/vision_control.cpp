@@ -2,6 +2,7 @@
 // (commit 9af8118, Apache-2.0): modes, per-request pipelines, subscriptions, combined result
 // envelope.
 #include "vision_control.h"
+#include "camera_orient.h"
 
 #include <algorithm>
 #include <chrono>
@@ -954,10 +955,10 @@ static void put_models(nlohmann::json& j, const VisionControl& ctl, const ModelS
 /** GET /api/calibration/intrinsics body without api_version (also /api/mode "intrinsics"). */
 static nlohmann::json intrinsics_json(const IntrinsicsState& s) {
     const aruco::CameraModel& c = s.in.cam;
-    return {{"fx", c.fx}, {"fy", c.fy}, {"cx", c.cx}, {"cy", c.cy}, {"k1", c.k1}, {"k2", c.k2},
+    nlohmann::json j = {{"fx", c.fx}, {"fy", c.fy}, {"cx", c.cx}, {"cy", c.cy}, {"k1", c.k1}, {"k2", c.k2},
             {"p1", c.p1}, {"p2", c.p2}, {"k3", c.k3}, {"width", kIntrinsicsWidth}, {"height", kIntrinsicsHeight},
-            {"marker_size", s.in.marker_size}, {"revision", s.revision},
-            {"overridden_by_cli", s.overridden_by_cli}, {"config_path", s.config_path}};
+            {"marker_size", s.in.marker_size}, {"capture_rotation_deg", s.in.capture_rotation_deg}, {"revision", s.revision},
+            {"overridden_by_cli", s.overridden_by_cli}, {"config_path", s.config_path}}; if (s.in.capture_rotation_deg < 0) j.erase("capture_rotation_deg"); return j;  // unstamped: no key (fix8 6)
 }
 
 static std::string intrinsics_body(const VisionControl& ctl) {
@@ -975,11 +976,10 @@ static HttpReply put_intrinsics(VisionControl& ctl, const std::string& body, Req
     Intrinsics in;
     uint64_t expected = 0;
     std::string field, message;
-    if (!parse_intrinsics_put(body, ctl.intrinsics().in, in, expected, field, message)) {
-        nlohmann::json e = {{"api_version", kApiVersion}, {"error", "INVALID_FIELD"}, {"message", message}};
-        e["field"] = field.empty() ? nlohmann::json(nullptr) : nlohmann::json(field);
-        return {400, e.dump()};
-    }
+    if (!parse_intrinsics_put(body, ctl.intrinsics().in, in, expected, field, message))
+        return {400, nlohmann::json{{"api_version", kApiVersion}, {"error", "INVALID_FIELD"}, {"message", message}, {"field", field.empty() ? nlohmann::json(nullptr) : nlohmann::json(field)}}.dump()};
+    if (!in.expected_instance.empty() && in.expected_instance != ctl.instance_id())  // a write meant for another process
+        return {409, nlohmann::json{{"api_version", kApiVersion}, {"error", "INSTANCE_CHANGED"}, {"instance_id", ctl.instance_id()}}.dump()};
     uint64_t revision = 0;
     std::string error;
     switch (ctl.put_intrinsics(in, expected, revision, error)) {
@@ -1054,13 +1054,12 @@ static std::string status_json(const VisionControl& ctl, uint64_t now_ms = 0, Re
         {"mask_focus", ctl.get_mask_focus(now, mf) ? mask_focus_json(mf, now) : nullptr},
     };
     put_models(j, ctl, ms);
+    if (orientation_feature_on()) put_camera_orientation(j);  // feature off: the status of before 1.6.8 (fix8 6)
     j["intrinsics"] = intrinsics_json(ctl.intrinsics());
     return j.dump();
 }
 
-static std::string mode_body(const VisionControl& ctl, uint64_t now_ms = 0, RequestPeer peer = {}) {
-    return status_json(ctl, now_ms, peer);
-}
+static std::string mode_body(const VisionControl& ctl, uint64_t now_ms, RequestPeer peer) { return status_json(ctl, now_ms, peer); }
 
 static bool query_param(const std::string& query, const std::string& key, std::string& value) {
     size_t pos = 0;
@@ -1102,7 +1101,7 @@ static void put_result(std::ostringstream& s, const VisionResult& r, const std::
     const uint64_t now = now_ms == 0 ? get_unix_ms() : now_ms;
     const long long age = static_cast<long long>(now) - static_cast<long long>(r.ts_ms);
     s << std::fixed << ",\"instance_id\":" << nlohmann::json(r.instance_id).dump()
-      << ",\"mode\":\"" << mode_name(r.mode) << "\",\"frame_id\":" << r.frame_id
+      << ",\"mode\":\"" << mode_name(r.mode) << "\",\"frame_id\":" << r.frame_id << (orientation_feature_on() ? ",\"frame_seq\":" + std::to_string(r.frame_seq) : std::string())
       << ",\"ts_ms\":" << r.ts_ms << ",\"age_ms\":" << (age < 0 ? 0 : age) << ",\"inference_time_ms\":"
       << std::setprecision(1) << r.inference_ms << ",\"width\":" << r.width << ",\"height\":" << r.height
       << ",\"pipelines\":{\"yolo\":{\"ran\":" << (r.ran_yolo ? "true" : "false") << ",\"ms\":" << r.yolo_ms;

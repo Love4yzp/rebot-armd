@@ -31,11 +31,16 @@ macro_rules! calib_entry {
 pub(super) const ENTRIES: &[DispatchEntry] = &[
     calib_entry!("/api/v1/calibration/apply"),
     calib_entry!("/api/v1/calibration/restore"),
+    calib_entry!(RETIRE_PATH),
     calib_entry!(crate::motor_zero::PATH),
     calib_entry!(crate::motor_zero::RESTORE_PATH),
     calib_entry!(crate::mit::TIMEOUT_PATH),
     calib_entry!(crate::mit::QUALIFICATION_PATH),
 ];
+
+/// Retire the camera calibration (CO-D4): archive it and reset to the profile (a restore of a
+/// staged target, so the restore transaction archives the current calibration first).
+pub(crate) const RETIRE_PATH: &str = "/api/v1/calibration/retire";
 
 /// Returns true if `path` is one of the WS calibration / motor-zero / joint-zero / MIT endpoints.
 pub(super) fn is_calibration_path(path: &str) -> bool {
@@ -134,6 +139,11 @@ pub(super) async fn handle_executor_calibration_ws(
     ack_tx: &mpsc::Sender<Value>,
     worker_tasks: &ConnectionTasks,
 ) -> Option<Value> {
+    // retire belongs to the camera orientation feature: unknown without it, like its REST routes
+    if path == RETIRE_PATH && !crate::camera_orientation::enabled() {
+        return Some(calibration_reject(&request_id, &crate::calibration::CalibError::new(404, "UNSUPPORTED",
+            "/api/v1/calibration/retire needs the camera orientation feature (ARMD_CAMERA_ORIENTATION=on)")));
+    }
     // Preserve `stamp.stop_gen` captured once at WS ingress (`ws.rs:2462`) so a Stop arriving
     // while this command was queued is never overtaken.
     stamp.connection_id = conn_id;
@@ -439,7 +449,9 @@ pub(super) async fn handle_executor_calibration_ws(
         return None;
     }
 
-    // `/api/v1/calibration/restore`
+    // `/api/v1/calibration/restore` (and retire: a restore of the staged retired calibration,
+    // staged inside the spawned job so this handler's future stays small)
+    let retire = path == RETIRE_PATH;
     if !body.is_object() {
         return Some(calibration_reject(
             &request_id,
@@ -450,6 +462,7 @@ pub(super) async fn handle_executor_calibration_ws(
             ),
         ));
     }
+    if !retire { if let Err(e) = crate::calibration::refuse_retire_staging(&body) { return Some(calibration_reject(&request_id, &e)); } }
     let txn_id = crate::rt_core::requests::config::next_calibration_txn_id();
     let pre_guard = crate::calibration::ExecutorTxnGuard::new(recv_supervisor.clone(), txn_id);
     match recv_supervisor
@@ -491,14 +504,12 @@ pub(super) async fn handle_executor_calibration_ws(
     let (sup, calib, tx) = (recv_supervisor.clone(), recv_calib.clone(), ack_tx.clone());
     let req_id_job = request_id.clone();
     let job = tokio::spawn(async move {
-        match crate::calibration::restore_executor_with_guard(
-            &sup,
-            &calib,
-            &body,
-            auth,
-            Some(pre_guard),
-        )
-        .await
+        let r = if retire {
+            Box::pin(crate::calibration::retire_executor_with_guard(&sup, &calib, auth, pre_guard)).await
+        } else {
+            crate::calibration::restore_executor_with_guard(&sup, &calib, &body, auth, Some(pre_guard)).await
+        };
+        match r
         {
             Ok(v) => fields_ack(&req_id_job, v),
             Err(e) => calibration_reject(&req_id_job, &e),

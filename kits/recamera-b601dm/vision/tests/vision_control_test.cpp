@@ -499,7 +499,14 @@ static void test_result_json() {
     json extra = json::parse("{" + debug_extra(Mode::Both, markers_json({m}, 2, 2)) + "}");
     CHECK(extra["mode"] == "both" && extra["markers"].size() == 1 && !extra.contains("contours"));
     extra = json::parse("{" + debug_extra(Mode::Yolo, "") + "}");
-    CHECK(extra["markers"].empty() && !extra.contains("contours"));
+    CHECK(extra["markers"].empty() && !extra.contains("contours") && !extra.contains("instance_id"));
+    // fix8 3: the frame's camera generation, inside the byte budget
+    const std::string inst = "rv-0123456789abcdef";
+    const std::string with_gen = debug_extra(Mode::Yolo, "", "", inst, 4242);
+    extra = json::parse("{" + with_gen + "}");
+    CHECK(extra["instance_id"] == inst && extra["frame_seq"] == 4242);
+    CHECK(with_gen.size() - debug_extra(Mode::Yolo, "").size() <= ws_provenance_bytes(inst) && ws_provenance_bytes("") == 0);
+    CHECK(ws_contours_budget(Mode::Yolo, {}, "", 1000, ws_provenance_bytes(inst)) + ws_provenance_bytes(inst) == ws_contours_budget(Mode::Yolo, {}, "", 1000));
 
     // WS contours: aligned with detections, normalised to content rect, null for objects without a mask,
     // capped at kMaxContourVertices per object and bounded to the frame size budget.
@@ -760,6 +767,24 @@ static void test_owned_delete() {
     json k = req(c, "POST", "/api/subscribe", R"({"client":"armd-mview-9","pipelines":[],"ttl_ms":5000})", &st);
     json ka = req(c, "POST", "/api/subscribe/" + k["id"].get<std::string>() + "/keepalive", "{}", &st);
     CHECK(st == 200 && ka["instance_id"] == "rv-a");
+    // PUT intrinsics meant for another rebot-vision process is refused (fix7 3); this one's passes parse
+    const std::string put = R"({"fx":820,"fy":818,"cx":331,"cy":170.5,"k1":0,"k2":0,"p1":0,"p2":0,"k3":0,"width":640,"height":360,"expected_revision":0)";
+    RequestPeer local;
+    local.loopback = true;
+    HttpReply pr = handle_control_request(c, "PUT", "/api/calibration/intrinsics", put + R"(,"expected_instance":"rv-b"})", 1000100, nullptr, local);
+    json pi = json::parse(pr.body);
+    CHECK(pr.status == 409 && pi["error"] == "INSTANCE_CHANGED" && pi["instance_id"] == "rv-a");
+    pr = handle_control_request(c, "PUT", "/api/calibration/intrinsics", put + R"(,"expected_instance":"rv-a"})", 1000100, nullptr, local);
+    CHECK(json::parse(pr.body)["error"] != "INSTANCE_CHANGED");  // its own instance: past the check
+    // fix8 6: feature off, the wire shape of before 1.6.8; on, the additive fields
+    unsetenv("ARMD_CAMERA_ORIENTATION");
+    json so = req(c, "GET", "/api/status", "", &st);
+    json io = req(c, "GET", "/api/calibration/intrinsics", "", &st);
+    CHECK(!so.contains("camera_orientation") && !io.contains("capture_rotation_deg"));
+    setenv("ARMD_CAMERA_ORIENTATION", "on", 1);
+    so = req(c, "GET", "/api/status", "", &st);
+    CHECK(so.contains("camera_orientation") && !req(c, "GET", "/api/calibration/intrinsics", "", &st).contains("capture_rotation_deg"));
+    unsetenv("ARMD_CAMERA_ORIENTATION");
 }
 
 static void test_trigger_pipelines() {

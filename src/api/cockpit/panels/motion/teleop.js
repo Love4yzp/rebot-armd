@@ -275,6 +275,7 @@ function cartStep(ax, s, pid = null) {
   }
   if (viewActive()) {
     if (!C.Tg) return;
+    if (!CFG.view.Rec) { toast(t(typeof camoJogWhy === 'function' ? camoJogWhy() : 'camo.jog.off'), 'warn'); return; } // camera geometry not usable
     const n = CFG.cart.steps[C.stepIdx], v = { x: 0, y: 0, z: 0, p: 0, r: 0 };
     // look up / down and left / right: n degrees of J4 / J5, played out by cartTickView at the look rate
     if (ax === 'p' || ax === 'r') { C.wq[ax === 'p' ? 0 : 1] += s * n / DEG; cartKick(); return; }
@@ -559,7 +560,9 @@ function cartTick() {
 // zero_reference), all 0 before the schema arrives (B601-DM official convention)
 function restJoints() { return Array.isArray(S.home) && S.home.length >= 6 ? S.home : [0, 0, 0, 0, 0, 0, 0]; }
 // camera mount at the rest pose, recomputed when the schema brings the joint map and home
-const camMountNow = () => { CFG.view.Rec = VIK.camMount(CFG.view.camFlip, CFG.view.camRotDeg, toModel6(restJoints()), CFG.view.qEndCam); };
+// null while the camera geometry is not usable (camera_orientation.js camoViewReady: restarting, mirrored, or the
+// calibration made at the other image orientation): camera-view jog refuses then. No 0/180 conversion (CO-D3).
+const camMountNow = () => { const R = VIK.camMount(CFG.view.camFlip, CFG.view.camRotDeg, toModel6(restJoints()), CFG.view.qEndCam); CFG.view.Rec = typeof camoViewReady !== 'function' || camoViewReady() ? R : null; };
 camMountNow();
 // model-space limits for J1..J6: motor soft limits minus the margin, through sign / offset
 function modelLimits6() {
@@ -624,6 +627,7 @@ function cartTickView() {
   if (gripStalled) S.gripCmdAt = 0;
   const gripMoving = (S.gripCmdAt > 0 && gripErr > 0.015 && !gripStalled) || gv !== 0;
   const motion = v.x || v.y || v.z || v.p || v.r;
+  if (!CFG.view.Rec) { C.wq = [0, 0]; if (motion) { cartSync(pos); C.tailUntil = 0; C.status = 'blocked'; C.msg = typeof camoJogWhy === 'function' ? camoJogWhy() : 'camo.jog.off'; return; } }
   const input = motion || gripMoving;
   if (input) cartKick();
   const settling = now - C.lastInput < CFG.cart.settleMs;

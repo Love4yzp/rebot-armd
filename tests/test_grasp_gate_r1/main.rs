@@ -251,7 +251,7 @@ async fn run_r1_sim(
     overhead_depth_override: Option<OverheadDepthOverride>,
 ) -> SimRun {
     let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-    let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = cfg.arm_model.fk(&q0);
     let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q0[i] as f32 } else { 0.0 }).collect();
     let mut gcam = R1Camera::new(sup.clone(), cam.clone(), cam_cfg.clone());
@@ -355,7 +355,7 @@ async fn m1_stale_overhead_depth_frame_cannot_replace_centred_view_for_gate() {
     };
     let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.18]);
     let start_pose = cfg.arm_model.fk(&q0);
-    let cam_model = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam_model = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     // 64 mm wide along jaw axis y: at approach z=0.15 m (D=0.11 m) live gate MUST refuse OPENING;
     // at start z=0.18 m (D=0.14 m) the box is 0.786x smaller (area ratio 0.617 > 0.60, so both
     // Tracker::find and align_guard accept it!) and falsely passes the gate (~54 mm) if paired
@@ -631,7 +631,7 @@ async fn m1_j6_turned_settled_axis_refuses_long_side_and_passes_short_side() {
         };
         let mut cam = R1CamCfg::box_obj([0.30, 0.0], [0.034, 0.014], 0.04);
         // Confirm pre-turn admission passes as checked along initial jaw axis Y (~28 mm < 35 mm).
-        let cam_model = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+        let cam_model = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let start_det = R1Camera::new(Arc::new(ArmSupervisor::new(cfg.clone())), cam_model, cam.clone())
             .build_frame(&cfg.arm_model.fk(&q0), false)
             .detections
@@ -756,7 +756,7 @@ async fn m1_keepout_blocks_preflight_insertion_phase_and_live_descent() {
     // the initial tap ray (y in [0.025, 0.065], z in [0.04, 0.09]) so admission passes; visual
     // servoing centres over the live object at y = +0.040, live jaw gate PASSES, and live descend
     // (Orchestrator::descend -> insert) refuses WORKSPACE_VIOLATION in phase "descend" before close.
-    let cam_model = CamModel::assumed(&cfg_base.arm_model, &setup, &cfg_base.camera_mount);
+    let cam_model = CamModel::resolved(&cfg_base.arm_model, &setup, &cfg_base.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start_pose = cfg_base.arm_model.fk(&q0);
     let nominal_tap_box = R1Camera::new(
         Arc::new(ArmSupervisor::new(cfg_base.clone())),

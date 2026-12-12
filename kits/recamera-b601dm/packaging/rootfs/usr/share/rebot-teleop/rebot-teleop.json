@@ -181,6 +181,21 @@
         ]
       },
       {
+        "key": "camera",
+        "title": "Camera",
+        "title_zh": "相机",
+        "items": [
+          {
+            "key": "rotation",
+            "type": "select",
+            "options": ["0", "180"],
+            "title": "Image rotation (choose 180 when the camera is mounted upside down; same setting as the rebot cockpit)",
+            "title_zh": "画面旋转（相机倒装时选 180；与 rebot 控制台的设置相同）",
+            "default": "0"
+          }
+        ]
+      },
+      {
         "key": "app",
         "title": "Your Program",
         "title_zh": "自定义程序",

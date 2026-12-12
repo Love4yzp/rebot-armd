@@ -663,7 +663,7 @@ pub struct SupervisorInner {
     pub grasp_setup_revision: u64,
     /// True when startup `grasp::load_into` fell back to tool defaults (missing/rejected
     /// `grasp_setup.json`) and should adopt shared camera fields from `calibration.json`.
-    pub grasp_setup_needs_camera_sync: bool,
+    pub grasp_setup_needs_camera_sync: crate::grasp::CameraSync,
     /// When true (inside ArmSupervisor::tick), zero_check(store_offset=true) defers disk persist
     /// and memory commit until after the lock is released.
     pub defer_zero_check_persist: bool,

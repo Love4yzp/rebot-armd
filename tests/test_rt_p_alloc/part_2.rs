@@ -207,6 +207,7 @@ fn b2_r2_m5_1000_refused_rt_gripper_installs_preserve_learning_pool_and_are_zero
                         calibration_revision: None,
                         gripper_calib_revision: None,
                         power_budget_revision: None,
+                        camera_epoch: None,
                     }),
                 )
                 .unwrap();

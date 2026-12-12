@@ -487,6 +487,7 @@ pub enum ActionCommand {
         calibration_revision: Option<u64>,
         gripper_calib_revision: Option<u64>,
         power_budget_revision: Option<u64>,
+        camera_epoch: Option<u64>, // camera-frame move: installed only in this camera epoch
     },
     /// A7 macro parent start (reserves ACK/Refused + Parent Terminal independently).
     BeginMacro(BeginMacroSpec),
@@ -537,6 +538,7 @@ pub enum ActionSubmit<'a, P> {
         calibration_revision: Option<u64>,
         gripper_calib_revision: Option<u64>,
         power_budget_revision: Option<u64>,
+        camera_epoch: Option<u64>,
     },
     BeginMacro(BeginMacroSpec),
     InstallChild {
@@ -2842,10 +2844,10 @@ fn prepare_move_common(
         ));
     }
     let kind_name = if relative { "move_relative" } else { "move_to" };
+    // image camera frame: calibration fits the view (same snapshot); its revision is checked at commit
+    let camera_frame = relative && crate::camera_orientation::check_camera_move(body, snap.env.calibration.as_ref(), snap.env.config.grasp.as_ref()).map_err(no_hint)?;
     let (spec, mut speed, tag) = if relative {
-        motion::parse_move_relative(body)
-            .map_err(ArmError::from)
-            .map_err(no_hint)?
+        motion::parse_move_relative(body).map_err(ArmError::from).map_err(no_hint)?
     } else {
         motion::parse_move_to(body)
             .map_err(ArmError::from)
@@ -2895,7 +2897,7 @@ fn prepare_move_common(
     stamp.sequences_revision = None;
     stamp.grasp_setup_revision = None;
     stamp.gripper_calib_revision = None;
-    stamp.calibration_revision = None;
+    if !camera_frame { stamp.calibration_revision = None; }
 
     match path_mode {
         PathMode::Linear => {
@@ -5279,20 +5281,13 @@ pub fn commit_action(
             calibration_revision,
             gripper_calib_revision,
             power_budget_revision,
+            camera_epoch,
             ..
         } => {
+            // a camera-frame move commits only in the camera epoch it was planned in (lock-free load)
+            if camera_epoch.is_some_and(|e| e != crate::camera_orientation::epoch()) { return Err(CommitRefusal::code("CAMERA_GENERATION_CHANGED")); }
             let slot = slot.ok_or(CommitRefusal::code("PLAN_RETIRED"))?;
-            let stamp = ActionStamp::from_descriptor(
-                d,
-                prepared_boot,
-                admission_request_id,
-                calibration_revision,
-                poses_revision,
-                None,
-                None,
-                gripper_calib_revision,
-                power_budget_revision,
-            );
+            let stamp = ActionStamp::from_descriptor(d, prepared_boot, admission_request_id, calibration_revision, poses_revision, None, None, gripper_calib_revision, power_budget_revision);
             check_action_authority(inner, &stamp, &owner_ctx, check_workspace_revision, true)
                 .map_err(|r| CommitRefusal::code(r.code))?;
             let Primitive::Action(staged) = slot.primitive else {

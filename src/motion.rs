@@ -60,6 +60,8 @@ pub enum MotionError {
     /// Predicted static holding current exceeds the configured static admission cap (`src/power.rs`).
     #[error("Estimated holding current too high. Fold the arm back along a clear path.")]
     StaticLoadLimit,
+    /// The image camera frame needs a ready camera view (`crate::camera_orientation::Refusal`).
+    #[error("{}", .0.2)] CameraView(crate::camera_orientation::Refusal),
 }
 
 fn format_motion_workspace_violation(s: f64, point: usize, limit: &str, value: f64, bound: f64, detail: &kinematics::WorkspaceViolationDetail) -> String {
@@ -80,6 +82,7 @@ impl MotionError {
             Self::Unsupported(_) => "UNSUPPORTED",
             Self::PowerBudget(_) => "POWER_BUDGET",
             Self::StaticLoadLimit => "STATIC_LOAD_LIMIT",
+            Self::CameraView(r) => r.1,
         }
     }
 }
@@ -87,13 +90,9 @@ impl MotionError {
 fn planning_limit_message(joint: &str, value: f64, min: f64, max: f64, s: Option<f64>) -> String {
     let at_s = s.map_or_else(String::new, |sv| format!(" at s={sv:.3}"));
     if !min.is_finite() || !max.is_finite() || min >= max {
-        format!(
-            "Target exceeds planning limit on joint '{joint}'{at_s}: effective planning range [{min:.4}, {max:.4}] rad is empty"
-        )
+        format!("Target exceeds planning limit on joint '{joint}'{at_s}: effective planning range [{min:.4}, {max:.4}] rad is empty")
     } else {
-        format!(
-            "Target exceeds planning limit on joint '{joint}' ({value:.4} rad outside planning limit [{min:.4}, {max:.4}] rad){at_s}"
-        )
+        format!("Target exceeds planning limit on joint '{joint}' ({value:.4} rad outside planning limit [{min:.4}, {max:.4}] rad){at_s}")
     }
 }
 
@@ -1215,12 +1214,11 @@ fn resolve_goal_base(input: &PlanInput, spec: &GoalSpec) -> (Pose, bool) {
                 RelFrame::Tool => {
                     let p = kinematics::add(&start.p, &kinematics::mat_vec(&start.r, d));
                     // intrinsic rotations in end_link axes: x = roll, y = pitch, z = yaw
-                    let local = kinematics::mat_mul(
-                        &kinematics::mat_mul(&kinematics::axis_r(&[0.0, 0.0, 1.0], *dyaw), &kinematics::axis_r(&[0.0, 1.0, 0.0], *dpitch)),
-                        &kinematics::axis_r(&[1.0, 0.0, 0.0], *droll));
+                    let local = kinematics::mat_mul(&kinematics::mat_mul(&kinematics::axis_r(&[0.0, 0.0, 1.0], *dyaw), &kinematics::axis_r(&[0.0, 1.0, 0.0], *dpitch)), &kinematics::axis_r(&[1.0, 0.0, 0.0], *droll));
                     Pose::new(kinematics::mat_mul(&start.r, &local), p)
                 }
                 RelFrame::Camera => {
+                    // the stored mount as it is (CO-D3); the camera view was checked at parse
                     let rec = input.arm.r_end_cam(&input.cam, f64::from(input.cam.tilt_deg));
                     let rc = kinematics::cam_rotation(&start_end, &rec);
                     let p = kinematics::add(&start.p, &kinematics::mat_vec(&rc, d));
@@ -1363,7 +1361,8 @@ pub fn parse_move_relative(body: &Value) -> Result<(GoalSpec, Speed, Option<Stri
     let frame = match body.get("frame").and_then(Value::as_str) {
         Some("base") => RelFrame::Base,
         Some("tool") => RelFrame::Tool,
-        Some("camera") => RelFrame::Camera,
+        // the image frame needs a ready camera generation (closed, mirrored or flipped: refused)
+        Some("camera") => { crate::camera_orientation::current_view().map_err(MotionError::CameraView)?; RelFrame::Camera }
         _ => return Err(MotionError::InvalidCommand("frame must be \"base\", \"tool\" or \"camera\"".into())),
     };
     let d = match body.get("d") { None | Some(Value::Null) => [0.0; 3], Some(v) => vec_n::<3>(v, "d")? };

@@ -939,6 +939,7 @@ fn t4_evaluator_calls_per_release_bounded_at_119_135_183_256_incl_endpoint_fks()
                     calibration_revision: None,
                     gripper_calib_revision: None,
                     power_budget_revision: None,
+                    camera_epoch: None,
                 }),
             )
             .unwrap();

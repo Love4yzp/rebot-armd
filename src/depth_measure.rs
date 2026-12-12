@@ -4,7 +4,7 @@
 //!
 //! The fit and the measurement are the grasp path's own functions
 //! ([`grasp::calibrate_depth_why`], [`grasp::measure_detection_depth_with_cal_why`]) on the
-//! camera model a grasp would build ([`grasp::CamModel::assumed`]) at the FK pose of the
+//! camera model a grasp would build ([`grasp::CamModel::resolved`]) at the FK pose of the
 //! commanded positions (the pose a grasp's orchestrator reads). Nothing moves, nothing is
 //! written; the reply adds the fit's residuals and the calibration in effect so an evaluation
 //! can tell which calibration a number came from.
@@ -58,8 +58,8 @@ pub fn parse_request(body: &Value) -> Result<MeasureRequest, ArmError> {
         Value::Object(o) => o,
         _ => return Err(invalid("Command body must be an object")),
     };
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "label" | "min_score" | "pipelines")) {
-        return Err(invalid(format!("unknown field {k} (label, min_score, pipelines)")));
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "label" | "min_score" | "pipelines" | "generation")) {
+        return Err(invalid(format!("unknown field {k} (label, min_score, pipelines, generation)")));
     }
     let label = match obj.get("label") {
         None | Some(Value::Null) => None,
@@ -153,7 +153,7 @@ fn check_still(svc: &ServiceSnapshot) -> Result<(), ArmError> {
     Ok(())
 }
 
-fn snapshot_from_service(svc: &ServiceSnapshot) -> Result<Snapshot, ArmError> {
+fn snapshot_from_service(svc: &ServiceSnapshot, view: &crate::camera_orientation::CamView) -> Result<Snapshot, ArmError> {
     let env = svc
         .prep_env
         .as_ref()
@@ -164,7 +164,8 @@ fn snapshot_from_service(svc: &ServiceSnapshot) -> Result<Snapshot, ArmError> {
     check_driver_feedback(svc, Instant::now())?;
     check_still(svc)?;
     let arm = &env.config.arm_model;
-    let cam = CamModel::assumed(arm, &setup, &env.config.camera_mount);
+    crate::camera_orientation::check_setup(view, env.calibration.as_ref(), env.config.grasp.as_ref())?;
+    let cam = CamModel::resolved(arm, &setup, &env.config.camera_mount, view);
     let pose = arm
         .fk_f32(&svc.snapshot.rt.commanded_positions)
         .ok_or_else(|| ArmError::Internal("no FK pose for the commanded positions".into()))?;
@@ -390,6 +391,7 @@ pub async fn measure(supervisor: &Arc<ArmSupervisor>, source: &dyn DetectionSour
     // `POST /api/v1/vision/models`, and grasp preflight) for the full capture,
     // including any unsettled provider-accepted async model swap.
     let _in_flight = crate::vision_detector::begin_measure(source).await?;
+    let view = crate::camera_orientation::bind_request(body)?;
     let svc0 = supervisor
         .read_services(ReadRequirements {
             require_within_valid_until: true,
@@ -397,7 +399,7 @@ pub async fn measure(supervisor: &Arc<ArmSupervisor>, source: &dyn DetectionSour
             ..ReadRequirements::default()
         })
         .await?;
-    let snap = snapshot_from_service(&svc0)?;
+    let snap = snapshot_from_service(&svc0, &view)?;
     match source.per_request_pipelines().await {
         Ok(true) => {}
         Ok(false) => return Err(rejected(422, "UNSUPPORTED", "The vision provider does not take per-request pipelines (perception API 2)")),
@@ -436,6 +438,9 @@ pub async fn measure(supervisor: &Arc<ArmSupervisor>, source: &dyn DetectionSour
     if moved {
         return Err(rejected(409, "ARM_MOVING", "The arm moved during the capture"));
     }
+    // the frame and the model belong to one camera generation, still current at the reply
+    if !view.accepts(frame.instance_id.as_deref()) { return Err(crate::camera_orientation::generation_changed()); }
+    view.still_current()?;
     grasp::rescale_frame_to_cam(&mut frame, &snap.cam);
     Ok(reply(&snap, &req, &frame))
 }

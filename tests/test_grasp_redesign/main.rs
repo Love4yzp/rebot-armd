@@ -71,7 +71,7 @@ fn mounted() -> (ArmConfig, GraspSetup) {
 
 fn solve_camera_down(config: &ArmConfig, setup: &GraspSetup, lens: Vec3) -> [f64; 6] {
     let arm = &config.arm_model;
-    let cam = CamModel::assumed(arm, setup, &config.camera_mount);
+    let cam = CamModel::resolved(arm, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let az = lens[1].atan2(lens[0]);
     let r0 = kinematics::mat_mul(&kinematics::axis_r(&[0.0, 0.0, 1.0], az), &grasp::look_down(&arm.fk(&INSPECT).r));
     let r = grasp::camera_down(&r0, &cam.rec);
@@ -124,7 +124,7 @@ async fn scene_q(config: ArmConfig, setup: GraspSetup, q: [f64; 6]) -> Scene {
     }
     let inner = sup.inner().read().await;
     let s = inner.grasp_setup().unwrap();
-    let cam = CamModel::assumed(&inner.config.arm_model, &s, &inner.config.camera_mount);
+    let cam = CamModel::resolved(&inner.config.arm_model, &s, &inner.config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = inner.config.arm_model.fk(&q);
     drop(inner);
     Scene { sup, start, cam, setup: s }
@@ -617,7 +617,7 @@ async fn run_sim_grasp(
         cfg.camera_mount.offset_m = Some([-0.06, 0.0, 0.0]);
     }
     let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-    let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = cfg.arm_model.fk(&q0);
     let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q0[i] as f32 } else { 0.0 }).collect();
     let flex = Arc::new(FlexCamera::new(sup.clone(), cam.clone(), cam_cfg.clone(), 0));

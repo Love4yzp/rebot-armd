@@ -35,6 +35,7 @@ enable_testing()
 add_executable(vision_control_test
     ${CMAKE_CURRENT_LIST_DIR}/vision_control_test.cpp
     ${MAIN}/vision_control.cpp
+    ${MAIN}/camera_orient.cpp
     ${MAIN}/intrinsics.cpp
     ${MAIN}/model_catalogue.cpp
     ${MAIN}/result_json.cpp
@@ -51,6 +52,7 @@ add_executable(intrinsics_test
     ${CMAKE_CURRENT_LIST_DIR}/intrinsics_test.cpp
     ${MAIN}/intrinsics.cpp
     ${MAIN}/vision_control.cpp
+    ${MAIN}/camera_orient.cpp
     ${MAIN}/model_catalogue.cpp
     ${MAIN}/result_json.cpp
     ${MAIN}/depth_geom.cpp
@@ -120,7 +122,7 @@ target_compile_options(depth_geom_test PRIVATE -Wall -Wextra)
 add_test(NAME depth_geom COMMAND depth_geom_test)
 
 add_executable(depth_map_test ${CMAKE_CURRENT_LIST_DIR}/depth_map_test.cpp ${MAIN}/depth_map.cpp
-                              ${MAIN}/vision_control.cpp ${MAIN}/intrinsics.cpp ${MAIN}/model_catalogue.cpp
+                              ${MAIN}/vision_control.cpp ${MAIN}/camera_orient.cpp ${MAIN}/intrinsics.cpp ${MAIN}/model_catalogue.cpp
                               ${MAIN}/result_json.cpp ${MAIN}/depth_geom.cpp ${MAIN}/gray_frame.cpp ${MAIN}/http_control.cpp)
 target_include_directories(depth_map_test PRIVATE ${MAIN})
 target_compile_options(depth_map_test PRIVATE -Wall -Wextra)
@@ -128,7 +130,7 @@ target_link_libraries(depth_map_test PRIVATE rv_json Threads::Threads)
 add_test(NAME depth_map COMMAND depth_map_test)
 
 add_executable(gray_frame_test ${CMAKE_CURRENT_LIST_DIR}/gray_frame_test.cpp ${MAIN}/gray_frame.cpp
-                               ${MAIN}/vision_control.cpp ${MAIN}/intrinsics.cpp ${MAIN}/model_catalogue.cpp
+                               ${MAIN}/vision_control.cpp ${MAIN}/camera_orient.cpp ${MAIN}/intrinsics.cpp ${MAIN}/model_catalogue.cpp
                                ${MAIN}/result_json.cpp ${MAIN}/depth_geom.cpp ${MAIN}/depth_map.cpp ${MAIN}/http_control.cpp)
 target_include_directories(gray_frame_test PRIVATE ${MAIN})
 # _GLIBCXX_ASSERTIONS: bounds-checked operator[] so stale ring indices abort the test.
@@ -170,3 +172,10 @@ if(SSCMA_ROOT AND EXISTS ${SSCMA_ROOT}/components/apriltag/apriltag.h)
     add_test(NAME aruco_same COMMAND aruco_bench --scenes 200 --reps 2
              --rows "upstream:lazy=0,reuse=0,gate=0;lazy+reuse:lazy=1,reuse=1,gate=0" --check-same)
 endif()
+
+add_executable(camera_orient_test ${CMAKE_CURRENT_LIST_DIR}/camera_orient_test.cpp ${MAIN}/camera_orient.cpp
+    ${MAIN}/camera_model.cpp ${MAIN}/intrinsics.cpp)
+target_include_directories(camera_orient_test PRIVATE ${MAIN})
+target_compile_options(camera_orient_test PRIVATE -Wall -Wextra)
+target_link_libraries(camera_orient_test PRIVATE rv_json)
+add_test(NAME camera_orient COMMAND camera_orient_test)

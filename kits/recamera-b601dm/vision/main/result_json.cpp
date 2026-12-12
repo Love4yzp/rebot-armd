@@ -127,6 +127,14 @@ std::string markers_json(const std::vector<MarkerOut>& markers, double sx, doubl
     for (size_t i = 0; i < markers.size(); ++i) {
         const MarkerOut& m = markers[i];
         if (i) out.push_back(',');
+        if (!m.pose) {
+            snprintf(item, sizeof(item),
+                     "{\"id\":%d,\"margin\":%.1f,\"center\":[%.1f,%.1f],\"corners\":[[%.1f,%.1f],[%.1f,%.1f],[%.1f,%.1f],[%.1f,%.1f]],\"pose\":null}",
+                     m.id, m.margin, m.c[0] * sx, m.c[1] * sy, m.p[0][0] * sx, m.p[0][1] * sy, m.p[1][0] * sx,
+                     m.p[1][1] * sy, m.p[2][0] * sx, m.p[2][1] * sy, m.p[3][0] * sx, m.p[3][1] * sy);
+            out.append(item);
+            continue;
+        }
         snprintf(item, sizeof(item),
                  "{\"id\":%d,\"margin\":%.1f,\"center\":[%.1f,%.1f],\"corners\":[[%.1f,%.1f],[%.1f,%.1f],[%.1f,%.1f],[%.1f,%.1f]],"
                  "\"pose\":{\"t\":[%.4f,%.4f,%.4f],\"r_deg\":[%.2f,%.2f,%.2f],\"error\":%.4f}}",
@@ -139,10 +147,15 @@ std::string markers_json(const std::vector<MarkerOut>& markers, double sx, doubl
     return out;
 }
 
+size_t ws_provenance_bytes(const std::string& instance_id) noexcept {
+    // ,"instance_id":"<id>","frame_seq":<u64>
+    return instance_id.empty() ? 0 : 16 + instance_id.size() + 14 + 20;
+}
+
 size_t ws_contours_budget(Mode mode, const std::vector<DetBox>& dets, const std::string& display_markers_json,
-                          size_t max_frame_bytes) noexcept {
+                          size_t max_frame_bytes, size_t provenance_bytes) noexcept {
     // Upper bound on debug_stream_build_results() bytes excluding the contours array value.
-    size_t base = 160;
+    size_t base = 160 + provenance_bytes;
     for (const auto& d : dets) {
         const size_t name_len = d.class_name ? std::strlen(d.class_name) : 0;
         base += 52 + 2 * name_len;
@@ -185,7 +198,8 @@ std::string contours_json(const std::vector<DetBox>& dets, const ContentRect& re
     return out;
 }
 
-std::string debug_extra(Mode mode, const std::string& display_markers_json, const std::string& contours_json) {
+std::string debug_extra(Mode mode, const std::string& display_markers_json, const std::string& contours_json,
+                        const std::string& instance_id, uint64_t frame_seq) {
     std::string s = "\"mode\":\"";
     s += mode_name(mode);
     s += "\",\"markers\":";
@@ -193,6 +207,12 @@ std::string debug_extra(Mode mode, const std::string& display_markers_json, cons
     if (!contours_json.empty()) {
         s += ",\"contours\":";
         s += contours_json;
+    }
+    if (!instance_id.empty()) {  // generated ids are [0-9a-z-]: no escaping needed
+        s += ",\"instance_id\":\"";
+        s += instance_id;
+        s += "\",\"frame_seq\":";
+        s += std::to_string(frame_seq);
     }
     return s;
 }

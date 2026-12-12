@@ -356,6 +356,11 @@ fn mock_startup_gate(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
+    // `armd camera-conf ...`: the camera.conf writer shared with the init script (console setting)
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("camera-conf") {
+        std::process::exit(armd::camera_orientation::conf::cli_main(&argv[2..]));
+    }
     let _ = armd::supervisor::init_process_identity();
     let system = armd::diagnostics::boot::SystemInfo::read();
     let cli = parse_cli_args()?;
@@ -663,9 +668,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pending_marker_state,
         armd::calibration::PendingMarkerState::Absent
     );
-    if !pending_calib_commit {
-        armd::grasp::load_into(&supervisor, &grasp_setup_path).await;
-    }
+    let setup_file_ok = !pending_calib_commit && armd::grasp::load_into(&supervisor, &grasp_setup_path).await;
     // after the grasp setup: the calibration wins for camera_mount and camera_tilt_deg
     // (when a pending calibration/zero commit marker is present or unreadable,
     // calibration::load_into_with_marker_state quarantines startup into Reconciling without
@@ -680,6 +683,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e).into());
     }
+    // after both loads: the one-time camera orientation record migration (CO-D5); it runs also in
+    // a quarantined start (no writes then) so a missing record is never read as 0° at runtime
+    let image_deg0 = armd::camera_orientation::conf::load(&armd::camera_orientation::Settings::from_env().conf_path)
+        .ok()
+        .map(|(b, _)| b.effective() == armd::camera_orientation::Orientation::Deg0);
+    armd::camera_orientation::migrate::migrate_on_start(&supervisor, &calib_path, &grasp_setup_path, image_deg0, !pending_calib_commit, setup_file_ok).await;
     // after the calibration: legacy episodes are adopted with the joint zero in effect;
     // skip adoption during quarantined startup so fallback zeros are never stamped onto sidecars.
     if !pending_calib_commit {
@@ -877,6 +886,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (release_server_stop, mut release_server_shutdown) = tokio::sync::oneshot::channel();
     let start_server = || {
         info!("armd API server listening on http://{listen_addr}");
+        if armd::camera_orientation::enabled_from_env() {
+            armd::camera_orientation::Service::new(armd::camera_orientation::Settings::from_env(), std::sync::Arc::new(armd::camera_orientation::HttpVision::from_env()))
+                .start(&supervisor);
+        }
         let router = create_router_with_auth(supervisor.clone(), operator_auth);
         tokio::spawn(async move {
             axum::serve(

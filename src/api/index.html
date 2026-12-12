@@ -12,6 +12,7 @@
 <!-- @include cockpit/styles/responsive.css -->
 <!-- @include cockpit/styles/position_inhibit.css -->
 <!-- @include cockpit/styles/motor_settings.css -->
+<!-- @include cockpit/styles/camera_orientation.css -->
 </style>
 </head>
 <body class="ui-simple offline locked controls-unavailable">
@@ -84,6 +85,7 @@
       <div class="video" id="video-box">
         <video id="video-stream" autoplay playsinline muted disablepictureinpicture></video>
         <img class="mjpeg" id="video-mjpeg" alt="">
+        <img class="grip-snap" id="grip-snap" alt="" hidden>
         <canvas class="overlay depth-ov" id="depth-overlay" hidden></canvas>
         <canvas class="overlay" id="video-overlay"></canvas>
         <div class="vhint connecting" id="vhint">
@@ -94,6 +96,7 @@
             <div class="vhint-title" id="vhint-title" data-i18n="v.connecting">正在连接摄像头…</div>
             <div class="vhint-sub" id="vhint-sub"></div>
             <button class="btn vhint-btn" id="vhint-retry" data-i18n="v.retry">立即重试</button>
+            <button class="btn btn-primary vhint-btn" id="vhint-camo" type="button" data-i18n="camo.restart" data-op="/api/v1/vision/orientation/restart" hidden>重启相机</button>
           </div>
         </div>
         <div class="view-switch" id="view-switch" role="radiogroup" data-i18n-aria="vs.label" aria-label="画面">
@@ -102,6 +105,7 @@
         <div class="hud">
           <button class="btn det-btn vis-chip only-simple" id="btn-vis" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="det-ctl" hidden>识别</button>
           <span class="det-ctl" id="det-ctl" hidden><button class="btn det-btn" id="btn-det" type="button" aria-pressed="false" data-op="/api/v1/detection/inference" disabled>识别</button><span class="seg seg-sm vmode" id="vmode" role="group" aria-label="视觉模式" hidden><span class="vm-k" id="vm-k" aria-hidden="true" hidden>显示</span><button type="button" aria-pressed="false" data-vm="off" data-i18n="vm.off">关</button><button type="button" aria-pressed="false" data-vm="yolo" data-op="/api/v1/vision/mode" data-i18n="vm.yolo">YOLO</button><button type="button" aria-pressed="false" data-vm="aruco" data-op="/api/v1/vision/mode" data-i18n="vm.aruco">ArUco</button><button type="button" aria-pressed="false" data-vm="depth" data-op="/api/v1/vision/depth" data-i18n="depth.btn" aria-controls="depth-panel">深度（估计）</button></span><button class="btn det-btn det-trig" id="btn-trigger" type="button" data-op="/api/v1/detection/trigger" disabled>单次识别</button><span class="fps-pill" id="fps-pill" role="status" aria-live="polite">待机 -- FPS</span><button class="btn det-btn det-gset" id="btn-gset" type="button" data-op="/api/v1/grasp/setup" data-op-mode="offer" data-i18n="gset.open" hidden>抓取设置</button></span>
+          <button class="btn det-btn camo-chk" id="camo-chip" type="button" data-i18n="camo.chip" hidden>检查画面方向</button>
           <div class="s-vis only-simple" id="s-vis" role="dialog" data-i18n-aria="sv.title" aria-label="识别" hidden>
             <div class="sv-head"><b data-i18n="sv.title">识别</b><span class="sv-meta mono" id="sv-meta"></span><button class="svt" id="sv-on" type="button" role="switch" aria-checked="false" data-i18n-aria="sv.on.aria" aria-label="识别开关"><i></i></button><button class="sv-x" id="sv-x" type="button" data-i18n-aria="op.close" aria-label="关闭">×</button></div>
             <div class="sv-note warn" id="sv-model-warn" role="status" hidden></div>
@@ -155,7 +159,7 @@
           <div class="dp-row"><label class="dp-sub dp-op-k" for="dp-op" id="dp-op-k">不透明度</label><input class="dp-op" id="dp-op" type="range" min="10" max="100" step="5" value="60"><span class="dp-sub" id="dp-note">未校准，仅表示相对远近</span><span class="dp-sub dp-status" id="dp-status" role="status" aria-live="polite"></span></div>
         </div>
         <div class="depth-read" id="depth-read" hidden></div>
-        <div class="grasp-pick" id="grasp-pick" role="status" hidden><span data-i18n="gset.grip.tap">点击画面中夹爪之间物体的中心</span><button class="btn" id="grasp-pick-x" type="button" data-i18n="grasp.cancel">取消</button></div>
+        <div class="grasp-pick" id="grasp-pick" role="status" hidden><span id="grasp-pick-t">点击画面中夹爪之间物体的中心</span><button class="btn" id="grasp-pick-new" type="button" data-i18n="gset.grip.snap.new" hidden>重新取图</button><button class="btn" id="grasp-pick-x" type="button" data-i18n="grasp.cancel">取消</button></div>
         <div class="banner" data-i18n="banner.lock">遥测断开 · 控制已锁定</div>
       </div>
       <!-- expert: video card wrapper (attached perception toolbar + clean video + transient model popover) -->
@@ -926,6 +930,11 @@
       <small class="gset-tasks-note" id="gset-tasks-note" hidden></small>
     </div>
     <p class="calib-hint" data-i18n="gset.hint">选择 YOLO（或开启「识别」）后点画面里的框即可抓取。下面三项每次换桌面或相机支架后设置一次，保存在机械臂上。</p>
+    <div class="gset-row" id="gset-camo" hidden>
+      <div class="gset-k"><span data-i18n="camo.title">相机画面方向</span><b class="mono" id="gset-camo-v">--</b></div>
+      <small data-i18n="camo.gset.hint">装好相机后先检查这一项：夹爪应在视频画面下方。</small>
+      <button class="btn" id="gset-camo-btn" type="button" data-i18n="camo.gset.btn">到设置里修改</button>
+    </div>
     <div class="gset-row">
       <div class="gset-k"><span data-i18n="gset.table">桌面高度</span><b class="mono" id="gset-table">--</b></div>
       <button class="btn" id="gset-table-tcp" type="button" data-i18n="gset.table.tcp">用当前夹爪尖高度</button>
@@ -967,6 +976,9 @@
 <div class="cal-stale" id="cal-stale" role="status" hidden>
   <button class="cal-stale-txt" id="cal-stale-open" type="button"></button>
   <button class="btn calib-x" id="cal-stale-x" type="button" data-i18n-aria="calib.close" aria-label="关闭">×</button>
+</div>
+<div class="cal-stale camo-banner" id="camo-banner" role="alert" hidden>
+  <button class="cal-stale-txt" id="camo-banner-open" type="button"></button>
 </div>
 <span class="vh" id="act-live" role="status" aria-live="polite" data-for="act-chip"></span>
 <div class="calib-mask" id="task" hidden>
@@ -1077,6 +1089,19 @@
     <div class="calib-head">
       <h3 id="sset-h" data-i18n="sset.title">设置</h3>
       <button class="btn calib-x" id="sset-close" type="button" data-i18n-aria="calib.close" aria-label="关闭">×</button>
+    </div>
+    <div class="gset-row camo-set" id="camo-set" role="group" aria-labelledby="camo-h" hidden>
+      <div class="gset-k"><span id="camo-h" data-i18n="camo.title">相机画面方向</span><b class="mono" id="camo-now">--</b></div>
+      <div class="camo-pv" id="camo-pv" role="img" data-i18n-aria="camo.pv.aria" aria-label="相机预览">
+        <canvas id="camo-pv-cv"></canvas>
+        <div class="camo-pv-ph" id="camo-pv-ph" hidden></div>
+        <div class="camo-guide" id="camo-guide" aria-hidden="true" hidden><div class="g-far"><span data-i18n="camo.g.far">↑ 桌子远端</span></div><div class="g-jaws"><span data-i18n="camo.g.jaws">夹爪</span></div></div>
+      </div>
+      <div class="camo-cue"><i aria-hidden="true"></i><span data-i18n="camo.guide">方向正确时：夹爪在画面下边缘，桌子远端在画面上方。</span></div>
+      <div class="seg camo-seg" id="camo-seg" role="radiogroup" aria-labelledby="camo-h"><button type="button" role="radio" data-v="0" aria-checked="false">0°</button><button type="button" role="radio" data-v="180" aria-checked="false">180°</button></div>
+      <small data-i18n="camo.desc">相机倒装时选 180°。armd 和 reCamera 控制台使用同一个设置。</small>
+      <div class="camo-extra" id="camo-extra" hidden></div>
+      <div class="calib-live" id="camo-status" role="status" aria-live="polite"></div>
     </div>
     <div class="gset-row" id="tools-set" hidden>
       <div class="gset-k"><span data-i18n="tools.title">工具</span></div>
@@ -1231,6 +1256,7 @@
 <!-- @include cockpit/shared/core.js -->
 <!-- @include cockpit/shared/arm_ui.js -->
 <!-- @include cockpit/shared/ws.js -->
+<!-- @include cockpit/panels/vision/camera_orientation.js -->
 <!-- @include cockpit/panels/vision/detect.js -->
 <!-- @include cockpit/panels/calibration/handeye.js -->
 <!-- @include cockpit/panels/calibration/wizard.js -->
@@ -1247,6 +1273,7 @@
 <!-- @include cockpit/panels/vision/video.js -->
 <!-- @include cockpit/panels/motion/pose_card.js -->
 <!-- @include cockpit/panels/vision/grasp.js -->
+<!-- @include cockpit/panels/vision/grip_pick.js -->
 <!-- @include cockpit/panels/diagnostics/collision.js -->
 <!-- @include cockpit/panels/calibration/tools.js -->
 <!-- @include cockpit/panels/teaching/teach.js -->

@@ -1752,7 +1752,7 @@ pub(crate) async fn run_motor_executor_with_guard(
                                     require_software_zero_idle: true,
                                     require_mit_torque_off: false,
                                     expected_txn_id: Some(txn_id),
-                                    operator_grant: Some(auth.operator_grant),
+                                    operator_grant: Some(auth.operator_grant), expected_camera_epoch: None,
                                 },
                             })
                             .await;

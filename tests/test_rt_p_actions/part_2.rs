@@ -647,6 +647,7 @@ async fn review_b3_live_gripper_zero_check_refreshes_prep_env_for_subsequent_act
                 calibration_revision: None,
                 gripper_calib_revision: g_prep.stamp.gripper_calib_revision,
                 power_budget_revision: None,
+                camera_epoch: None,
             },
             armd::rt_core::reply_router::ExternalDestinationPolicy::ConnectionOnly,
             false,
@@ -709,6 +710,7 @@ async fn review_b3_live_gripper_zero_check_refreshes_prep_env_for_subsequent_act
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: Some(snap2.env.power_budget_revision),
+                camera_epoch: None,
             },
             armd::rt_core::reply_router::ExternalDestinationPolicy::ConnectionOnly,
             false,
@@ -890,6 +892,7 @@ fn review_m1_m2_m3_deadline_precedence_parent_authority_and_single_use_admission
                 calibration_revision: None,
                 gripper_calib_revision: prep.stamp.gripper_calib_revision,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();
@@ -915,6 +918,7 @@ fn review_m1_m2_m3_deadline_precedence_parent_authority_and_single_use_admission
                 calibration_revision: None,
                 gripper_calib_revision: prep.stamp.gripper_calib_revision,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();
@@ -967,6 +971,7 @@ fn review_m4_m5_gripper_calib_and_power_budget_revision_fencing() {
                 calibration_revision: None,
                 gripper_calib_revision: g_prep.stamp.gripper_calib_revision,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();

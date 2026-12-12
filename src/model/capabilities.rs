@@ -196,6 +196,11 @@ pub struct Capabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teach: Option<TeachCapabilities>,
     pub vision: VisionCapabilities,
+    /// Camera image orientation `{version: 1}`: `GET`/`POST /api/v1/vision/orientation`,
+    /// `POST /api/v1/vision/orientation/restart`, `observation.camera_orientation`, refusal
+    /// `CAMERA_ORIENTATION_UNSUPPORTED`. Absent (null) from older armd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_orientation: Option<CameraOrientationCapability>,
     /// On-device policy runtime capabilities; omitted unless compiled with `policy-runtime`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_runtime: Option<PolicyRuntimeCapabilities>,
@@ -252,6 +257,13 @@ pub struct TeachCapabilities {
     pub episodes: bool,
     /// `GET /api/v1/sequences`, WS `/api/v1/sequences/save|delete`, action `run_sequence`.
     pub sequences: bool,
+}
+
+/// `capabilities.camera_orientation`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CameraOrientationCapability {
+    pub version: u32,
 }
 
 /// Version of `capabilities.teach`.
@@ -336,6 +348,10 @@ impl Capabilities {
                 ..Default::default()
             },
             policy_runtime,
+            #[cfg(not(target_arch = "wasm32"))]
+            camera_orientation: crate::camera_orientation::enabled().then_some(CameraOrientationCapability { version: crate::camera_orientation::CAPABILITY_VERSION }),
+            #[cfg(target_arch = "wasm32")]
+            camera_orientation: None,
             cell: None,
             tool_io: false,
             tool_io_reason: None,

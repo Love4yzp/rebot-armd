@@ -32,13 +32,21 @@ std::string fmt(double v) {
 
 }  // namespace
 
+int pose_rotation(const Intrinsics& in) {
+    if (in.capture_rotation_deg != kNoCaptureRotation) return in.capture_rotation_deg;
+    const auto& c = in.cam;
+    const bool centred = std::fabs(c.cx - kIntrinsicsWidth / 2.0) <= 1.0 && std::fabs(c.cy - kIntrinsicsHeight / 2.0) <= 1.0;
+    const bool undistorted = c.k1 == 0 && c.k2 == 0 && c.k3 == 0 && c.p1 == 0 && c.p2 == 0;
+    return centred && undistorted ? kNoCaptureRotation : 0;
+}
+
 bool parse_intrinsics_put(const std::string& body, const Intrinsics& current, Intrinsics& out,
                           uint64_t& expected_revision, std::string& field, std::string& message) {
     const nlohmann::json j = nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false);
     if (j.is_discarded() || !j.is_object()) return fail(field, message, "", "body must be a JSON object");
 
     static const char* kKnown[] = {"fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3", "width", "height",
-                                   "marker_size", "expected_revision",
+                                   "marker_size", "expected_revision", "capture_rotation_deg", "expected_instance",
                                    // read-only fields of the GET body, ignored
                                    "revision", "overridden_by_cli", "config_path", "api_version"};
     for (auto it = j.begin(); it != j.end(); ++it) {
@@ -88,6 +96,18 @@ bool parse_intrinsics_put(const std::string& body, const Intrinsics& current, In
             return fail(field, message, "marker_size", "\"marker_size\" must be in (0, 1] m");
     }
 
+    if (const auto ir = j.find("capture_rotation_deg"); ir != j.end()) {
+        if (!ir->is_number_integer() || (ir->get<int64_t>() != 0 && ir->get<int64_t>() != 180))
+            return fail(field, message, "capture_rotation_deg", "\"capture_rotation_deg\" must be 0 or 180");
+        r.capture_rotation_deg = static_cast<int>(ir->get<int64_t>());
+    }
+
+    if (const auto ei = j.find("expected_instance"); ei != j.end()) {
+        if (!ei->is_string() || ei->get<std::string>().empty())
+            return fail(field, message, "expected_instance", "\"expected_instance\" must be a non-empty string");
+        r.expected_instance = ei->get<std::string>();
+    }
+
     const auto er = j.find("expected_revision");
     if (er == j.end()) return fail(field, message, "expected_revision", "\"expected_revision\" is required");
     if (!er->is_number_unsigned())
@@ -120,6 +140,9 @@ bool merge_intrinsics_config(const std::string& existing, const Intrinsics& in, 
     j["p2"] = c.p2;
     j["k3"] = c.k3;
     j["marker_size"] = in.marker_size;
+    // the stamp as armd wrote it (0 or 180); no stamp: no key
+    if (in.capture_rotation_deg != kNoCaptureRotation) j["capture_rotation_deg"] = in.capture_rotation_deg;
+    else j.erase("capture_rotation_deg");
     out = j.dump(2) + "\n";
     return true;
 }

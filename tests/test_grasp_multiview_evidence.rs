@@ -118,7 +118,7 @@ fn mounted() -> (ArmConfig, GraspSetup) {
 
 fn solve_camera_down(config: &ArmConfig, setup: &GraspSetup, lens: Vec3) -> [f64; 6] {
     let arm = &config.arm_model;
-    let cam = CamModel::assumed(arm, setup, &config.camera_mount);
+    let cam = CamModel::resolved(arm, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let az = lens[1].atan2(lens[0]);
     let r0 = kinematics::mat_mul(
         &kinematics::axis_r(&[0.0, 0.0, 1.0], az),
@@ -158,7 +158,7 @@ async fn make_scene(q: [f64; 6]) -> Scene {
     }
     let inner = sup.inner().read().await;
     let s = inner.grasp_setup().unwrap();
-    let cam = CamModel::assumed(&inner.config.arm_model, &s, &inner.config.camera_mount);
+    let cam = CamModel::resolved(&inner.config.arm_model, &s, &inner.config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = inner.config.arm_model.fk(&q);
     drop(inner);
     Scene { sup, start, cam, setup: s }
@@ -989,7 +989,7 @@ fn item_m5_and_sim_a_b_untruncated_height_and_curved_banana_footprint_hit() {
     // centroid shifted 47 mm along the banana from the full 2D box centre -> box-centre ray hits
     // the measured rectangle inflated by measured XY error (PASS), whereas a 90 mm shift FAILS.
     let (c, s) = mounted();
-    let cam = CamModel::assumed(&c.arm_model, &s, &c.camera_mount);
+    let cam = CamModel::resolved(&c.arm_model, &s, &c.camera_mount, &armd::camera_orientation::CamView::sensor());
     let q = solve_camera_down(&c, &s, [0.27, 0.0, 0.34]);
     let pose = c.arm_model.fk(&q);
     let z_mid = s.table_z_m + 0.015;

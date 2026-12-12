@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <csignal>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -33,6 +35,13 @@
 #include <sscma.h>
 
 #include "aruco_stage.h"
+#include "camera_orient.h"
+
+// sscma video component (C): the mirror / flip bits it applied at VI init
+extern "C" {
+int getVideoMirror();
+int getVideoFlip();
+}
 #include "capture_time.h"
 #include "depth_geom.h"
 #include "depth_stage.h"
@@ -77,6 +86,7 @@ struct Config {
     std::string model_kind_str = "auto";    // "auto", "detect", "segment", "obb"
     rv::Catalogue catalogue;  // vision.json "models" and "ion_*_mb", plus the startup models
     std::vector<rv::ManifestEntry> manifest;  // models.tsv (or compiled-in mirror)
+    int intrinsics_rotation = -1;  // vision.json capture_rotation_deg (0 / 180); -1: no stamp
     bool intrinsics_cli = false;  // --fx..--k3 or --marker-size given: PUT /api/calibration/intrinsics refused
     bool verbose = false;
 } g_cfg;
@@ -164,6 +174,7 @@ void load_config_file(const std::string& path) {
     num("p1", g_cfg.aruco.cam.p1);
     num("p2", g_cfg.aruco.cam.p2);
     num("k3", g_cfg.aruco.cam.k3);
+    num("capture_rotation_deg", g_cfg.intrinsics_rotation);
     num("min_margin", g_cfg.aruco.filter.min_margin);
     num("min_side", g_cfg.aruco.filter.min_side_px);
     num("aruco_stats_every", g_cfg.aruco_stats_every);
@@ -540,6 +551,7 @@ int main(int argc, char** argv) {
         MA_LOGE(TAG, "YOLO model %s failed to load; yolo/both unavailable", model.c_str());
     }
 
+    // camera.conf as the VI layer applies it at this camera start (reported in /api/status)
     rv::ArucoStage aruco_stage;
     if (!aruco_stage.init(g_cfg.aruco)) return 1;
     MA_LOGI(TAG, "ArUco %s, marker %.3f m, fx=%.1f fy=%.1f cx=%.1f cy=%.1f, undistort %s, filter margin>=%.1f side>=%.1fpx ids=%s",
@@ -627,6 +639,7 @@ int main(int argc, char** argv) {
     vo.catalogue = g_cfg.catalogue;
     vo.intrinsics.cam = g_cfg.aruco.cam;
     vo.intrinsics.marker_size = g_cfg.aruco.marker_size;
+    vo.intrinsics.capture_rotation_deg = g_cfg.intrinsics_rotation;
     vo.intrinsics_cli_override = g_cfg.intrinsics_cli;
     vo.config_path = g_cfg.config_path;
     vo.gray_available = gray_geom_ok;
@@ -727,6 +740,7 @@ int main(int argc, char** argv) {
         uint64_t intr_rev = 0;
         if (ctl.take_intrinsics(intr, intr_rev)) {
             aruco_stage.set_camera(intr.cam, intr.marker_size);
+            aruco_stage.set_pose_enabled(rv::pose_valid(rv::pose_rotation(intr)));
             ctl.finish_intrinsics(intr_rev);
             MA_LOGI(TAG, "Intrinsics revision %llu applied: fx=%.2f fy=%.2f cx=%.2f cy=%.2f k=%g,%g,%g p=%g,%g marker %.4f m",
                     static_cast<unsigned long long>(intr_rev), intr.cam.fx, intr.cam.fy, intr.cam.cx, intr.cam.cy,
@@ -745,6 +759,7 @@ int main(int argc, char** argv) {
             const auto t_frame = std::chrono::steady_clock::now();
             rv::VisionResult vr;
             vr.frame_id = ctl.next_frame_id(vr.instance_id);
+            vr.frame_seq = rv::delivered_frames();
             vr.frame_ms = frame_ms;
             vr.wait_ms = before_grab_ms;
             vr.grab_ms = grab_ms;
@@ -934,11 +949,13 @@ int main(int argc, char** argv) {
             r.inference_ms = vr.inference_ms;
             r.set_boxes(boxes.data(), boxes.size());
             std::string display_contours;
+            // the frame's camera generation in /results with the orientation feature (fix8 3)
+            const std::string ws_instance = rv::orientation_feature_on() ? vr.instance_id : std::string();
             if (vr.ran_yolo && detector && detector->getKind() == yolo::Kind::Segment) {
-                const size_t budget = rv::ws_contours_budget(vr.mode, dets, display_markers);
+                const size_t budget = rv::ws_contours_budget(vr.mode, dets, display_markers, rv::kMaxWsFrameBytes, rv::ws_provenance_bytes(ws_instance));
                 display_contours = rv::contours_json(dets, content, frame.width, frame.height, budget);
             }
-            extra = rv::debug_extra(vr.mode, display_markers, display_contours);
+            extra = rv::debug_extra(vr.mode, display_markers, display_contours, ws_instance, vr.frame_seq);
             r.debug_extra = extra;
 
             if (g_cfg.verbose) {
@@ -956,6 +973,15 @@ int main(int argc, char** argv) {
         if (!frame_ok) r.publish = false;
     };
     app.on_frame([&](const af::VideoFrame& frame, af::Result& r) {
+        // The VI applied camera.conf once at its init; its bits are the orientation of every frame of
+        // this process. Latched before the first frame is delivered; frame_seq counts from there.
+        if (!rv::camera_latched()) {
+            rv::latch_vi_orientation(getVideoMirror() != 0, getVideoFlip() != 0);
+            aruco_stage.set_pose_enabled(rv::pose_valid(rv::pose_rotation(ctl.intrinsics().in)));
+            MA_LOGI(TAG, "VI orientation %s (mirror %d, flip %d)", rv::effective_orientation(rv::latched_camera_orientation()),
+                    getVideoMirror(), getVideoFlip());
+        }
+        rv::note_delivered_frame();
         // Contain anything process_frame lets through (frame plan, intrinsics, ...): no publication.
         if (!rv::contain_frame([&] { process_frame(frame, r); },
                                [&](const char* what) { MA_LOGE(TAG, "Frame callback failed: %s", what); })) {

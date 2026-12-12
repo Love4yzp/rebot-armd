@@ -9,7 +9,12 @@ const JPEG: &[u8] = include_bytes!("../fixtures/calib_t20/f03.jpg");
 
 #[tokio::test]
 async fn snapshot_is_passed_through_from_the_video_port() {
-    let app = axum::Router::new().route("/snapshot.jpg", axum::routing::get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], JPEG) }));
+    // `turn`: the camera epoch moves while the JPEG is fetched (a restart or calibration change)
+    static TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let app = axum::Router::new().route("/snapshot.jpg", axum::routing::get(|| async {
+        if TURN.load(std::sync::atomic::Ordering::SeqCst) { armd::camera_orientation::set_gate_for_test(180); }
+        ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], JPEG)
+    }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -24,6 +29,16 @@ async fn snapshot_is_passed_through_from_the_video_port() {
     assert_eq!(r.headers()["content-type"], "image/jpeg");
     assert_eq!(r.headers()["cache-control"], "no-store");
     assert_eq!(r.bytes().await.unwrap().as_ref(), JPEG);
+    // a ready view without the orientation service (no producer status to confirm it): no provenance
+    armd::camera_orientation::set_gate_for_test(0);
+    for turn in [false, true] {
+        TURN.store(turn, std::sync::atomic::Ordering::SeqCst);
+        let r = reqwest::get(format!("http://{addr}/api/v1/camera/snapshot")).await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(!r.headers().contains_key("x-camera-epoch") && !r.headers().contains_key("x-camera-instance-id"), "{:?}", r.headers());
+    }
+    TURN.store(false, std::sync::atomic::Ordering::SeqCst);
+    armd::camera_orientation::disable_gate();
     // video server down: 502 like the other detector routes
     unsafe { std::env::set_var("ARMD_SNAPSHOT_PORT", "9") };
     let r = reqwest::get(format!("http://{addr}/api/v1/camera/snapshot")).await.unwrap();
@@ -142,4 +157,31 @@ async fn http_detection_source_gray_negotiation_and_strict_fetch() {
     let v6_gray = v6_src.gray_frame("rv-golden-0001", 7).await.expect("IPv6 loopback gray fetch");
     assert_eq!((v6_gray.img.w, v6_gray.img.h), (640, 360));
     assert!(v6_gray.fetch_ms >= 0.0 && v6_gray.fetch_ms.is_finite());
+}
+
+/// fix8 3: a /results message of rebot-vision carries the frame's instance_id and frame_seq; armd's
+/// detection WS proxy passes them to the cockpit unchanged.
+#[tokio::test]
+async fn detection_ws_proxy_passes_the_frame_generation() {
+    use futures_util::{SinkExt, StreamExt};
+    let producer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = format!("ws://{}/results", producer.local_addr().unwrap());
+    let msg = r#"{"width":640,"height":360,"boxes":[],"mode":"yolo","markers":[],"instance_id":"rv-7f3a","frame_seq":42}"#;
+    tokio::spawn(async move {
+        let (s, _) = producer.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        for _ in 0..20 { if ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.into())).await.is_err() { break; } tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+    });
+    let router = create_router_with_detector(Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm())), DetectorUpstream::parse("http://127.0.0.1:9").unwrap(), armd::OperatorAuth::disabled())
+        .layer(axum::Extension(armd::api::proxy::DetectionWsUpstream(up)));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap(); });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/detection/ws")).await.unwrap();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) = ws.next().await { return serde_json::from_str::<serde_json::Value>(&t).unwrap(); }
+        }
+    }).await.expect("a relayed message");
+    assert_eq!((got["instance_id"].as_str(), got["frame_seq"].as_u64()), (Some("rv-7f3a"), Some(42)), "{got}");
 }

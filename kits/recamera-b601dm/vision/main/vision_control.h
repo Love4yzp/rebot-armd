@@ -116,6 +116,7 @@ private:
 struct VisionResult {
     std::string instance_id;  ///< process/instance identity owning `frame_id`
     uint32_t frame_id = 0;    ///< 0: no result produced yet
+    uint64_t frame_seq = 0;   ///< delivered-frame counter of this process (camera_orient.h)
     uint64_t ts_ms = 0;       ///< frame capture time, Unix epoch ms
     uint64_t frame_ms = 0;    ///< mono_ms() the frame is known to be newer than (frame_plan())
     float inference_ms = 0;

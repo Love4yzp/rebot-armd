@@ -262,3 +262,17 @@ pub(super) async fn test_ack_stamp_delay() {
     let ms = TEST_ACK_STAMP_DELAY_MS.load(Ordering::Relaxed);
     if ms > 0 { tokio::time::sleep(Duration::from_millis(ms)).await; }
 }
+
+/// Test hook (fix7 7): runs right before a prepared WS action is submitted to the RT broker (after
+/// every off-RT check), so a test can move the camera epoch between submission and installation.
+static TEST_WS_BEFORE_ACTION_SUBMIT: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+pub fn set_test_ws_before_action_submit(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *TEST_WS_BEFORE_ACTION_SUBMIT.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+pub fn maybe_before_action_submit() {
+    let hook = TEST_WS_BEFORE_ACTION_SUBMIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(h) = hook { h(); }
+}
+

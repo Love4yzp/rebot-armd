@@ -820,6 +820,7 @@ impl CalibrationLoopFixture {
                 calibration_revision: g.stamp.calibration_revision,
                 gripper_calib_revision: g.stamp.gripper_calib_revision,
                 power_budget_revision: g.stamp.power_budget_revision,
+                camera_epoch: None,
             },
             ExternalDestinationPolicy::ConnectionOnly,
             false,

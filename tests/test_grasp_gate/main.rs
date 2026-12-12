@@ -39,7 +39,7 @@ fn solve_look_down(config: &ArmConfig, tcp: Vec3) -> [f64; 6] {
 }
 
 fn solve_camera_down(config: &ArmConfig, setup: &GraspSetup, lens: Vec3) -> [f64; 6] {
-    let cam = CamModel::assumed(&config.arm_model, setup, &config.camera_mount);
+    let cam = CamModel::resolved(&config.arm_model, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let az = lens[1].atan2(lens[0]);
     let r0 = kinematics::mat_mul(
         &kinematics::axis_r(&[0.0, 0.0, 1.0], az),
@@ -394,7 +394,7 @@ async fn run_gate_sim(
     on_frame: Option<FrameHook>,
 ) -> SimRun {
     let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-    let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = cfg.arm_model.fk(&q0);
     let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q0[i] as f32 } else { 0.0 }).collect();
     let mut gcam = GateCamera::new(sup.clone(), cam.clone(), cam_cfg.clone());
@@ -645,7 +645,7 @@ async fn r3_m2_m6_and_r4_m3_axis_tangential_and_asymmetric_live_refusals() {
     // via miscalibrated grip pixel so hull across closing axis u does not contain TCP -> TARGET_DISPLACED
     {
         let mut s_tan = setup.clone();
-        let cam_model = CamModel::assumed(&cfg.arm_model, &s_tan, &cfg.camera_mount);
+        let cam_model = CamModel::resolved(&cfg.arm_model, &s_tan, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let app = Pose::new(grasp::look_down(&cfg.arm_model.fk(&q0).r), [0.30, 0.0, 0.15]);
         let off_px = cam_model.project(&app, &[0.335, 0.0, 0.04]).unwrap();
         s_tan.grip_pixel_norm = cam_model.to_norm(off_px);
@@ -658,7 +658,7 @@ async fn r3_m2_m6_and_r4_m3_axis_tangential_and_asymmetric_live_refusals() {
     // (width = 50 mm passes symmetric check, +45 mm exceeds half_open 42.5 mm -> OPENING)
     {
         let mut s_asym = setup.clone();
-        let cam_model = CamModel::assumed(&cfg.arm_model, &s_asym, &cfg.camera_mount);
+        let cam_model = CamModel::resolved(&cfg.arm_model, &s_asym, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let app = Pose::new(grasp::look_down(&cfg.arm_model.fk(&q0).r), [0.30, 0.0, 0.15]);
         // Calibrate grip_pixel so object centred at y = +20 mm lands on grip_pixel when TCP is at y = 0:
         // object half_y = 25 mm -> relative to TCP, interval is [-5, +45] mm!
@@ -924,7 +924,7 @@ async fn r4_m_aligned_to_angle_and_recentre_early_projection_failure() {
             ..GraspSetup::default()
         };
         let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.24]);
-        let cam_model = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+        let cam_model = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let app = Pose::new(grasp::look_down(&cfg.arm_model.fk(&q0).r), [0.30, 0.0, 0.15]);
         let gpx = cam_model.project(&app, &[0.30, 0.0, 0.04]).expect("visible at approach");
         setup.grip_pixel_norm = cam_model.to_norm(gpx);
@@ -1049,7 +1049,7 @@ async fn assert_top_parity(
     // Verify adaptive dry-run actually selects the `-top` route
     {
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-        let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+        let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let start = cfg.arm_model.fk(&q0);
         let gcam = GateCamera::new(sup.clone(), cam.clone(), cam_cfg.clone());
         let mut s = setup.clone();
@@ -1207,7 +1207,7 @@ async fn live_banana_contour_asymmetric_refusal_and_keepout_code_phase() {
         let mut cam = GateCamCfg::box_obj([0.30, 0.0], [0.05, 0.02], 0.035);
         cam.contour_world = Some(banana);
         // Aim TCP at [0.30, 0.0] while banana waist sits at y in [+0.008, +0.042] -> reserve_pos < 0 -> OPENING
-        let cam_model = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+        let cam_model = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let app = Pose::new(grasp::look_down(&cfg.arm_model.fk(&q0).r), [0.30, 0.0, 0.15]);
         let gcam_tmp = GateCamera::new(Arc::new(ArmSupervisor::new(cfg.clone())), cam_model.clone(), cam.clone());
         let app_det = gcam_tmp.build_frame(&app, false).detections.pop().unwrap();

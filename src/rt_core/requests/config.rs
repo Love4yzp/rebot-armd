@@ -177,6 +177,8 @@ pub struct PublishedConfig {
     pub calibration_quarantined: bool,
     pub calibration_load_error: Option<String>,
     pub profile_camera_mount: CameraMount,
+    /// The profile's grasp setup (presets a retire resets the calibrated fields to).
+    pub profile_grasp: Option<GraspSetup>,
     pub profile_floor_z_m: Option<f32>,
     pub floor_source: &'static str,
     pub workspace_revision: u64,
@@ -324,6 +326,12 @@ impl PublishedConfig {
             .gripper_policy
             .as_ref()
             .map(|p| crate::model::check_grasp_width(p, max_grasp_width_m, self.gripper_calib_invalid))
+    }
+
+    /// Any part of the camera calibration is stored (mount, intrinsics copy, grasp-setup principal
+    /// point): the orientation record applies to it (fix5 G).
+    pub fn camera_calibration_present(&self) -> bool {
+        crate::camera_orientation::calibration_present(self.calibration.as_ref(), self.config.grasp.as_ref())
     }
 
     pub fn camera_calibrated(&self) -> bool {

@@ -225,6 +225,10 @@ pub struct ObservationSchema {
     pub workspace: Option<WorkspacePolicy>,
     #[serde(default)]
     pub camera_mount: CameraMount,
+    /// Revision of the committed calibration `camera_mount` belongs to (observation
+    /// `calibration_revision`).
+    #[serde(default)]
+    pub calibration_revision: u64,
     #[serde(default)]
     pub kinematics: Option<KinematicsModel>,
     #[serde(default)]
@@ -368,6 +372,7 @@ impl ObservationSchema {
             limits: config.limits.clone(),
             workspace: config.workspace.clone(),
             camera_mount: config.camera_mount.clone(),
+            calibration_revision: 0,
             kinematics: config.kinematics,
             capabilities: Capabilities::from_config(config),
             gripper_policy: config.gripper_policy.clone(),

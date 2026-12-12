@@ -102,7 +102,7 @@ fn mounted_dm() -> (ArmConfig, GraspSetup) {
 
 fn solve_camera_down(config: &ArmConfig, setup: &GraspSetup, lens: Vec3) -> [f64; 6] {
     let arm = &config.arm_model;
-    let cam = CamModel::assumed(arm, setup, &config.camera_mount);
+    let cam = CamModel::resolved(arm, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let az = lens[1].atan2(lens[0]);
     let r0 = kinematics::mat_mul(
         &kinematics::axis_r(&[0.0, 0.0, 1.0], az),
@@ -154,7 +154,7 @@ impl TelemetryScene {
         }
         let q6 = solve_camera_down(&cfg, &setup, lens);
         let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q6[i] as f32 } else { 0.0 }).collect();
-        let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+        let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let start = cfg.arm_model.fk(&q6);
         let sup = Arc::new(ArmSupervisor::new(cfg));
         {

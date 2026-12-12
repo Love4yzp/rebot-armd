@@ -148,7 +148,7 @@ async function cwCapture() {
   if (!Array.isArray(now) || pos.slice(0, 6).some((v, i) => Math.abs(now[i] - v) > 0.003)) return { err: 'moved' };
   const markers = (data.markers || []).filter((m) => Number(m.id) >= 0 && Number(m.id) < 12 && Array.isArray(m.corners) && m.corners.length === 4)
     .map((m) => ({ id: Number(m.id), corners: m.corners.map((c) => [Number(c[0]), Number(c[1])]) }));
-  return { markers, G: calGripper(pos), q: cwModelQ(pos), joints: pos, frame_id: data.frame_id, ts: new Date().toISOString() };
+  return { markers, G: calGripper(pos), q: cwModelQ(pos), joints: pos, frame_id: data.frame_id, ts: new Date().toISOString(), ...(typeof camoFrameGen === 'function' && camoAvail() ? { generation: camoFrameGen(data) } : {}) };
 }
 // current mount (armd GET /api/v1/calibration, else the grasp setup tilt) -> nominal T_end_cam
 async function cwNominalMount() {
@@ -735,6 +735,7 @@ async function cwSessionLoad(id) {
     s = await res.json();
     if (!res.ok) throw new Error((s && s.message) || 'HTTP ' + res.status);
     if (!Array.isArray(s.views) || !s.board) throw new Error('no views');
+    if (typeof camoSessionStale === 'function' && camoSessionStale(s)) throw new Error(t('ec.capture_stale')); // captured in another orientation
   } catch (e) { CWZ.sessions = { ...CWZ.sessions, busy: false, error: t('cw.sess.err', { m: e.message }) }; cwRender(); return; }
   const fine = s.kind === 'fine';
   CWZ.mode = fine ? 'fine' : 'camera';
@@ -834,17 +835,17 @@ async function cwApply() {
   try {
     const body = cwApplyBody();
     CWZ.applied = await commandRPC('/api/v1/calibration/apply', { ...body, dry_run: false }, true, 30000);
-    CWZ.step = 'applied'; cwSetStatus(t('cw.app.ok'), 'ok');
+    CWZ.step = 'applied'; cwSetStatus(t('cw.app.ok') + cwDropped(), 'ok');
     // read back: what armd holds now must be what was applied (else restore the backup in the next step)
     if (cwVerifyOn() && body.acceptance) {
       try {
         const st = await (await fetch('/api/v1/calibration', { cache: 'no-store' })).json(), c = st.calibration || {};
         const ok = c.table_z_source === body.table_z_source && Math.abs((c.table_z_m ?? NaN) - body.table_z_m) < 1e-9 && c.acceptance && c.acceptance.fingerprint === body.acceptance.fingerprint;
         CWZ.readback = { ok, floor: st.floor || null, verification: st.verification || null };
-        if (!ok) cwSetStatus(t('cw.app.readback'), 'warn');
-      } catch (e) { CWZ.readback = { ok: false }; cwSetStatus(t('cw.app.readback'), 'warn'); }
+        if (!ok) cwSetStatus(t('cw.app.readback') + cwDropped(), 'warn');
+      } catch (e) { CWZ.readback = { ok: false }; cwSetStatus(t('cw.app.readback') + cwDropped(), 'warn'); }
     }
-    if (cwFine()) loadSchema(); // the corrected model (kinematics_correction) for CALM / VIK
+    if (typeof camoMountReload === 'function') camoMountReload(); else if (cwFine()) loadSchema(); // the mount (and the corrected model) of the new calibration
     toolsLoadStatus(); // a new calibration clears `stale`
   } catch (e) {
     if (isCancelledErr(e)) { cwSetStatus(''); return; }
@@ -853,8 +854,12 @@ async function cwApply() {
   }
   finally { CWZ.busy = false; cwRender(); }
 }
+// image-space task overrides armd dropped in this apply / restore: kept in the status, also next to a read-back warning
+function cwDropped(r = CWZ.applied) { return typeof camoDroppedText === 'function' ? camoDroppedText(r) : ''; }
 // the apply body: the candidate, with the fingertip / acceptance / hover table height once the hovers ran
-const cwApplyBody = () => (cwVerifyOn() && CWV.eval ? cwvApplyBody() : CWZ.solve.apply);
+// every calibration apply body (wizard dry-run / apply, fingertip previews, hover resume) gets its capture provenance here
+function cwCaptureBody(b) { return typeof camoCaptureBody === 'function' ? camoCaptureBody(b) : b; }
+const cwApplyBody = () => cwCaptureBody(cwVerifyOn() && CWV.eval ? cwvApplyBody() : CWZ.solve.apply);
 const cwBackupName = (b) => (typeof b === 'string' ? b.split('/').filter(Boolean).pop() : '');
 async function cwRestore() {
   const name = cwBackupName(CWZ.applied && CWZ.applied.backup);
@@ -865,8 +870,8 @@ async function cwRestore() {
     const r = await commandRPC('/api/v1/calibration/restore', { backup: name }, true, 30000);
     CWZ.applied = { ...r, restoredFrom: name };
     toolsLoadStatus();
-    cwSetStatus(t('cw.app.restored', { b: name }), 'ok');
-    if (cwFine()) loadSchema();
+    cwSetStatus(t('cw.app.restored', { b: name }) + cwDropped(r), 'ok');
+    if (typeof camoMountReload === 'function') camoMountReload(); else if (cwFine()) loadSchema();
   } catch (e) { if (isCancelledErr(e)) { cwSetStatus(''); return; } cwSetStatus(t('cw.err', { m: (e.code ? e.code + ': ' : '') + e.message }), 'warn'); }
   finally { CWZ.busy = false; cwRender(); }
 }

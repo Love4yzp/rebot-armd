@@ -1112,6 +1112,7 @@ fn rt_broker_interleaved_refusals_preserve_per_request_diagnostics() {
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();
@@ -1131,6 +1132,7 @@ fn rt_broker_interleaved_refusals_preserve_per_request_diagnostics() {
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();

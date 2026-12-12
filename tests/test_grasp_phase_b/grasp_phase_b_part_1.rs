@@ -858,7 +858,7 @@ fn fast_mounted_config() -> (ArmConfig, GraspSetup) {
 
 fn solve_camera_down(config: &ArmConfig, setup: &GraspSetup, lens: Vec3) -> [f64; 6] {
     let arm = &config.arm_model;
-    let cam = CamModel::assumed(arm, setup, &config.camera_mount);
+    let cam = CamModel::resolved(arm, setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let az = lens[1].atan2(lens[0]);
     let r0 = kinematics::mat_mul(
         &kinematics::axis_r(&[0.0, 0.0, 1.0], az),
@@ -949,7 +949,7 @@ impl Rig {
         let start_j7 = gp.closed_rad;
         let q7: [f32; 7] = std::array::from_fn(|i| if i < 6 { q_arm[i] as f32 } else { start_j7 });
         let (drv, sim) = PhaseBDriver::new(&config, &q7, object_j7, pos_force_active);
-        let cam = CamModel::assumed(&config.arm_model, &setup, &config.camera_mount);
+        let cam = CamModel::resolved(&config.arm_model, &setup, &config.camera_mount, &armd::camera_orientation::CamView::sensor());
         let start_end = config.arm_model.fk(&q_arm);
         let arm_model = config.arm_model.clone();
         let sup = Arc::new(ArmSupervisor::new(config).with_driver(Box::new(drv)));

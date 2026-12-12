@@ -27,6 +27,7 @@ pub fn commit_joint_action(
         calibration_revision: stamp.calibration_revision,
         gripper_calib_revision: stamp.gripper_calib_revision,
         power_budget_revision: stamp.power_budget_revision,
+        camera_epoch: None,
     };
     let descriptor = Descriptor {
         stamp: Stamp {

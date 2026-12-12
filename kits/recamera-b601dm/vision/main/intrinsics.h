@@ -15,22 +15,36 @@ namespace rv {
 constexpr int kIntrinsicsWidth = 640;
 constexpr int kIntrinsicsHeight = 360;
 
+/** `Intrinsics::capture_rotation_deg` without a stamp. */
+constexpr int kNoCaptureRotation = -1;
+
 /** Intrinsics at kIntrinsicsWidth x kIntrinsicsHeight and the marker side (m). */
 struct Intrinsics {
     aruco::CameraModel cam;
     double marker_size = 0.05;
+    /** Image rotation (0 / 180, camera.conf) the intrinsics were calibrated in, written by armd's
+     *  calibration transaction; ArUco poses are reported only while it equals the image.
+     *  kNoCaptureRotation: no stamp (never calibrated, or retired): poses at any orientation. */
+    int capture_rotation_deg = -1;
+    /** PUT only, not stored: the rebot-vision instance the writer read (armd, fix7 3); "" = any. */
+    std::string expected_instance;
 };
 
 /**
  * A PUT /api/calibration/intrinsics body, parsed and validated.
  * Required: fx, fy, cx, cy, k1, k2, p1, p2, k3, width (640), height (360), expected_revision.
- * Optional: marker_size (absent: `current.marker_size`). Ignored (read-only fields of the GET
+ * Optional: marker_size (absent: `current.marker_size`), capture_rotation_deg (0 | 180, absent: no stamp, `kNoCaptureRotation`). Ignored (read-only fields of the GET
  * body): revision, overridden_by_cli, config_path, api_version. Any other key is an error.
  * Rules: finite numbers; fx, fy in [100, 5000]; 0 < cx < width; 0 < cy < height; |k1|, |k2|,
  * |k3| <= 10; |p1|, |p2| <= 1; marker_size in (0, 1]; expected_revision an unsigned integer.
  * On error: false, `field` = the offending key ("" for a body that is not a JSON object),
  * `message` = a sentence naming it.
  */
+/** The rotation `pose_valid` checks for `in`: its stamp; unstamped preset / retired intrinsics
+ *  (principal point at the image centre within 1 px, no distortion) kNoCaptureRotation (poses at
+ *  0 and 180); an unstamped calibrated record (from before the stamp) 0. */
+int pose_rotation(const Intrinsics& in);
+
 bool parse_intrinsics_put(const std::string& body, const Intrinsics& current, Intrinsics& out,
                           uint64_t& expected_revision, std::string& field, std::string& message);
 

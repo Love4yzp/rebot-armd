@@ -106,6 +106,9 @@ public:
     bool undistorted() const noexcept { return undistort_; }
     /** New intrinsics and marker side for the next run() (frame thread, between frames). */
     void set_camera(const aruco::CameraModel& cam, double marker_size) noexcept;
+    /** Pose output on / off (off: the intrinsics were calibrated in the other image orientation;
+     *  corners are still reported). */
+    void set_pose_enabled(bool on) noexcept { pose_enabled_ = on; }
     const aruco::CameraModel& camera() const noexcept { return cfg_.cam; }
 
     /**
@@ -122,6 +125,7 @@ private:
 
     ArucoConfig cfg_;
     bool undistort_ = false;
+    bool pose_enabled_ = true;
     apriltag_family* tf_ = nullptr;
     apriltag_detector* td_ = nullptr;
     std::vector<uint8_t> gray_;

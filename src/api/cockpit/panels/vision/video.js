@@ -23,7 +23,10 @@ const WS_MAX_FRAME_MS = 200;
 let lastHint = null;
 function videoHint(kind, title, sub) {
   lastHint = [kind, title, sub];
-  const h = $('vhint');
+  const h = $('vhint'), camo = typeof camoHint === 'function' ? camoHint() : null; // camera orientation change (E7)
+  if (camo && kind !== 'hide') [kind, title, sub] = camo;
+  h.classList.toggle('err', kind === 'err'); h.classList.toggle('camo', !!camo && kind !== 'hide');
+  $('vhint-camo').hidden = kind !== 'err'; $('vhint-retry').hidden = kind === 'err';
   h.classList.toggle('hide', kind === 'hide');
   h.classList.toggle('connecting', kind === 'connecting');
   const r = (x) => typeof x === 'function' ? x() : x;
@@ -333,7 +336,7 @@ function drawOverlay() {
     const by = rect.y + d.y0 * rect.h;
     const bw = d.w * rect.w;
     const bh = d.h * rect.h;
-    const color = getLabelColor(d.label);
+    const color = typeof camoMixed === 'function' && camoMixed() ? '#9ca3af' : getLabelColor(d.label); // grey: grasp off (mirrored image)
     if (d.aruco) continue; // drawn together after the boxes (shared label layout)
 
     g.save();

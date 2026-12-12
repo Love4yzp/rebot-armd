@@ -4,6 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))] pub mod calib_hover;
 #[cfg(not(target_arch = "wasm32"))] pub mod calibration_sessions;
 pub mod backlash;
+pub mod camera_orientation;
 pub mod cell;
 pub mod chain;
 pub mod collision;

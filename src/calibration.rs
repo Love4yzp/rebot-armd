@@ -42,6 +42,14 @@ use crate::kinematics::Correction;
 use crate::model::CameraMount;
 use crate::supervisor::{ArmSupervisor, SupervisorInner};
 
+mod fingerprint;
+mod intrinsics;
+mod retire;
+pub use fingerprint::{fingerprint, legacy_fingerprint, x_fingerprint};
+pub use intrinsics::validate_intrinsics;
+pub use retire::{retire_camera_fields, retire_vision_intrinsics};
+pub(crate) use retire::{refuse_retire_staging, retire_executor_with_guard};
+
 pub const DEFAULT_PATH: &str = "/userdata/rebot-teleop/calibration.json";
 /// rebot-vision intrinsics route (GET and PUT).
 pub const VISION_INTRINSICS_PATH: &str = "/api/calibration/intrinsics";
@@ -93,6 +101,21 @@ pub struct CalibrationFile {
     /// refuses MIT ([`CalibrationFile::mit_record`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mit_qualification: Option<Value>,
+    /// Image orientation (0 / 180) the camera calibration was captured in, written in the same
+    /// transaction as the camera calibration (apply; a restored backup brings its own). None =
+    /// a calibration from before 1.6.8 (`crate::camera_orientation::check_calibration`). Decoded on
+    /// its own: a value that is not a number is the unknown record, the rest of the file stays (fix12 2).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_orientation")]
+    pub orientation: Option<u16>,
+}
+
+/// `orientation` of calibration.json / a backup manifest: null or absent is no record; a u16 is kept
+/// (0 / 180 known, others unknown); anything else is the unknown record (fix12 2).
+fn lenient_orientation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Null => None,
+        v => Some(v.as_u64().and_then(|r| u16::try_from(r).ok()).unwrap_or(crate::camera_orientation::UNKNOWN_RECORD)),
+    })
 }
 
 /// `calibration.json` `tool`: the fingertip measured with the 4-dot sticker. `tip_end = X · tip_cam`
@@ -161,50 +184,6 @@ const MAX_ACCEPTANCE_BYTES: usize = 64 * 1024;
 pub const FLOOR_BELOW_TABLE_M: f64 = 0.003;
 
 // ---- fingerprints ----
-
-/// FNV-1a 64 of `s`, 16 hex digits (change detection, not security).
-fn fnv64(s: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.bytes() { h ^= u64::from(b); h = h.wrapping_mul(0x0000_0100_0000_01b3); }
-    format!("{h:016x}")
-}
-
-/// Fingerprint of a camera calibration: the intrinsics (fx..k3) and X = T_end_cam
-/// (`q_end_cam`, `offset_m`). A fingertip measurement is bound to it.
-pub fn x_fingerprint(intrinsics: Option<&Value>, mount: &CameraMount) -> String {
-    let intr: Vec<Value> = INTRINSIC_KEYS.iter().map(|k| intrinsics.and_then(|i| i.get(*k)).and_then(Value::as_f64).map_or(Value::Null, |v| json!(v))).collect();
-    fnv64(&format!("x1|{}|{}|{}", Value::Array(intr), json!(mount.q_end_cam), json!(mount.offset_m)))
-}
-
-/// Fingerprint of everything an acceptance depends on: [`x_fingerprint`], the kinematic
-/// correction, the joint zero (offsets, method, time), the measured tool record, and the active
-/// tool configuration digest.
-pub fn fingerprint(
-    x_fp: &str,
-    kin: Option<&Correction>,
-    offsets: &[f32],
-    zero: Option<&crate::joint_zero::JointZero>,
-    tool: Option<&ToolCalibration>,
-    active_tool_digest: Option<&str>,
-) -> String {
-    let z = zero.map(|z| json!([z.method, z.set_at]));
-    let t = tool.map(|t| json!([t.tool_id, t.tip_cam_m, t.gripper_opening, t.edge_to_low_m, t.tool_config_digest]));
-    fnv64(&format!("f1|{x_fp}|{}|{}|{}|{}|{}", json!(kin), json!(offsets), json!(z), json!(t), json!(active_tool_digest)))
-}
-
-/// Legacy pre-tool-pack fingerprint (omitting `tool_config_digest` and `active_tool_digest`),
-/// accepted only for legacy unkeyed stock `AcceptanceRecord` entries.
-pub fn legacy_fingerprint(
-    x_fp: &str,
-    kin: Option<&Correction>,
-    offsets: &[f32],
-    zero: Option<&crate::joint_zero::JointZero>,
-    tool: Option<&ToolCalibration>,
-) -> String {
-    let z = zero.map(|z| json!([z.method, z.set_at]));
-    let t = tool.map(|t| json!([t.tool_id, t.tip_cam_m, t.gripper_opening, t.edge_to_low_m]));
-    fnv64(&format!("f1|{x_fp}|{}|{}|{}|{}", json!(kin), json!(offsets), json!(z), json!(t)))
-}
 
 /// (x_fingerprint, fingerprint) of a calibration file with the camera mount `mount`, the live
 /// joint zero offsets, and the active tool digest.
@@ -420,8 +399,8 @@ impl CalibrationFile {
         if let Some(z) = &self.joint_zero { z.validate(None).map_err(|e| format!("calibration.json: {e}"))?; }
         let m = &self.camera_mount;
         if m.q_end_cam.is_none() && m.offset_m.is_none() && self.intrinsics.is_none()
-            && (self.joint_zero.is_some() || self.mit_qualification.is_some()) {
-            // joint zero and / or MIT qualification only
+            && (self.joint_zero.is_some() || self.mit_qualification.is_some() || self.kinematics.is_some()) {
+            // joint zero, MIT qualification and / or kinematic correction only (no camera calibration)
             if let Some(k) = &self.kinematics { k.validate().map_err(|e| format!("calibration.json: {e}"))?; }
             return Ok(());
         }
@@ -494,6 +473,7 @@ impl CalibrationDeps {
         let mut d = Self::new(path_from_env(), setup_path, upstream);
         if let Some(b) = std::env::var_os("ARMD_CALIBRATION_BACKUPS") { d.backup_dir = PathBuf::from(b); }
         if let Some(b) = std::env::var_os("ARMD_CALIBRATION_SESSIONS") { d.sessions_dir = PathBuf::from(b); }
+        retire::remove_leftover_staging(&d.backup_dir);
         d
     }
 }
@@ -691,7 +671,7 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
             } else {
                 None
             };
-            let candidate_grasp = if inner.grasp_setup_needs_camera_sync {
+            let candidate_grasp = if inner.grasp_setup_needs_camera_sync.wanted() {
                 if let Some(mut setup) = inner.config.grasp.clone() {
                     let arm_ref = candidate_arm_model.as_ref().unwrap_or(&inner.config.arm_model);
                     let tcp_offset = inner.config.tcp_offset;
@@ -706,12 +686,14 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
                     );
                     // persisted intrinsics an older armd accepted (cx 0, ...) must not stop the
                     // start: sync without them, else keep the setup as it is
+                    inner.grasp_setup_needs_camera_sync.keep_loaded(&base, &mut setup); // fields the file loaded stay (fix10 3)
                     match setup.validate() {
                         Ok(()) => Some(setup),
                         Err(e) => {
                             tracing::warn!("calibration.json: grasp setup synced with its intrinsics is invalid ({e}); syncing without the intrinsics");
-                            let mut setup = base;
+                            let mut setup = base.clone();
                             refresh_grasp_setup_camera_fields(&mut setup, None, &mount, file.table_z_m, arm_ref, &tcp_offset);
+                            inner.grasp_setup_needs_camera_sync.keep_loaded(&base, &mut setup);
                             match setup.validate() {
                                 Ok(()) => Some(setup),
                                 Err(e) => {
@@ -742,11 +724,11 @@ async fn load_into_inner(supervisor: &ArmSupervisor, path: &Path, setup_path: Op
                     tracing::info!("Kinematic correction loaded from {} (fit {fit})", path.display());
                 }
             }
-            if inner.grasp_setup_needs_camera_sync {
+            if inner.grasp_setup_needs_camera_sync.wanted() {
                 if let Some(setup) = candidate_grasp {
                     inner.set_grasp_setup(setup);
                 }
-                inner.grasp_setup_needs_camera_sync = false;
+                inner.grasp_setup_needs_camera_sync = crate::grasp::CameraSync::Nothing;
             }
             inner.set_calibration(Some(file));
             Ok(())
@@ -866,28 +848,6 @@ impl From<crate::supervisor::ArmError> for CalibError {
 
 // ---- request ----
 
-/// Validated intrinsics (W7 rules): fx..k3, width 640, height 360, marker_size optional.
-pub fn validate_intrinsics(v: &Value) -> Result<Map<String, Value>, String> {
-    let o = v.as_object().ok_or("intrinsics must be an object")?;
-    let num = |k: &str| o.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).ok_or(format!("intrinsics.{k} must be a finite number"));
-    let mut out = Map::new();
-    for k in INTRINSIC_KEYS { out.insert(k.into(), json!(num(k)?)); }
-    let (w, h) = (num("width")?, num("height")?);
-    if w != IMAGE_SIZE_PX[0] || h != IMAGE_SIZE_PX[1] { return Err("intrinsics.width / height must be 640 x 360".into()); }
-    let g = |k: &str| out[k].as_f64().unwrap_or(f64::NAN);
-    for k in ["fx", "fy"] { if !(100.0..=5000.0).contains(&g(k)) { return Err(format!("intrinsics.{k} must be in [100, 5000]")); } }
-    if !(g("cx") > 0.0 && g("cx") < w) { return Err("intrinsics.cx must be in (0, width)".into()); }
-    if !(g("cy") > 0.0 && g("cy") < h) { return Err("intrinsics.cy must be in (0, height)".into()); }
-    for k in ["k1", "k2", "k3"] { if g(k).abs() > 10.0 { return Err(format!("intrinsics.{k} must be in [-10, 10]")); } }
-    for k in ["p1", "p2"] { if g(k).abs() > 1.0 { return Err(format!("intrinsics.{k} must be in [-1, 1]")); } }
-    out.insert("width".into(), json!(640));
-    out.insert("height".into(), json!(360));
-    if let Some(ms) = o.get("marker_size").filter(|v| !v.is_null()) {
-        let ms = ms.as_f64().filter(|x| x.is_finite() && *x > 0.0 && *x <= 1.0).ok_or("intrinsics.marker_size must be in (0, 1] m")?;
-        out.insert("marker_size".into(), json!(ms));
-    }
-    Ok(out)
-}
 
 /// Body of `/api/v1/calibration/apply`.
 #[derive(Debug, Clone)]
@@ -899,6 +859,9 @@ pub struct ApplyRequest {
     pub rms: Option<Value>,
     pub solved_at: Option<String>,
     pub dry_run: bool,
+    /// Camera view at the apply: nothing is written when the camera changed since
+    /// (`still_current` right before the first write).
+    pub view: crate::camera_orientation::CamView,
     /// `kinematics`: None = absent (a stored correction stays), Some(None) = null (removes it),
     /// Some(Some(k)) = install `k`.
     pub kinematics: Option<Option<KinematicsCalibration>>,
@@ -951,11 +914,16 @@ pub struct AcceptanceInput {
 pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
     let o = body.as_object().ok_or_else(|| CalibError::invalid("Command body must be an object"))?;
     for k in o.keys() {
-        if !["intrinsics", "camera_mount", "table_z_m", "rms", "solved_at", "dry_run", "kinematics", "table_z_source", "tool", "acceptance"].contains(&k.as_str()) {
+        if !["intrinsics", "camera_mount", "table_z_m", "rms", "solved_at", "dry_run", "kinematics", "table_z_source", "tool", "acceptance", "capture"].contains(&k.as_str()) {
             return Err(CalibError::invalid(format!("unknown field: {k}")));
         }
     }
     let intrinsics = validate_intrinsics(o.get("intrinsics").unwrap_or(&Value::Null)).map_err(CalibError::invalid)?;
+    // stamped with the orientation the samples were captured in, never the current one
+    let view = crate::camera_orientation::view().map_err(CalibError::from)?;
+    let rot = crate::camera_orientation::capture_rotation_of_samples(o, &view).map_err(CalibError::from)?;
+    // feature off: no stamp anywhere (calibration.json, preview, PUT), as origin/main (fix7 4)
+    let intrinsics = if crate::camera_orientation::gate_active() { crate::camera_orientation::stamp_capture(intrinsics, rot) } else { let mut i = intrinsics; i.remove(crate::camera_orientation::STAMP_KEY); i };
     let cm = o.get("camera_mount").and_then(Value::as_object).ok_or_else(|| CalibError::invalid("camera_mount must be {offset_m, q_end_cam}"))?;
     let arr = |k: &str, n: usize| -> Result<Vec<f64>, CalibError> {
         let a = cm.get(k).and_then(Value::as_array).filter(|a| a.len() == n)
@@ -1016,6 +984,7 @@ pub fn parse_apply(body: &Value) -> Result<ApplyRequest, CalibError> {
         rms: o.get("rms").filter(|v| !v.is_null()).cloned(),
         solved_at,
         dry_run,
+        view,
         kinematics,
     })
 }
@@ -1055,7 +1024,7 @@ fn refresh_grasp_setup_camera_fields(
     table_z_m: Option<f64>,
     arm_model: &crate::chain::ArmModel,
     tcp_offset: &[f64; 3],
-) {
+) -> bool {
     if let Some(intr) = intrinsics {
         if let Some(fx) = intr.get("fx").and_then(Value::as_f64).filter(|v| v.is_finite()) {
             setup.fx_px = fx;
@@ -1075,12 +1044,14 @@ fn refresh_grasp_setup_camera_fields(
     if let Some(z) = table_z_m.filter(|z| z.is_finite()) {
         setup.table_z_m = z;
     }
-    let cam = CamModel::assumed(arm_model, setup, mount);
+    let cam = CamModel::resolved(arm_model, setup, mount, &crate::camera_orientation::CamView::sensor());
     if let Some(p) = grip_pixel_norm_for_tcp(&cam, setup, tcp_offset)
         .filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v)))
     {
         setup.grip_pixel_norm = p;
+        return true;
     }
+    false
 }
 
 /// The grasp setup fields the calibration sets.
@@ -1100,9 +1071,13 @@ struct ArmdState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_config_digest: Option<String>,
     /// Apply: the grip pixel of the new camera model ([`grip_pixel_norm`]), also when it is
-    /// outside the image (then `grip_pixel_norm` is left as it was).
+    /// outside the image (then `grip_pixel_norm` is reset to the image centre).
     #[serde(skip)]
     grip_pixel_model: Option<[f64; 2]>,
+    /// Image-space task overrides this transaction's orientation strip dropped (apply, cross-tool
+    /// restore, feature on; reply `dropped_task_overrides`, fix11 3).
+    #[serde(skip)]
+    dropped_overrides: Option<Vec<String>>,
 }
 
 pub(crate) fn mount_summary(m: &CameraMount) -> Value {
@@ -1203,6 +1178,7 @@ pub fn list_backups(deps: &CalibrationDeps) -> Vec<Value> {
     let Ok(rd) = std::fs::read_dir(&deps.backup_dir) else { return Vec::new(); };
     let mut out: Vec<Value> = rd.flatten().filter(|e| e.path().is_dir()).filter_map(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(retire::STAGING_PREFIX) { return None; } // a retire target, not a backup
         let m: Value = serde_json::from_str(&std::fs::read_to_string(e.path().join("manifest.json")).ok()?).ok()?;
         Some(json!({"name": name, "created_at": m.get("created_at"), "reason": m.get("reason"), "files": m.get("files")}))
     }).collect();
@@ -1426,7 +1402,7 @@ fn armd_state_from_published(
         grasp_setup: pub_cfg.config.grasp.clone(),
         tool_id: Some(pub_cfg.config.active_tool.id.clone()),
         tool_config_digest: Some(pub_cfg.config.active_tool.config_digest.clone()),
-        grip_pixel_model: None,
+        grip_pixel_model: None, dropped_overrides: None,
     }
 }
 
@@ -1457,13 +1433,23 @@ fn after_state_from_published(
         cy_px: Some(g("cy")),
         image_size_px: IMAGE_SIZE_PX,
         table_z_m: req.table_z_m,
-        camera_tilt_deg: f64::from(mount.tilt_deg),
+        camera_tilt_deg: f64::from(mount.tilt_deg), image_orientation: None, // the calibration record covers the setup (fix8 1)
         ..base
     };
-    let cam = CamModel::assumed(&pub_cfg.config.arm_model, &setup, &mount);
+    // image-space task overrides of another (or an unknown) orientation do not survive the new record (fix9 3)
+    // a set without a record counts as 0° before the one-time migration (CO-D5, fix10 5)
+    let new_rot = crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone())));
+    let dropped_overrides = crate::camera_orientation::keep_overrides_for_record(&mut setup, crate::camera_orientation::resolve_record(crate::camera_orientation::record_of(pub_cfg.calibration.as_ref(), pub_cfg.config.grasp.as_ref()), new_rot), Some(new_rot));
+    // feature off: kept image-space task overrides are of an unknown orientation (fix13 1)
+    if dropped_overrides.is_none() && crate::camera_orientation::has_task_image_overrides(&setup) { setup.image_orientation = Some(crate::camera_orientation::UNKNOWN_RECORD); }
+    let cam = CamModel::resolved(&pub_cfg.config.arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
     let grip_pixel_model = grip_pixel_norm_for_tcp(&cam, &setup, &pub_cfg.config.tcp_offset);
-    if let Some(p) = grip_pixel_model.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))) {
-        setup.grip_pixel_norm = p;
+    // a grip point the new camera model cannot place in the image is reset (never the old
+    // calibration's, fix5 G): the image centre, as a retire leaves it. Feature off: kept (fix6 6)
+    match grip_pixel_model.filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v))) {
+        Some(p) => setup.grip_pixel_norm = p,
+        None if crate::camera_orientation::gate_active() => setup.grip_pixel_norm = [0.5, 0.5],
+        None => {}
     }
     setup
         .validate()
@@ -1544,6 +1530,10 @@ fn after_state_from_published(
         table_z_source: Some(req.table_z_source.clone()),
         tool,
         acceptance: None,
+        // without the service the image orientation is unknown: no record (fix5 K)
+        // feature off: an explicit unknown record (the image orientation is unknown there; a first
+        // enable must not migrate it as 0°, fix12 1); rebot-vision still gets no stamp
+        orientation: Some(if crate::camera_orientation::gate_active() { crate::camera_orientation::capture_rotation(Some(&Value::Object(req.intrinsics.clone()))) } else { crate::camera_orientation::UNKNOWN_RECORD }),
         mit_qualification: pub_cfg
             .calibration
             .as_ref()
@@ -1613,7 +1603,7 @@ fn after_state_from_published(
         grasp_setup: Some(setup),
         tool_id: Some(pub_cfg.config.active_tool.id.clone()),
         tool_config_digest: Some(pub_cfg.config.active_tool.config_digest.clone()),
-        grip_pixel_model,
+        grip_pixel_model, dropped_overrides,
     })
 }
 
@@ -1695,12 +1685,40 @@ enum VisionPutOutcome {
     Unknown(CalibError),
 }
 
-async fn vision_put_executor(
+tokio::task_local! {
+    /// The rebot-vision instance whose before-image a calibration transaction read (fix6 3).
+    static VISION_PRODUCER: Option<String>;
+}
+
+/// [`vision_put_inner`] bound to the transaction's rebot-vision instance: another instance before
+/// the write refuses it (nothing written); another one after it leaves ownership unknown.
+async fn vision_put_executor(deps: &CalibrationDeps, values: &Map<String, Value>, expected_revision: u64) -> VisionPutOutcome {
+    let changed = |when: &str| CalibError::new(409, crate::camera_orientation::CODE_GENERATION_CHANGED, format!("rebot-vision restarted {when} the intrinsics write"));
+    let p = match VISION_PRODUCER.try_with(Clone::clone) {
+        Ok(Some(p)) => p,
+        // with the service: no producer identity (its status failed) means no write (fix7 3)
+        Ok(None) if crate::camera_orientation::installed().is_some() => return VisionPutOutcome::Refused(changed("or did not answer its status before")),
+        _ => return vision_put_inner(deps, values, expected_revision).await,
+    };
+    if crate::camera_orientation::producer_instance().await.as_deref() != Some(p.as_str()) { return VisionPutOutcome::Refused(changed("before")); }
+    // rebot-vision refuses the write itself when it is another process (INSTANCE_CHANGED)
+    let mut values = values.clone();
+    values.insert("expected_instance".into(), json!(p));
+    match vision_put_inner(deps, &values, expected_revision).await {
+        VisionPutOutcome::Applied(_) if crate::camera_orientation::producer_instance().await.as_deref() != Some(p.as_str()) => VisionPutOutcome::Unknown(changed("during")),
+        other => other,
+    }
+}
+
+async fn vision_put_inner(
     deps: &CalibrationDeps,
     values: &Map<String, Value>,
     expected_revision: u64,
 ) -> VisionPutOutcome {
     let mut body = values.clone();
+    // without the orientation feature the PUT is origin/main's: no stamp (fix6 6; rebot-sim
+    // refuses unknown fields)
+    if !crate::camera_orientation::gate_active() { body.remove(crate::camera_orientation::STAMP_KEY); }
     body.insert("expected_revision".into(), json!(expected_revision));
     let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_default();
     match crate::api::proxy::request_status_json(
@@ -1918,6 +1936,7 @@ async fn run_executor_calibration_txn(
     vision_before: Value,
     vision_values: Map<String, Value>,
     extra_restored: Option<String>,
+    camera_view: Option<crate::camera_orientation::CamView>,
 ) -> Result<Value, CalibError> {
     use crate::rt_core::config_iface::ConfigDomain;
     use crate::rt_core::requests::config::{
@@ -1928,6 +1947,7 @@ async fn run_executor_calibration_txn(
     };
 
     let txn_id = guard.txn_id();
+    let dropped_overrides = after.dropped_overrides.clone(); // reply: what the orientation strip dropped (fix11 3)
     // Validate the complete Vision before-image and revision BEFORE writing intent or touching Vision.
     let vision_before_validated = match validate_intrinsics(&vision_before) {
         Ok(m) => m,
@@ -1988,35 +2008,22 @@ async fn run_executor_calibration_txn(
         )
         .at("vision");
         err.extra.insert("backup".into(), json!(backup.display().to_string()));
-        return Err(revert_vision_or_latch_inconsistent(
-            &sup,
-            &deps,
-            &vision_before_validated,
-            &vision_values,
-            None,
-            false,
-            Some(&marker_path),
-            err,
-            guard,
-        )
-        .await);
+        return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, None, false, Some(&marker_path), err, guard).await);
     }
 
     // Fresh authority recheck AFTER durable marker fsync and IMMEDIATELY before remote Vision PUT.
-    if let Err(mut e) = recheck_executor_calib_authority(&sup, &auth, txn_id, "vision").await {
+    // the apply's camera view (one view from parse to here, fix5 E): still current, and the
+    // rebot-vision about to be written is that view's instance
+    let view_ok = match &camera_view {
+        Some(v) => v.still_current().map_err(|e| CalibError::from(e).at("camera")).and(match v.instance_id.as_deref() {
+            Some(i) if crate::camera_orientation::producer_instance().await.as_deref() != Some(i) => Err(CalibError::from(crate::camera_orientation::generation_changed()).at("camera")),
+            _ => Ok(()),
+        }),
+        None => Ok(()),
+    };
+    if let Err(mut e) = match view_ok { Ok(()) => recheck_executor_calib_authority(&sup, &auth, txn_id, "vision").await, Err(e) => Err(e) } {
         e.extra.insert("backup".into(), json!(backup.display().to_string()));
-        return Err(revert_vision_or_latch_inconsistent(
-            &sup,
-            &deps,
-            &vision_before_validated,
-            &vision_values,
-            None,
-            false,
-            Some(&marker_path),
-            e,
-            guard,
-        )
-        .await);
+        return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, None, false, Some(&marker_path), e, guard).await);
     }
 
     // Arm the live-owner reconciliation interlock on `guard` BEFORE remote Vision mutation becomes
@@ -2031,18 +2038,7 @@ async fn run_executor_calibration_txn(
             let mut err = e.at("vision");
             err.extra
                 .insert("backup".into(), json!(backup.display().to_string()));
-            return Err(revert_vision_or_latch_inconsistent(
-                &sup,
-                &deps,
-                &vision_before_validated,
-                &vision_values,
-                None,
-                false,
-                Some(&marker_path),
-                err,
-                guard,
-            )
-            .await);
+            return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, None, false, Some(&marker_path), err, guard).await);
         }
         VisionPutOutcome::Unknown(e) => {
             // Timeout, transport failure, 5xx, or malformed 2xx: never guess ownership via GET or
@@ -2051,18 +2047,7 @@ async fn run_executor_calibration_txn(
             let mut err = e.at("vision");
             err.extra
                 .insert("backup".into(), json!(backup.display().to_string()));
-            return Err(revert_vision_or_latch_inconsistent(
-                &sup,
-                &deps,
-                &vision_before_validated,
-                &vision_values,
-                None,
-                true,
-                Some(&marker_path),
-                err,
-                guard,
-            )
-            .await);
+            return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, None, true, Some(&marker_path), err, guard).await);
         }
     };
 
@@ -2073,18 +2058,7 @@ async fn run_executor_calibration_txn(
             let mut err = CalibError::from(arm_err).at("calibration_file");
             err.extra
                 .insert("backup".into(), json!(backup.display().to_string()));
-            return Err(revert_vision_or_latch_inconsistent(
-                &sup,
-                &deps,
-                &vision_before_validated,
-                &vision_values,
-                vision_written,
-                vision_unknown,
-                Some(&marker_path),
-                err,
-                guard,
-            )
-            .await);
+            return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, vision_written, vision_unknown, Some(&marker_path), err, guard).await);
         }
     };
 
@@ -2096,18 +2070,7 @@ async fn run_executor_calibration_txn(
             let mut err = CalibError::new(400, "UNSUPPORTED", e).at("calibration_file");
             err.extra
                 .insert("backup".into(), json!(backup.display().to_string()));
-            return Err(revert_vision_or_latch_inconsistent(
-                &sup,
-                &deps,
-                &vision_before_validated,
-                &vision_values,
-                vision_written,
-                vision_unknown,
-                Some(&marker_path),
-                err,
-                guard,
-            )
-            .await);
+            return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, vision_written, vision_unknown, Some(&marker_path), err, guard).await);
         }
     };
 
@@ -2199,6 +2162,10 @@ async fn run_executor_calibration_txn(
         lease_holder: auth.lease_holder,
     };
 
+    // the apply's view still holds at the local commit (fix6 3); the vision write is reverted otherwise
+    if let Some(Err(e)) = camera_view.as_ref().map(crate::camera_orientation::CamView::still_current) {
+        return Err(revert_vision_or_latch_inconsistent(&sup, &deps, &vision_before_validated, &vision_values, vision_written, vision_unknown, Some(&marker_path), CalibError::from(e).at("camera"), guard).await);
+    }
     let pub_cal = after.calibration.clone();
     let pub_mount = after.camera_mount.clone();
     let pub_arm_model = arm_model.clone();
@@ -2215,6 +2182,8 @@ async fn run_executor_calibration_txn(
             operator_grant: auth.operator_grant,
             require_kinematics_disarmed: kin_changed,
             expected_grasp_setup_revision,
+            // the RT owner refuses the commit once the camera moved on (fix7 3)
+            expected_camera_epoch: camera_view.as_ref().filter(|_| crate::camera_orientation::gate_active()).map(|v| v.epoch),
         },
         candidate: ConfigCandidate::Calibration {
             calibration: after.calibration.clone(),
@@ -2281,6 +2250,8 @@ async fn run_executor_calibration_txn(
             // Capture the committed PublishedConfig BEFORE releasing transaction busy so a
             // subsequent calibration cannot interleave into this reply.
             let pub_after = sup.published_config().await.map_err(CalibError::from)?;
+            // running camera geometry stops before calibration admission reopens (fix5 E)
+            crate::camera_orientation::calibration_changed();
             guard.clear_remote_mutated();
             guard.release().await;
             let mut out = json!({
@@ -2293,6 +2264,7 @@ async fn run_executor_calibration_txn(
                 "grasp_revision": pub_after.grasp_setup_revision,
                 "durability_confirmed": outcome.durability_confirmed,
             });
+            if let Some(d) = &dropped_overrides { out["dropped_task_overrides"] = json!(d); }
             if let Some(warn) = outcome.durability_warning {
                 out["durability_warning"] = json!(warn);
             }
@@ -2303,8 +2275,14 @@ async fn run_executor_calibration_txn(
                     backup.display()
                 );
             } else if let Some(restored_name) = extra_restored {
-                out["restored"] = json!(restored_name);
-                tracing::info!("Camera calibration restored from backup {restored_name} via executor worker");
+                if restored_name.starts_with(retire::STAGING_PREFIX) {
+                    // retire: the archive of the removed calibration is the backup to restore it from
+                    out["backup_id"] = json!(backup.file_name().map(|n| n.to_string_lossy().into_owned()));
+                    tracing::info!("Camera calibration retired via executor worker (archive {})", backup.display());
+                } else {
+                    out["restored"] = json!(restored_name);
+                    tracing::info!("Camera calibration restored from backup {restored_name} via executor worker");
+                }
             }
             Ok(out)
         }
@@ -2369,6 +2347,7 @@ pub(crate) async fn apply_executor_with_guard(
             vision_after.insert(k.clone(), v.clone());
         }
         vision_after.remove("revision");
+        req.view.still_current().map_err(|e| CalibError::from(e).at("camera"))?; // preview of this view only (fix6 3)
         return Ok(json!({
             "dry_run": true,
             "before": diff_view_from_published(&vision_before, &before, &pub_cfg),
@@ -2381,6 +2360,8 @@ pub(crate) async fn apply_executor_with_guard(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let res = async move {
+            // a camera restart (orientation POST) waits for this write and vice versa (fix8 5)
+            let _camera_setup = match crate::vision_detector::try_begin_camera_setup() { Ok(g) => g, Err(e) => { if let Some(g) = existing_guard { g.release().await; } return Err(CalibError::from(e)); } };
             let guard = match existing_guard {
                 Some(g) => g,
                 None => match auth.txn_id {
@@ -2449,6 +2430,7 @@ pub(crate) async fn apply_executor_with_guard(
                     return Err(e);
                 }
             };
+            let producer = crate::camera_orientation::producer_instance().await; // fix6 3: writes go to this rebot-vision only
             let vision_before = match vision_get(&deps_w).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -2456,7 +2438,11 @@ pub(crate) async fn apply_executor_with_guard(
                     return Err(e.at("vision"));
                 }
             };
-            run_executor_calibration_txn(
+            if let Err(e) = req.view.still_current() {
+                guard.release().await;
+                return Err(CalibError::from(e).at("camera"));
+            }
+            VISION_PRODUCER.scope(producer, run_executor_calibration_txn(
                 sup_w,
                 deps_w,
                 auth,
@@ -2467,19 +2453,15 @@ pub(crate) async fn apply_executor_with_guard(
                 vision_before,
                 req.intrinsics,
                 None,
-            )
-            .await
+                Some(req.view),
+            )).await
         }
         .await;
         let _ = done_tx.send(res);
     });
     done_rx.await.unwrap_or_else(|e| {
         tracing::error!("calibration apply worker failed: {e}");
-        Err(CalibError::new(
-            500,
-            "INTERNAL",
-            "calibration task failed: channel closed; check GET /api/v1/calibration and the backups",
-        ))
+        Err(CalibError::new(500, "INTERNAL", "calibration task failed: channel closed; check GET /api/v1/calibration and the backups"))
     })
 }
 
@@ -2490,6 +2472,7 @@ pub async fn restore_executor(
     body: &Value,
     auth: ExecutorCalibAuth,
 ) -> Result<Value, CalibError> {
+    refuse_retire_staging(body)?;
     restore_executor_with_guard(sup, deps, body, auth, None).await
 }
 
@@ -2506,6 +2489,8 @@ pub(crate) async fn restore_executor_with_guard(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let res = async move {
+            // a camera restart (orientation POST) waits for this write and vice versa (fix8 5)
+            let _camera_setup = match crate::vision_detector::try_begin_camera_setup() { Ok(g) => g, Err(e) => { if let Some(g) = existing_guard { g.release().await; } return Err(CalibError::from(e)); } };
             let guard = match existing_guard {
                 Some(g) => g,
                 None => match auth.txn_id {
@@ -2678,7 +2663,7 @@ pub(crate) async fn restore_executor_with_guard(
                 }
                 if let Some(mut live_b) = before.grasp_setup.clone() {
                     let intrinsics_val = Value::Object(vision_values.clone());
-                    refresh_grasp_setup_camera_fields(
+                    let placed = refresh_grasp_setup_camera_fields(
                         &mut live_b,
                         Some(&intrinsics_val),
                         &target.camera_mount,
@@ -2686,6 +2671,17 @@ pub(crate) async fn restore_executor_with_guard(
                         &pub_cfg.config.arm_model,
                         &pub_cfg.config.tcp_offset,
                     );
+                    // the live tasks' image-space overrides meet the backup's record (fix9 3)
+                    target.dropped_overrides = crate::camera_orientation::keep_overrides_for_record(&mut live_b, crate::camera_orientation::record_of(before.calibration.as_ref(), before.grasp_setup.as_ref()), target.calibration.as_ref().and_then(|c| c.orientation));
+                    // feature off: they go too, unlisted (a deviation from 1.6.7, fix13 1)
+                    if target.dropped_overrides.is_none() { crate::camera_orientation::strip_task_image_overrides(&mut live_b); }
+                    if crate::camera_orientation::gate_active() {
+                        if !target.calibration.as_ref().is_some_and(CalibrationFile::has_camera) {
+                            // no camera calibration in the backup: the image-space set returns to the profile (fix12 5)
+                            let d = crate::camera_orientation::reset_image_space_to_profile(&mut live_b);
+                            target.dropped_overrides.get_or_insert_with(Vec::new).extend(d);
+                        } else if !placed { live_b.grip_pixel_norm = [0.5, 0.5]; } // as an apply does (fix10 1)
+                    } else if !placed { live_b.image_orientation = Some(crate::camera_orientation::UNKNOWN_RECORD); } // kept grip point: unknown (fix14)
                     if let Err(e) = live_b.validate() {
                         guard.release().await;
                         return Err(CalibError::invalid(format!(
@@ -2716,6 +2712,7 @@ pub(crate) async fn restore_executor_with_guard(
                 }
                 None => {}
             }
+            let producer = crate::camera_orientation::producer_instance().await; // fix6 3: writes go to this rebot-vision only
             let vision_before = match vision_get(&deps_w).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -2723,7 +2720,7 @@ pub(crate) async fn restore_executor_with_guard(
                     return Err(e.at("vision"));
                 }
             };
-            run_executor_calibration_txn(
+            VISION_PRODUCER.scope(producer, run_executor_calibration_txn(
                 sup_w,
                 deps_w,
                 auth,
@@ -2734,19 +2731,15 @@ pub(crate) async fn restore_executor_with_guard(
                 vision_before,
                 vision_values,
                 Some(name),
-            )
-            .await
+                None,
+            )).await
         }
         .await;
         let _ = done_tx.send(res);
     });
     done_rx.await.unwrap_or_else(|e| {
         tracing::error!("calibration restore worker failed: {e}");
-        Err(CalibError::new(
-            500,
-            "INTERNAL",
-            "calibration task failed: channel closed; check GET /api/v1/calibration and the backups",
-        ))
+        Err(CalibError::new(500, "INTERNAL", "calibration task failed: channel closed; check GET /api/v1/calibration and the backups"))
     })
 }
 
@@ -2922,7 +2915,7 @@ mod tests {
         let setup = GraspSetup { table_z_m: 0.01, approach_height_m: 0.15, grasp_height_m: 0.015, fx_px: 820.0, fy_px: 818.0,
             cx_px: Some(318.0), cy_px: Some(183.0), ..Default::default() };
         let mount = CameraMount { offset_m: Some([-0.0731, 0.0005, 0.066]), q_end_cam: Some(k::r_to_quat(&k::cam_mount(false, 0.0, -38.0))), ..Default::default() };
-        let cam = CamModel::assumed(&crate::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount);
+        let cam = CamModel::resolved(&crate::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount, &crate::camera_orientation::CamView::sensor());
         let got = grip_pixel_norm(&cam, &setup).unwrap();
         // end_link frame: the grasp-plane point is (approach - grasp) along end_link x
         let d = setup.approach_height_m - setup.grasp_height_m;

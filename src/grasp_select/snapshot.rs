@@ -351,7 +351,7 @@ fn capture_from_parts(
     }
     input.goal_frame = GoalFrame::Tcp;
     let setup = request.setup.clone();
-    let cam = CamModel::assumed(&input.arm, &setup, &input.cam);
+    let cam = CamModel::resolved(&input.arm, &setup, &input.cam, &request.view);
     let camera_down = grasp::camera_down_mode(&setup, &input.cam).map_err(invalid)?;
     let envelope = grasp::envelope_with_contact(input.ws.as_ref(), &input.cam, &cam.rec, pending.physical_contact_end_m);
     let open_width = f64::from(policy.opening_m(policy.open_rad));

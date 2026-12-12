@@ -8,7 +8,7 @@ use crate::{det, inspect_r};
 #[allow(clippy::approx_constant)]
 fn ray_and_projection_round_trip() {
     let setup = GraspSetup { camera_tilt_deg: 20.0, ..Default::default() };
-    let cam = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     let pose = Pose::new(look_down(&inspect_r()), [0.3, 0.05, 0.2]);
     assert!(kinematics::column(&pose.r, 0)[2] < -0.999999);
     let p = cam.plane_point(&pose, [300.0, 200.0], 0.01).unwrap();
@@ -24,7 +24,7 @@ fn ray_and_projection_round_trip() {
 fn v8() -> (GraspSetup, CameraMount, CamModel) {
     let setup = GraspSetup { camera_tilt_deg: -38.0, ..Default::default() };
     let mount = CameraMount { rot_deg: 0.0, tilt_deg: -38.0, offset_m: Some([-0.0731, 0.0005, 0.066]), ..Default::default() };
-    let cam = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount);
+    let cam = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount, &armd::camera_orientation::CamView::sensor());
     (setup, mount, cam)
 }
 
@@ -84,7 +84,7 @@ fn camera_down_pose_puts_the_optical_axis_down_over_the_target() {
     let hit = cam.plane_point(&pose, [cam.cx, cam.cy], target[2]).unwrap();
     assert!(close(&hit, &target, 1e-9), "{hit:?}");
     // tilt 0: the optical axis already is the tool axis, the orientation is look_down's
-    let flat = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &GraspSetup::default(), &CameraMount::default());
+    let flat = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &GraspSetup::default(), &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     assert_eq!(camera_down(&v, &flat.rec), v);
 }
 
@@ -180,7 +180,7 @@ fn test_frames_width_px() {
 #[test]
 fn test_plane_point_width_conversion() {
     let setup = GraspSetup { camera_tilt_deg: 0.0, fx_px: 600.0, fy_px: 600.0, image_size_px: [640.0, 360.0], ..Default::default() };
-    let cam = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     let pose = Pose::new(look_down(&inspect_r()), [0.3, 0.0, 0.20]);
     let plane_z = 0.0;
 
@@ -242,7 +242,7 @@ fn test_parse_detections_depth_fields() {
 #[test]
 fn test_camera_optical_depth_and_ray() {
     let setup = GraspSetup { camera_tilt_deg: 0.0, fx_px: 600.0, fy_px: 600.0, image_size_px: [640.0, 360.0], ..Default::default() };
-    let cam = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     let pose = Pose::new(look_down(&inspect_r()), [0.3, 0.0, 0.20]);
     let table_z = 0.0;
 
@@ -263,7 +263,7 @@ fn test_camera_optical_depth_and_ray() {
 #[test]
 fn test_depth_calibration_and_measurement() {
     let setup = GraspSetup { camera_tilt_deg: 0.0, fx_px: 600.0, fy_px: 600.0, image_size_px: [640.0, 360.0], ..Default::default() };
-    let cam = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     let pose = Pose::new(look_down(&inspect_r()), [0.3, 0.0, 0.20]);
     let table_z = 0.0;
 
@@ -323,7 +323,7 @@ fn test_depth_calibration_and_measurement() {
 #[test]
 fn test_anisotropic_camera_sizing() {
     let setup = GraspSetup { camera_tilt_deg: 0.0, fx_px: 600.0, fy_px: 400.0, image_size_px: [640.0, 360.0], ..Default::default() };
-    let cam = CamModel::assumed(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&armd::chain::ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     let pose = Pose::new(look_down(&inspect_r()), [0.3, 0.0, 0.20]);
     let z_fg = 0.16;
     let cal = DepthCalibration { a: 1.0, b: 0.0, source: "metric_table" };

@@ -255,13 +255,7 @@ impl MacroCtx {
         .await
         {
             Ok(s) => Ok(s),
-            Err(e) => {
-                if !self.alive().await {
-                    Err(Stop::Cancelled)
-                } else {
-                    Err(arm_fail(e))
-                }
-            }
+            Err(e) => if !self.alive().await { Err(Stop::Cancelled) } else { Err(arm_fail(e)) },
         }
     }
 
@@ -306,12 +300,16 @@ impl MacroCtx {
         arm_fail(e)
     }
 
-    /// Cancelled when the action ended, a timeout failure past the deadline.
+    /// Cancelled when the action ended, a timeout failure past the deadline, a camera failure
+    /// when the camera view the action is bound to moved (`crate::camera_orientation`).
     pub async fn check(&self) -> Result<(), Stop> {
         if !self.alive().await { return Err(Stop::Cancelled); }
         if Instant::now() > self.deadline { return Err(fail(self.timeout_code, self.timeout_message.clone())); }
-        Ok(())
+        self.camera_ok()
     }
+
+    /// The bound camera view is still current (also every child poll of [`Self::wait_child`]).
+    fn camera_ok(&self) -> Result<(), Stop> { crate::camera_orientation::action_check(self.id).map_err(|(c, m)| fail(c, m)) }
 
     /// Report `phase` in `action.phase` (after a [`check`](Self::check)).
     pub async fn phase(&self, phase: &str, progress: f32) -> Result<(), Stop> {
@@ -485,10 +483,9 @@ impl MacroCtx {
         if self.is_executor() {
             loop {
                 tokio::time::sleep(POLL).await;
+                self.camera_ok()?;
                 let Some(snap) = self.sup.hub().latest() else {
-                    if Instant::now() > self.deadline {
-                        return Err(fail(self.timeout_code, self.timeout_message.clone()));
-                    }
+                    if Instant::now() > self.deadline { return Err(fail(self.timeout_code, self.timeout_message.clone())); }
                     continue;
                 };
                 let m = snap.rt.owner.macro_state;
@@ -496,9 +493,7 @@ impl MacroCtx {
                     return Err(Stop::Cancelled);
                 }
                 if m.child_seq < ticket.child_seq {
-                    if Instant::now() > self.deadline {
-                        return Err(fail(self.timeout_code, self.timeout_message.clone()));
-                    }
+                    if Instant::now() > self.deadline { return Err(fail(self.timeout_code, self.timeout_message.clone())); }
                     continue;
                 }
                 if m.child_seq > ticket.child_seq {
@@ -518,6 +513,7 @@ impl MacroCtx {
         }
         loop {
             tokio::time::sleep(POLL).await;
+            self.camera_ok()?;
             let overdue = {
                 let inner = self.sup.inner().read().await;
                 match inner.macro_child_state(ticket) {

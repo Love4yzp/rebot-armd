@@ -295,7 +295,7 @@ async fn run_r2_sim(
     overhead_depth_override: Option<OverheadDepthOverride>,
 ) -> SimRun {
     let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-    let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let start = cfg.arm_model.fk(&q0);
     let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q0[i] as f32 } else { 0.0 }).collect();
     let mut gcam = R2Camera::new(sup.clone(), cam.clone(), cam_cfg.clone());
@@ -629,7 +629,7 @@ async fn h2_overhead_frame_without_age_ms_higher_id_receipt_time_cannot_pass_set
     };
     let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.18]);
     let start_pose = cfg.arm_model.fk(&q0);
-    let cam_model = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam_model = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     // 64 mm wide object: refused OPENING at approach z=0.15 m, falsely passes if replaced by
     // the pre-settle start-pose frame (z=0.18 m) that has higher frame_id and receipt-time
     // `captured_at = Instant::now()` with `policy_captured_at = None` (lacking age_ms).
@@ -674,7 +674,7 @@ async fn h2_centring_matcher_rejects_frames_lacking_age_ms_for_gate_purposes() {
     };
     let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.18]);
     let start_pose = cfg.arm_model.fk(&q0);
-    let cam_model = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+    let cam_model = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
 
     // (a) Source ONLY returns frames lacking age_ms (`policy_captured_at: None`) with receipt-time
     // `captured_at = Instant::now()` -> MUST fail NO_WIDTH_EVIDENCE (never reach descend/close).

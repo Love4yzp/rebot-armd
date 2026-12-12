@@ -70,6 +70,7 @@ impl SupervisorInner {
         let profile_camera_mount = config.camera_mount.clone();
         let profile_floor_z_m = config.workspace.as_ref().map(|w| w.floor_z_m);
         let profile_grasp = config.grasp.clone();
+        crate::camera_orientation::set_profile_grip(profile_grasp.as_ref().map(|g| g.grip_pixel_norm), Some(f64::from(config.camera_mount.tilt_deg)));
         let mock_gripper_stall_offset = std::env::var("ARMD_MOCK_GRIPPER_STALL_OFFSET").ok().and_then(|s| s.parse::<f32>().ok());
         let mock_servo = match mock_servo::MockServoModel::from_env(config.arm_dof(), &positions) {
             Ok(m) => m,
@@ -390,7 +391,7 @@ impl SupervisorInner {
             zero_check_params: None,
             gripper_calib_revision: 1,
             grasp_setup_revision: 1,
-            grasp_setup_needs_camera_sync: false,
+            grasp_setup_needs_camera_sync: crate::grasp::CameraSync::Nothing,
             defer_zero_check_persist: false,
             prepared_quintics_used: 0,
             tick_phase_mark: None,
@@ -534,7 +535,10 @@ impl SupervisorInner {
         atomic_fenced_lease_gen: Arc<AtomicU64>,
         pending_disconnect_hold: Arc<AtomicU64>,
     ) -> Self {
+        // the shell's config is the live one (loaded grasp setup): the profile values stay (fix11)
+        let profile = crate::camera_orientation::profile_grip_state();
         let mut shell = Self::new_inner(config.clone(), false, false);
+        crate::camera_orientation::restore_profile_grip_state(profile);
         shell.e_stop_latched = crate::rt_core::urgent::EstopLatchView::new(estop_state.clone());
         shell.requested_estop_count = crate::rt_core::urgent::EstopCounterView::new(estop_state.clone());
         shell.estop_state = estop_state;

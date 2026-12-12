@@ -15,10 +15,11 @@ function colThresholds(c) {
   return null;
 }
 function colOnCaps() {
-  $('btn-sset').hidden = !colAvail() && !toolsAvail();
+  $('btn-sset').hidden = !colAvail() && !toolsAvail() && !(typeof camoAvail === 'function' && camoAvail());
   $('col-set').hidden = !colAvail();
   if (colAvail() && !COL.cfg) colLoad(true);
   toolsOnCaps();
+  if (typeof camoOnCaps === 'function') camoOnCaps();
 }
 async function colLoad(quiet) {
   if (!quiet) colRenderSet(t('col.st.loading'));
@@ -78,6 +79,7 @@ function ssetOpen(open) {
   $('sset').hidden = !open;
   estopPinSync();
   clearInterval(TL.live); TL.live = null;
+  if (typeof camoOnSset === 'function') camoOnSset(open);
   if (open) {
     if (colAvail()) { colRenderSet(); colLoad(false); }
     toolsRender(); toolsLoadStatus();

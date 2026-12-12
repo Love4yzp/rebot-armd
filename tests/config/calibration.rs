@@ -49,9 +49,9 @@ fn quaternion_mount_equals_the_legacy_matrix_and_gives_back_the_tilt() {
 #[test]
 fn camera_model_uses_the_principal_point() {
     let setup = GraspSetup { cx_px: Some(300.0), cy_px: Some(190.0), ..Default::default() };
-    let cam = CamModel::assumed(&ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default());
+    let cam = CamModel::resolved(&ArmModel::REBOT_DEV_ARM, &setup, &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     assert_eq!((cam.cx, cam.cy), (300.0, 190.0));
-    let cam = CamModel::assumed(&ArmModel::REBOT_DEV_ARM, &GraspSetup::default(), &CameraMount::default());
+    let cam = CamModel::resolved(&ArmModel::REBOT_DEV_ARM, &GraspSetup::default(), &CameraMount::default(), &armd::camera_orientation::CamView::sensor());
     assert_eq!((cam.cx, cam.cy), (320.0, 180.0), "default: the image centre");
     assert!(GraspSetup { cx_px: Some(700.0), ..Default::default() }.validate().is_err());
     // the optional fields can be patched and unset
@@ -153,6 +153,10 @@ struct MockVision {
     slow_reply_after_apply: Option<(usize, u64)>,
     /// GET answers 500 once this many PUTs arrived.
     fail_get_after_puts: Option<usize>,
+    /// Refuse unknown PUT fields like rebot-sim (`aruco.py` `check_intrinsics_put`).
+    strict_keys: bool,
+    /// Runs when a PUT arrives (a rebot-vision restart during the write, tests of the orientation file).
+    on_put: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 type Mock = Arc<Mutex<MockVision>>;
@@ -173,18 +177,24 @@ async fn mock_get(State(m): State<Mock>) -> axum::response::Response {
 }
 
 async fn mock_put(State(m): State<Mock>, axum::Json(body): axum::Json<Value>) -> axum::response::Response {
-    let delay = { let mut g = m.lock().unwrap(); g.puts += 1; g.put_delay_ms };
+    let (delay, hook) = { let mut g = m.lock().unwrap(); g.puts += 1; (g.put_delay_ms, g.on_put.clone()) };
+    if let Some(h) = hook { h(); }
     tokio::time::sleep(Duration::from_millis(delay)).await;
     let (reply, slow) = {
         let mut m = m.lock().unwrap();
         if m.unsupported { return (StatusCode::NOT_FOUND, axum::Json(json!({"error": "not found"}))).into_response(); }
         if m.fail_put == Some(m.puts) { return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": "disk full"}))).into_response(); }
+        if m.strict_keys && body.as_object().is_some_and(|o| o.contains_key("capture_rotation_deg")) {
+            return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "INVALID_INTRINSICS", "message": "unknown field \"capture_rotation_deg\""}))).into_response();
+        }
         if body["expected_revision"].as_u64() != Some(m.revision) {
             return (StatusCode::CONFLICT, axum::Json(json!({"error": "REVISION_MISMATCH", "revision": m.revision}))).into_response();
         }
-        for k in ["fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3", "width", "height", "marker_size"] {
+        for k in ["fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3", "width", "height", "marker_size", "capture_rotation_deg"] {
             if let Some(v) = body.get(k) { m.values.insert(k.into(), v.clone()); }
         }
+        // as rebot-vision: a PUT without the stamp leaves the record unstamped (intrinsics.cpp)
+        if body.get("capture_rotation_deg").is_none() { m.values.remove("capture_rotation_deg"); }
         m.revision += 1;
         if m.fail_put_after_apply == Some(m.puts) { return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": "fsync failed"}))).into_response(); }
         (mock_body(&m), m.slow_reply_after_apply.filter(|(n, _)| *n == m.puts).map(|(_, ms)| ms))
@@ -198,6 +208,7 @@ async fn spawn_mock() -> (String, Mock) {
     for (k, v) in [("fx", 824.0), ("fy", 824.0), ("cx", 320.0), ("cy", 180.0), ("k1", 0.0), ("k2", 0.0), ("p1", 0.0), ("p2", 0.0), ("k3", 0.0), ("marker_size", 0.05)] {
         values.insert(k.into(), json!(v));
     }
+    // no capture_rotation_deg: rebot-vision's GET has no key while the record is unstamped (fix7 7)
     values.insert("width".into(), json!(640));
     values.insert("height".into(), json!(360));
     let mock: Mock = Arc::new(Mutex::new(MockVision { values, ..Default::default() }));
@@ -357,7 +368,7 @@ async fn apply_writes_vision_calibration_and_grasp_setup() {
     assert!((g.camera_tilt_deg + 15.0).abs() < 1e-3);
     assert_eq!((g.fx_px, g.fy_px, g.cx_px, g.cy_px, g.table_z_m, g.image_size_px), (831.5, 829.0, Some(318.2), Some(183.4), 0.012, [640.0, 360.0]));
     // grip pixel: armd's camera model at the look-down approach pose, on the grasp plane
-    let cam = CamModel::assumed(&ArmModel::REBOT_DEV_ARM, &g, &mount);
+    let cam = CamModel::resolved(&ArmModel::REBOT_DEV_ARM, &g, &mount, &armd::camera_orientation::CamView::sensor());
     let d = g.approach_height_m - g.grasp_height_m;
     let pc = k::mat_vec(&k::transpose(&cam.rec), &k::sub(&[d, 0.0, 0.0], &cam.offset));
     let want = [(831.5 * pc[0] / pc[2] + 318.2) / 640.0, (829.0 * pc[1] / pc[2] + 183.4) / 360.0];
@@ -1272,3 +1283,7 @@ async fn invalid_mit_record_keeps_joint_zero_and_camera_calibration() {
         assert!(e.contains("mit_qualification"), "{bad}: the record must be flagged: {e:?}");
     }
 }
+
+// camera orientation record, retire, provenance (CO-D4 and later review rounds)
+#[path = "calibration_orientation.rs"]
+mod orientation;

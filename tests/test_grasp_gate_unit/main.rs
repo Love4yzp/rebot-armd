@@ -23,7 +23,7 @@ fn cam_v8() -> CamModel {
         offset_m: Some([-0.0731, 0.0005, 0.0660]),
         ..CameraMount::default()
     };
-    CamModel::assumed(&ArmModel::REBOT_DEV_ARM, &setup, &mount)
+    CamModel::resolved(&ArmModel::REBOT_DEV_ARM, &setup, &mount, &armd::camera_orientation::CamView::sensor())
 }
 
 fn vertical_cam() -> (CamModel, Pose) {
@@ -37,7 +37,7 @@ fn vertical_cam() -> (CamModel, Pose) {
         offset_m: Some([0.0, 0.0, 0.0]),
         ..CameraMount::default()
     };
-    let cam = CamModel::assumed(&ArmModel::REBOT_DEV_ARM, &setup, &mount);
+    let cam = CamModel::resolved(&ArmModel::REBOT_DEV_ARM, &setup, &mount, &armd::camera_orientation::CamView::sensor());
     let r = look_down(&ArmModel::REBOT_DEV_ARM.fk(&[0.0, -1.167, -1.565, 1.435, 0.0, 0.0]).r);
     (cam, Pose::new(r, [0.30, 0.0, 0.248]))
 }

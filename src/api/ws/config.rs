@@ -107,7 +107,7 @@ enum PreparedPayload {
     },
     GraspSetup {
         setup: crate::grasp::GraspSetup,
-        ws_eval_bufs: Option<crate::chain::EvalBufs>,
+        ws_eval_bufs: Option<crate::chain::EvalBufs>, camera_setup: Option<crate::vision_detector::CameraSetupGuard>,
     },
     ToolCommissioning {
         tool_id: String,
@@ -953,11 +953,10 @@ async fn prepare_config_write_off_thread(
                     return Err(MotionError::InvalidCommand("table_z_from_tcp must be boolean".into()).into());
                 }
             }
-            if pub_cfg.camera_calibrated() {
-                crate::grasp::refuse_calibrated_fields(&base, &patch, "")?;
-            }
+            if pub_cfg.camera_calibrated() { crate::grasp::refuse_calibrated_fields(&base, &patch, "")?; }
             let width_patched = patch.contains_key("max_grasp_width_m");
-            let setup = base.patched_arm(&Value::Object(patch))?;
+            // image-space fields: bound to the picked view, record kept, restart serialized (fix8 1)
+            let (setup, _camera_setup) = crate::camera_orientation::image_setup_write(pub_cfg.calibration.as_ref(), &base, &mut patch)?;
             match pub_cfg.grasp_width_check(setup.max_grasp_width_m) {
                 Some(crate::model::GraspWidthCheck::Clamped { curve_max_m }) if width_patched => {
                     return Err(MotionError::InvalidCommand(format!(
@@ -998,7 +997,7 @@ async fn prepare_config_write_off_thread(
                 base_revision: pub_cfg.grasp_setup_revision,
                 workspace_revision: ws_rev,
                 write,
-                payload: PreparedPayload::GraspSetup { setup, ws_eval_bufs },
+                payload: PreparedPayload::GraspSetup { setup, ws_eval_bufs, camera_setup: _camera_setup },
             })
         }
         "/api/v1/tool/commissioning/confirm" => {
@@ -1091,7 +1090,7 @@ async fn commit_prepared_config(
             next_file: crate::sequences::SequenceFile,
         },
         GraspSetup {
-            setup: crate::grasp::GraspSetup,
+            setup: crate::grasp::GraspSetup, _camera_setup: Option<crate::vision_detector::CameraSetupGuard>, // held until the commit ends (fix8 5)
         },
         ToolCommissioning {
             confirmed_at: String,
@@ -1191,7 +1190,7 @@ async fn commit_prepared_config(
                 AckMeta::Sequences { sequence, next_file },
             )
         }
-        PreparedPayload::GraspSetup { setup, ws_eval_bufs } => (
+        PreparedPayload::GraspSetup { setup, ws_eval_bufs, camera_setup } => (
             ReservePrecheck::GraspSetup {
                 new_camera_tilt_deg: setup.camera_tilt_deg as f32,
                 allow_during_calibration_busy: false,
@@ -1200,7 +1199,7 @@ async fn commit_prepared_config(
                 setup: setup.clone(),
                 ws_eval_bufs,
             },
-            AckMeta::GraspSetup { setup },
+            AckMeta::GraspSetup { setup, _camera_setup: camera_setup },
         ),
         PreparedPayload::ToolCommissioning {
             tool_id,
@@ -1350,11 +1349,11 @@ async fn commit_prepared_config(
                     }
                     fields
                 }
-                AckMeta::GraspSetup { setup } => {
+                AckMeta::GraspSetup { setup, .. } => {
                     cfg.config.camera_mount.tilt_deg = setup.camera_tilt_deg as f32;
                     cfg.config.grasp = Some(setup.clone());
                     cfg.grasp_setup_revision = act.revision;
-                    vec![("setup", json!(setup)), ("revision", json!(act.revision))]
+                    vec![("setup", crate::camera_orientation::setup_reply(&setup)), ("revision", json!(act.revision))]
                 }
                 AckMeta::ToolCommissioning { confirmed_at } => {
                     cfg.config.active_tool.commissioning_required = false;

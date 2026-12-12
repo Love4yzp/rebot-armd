@@ -10,7 +10,7 @@ async fn dual_owner_single_view_measure_rest_and_ws_via_read_services() {
         let mut cfg = ArmConfig::rebot_dm();
         cfg.camera_mount.offset_m = Some([0.0, -0.05, 0.02]);
         let setup = cfg.grasp.clone().unwrap();
-        let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+        let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let sup_holder: Arc<Mutex<Option<Arc<ArmSupervisor>>>> = Arc::new(Mutex::new(None));
         // Build supervisor first so the synthetic camera can read it without locking inner.
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
@@ -190,7 +190,7 @@ async fn dual_owner_single_view_measure_rest_and_ws_via_read_services() {
         let mut cfg = ArmConfig::rebot_dm();
         cfg.camera_mount.offset_m = Some([0.0, -0.05, 0.02]);
         let setup = cfg.grasp.clone().unwrap();
-        let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+        let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let sup = Arc::new(ArmSupervisor::new(cfg));
         {
             let mut inner = sup.inner().write().await;
@@ -480,7 +480,7 @@ async fn dual_owner_grasp_action_status_diagnostics_via_stream_patch() {
             g.height_sources = vec![grasp::HeightSource::Depth];
             g.width_sources = vec![grasp::WidthSource::Mask];
             g.yaw_sources = vec![grasp::YawSource::Mask, grasp::YawSource::Box];
-            let tmp_cam = CamModel::assumed(&cfg.arm_model, g, &cfg.camera_mount);
+            let tmp_cam = CamModel::resolved(&cfg.arm_model, g, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
             let app_pose = kinematics::Pose::new(r0, [0.30, 0.0, g.table_z_m + g.approach_height_m]);
             let grip_px = tmp_cam
                 .project(&app_pose, &[0.30, 0.0, 0.05])
@@ -497,7 +497,7 @@ async fn dual_owner_grasp_action_status_diagnostics_via_stream_patch() {
             dg.close_speed_rad_s = 2.0;
         }
         let setup = cfg.grasp.clone().unwrap();
-        let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+        let cam = CamModel::resolved(&cfg.arm_model, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
         let lo = [-3.1, -2.05, -2.6, -3.1, -2.05, -6.2];
         let hi = [3.1, 2.05, 2.6, 3.1, 2.05, 6.2];
         let mut start_q6 = inspect6;

@@ -102,6 +102,7 @@ async fn emergency_disable_reaches_driver_while_persistence_stalled_in_dir_sync(
             calibration_revision: prepared.stamp.calibration_revision,
             gripper_calib_revision: prepared.stamp.gripper_calib_revision,
             power_budget_revision: None,
+            camera_epoch: None,
         }),
     ).unwrap();
 

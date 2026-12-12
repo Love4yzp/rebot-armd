@@ -66,6 +66,7 @@ pub fn store(dir: &Path, mut body: Map<String, Value>, size: usize) -> Result<Va
     let kind = body.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
     if !KINDS.contains(&kind.as_str()) { return Err(bad(format!("kind must be one of {KINDS:?}"))); }
     let views = body.get("views").and_then(Value::as_array).map(Vec::len).ok_or_else(|| bad("views must be an array".into()))?;
+    check_view_generations(&kind, &body)?;
     let id = match body.get("id") {
         None | Some(Value::Null) => crate::recording::new_ulid(),
         Some(Value::String(s)) if valid_id(s) => s.clone(),
@@ -84,6 +85,12 @@ pub fn store(dir: &Path, mut body: Map<String, Value>, size: usize) -> Result<Va
     body.insert("id".into(), json!(id));
     body.insert("created_at".into(), json!(created_at));
     body.insert("stored_at".into(), json!(stored_at));
+    // armd's record of the image orientation the views were captured in (the client cannot set
+    // it): a later apply accepts these views' camera starts only with this orientation. Stamped
+    // only from the samples' provenance: every view names the ready instance (an instance's
+    // orientation never changes); otherwise none (unknown, fix5 B)
+    body.remove("orientation");
+    if let Some(rot) = capture_orientation(dir, &body) { body.insert("orientation".into(), json!(rot)); }
     let text = serde_json::to_string(&Value::Object(body.clone())).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string()))?;
     let summary = body.get("summary").cloned().unwrap_or(Value::Null);
     let meta = json!({"id": id, "kind": kind, "created_at": created_at, "stored_at": stored_at, "stored_seq": seq,
@@ -99,6 +106,66 @@ pub fn store(dir: &Path, mut body: Map<String, Value>, size: usize) -> Result<Va
         }
     }
     Ok(meta)
+}
+
+/// The sessions directory armd uses (`ARMD_CALIBRATION_SESSIONS`, else next to calibration.json).
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("ARMD_CALIBRATION_SESSIONS").map_or_else(
+        || crate::calibration::path_from_env().parent().unwrap_or(Path::new(".")).join("calibration-sessions"),
+        PathBuf::from,
+    )
+}
+
+/// With the orientation feature, a stored view names its frame: a view with `generation` (every
+/// view of a camera session) needs `instance_id` and an integer `frame_seq`; else 409
+/// `CALIBRATION_CAPTURE_STALE` (fix7 2).
+fn check_view_generations(kind: &str, body: &Map<String, Value>) -> Result<(), (StatusCode, &'static str, String)> {
+    if !crate::camera_orientation::gate_active() { return Ok(()); }
+    let views = body.get("views").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let bad = views.iter().position(|w| match w.get("generation").filter(|g| !g.is_null()) {
+        Some(g) => g.get("instance_id").and_then(Value::as_str).is_none() || g.get("frame_seq").and_then(Value::as_u64).is_none(),
+        None => kind == "camera",
+    });
+    match bad {
+        Some(i) => Err((StatusCode::CONFLICT, "CALIBRATION_CAPTURE_STALE", format!("views[{i}].generation must be {{instance_id, frame_seq (integer)}}: capture the view again"))),
+        None => Ok(()),
+    }
+}
+
+/// The orientation the views of a session body were captured in: the ready view's when every view
+/// carries `generation.instance_id` of the ready instance; None otherwise and without the service.
+fn capture_orientation(dir: &Path, body: &Map<String, Value>) -> Option<u16> {
+    if !crate::camera_orientation::gate_active() { return None; } // feature off: no record (fix6 6)
+    let v = crate::camera_orientation::view().ok()?;
+    let views = body.get("views")?.as_array()?;
+    // a view of an earlier camera start counts when armd already recorded that exact sample in this
+    // orientation (a wizard autosave over a loaded session keeps its record, fix8 4)
+    let all_ready = views.iter().all(|w| match (&v.instance_id, w.pointer("/generation/instance_id").and_then(Value::as_str)) {
+        (None, _) => true,
+        (Some(i), Some(wi)) if wi == i.as_str() => true,
+        (Some(_), Some(wi)) => w.pointer("/generation/frame_seq").and_then(Value::as_u64)
+            .is_some_and(|seq| sample_orientation_unlocked(dir, wi, seq) == Some(v.rotation_deg)),
+        (Some(_), None) => false,
+    });
+    (all_ready && !views.is_empty()).then_some(v.rotation_deg)
+}
+
+/// The armd-persisted image orientation of the stored session with a view of exactly this sample
+/// (`generation.instance_id` and `generation.frame_seq`); None when no session has it or the
+/// session has no record (unknown: stored without provenance or before the record).
+pub fn orientation_of_sample(dir: &Path, instance: &str, frame_seq: u64) -> Option<u16> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    sample_orientation_unlocked(dir, instance, frame_seq)
+}
+
+/// [`orientation_of_sample`] with `LOCK` already held (the store path).
+fn sample_orientation_unlocked(dir: &Path, instance: &str, frame_seq: u64) -> Option<u16> {
+    read_metas(dir).iter().filter_map(|m| m.get("id").and_then(Value::as_str)).find_map(|id| {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(data_path(dir, id)).ok()?).ok()?;
+        let names = v.get("views")?.as_array()?.iter().any(|w| w.pointer("/generation/instance_id").and_then(Value::as_str) == Some(instance)
+            && w.pointer("/generation/frame_seq").and_then(Value::as_u64) == Some(frame_seq));
+        names.then(|| v.get("orientation").and_then(Value::as_u64).and_then(|r| u16::try_from(r).ok())).flatten()
+    })
 }
 
 /// Session list (newest first), the `stored_seq` ordering key left out.

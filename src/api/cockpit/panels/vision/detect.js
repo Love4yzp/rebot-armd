@@ -363,7 +363,7 @@ function connectDetectionWS() {
     if (performance.now() < (S.detHoldUntil || 0)) return; // a snapshot result is on screen
     try {
       const data = JSON.parse(ev.data);
-      const parsed = parseDetections(data, videoSrcRes());
+      const parsed = typeof camoStampGen === 'function' ? camoStampGen(parseDetections(data, videoSrcRes()), data) : parseDetections(data, videoSrcRes()); // + camera generation
       S.detections = parsed;
       S.detSource = 'det_ws';
       S.detLastReceivedAt = performance.now();
@@ -452,7 +452,7 @@ function renderDetToggle() {
   // A disabled button gets no hover events, so the tooltip lives on the wrapper.
   wrap.title = t('det.tip.' + key);
   btn.setAttribute('aria-label', t('det.tip.' + key));
-  btn.disabled = btn.disabled || DET.snap;
+  btn.disabled = btn.disabled || DET.snap || (typeof camoApplying === 'function' && camoApplying());
   // simple mode: the HUD chip mirrors the Detect state and opens the recognition popover
   const vis = $('btn-vis');
   if (vis) {
@@ -467,7 +467,7 @@ function renderDetToggle() {
   const trig = $('btn-trigger');
   if (trig) {
     setText(trig, t(DET.snap ? 'det.trig.busy' : 'det.trig'));
-    trig.disabled = !DET.avail || DET.busy || DET.snap;
+    trig.disabled = !DET.avail || DET.busy || DET.snap || (typeof camoApplying === 'function' && camoApplying());
     trig.classList.toggle('busy', DET.snap);
     trig.title = t('det.trig.tip');
   }
@@ -597,7 +597,7 @@ async function triggerDet({ quiet = false, pipelines = null } = {}) {
       data = await detComposedShot(ctx);
     }
     const receivedAt = performance.now();
-    parsed = parseDetections(data, videoSrcRes());
+    parsed = typeof camoStampGen === 'function' ? camoStampGen(parseDetections(data, videoSrcRes()), data) : parseDetections(data, videoSrcRes());
     parsedReceivedAt = receivedAt;
     const ageMs = detFrameAgeMs(data);
     devAge = ageMs == null ? null : { age: ageMs, rx: receivedAt };

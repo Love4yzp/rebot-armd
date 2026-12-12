@@ -408,6 +408,7 @@ impl SupervisorInner {
     pub fn current_observation(&self) -> ArmObservation {
         let mut obs = ArmObservation::blank();
         self.fill_observation(self.start_time.elapsed().as_secs_f64(), &mut obs);
+        obs.calibration_revision = Some(self.calibration_revision); // as the off-RT overlay
         obs
     }
 
@@ -802,13 +803,15 @@ impl ArmSupervisor {
         self.tool_io.read().ok().and_then(|g| g.clone())
     }
 
-    /// Overlay the off-RT external end-effector state onto an observation snapshot.
+    /// Overlay the off-RT external end-effector state and the camera orientation onto an observation.
     /// Zero-cost when no external end-effector is attached; NEVER called on `armd-control`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn attach_tool_io_off_rt(&self, obs: &mut ArmObservation) {
         if let Some(rt) = self.tool_io() {
             obs.tool_io = Some(rt.observation());
         }
+        obs.camera_orientation = crate::camera_orientation::observation();
+        obs.calibration_revision = self.published_config.latest_with_gen_if_available().map(|(c, _)| c.calibration_revision);
     }
 
     /// The current observation, without the supervisor lock while the control loop runs
@@ -1159,6 +1162,7 @@ impl ArmSupervisor {
                     if let Some((pub_cfg, _)) = self.published_config.latest_with_gen_if_available() {
                         schema.kinematics_correction = pub_cfg.config.arm_model.correction().copied();
                         schema.camera_mount = pub_cfg.config.camera_mount.clone();
+                        schema.calibration_revision = pub_cfg.calibration_revision;
                         schema.workspace = pub_cfg.config.workspace.clone();
                         schema.gripper_policy = pub_cfg.config.gripper_policy.clone();
                     }

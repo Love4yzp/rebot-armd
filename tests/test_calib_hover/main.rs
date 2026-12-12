@@ -265,3 +265,60 @@ async fn stop_during_capture_ends_the_run() {
     assert_ne!(job["points"][0]["state"], "done");
     assert_eq!(job["end"]["is_torqued"], true, "a stop holds the arm (torque on)");
 }
+
+/// fix7 1: with the orientation feature a hover body names the board capture's generation; one of
+/// another camera start (or none) is refused at admission, also when retried after a camera change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hover_body_is_bound_to_the_board_capture_generation() {
+    let mut r = Rig::new().await;
+    armd::camera_orientation::set_gate_for_test(0); // a ready view (any instance), the feature on
+    let with_gen = |g: Value| { let mut b = body(vec![point("a", 0.30, 0.0)]); b["generation"] = g; b };
+    let rej = r.rpc(armd::calib_hover::PATH, body(vec![point("a", 0.30, 0.0)])).await;
+    assert_eq!((rej["type"].as_str(), rej["code"].as_str()), (Some("command_reject"), Some("CAMERA_GENERATION_REQUIRED")), "{rej}");
+    let rej = r.rpc(armd::calib_hover::PATH, with_gen(json!({"instance_id": "i1"}))).await;
+    assert_eq!(rej["code"].as_str(), Some("CAMERA_GENERATION_REQUIRED"), "frame_seq is required: {rej}");
+    let ok = r.rpc(armd::calib_hover::PATH, with_gen(json!({"instance_id": "i1", "frame_seq": 7}))).await;
+    assert_eq!(ok["type"], "command_ack", "{ok}");
+    assert_eq!(r.triggers.load(Ordering::SeqCst), 0);
+    let stop = r.rpc("/api/v1/motion/stop", json!({})).await;
+    assert_eq!(stop["type"], "command_ack", "{stop}");
+    armd::camera_orientation::disable_gate();
+}
+
+/// rebot-vision's status for an installed orientation service: instance `i1`, frames advancing.
+struct StatusPort(std::sync::atomic::AtomicU64);
+impl armd::camera_orientation::VisionPort for StatusPort {
+    fn status(&self) -> armd::camera_orientation::BoxFut<'_, Result<Value, String>> {
+        let seq = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(async move { Ok(json!({"instance_id": "i1", "camera_orientation": {"effective": "deg0", "frame_seq": seq}})) })
+    }
+    fn restart(&self, _budget: Duration) -> armd::camera_orientation::BoxFut<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+}
+
+/// fix8 8: with a real ready instance (`i1`), a body of another camera start is refused, and a
+/// camera change after admission stops the job before its first move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hover_of_another_camera_start_is_refused_and_a_change_before_the_first_move_stops_it() {
+    use armd::camera_orientation as co;
+    let mut r = Rig::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let svc = co::Service::new(co::Settings { conf_path: dir.path().join("camera.conf"), poll: Duration::from_millis(5), ..co::Settings::default() },
+        Arc::new(StatusPort(0.into())));
+    co::install(svc.clone());
+    for _ in 0..20 { svc.monitor_once().await; if co::view().is_ok() { break; } }
+    assert_eq!(co::view().unwrap().instance_id.as_deref(), Some("i1"));
+    let with_gen = |i: &str| { let mut b = body(vec![point("a", 0.30, 0.0)]); b["generation"] = json!({"instance_id": i, "frame_seq": 7}); b };
+    let rej = r.rpc(armd::calib_hover::PATH, with_gen("i9")).await;
+    assert_eq!((rej["type"].as_str(), rej["code"].as_str()), (Some("command_reject"), Some("CAMERA_GENERATION_CHANGED")), "{rej}");
+    // the camera epoch moves between admission and the job start: no point is visited
+    armd::api::ws::set_test_ws_before_action_submit(Some(Arc::new(co::calibration_changed)));
+    let ack = r.rpc(armd::calib_hover::PATH, with_gen("i1")).await;
+    armd::api::ws::set_test_ws_before_action_submit(None);
+    assert_eq!(ack["type"], "command_ack", "{ack}");
+    let job_id = ack["job_id"].as_str().unwrap().to_string();
+    let job = r.wait_job(&job_id, 20.0, true, |j| j["state"] != "running").await;
+    assert_eq!((job["code"].as_str(), job["points"][0]["state"].as_str()), (Some("CAMERA_GENERATION_CHANGED"), Some("pending")), "{job}");
+    assert_eq!(r.triggers.load(Ordering::SeqCst), 0, "no capture");
+    co::disable_gate();
+}
+

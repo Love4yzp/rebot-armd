@@ -18,21 +18,27 @@ pub struct CamModel {
     pub cx: f64,
     pub cy: f64,
     pub size: [f64; 2],
+    /// The camera view the model is expressed in (the image rotation and the rebot-vision
+    /// instance whose frames it may be combined with).
+    pub view: crate::camera_orientation::CamView,
 }
 
 impl CamModel {
-    /// The controller's model: mount flip / rot from the config and tilt from the setup, or the
-    /// calibrated `q_end_cam`; intrinsics (fx, fy, principal point, default the image centre)
-    /// from the setup; optical centre at `camera_mount.offset_m` (end_link origin when unset).
-    /// Lens distortion is not modelled.
-    pub fn assumed(arm: &crate::chain::ArmModel, setup: &GraspSetup, mount: &CameraMount) -> Self {
+    /// Mount flip / rot from the config and tilt from the setup, or the calibrated `q_end_cam`;
+    /// intrinsics (fx, fy, principal point, default the image centre) from the setup; optical
+    /// centre at `camera_mount.offset_m` (end_link origin when unset). Lens distortion is not
+    /// modelled. Stored values are used as they are (CO-D3): a calibration captured in another
+    /// image orientation never reaches here ([`crate::camera_orientation::view`] refuses it). There
+    /// is no other constructor from the live camera: a model always names its view.
+    pub fn resolved(arm: &crate::chain::ArmModel, setup: &GraspSetup, mount: &CameraMount, view: &crate::camera_orientation::CamView) -> Self {
+        let [w, h] = setup.image_size_px;
         Self {
             rec: arm.r_end_cam(mount, setup.camera_tilt_deg),
             offset: mount.offset_m.map(|o| o.map(f64::from)).unwrap_or([0.0; 3]),
             fx: setup.fx_px, fy: setup.fy_px,
-            cx: setup.cx_px.unwrap_or(setup.image_size_px[0] / 2.0),
-            cy: setup.cy_px.unwrap_or(setup.image_size_px[1] / 2.0),
+            cx: setup.cx_px.unwrap_or(w / 2.0), cy: setup.cy_px.unwrap_or(h / 2.0),
             size: setup.image_size_px,
+            view: view.clone(),
         }
     }
 
@@ -127,7 +133,7 @@ pub const TABLE_CLEARANCE_M: f64 = 0.005;
 
 /// End_link points kept above the table on every grasp sub-motion: the TCP, the workspace
 /// check points and, when `camera_mount.offset_m` or `body_size_m` is set, the lens centre
-/// (`offset_m`, else the end_link origin as [`CamModel::assumed`] takes it) and the 8 corners
+/// (`offset_m`, else the end_link origin as [`CamModel::resolved`] takes it) and the 8 corners
 /// of the camera body box (`body_size_m` or the default: front face centred on the lens, `rec` axes).
 pub fn envelope(ws: Option<&WorkspacePolicy>, mount: &CameraMount, rec: &Mat3) -> Vec<Vec3> {
     let mut pts = vec![[0.0; 3]];
@@ -257,7 +263,7 @@ mod tests {
     fn v8() -> (GraspSetup, CameraMount, CamModel) {
         let setup = GraspSetup { camera_tilt_deg: -38.0, ..Default::default() };
         let mount = CameraMount { rot_deg: 0.0, tilt_deg: -38.0, offset_m: Some([-0.0731, 0.0005, 0.066]), ..Default::default() };
-        let cam = CamModel::assumed(&crate::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount);
+        let cam = CamModel::resolved(&crate::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount, &crate::camera_orientation::CamView::sensor());
         (setup, mount, cam)
     }
 
@@ -271,7 +277,7 @@ mod tests {
         // are 92.5 mm out
         let setup = GraspSetup { camera_tilt_deg: -38.0, table_z_m: 0.10, approach_height_m: 0.035, ..Default::default() };
         let mount = CameraMount { rot_deg: 90.0, tilt_deg: -38.0, offset_m: Some([-0.0731, 0.0005, 0.066]), ..Default::default() };
-        let cam = CamModel::assumed(&crate::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount);
+        let cam = CamModel::resolved(&crate::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount, &crate::camera_orientation::CamView::sensor());
         let pts = envelope(crate::model::ArmConfig::rebot_dm().workspace.as_ref(), &mount, &cam.rec);
         assert_eq!(pts.len(), 18, "TCP, 8 check points, lens centre, 8 body corners");
         let target = [0.28, 0.0, setup.table_z_m + setup.grasp_height_m];
@@ -340,3 +346,7 @@ mod tests {
         assert!(est >= rot - 1e-9 && est < rot + 3.0, "{est} vs {rot}");
     }
 }
+
+#[cfg(test)]
+#[path = "geometry_orientation_tests.rs"]
+mod orientation_tests;

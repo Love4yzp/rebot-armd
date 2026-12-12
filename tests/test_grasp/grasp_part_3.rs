@@ -432,12 +432,14 @@ async fn grasp_tasks_through_the_setup_api_persist_and_reload() {
     let fresh = ArmSupervisor::new(ArmConfig::rebot_dm());
     grasp::load_into(&fresh, &path).await;
     assert_eq!(serde_json::to_value(&fresh.inner().read().await.grasp_setup().unwrap().tasks).unwrap(), tasks);
-    // a file whose task does not fit its setup is ignored as a whole
+    // a file whose task does not fit its setup: the task registry is dropped and reported, the
+    // other fields stay (fix9 1: one bad key does not reset the whole setup to the profile)
     let base = GraspSetup::default();
     let bad = dir.path().join("bad.json");
     std::fs::write(&bad, json!({"grasp_height_m": 0.055, "tasks": {"plain": {"overrides": {"max_grasp_height_m": 0.05}}}}).to_string()).unwrap();
     let (s, outcome) = grasp::load_setup(&bad, &base);
-    assert!(matches!(outcome, grasp::LoadOutcome::Invalid(_)) && s == base, "{outcome:?}");
+    assert!(matches!(&outcome, grasp::LoadOutcome::Partial(e, _) if e.contains("dropped [\"tasks\"]")), "{outcome:?}");
+    assert_eq!((s.grasp_height_m, s.tasks.len()), (0.055, 0));
     // `{}` deletes all tasks
     let ack = common::rpc(&mut w.ws, w.generation, w.epoch, "/api/v1/grasp/setup", json!({"tasks": {}})).await;
     assert_eq!(ack["setup"]["tasks"], json!({}), "{ack}");

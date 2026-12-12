@@ -442,6 +442,7 @@ async fn submit_prepared_executor_ws(
     prepared: PreparedWsAction,
     original_submit_deadline: Option<Instant>,
     wire_tracker: Arc<crate::rt_core::reply_router::WsWireAckTracker>,
+    camera_epoch: Option<u64>, // camera-frame move: the RT owner installs it only in this camera epoch (fix6 1)
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::broker::{AdmitError, ClientId, CommandRefusalDetail, Reply};
     use crate::rt_core::ops::PlanSlot;
@@ -592,6 +593,7 @@ async fn submit_prepared_executor_ws(
             return Err(ActionRefusal::new("DEADLINE_EXPIRED").into_arm_error_with_epoch(auth.epoch));
         }
         let write = |dst: &mut PlanSlot| *dst = slot.clone();
+        #[cfg(any(test, feature = "testing"))] maybe_before_action_submit();
         match handle.submit_external_action_with_zero_check_ctx(
             client,
             0,
@@ -607,6 +609,7 @@ async fn submit_prepared_executor_ws(
                 calibration_revision,
                 gripper_calib_revision,
                 power_budget_revision,
+                camera_epoch,
             },
             ExternalDestinationPolicy::ConnectionOnly,
             true,
@@ -980,18 +983,7 @@ pub(super) async fn handle_executor_ws_action(
             recv_supervisor.hub(),
             wire_ack_tracker,
         );
-        match submit_prepared_executor_ws(
-            recv_supervisor,
-            recv_conn_id,
-            PreparedWsAction::GripperZeroCheck {
-                prepared,
-                persist_ctx_id,
-            },
-            None,
-            Arc::clone(wire_ack_tracker),
-        )
-        .await
-        {
+        match submit_prepared_executor_ws(recv_supervisor, recv_conn_id, PreparedWsAction::GripperZeroCheck { prepared, persist_ctx_id }, None, Arc::clone(wire_ack_tracker), None).await {
             Ok((started, ack_guard)) => {
                 let reply = off_lock_action_ack(recv_supervisor, &request_id_val, Some(started), cur_epoch);
                 return Some(ExecutorActionDispatch::Reply {
@@ -1038,6 +1030,9 @@ pub(super) async fn handle_executor_ws_action(
         let is_replay = kind == PendingPlanKind::Replay;
         let retryable = matches!(kind, PendingPlanKind::MoveTo | PendingPlanKind::MoveRelative | PendingPlanKind::MoveToPose);
         let original_boot = snap.stamp.boot;
+        // camera-frame move_relative: the view admitted now must still be current at commit (fix5 A)
+        let camera_view = match matches!(kind, PendingPlanKind::MoveRelative).then(|| crate::camera_orientation::camera_move_admit(body)).transpose() {
+            Ok(v) => v.flatten(), Err(e) => return immediate(off_lock_action_reject(&request_id_val, epoch, e.into())) }; // closed gate: refused (fix6 1)
         let mut snap = snap;
         let mut original_submit_deadline = None;
         let mut attempt = 0;
@@ -1101,10 +1096,7 @@ pub(super) async fn handle_executor_ws_action(
             if worker_closing.load(Ordering::SeqCst) {
                 return Some(ExecutorActionDispatch::Closed);
             }
-            let cur_epoch = recv_supervisor
-                .hub()
-                .latest()
-                .map_or(epoch, |s| s.obs.epoch_id);
+            let cur_epoch = recv_supervisor.hub().latest().map_or(epoch, |s| s.obs.epoch_id);
             if recv_supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR {
                 return immediate(off_lock_action_reject(
                     &request_id_val,
@@ -1157,21 +1149,14 @@ pub(super) async fn handle_executor_ws_action(
                 }));
             }
 
-            let gate = CommandReplyGateGuard::enter_with_tracker(
-                command_reply_pending,
-                recv_supervisor.hub(),
-                wire_ack_tracker,
-            );
+            if let Some(Err(e)) = camera_view.as_ref().map(crate::camera_orientation::CamView::still_current) {
+                return immediate(off_lock_action_reject(&request_id_val, cur_epoch, e.into()));
+            }
+            let gate = CommandReplyGateGuard::enter_with_tracker(command_reply_pending, recv_supervisor.hub(), wire_ack_tracker);
             if retryable && original_submit_deadline.is_none() {
                 original_submit_deadline = Some(Instant::now() + req::DEFAULT_ACTION_DEADLINE);
             }
-            match submit_prepared_executor_ws(
-                recv_supervisor,
-                recv_conn_id,
-                prepared,
-                original_submit_deadline,
-                Arc::clone(wire_ack_tracker),
-            )
+            match submit_prepared_executor_ws(recv_supervisor, recv_conn_id, prepared, original_submit_deadline, Arc::clone(wire_ack_tracker), camera_view.as_ref().map(|v| v.epoch))
             .await
             {
                 Ok((started, ack_guard)) => {
@@ -1198,10 +1183,7 @@ pub(super) async fn handle_executor_ws_action(
                 }
                 Err(error) => {
                     drop(gate);
-                    let post_ep = recv_supervisor
-                        .hub()
-                        .latest()
-                        .map_or(cur_epoch, |s| s.obs.epoch_id);
+                    let post_ep = recv_supervisor.hub().latest().map_or(cur_epoch, |s| s.obs.epoch_id);
                     return immediate(off_lock_action_reject(&request_id_val, post_ep, error.into()));
                 }
             }

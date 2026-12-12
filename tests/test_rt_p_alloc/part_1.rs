@@ -440,6 +440,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
                     calibration_revision: None,
                     gripper_calib_revision: None,
                     power_budget_revision: None,
+                    camera_epoch: None,
                 }),
             )
             .unwrap()
@@ -679,6 +680,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
             calibration_revision: None,
             gripper_calib_revision: None,
             power_budget_revision: None,
+            camera_epoch: None,
         })).unwrap();
     clock.run_steps(period_ns, 2);
     let reps = drain(&handle);
@@ -816,6 +818,7 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();
@@ -913,6 +916,7 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();
@@ -1024,6 +1028,7 @@ fn b2_r2_m4_mit_motion_blocker_is_zero_alloc() {
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();
@@ -1185,6 +1190,7 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();
@@ -1221,6 +1227,7 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();
@@ -1254,6 +1261,7 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .unwrap();

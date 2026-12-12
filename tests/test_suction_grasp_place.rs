@@ -494,7 +494,7 @@ async fn e01_fail_closed_commissioning_not_ready_and_adaptive_rejected() {
     assert!(!sc_no_io.capabilities.gripper);
 
     let stamp = sup.inner().read().await.current_admission_stamp();
-    let cam = CamModel::assumed(&ARM, &setup, &sup.inner().read().await.config.camera_mount);
+    let cam = CamModel::resolved(&ARM, &setup, &sup.inner().read().await.config.camera_mount, &armd::camera_orientation::CamView::sensor());
     let fake_disc = FakeSuction::new(EndEffectorLinkState::Disconnected);
     let source = Arc::new(SimSuctionCamera {
         sup: sup.clone(),
@@ -565,7 +565,7 @@ async fn e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held_execu
 async fn run_e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held(executor: bool) {
     let setup = fast_v8_suction_setup(20, 60);
     let cfg = commissioned_suction_config(&setup);
-    let cam = CamModel::assumed(&ARM, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&ARM, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let sup = Arc::new(ArmSupervisor::new(cfg));
     let fake = FakeSuction::new(EndEffectorLinkState::Ready);
     sup.set_tool_io(ToolIoRuntime::new(fake.clone(), ToolIoSafetyConfig::default()));
@@ -638,7 +638,7 @@ async fn run_e02_suction_grasp_v8_tilt38_thin_pcb_and_camera_down_recheck_held(e
 async fn e03_suction_grasp_dropped_detected_in_fov_releases_without_emergency_cut() {
     let setup = fast_v8_suction_setup(20, 40);
     let cfg = commissioned_suction_config(&setup);
-    let cam = CamModel::assumed(&ARM, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&ARM, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let sup = Arc::new(ArmSupervisor::new(cfg));
     let fake = FakeSuction::new(EndEffectorLinkState::Ready);
     sup.set_tool_io(ToolIoRuntime::new(fake.clone(), ToolIoSafetyConfig::default()));
@@ -723,7 +723,7 @@ async fn fault_before_interlock_poll_retains_payload_during_grasp_cleanup() { ru
 async fn run_cancel_after_engage(fault: bool) {
     let setup = fast_v8_suction_setup(400, 40);
     let cfg = commissioned_suction_config(&setup);
-    let cam = CamModel::assumed(&ARM, &setup, &cfg.camera_mount);
+    let cam = CamModel::resolved(&ARM, &setup, &cfg.camera_mount, &armd::camera_orientation::CamView::sensor());
     let sup = Arc::new(ArmSupervisor::new(cfg));
     let fake = FakeSuction::new(EndEffectorLinkState::Ready);
     sup.set_tool_io(ToolIoRuntime::new(fake.clone(), ToolIoSafetyConfig::default()));

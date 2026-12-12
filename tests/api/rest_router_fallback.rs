@@ -18,7 +18,9 @@ async fn generated_handlers_resolve_to_registry_entries_including_head() {
             crate::model::ArmConfig::rebot_dm(),
         )));
 
-    for entry in REST_ROUTES {
+    // the camera orientation routes exist only with the service (ARMD_CAMERA_ORIENTATION=on)
+    let camera = crate::camera_orientation::enabled();
+    for entry in REST_ROUTES.iter().filter(|e| camera || !e.template.starts_with(crate::camera_orientation::api::PATH)) {
         let sample = entry
             .template
             .split('/')

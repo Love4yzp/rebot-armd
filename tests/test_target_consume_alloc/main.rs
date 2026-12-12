@@ -778,6 +778,7 @@ fn rt_policy_lifecycle_reserve_begin_step_hold_supersede_and_terminate_zero_allo
                 calibration_revision: None,
                 gripper_calib_revision: None,
                 power_budget_revision: None,
+                camera_epoch: None,
             }),
         )
         .expect("stage jog action");

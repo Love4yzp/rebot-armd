@@ -909,7 +909,7 @@ mod tests {
             ..Default::default()
         };
         let arm_model = crate::chain::ArmModel::REBOT_DEV_ARM;
-        let cam = CamModel::assumed(&arm_model, &setup, &mount);
+        let cam = CamModel::resolved(&arm_model, &setup, &mount, &crate::camera_orientation::CamView::sensor());
 
         let r_look_down = look_down(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
         let obj_table = [0.25, 0.0, 0.0];

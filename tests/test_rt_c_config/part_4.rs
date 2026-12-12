@@ -903,7 +903,7 @@ async fn cf1_r4_verify_authority_lease_precedence_and_watchdog_park_inhibit() {
                     expected_txn_id: None,
                     operator_grant: armd::auth::OperatorGrant::unenforced(),
                     require_kinematics_disarmed: false,
-                    expected_grasp_setup_revision: Some(pub_cfg.grasp_setup_revision),
+                    expected_grasp_setup_revision: Some(pub_cfg.grasp_setup_revision), expected_camera_epoch: None,
                 },
                 expected_workspace_revision: Some(pub_cfg.workspace_revision),
                 expected_poses_revision: None,

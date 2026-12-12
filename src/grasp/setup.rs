@@ -44,6 +44,11 @@ pub struct GraspSetup {
     pub cx_px: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cy_px: Option<f64>,
+    /// Image orientation (0 / 180) the image-space fields (grip point, principal point, tilt, also
+    /// in task overrides) were picked in, recorded by armd when no camera calibration record exists
+    /// (fix8 1); never set by a client. `crate::camera_orientation::record_of`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_orientation: Option<u16>,
     /// Centring is done when the box centre is within this many pixels of the grip pixel ...
     pub centre_tol_px: f64,
     /// ... for this many consecutive frames.
@@ -243,6 +248,7 @@ impl Default for GraspSetup {
             fy_px: 600.0,
             cx_px: None,
             cy_px: None,
+            image_orientation: None,
             centre_tol_px: 10.0,
             stable_frames: 3,
             median_frames: 3,
@@ -324,6 +330,7 @@ impl GraspSetup {
             "lift_height_m must be at least grasp_height_m + 0.02 and at most 0.4 m")?;
         check(self.grip_pixel_norm.iter().all(|v| (0.0..=1.0).contains(v)), "grip_pixel_norm must be in [0, 1]")?;
         check(self.camera_tilt_deg.abs() <= 60.0, "camera_tilt_deg must be in [-60, 60]")?;
+        check(self.image_orientation.is_none_or(|r| r == 0 || r == 180 || r == crate::camera_orientation::UNKNOWN_RECORD), "image_orientation must be 0, 180 or 1 (unknown, set by armd)")?;
         check(self.image_size_px.iter().all(|v| *v >= 16.0 && *v <= 8192.0), "image_size_px must be in [16, 8192]")?;
         check(self.fx_px > 10.0 && self.fy_px > 10.0 && self.fx_px < 1e5 && self.fy_px < 1e5, "fx_px / fy_px must be in (10, 1e5)")?;
         check(self.cx_px.is_none_or(|c| c.is_finite() && c > 0.0 && c < self.image_size_px[0])
@@ -376,6 +383,7 @@ impl GraspSetup {
                 check(valid_task_name(name), &format!("grasp task name {name:?} must be 1..32 characters of a-z, 0-9, _ and -"))?;
                 check(task.description.as_ref().is_none_or(|d| d.len() <= 200), &format!("grasp task {name}: description must be at most 200 bytes"))?;
                 check(!task.overrides.contains_key("tasks"), &format!("grasp task {name}: overrides cannot contain tasks"))?;
+                check(!task.overrides.contains_key("image_orientation"), &format!("grasp task {name}: overrides cannot contain image_orientation (recorded by armd)"))?;
                 if let Some(m) = &task.models { m.validate().map_err(|e| format!("grasp task {name}: {e}"))?; }
                 base.apply_fields(&task.overrides).and_then(|s| s.validate()).map_err(|e| format!("grasp task {name}: {e}"))?;
             }
@@ -461,12 +469,13 @@ impl GraspSetup {
     pub fn patched_request(&self, patch: &Value) -> Result<Self, String> {
         let Some(obj) = patch.as_object() else { return Err("grasp setup must be a JSON object".into()); };
         if obj.contains_key("tasks") { return Err("tasks cannot be overridden per request".into()); }
+        if obj.contains_key("image_orientation") { return Err("image_orientation is recorded by armd, not a request override".into()); }
         self.patched(patch)
     }
 }
 
 /// Setup fields left out of the JSON while unset (`null` in a patch unsets them).
-const OPTIONAL_FIELDS: [&str; 3] = ["cx_px", "cy_px", "suction"];
+const OPTIONAL_FIELDS: [&str; 4] = ["cx_px", "cy_px", "suction", "image_orientation"];
 
 /// Setup file path: `ARMD_GRASP_SETUP` or [`DEFAULT_SETUP_PATH`].
 pub fn setup_path_from_env() -> PathBuf {
@@ -475,7 +484,43 @@ pub fn setup_path_from_env() -> PathBuf {
 
 /// Result of reading the setup file.
 #[derive(Debug, Clone, PartialEq)]
-pub enum LoadOutcome { Loaded, Missing, Invalid(String) }
+pub enum LoadOutcome {
+    Loaded,
+    Missing,
+    Invalid(String),
+    /// The file did not load as a whole: the other fields loaded, these keys were dropped (fix10 3).
+    Partial(String, Vec<String>),
+}
+
+/// Which camera-derived fields the startup sync from `calibration.json` may write into the
+/// loaded grasp setup ([`crate::calibration::load_into`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum CameraSync {
+    /// The setup came from its file: nothing.
+    #[default]
+    Nothing,
+    /// No (usable) file: all of them.
+    All,
+    /// A partly loaded file: only the dropped ones; a field that loaded is the user's (fix10 3).
+    Only(Vec<String>),
+}
+
+/// Grasp-setup fields the camera calibration sync writes.
+pub const CAMERA_SYNC_FIELDS: [&str; 8] = ["fx_px", "fy_px", "cx_px", "cy_px", "image_size_px", "table_z_m", "camera_tilt_deg", "grip_pixel_norm"];
+
+impl CameraSync {
+    pub fn wanted(&self) -> bool { !matches!(self, Self::Nothing) }
+
+    /// Put back into `synced` every field of `loaded` the sync may not change.
+    pub fn keep_loaded(&self, loaded: &GraspSetup, synced: &mut GraspSetup) {
+        let Self::Only(allowed) = self else { return };
+        let (Ok(Value::Object(src)), Ok(Value::Object(mut dst))) = (serde_json::to_value(loaded), serde_json::to_value(&*synced)) else { return };
+        for k in CAMERA_SYNC_FIELDS.iter().filter(|k| !allowed.iter().any(|a| a == *k)) {
+            match src.get(*k) { Some(v) => { dst.insert((*k).into(), v.clone()); } None => { dst.remove(*k); } }
+        }
+        if let Ok(s) = serde_json::from_value(Value::Object(dst)) { *synced = s; }
+    }
+}
 
 /// Read the persisted setup on top of `base`. A missing file keeps `base`; an unreadable,
 /// malformed or invalid file keeps `base` and reports why (the file is left untouched).
@@ -491,7 +536,7 @@ pub fn load_setup(path: &Path, base: &GraspSetup) -> (GraspSetup, LoadOutcome) {
     };
     match base.patched(&value) {
         Ok(s) => (s, LoadOutcome::Loaded),
-        Err(e) => (base.clone(), LoadOutcome::Invalid(format!("{}: {e}", path.display()))),
+        Err(e) => salvage(base, &value, format!("{}: {e}", path.display())),
     }
 }
 
@@ -542,16 +587,38 @@ pub fn load_setup_for_tool(path: &Path, base: &GraspSetup, active_tool: &crate::
     }
     match base.patched(&value) {
         Ok(s) => (s, LoadOutcome::Loaded),
-        Err(e) => (base.clone(), LoadOutcome::Invalid(format!("{}: {e}", path.display()))),
+        Err(e) => salvage(base, &value, format!("{}: {e}", path.display())),
     }
 }
 
-/// Load the persisted setup into the supervisor at startup (logs the outcome).
-pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
+/// A setup file that does not load as a whole: keep every field that applies on its own (two
+/// passes, so fields valid only together still land), report the ones dropped (fix9 1: one bad
+/// key must not silently reset the table height, heights, grip point and tasks to the profile).
+fn salvage(base: &GraspSetup, value: &Value, why: String) -> (GraspSetup, LoadOutcome) {
+    let Some(obj) = value.as_object() else { return (base.clone(), LoadOutcome::Invalid(why)) };
+    let mut cur = base.clone();
+    let mut left: Vec<&String> = obj.keys().collect();
+    for _ in 0..2 {
+        left.retain(|k| match cur.patched(&serde_json::json!({ k.as_str(): obj[k.as_str()] })) {
+            Ok(s) => { cur = s; false }
+            Err(_) => true,
+        });
+    }
+    // a stamp that does not load is an unknown record, never an absent (legacy) one (CO-D5)
+    if left.iter().any(|k| k.as_str() == "image_orientation") { cur.image_orientation = Some(crate::camera_orientation::UNKNOWN_RECORD); }
+    if left.is_empty() { return (cur, LoadOutcome::Loaded); }
+    if left.len() == obj.len() { return (base.clone(), LoadOutcome::Invalid(why)); } // nothing loaded: whole-file fallback
+    let dropped: Vec<String> = left.iter().map(|k| (*k).clone()).collect();
+    (cur, LoadOutcome::Partial(format!("{why}; kept the other fields, dropped {left:?}"), dropped))
+}
+
+/// Load the persisted setup into the supervisor at startup (logs the outcome). True when the
+/// file loaded whole or is missing (the startup migration may then rewrite it).
+pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) -> bool {
     let mut inner = supervisor.inner().write().await;
-    let Some(base) = inner.grasp_setup() else { return; };
+    let Some(base) = inner.grasp_setup() else { return true; };
     let (setup, outcome) = load_setup_for_tool(path, &base, &inner.config.active_tool);
-    let mut needs_camera_sync = false;
+    let mut needs_camera_sync = CameraSync::Nothing;
     match &outcome {
         LoadOutcome::Loaded => {
             tracing::info!("Grasp setup loaded from {}", path.display());
@@ -562,15 +629,21 @@ pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
         }
         LoadOutcome::Missing => {
             tracing::info!("No grasp setup at {}; using defaults", path.display());
-            needs_camera_sync = true;
+            needs_camera_sync = CameraSync::All;
         }
         LoadOutcome::Invalid(e) => {
             tracing::warn!("Ignoring grasp setup file: {e}; using defaults");
-            needs_camera_sync = true;
+            needs_camera_sync = CameraSync::All;
+        }
+        LoadOutcome::Partial(e, dropped) => {
+            tracing::warn!("Grasp setup file partly loaded: {e}");
+            let sync: Vec<String> = dropped.iter().filter(|k| CAMERA_SYNC_FIELDS.contains(&k.as_str())).cloned().collect();
+            if !sync.is_empty() { needs_camera_sync = CameraSync::Only(sync); }
         }
     }
     inner.grasp_setup_needs_camera_sync = needs_camera_sync;
     inner.set_grasp_setup(setup);
+    matches!(outcome, LoadOutcome::Loaded | LoadOutcome::Missing)
 }
 
 /// Warn when `max_w` cannot be verified (no jaw curve on a physical follower) or exceeds the jaw
@@ -645,6 +718,8 @@ pub struct PreparedGraspSetup {
     pub base_revision: u64,
     pub setup: GraspSetup,
     pub write: Option<crate::persist::PendingWrite>,
+    /// Held until the update is committed (dropped with it; fix11 5).
+    pub camera_setup: Option<std::sync::Arc<crate::vision_detector::CameraSetupGuard>>,
 }
 
 /// Step 1 of atomic persist-before-commit for `/api/v1/grasp/setup`.
@@ -721,7 +796,8 @@ pub fn prepare_setup_update(
         refuse_calibrated_fields(&base, &patch, "")?;
     }
     let width_patched = patch.contains_key("max_grasp_width_m");
-    let setup = base.patched_arm(&Value::Object(patch))?;
+    // the same image-space rules as the WS path (generation, view, record; fix10 7)
+    let (setup, camera_setup) = crate::camera_orientation::image_setup_write(inner.calibration.as_ref(), &base, &mut patch)?;
     // a new max_grasp_width_m beyond the jaw curve is refused; other edits keep a stored width
     // (grasps are clamped to the curve), and without a curve the width stays unverified
     match inner.grasp_width_check(setup.max_grasp_width_m) {
@@ -747,6 +823,7 @@ pub fn prepare_setup_update(
         base_revision: inner.grasp_setup_revision,
         setup,
         write,
+        camera_setup: camera_setup.map(std::sync::Arc::new),
     })
 }
 

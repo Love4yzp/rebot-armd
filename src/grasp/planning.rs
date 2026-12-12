@@ -25,6 +25,11 @@ pub struct GraspRequest {
     pub close_torque_nm: Option<f32>,
     /// Effective setup: base, then the task's overrides, then the request's (no `tasks`).
     pub setup: GraspSetup,
+    /// The stored part of it: base and the task's overrides (checked against the camera view; the
+    /// request's own overrides are bound by its box generation, fix9 5).
+    /// Boxed: `GraspRequest` is moved through deep planning frames (a second inline setup
+    /// overflowed a 2 MiB debug test thread).
+    pub stored_setup: Box<GraspSetup>,
     pub tag: Option<String>,
     /// Name of the task in `GraspSetup.tasks`, when the request named one.
     pub task: Option<String>,
@@ -40,6 +45,9 @@ pub struct GraspRequest {
     pub approach: crate::backlash::Request,
     /// Optional server-issued `measurement_ref` from `/api/v1/action/measure_multiview`.
     pub measurement_ref: Option<String>,
+    /// The camera view the request is planned with (`crate::camera_orientation::bind_request`):
+    /// every camera model and frame of the grasp belongs to it.
+    pub view: crate::camera_orientation::CamView,
 }
 
 /// Body of `/api/v1/action/grasp`: `{label, box_norm, frame_id?, ts_ms?, task?, overrides?, tag?, close_torque_nm?}`.
@@ -78,6 +86,10 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         task_planner = t.planner;
     }
     let resolved = Planner::resolve(body, task.as_deref(), task_planner)?;
+    let mut stored_setup = Box::new(setup.clone());
+    // the selected task travels with it, so its image-space overrides count as stored camera
+    // calibration also when they equal the profile's values (fix10 4)
+    if let Some(t) = task.as_ref().and_then(|n| base.tasks.get(n).map(|t| (n, t))) { stored_setup.tasks.insert(t.0.clone(), t.1.clone()); }
     match body.get("overrides") {
         None | Some(Value::Null) => {}
         Some(o) => setup = setup.patched_request(o).map_err(MotionError::InvalidCommand)?,
@@ -100,6 +112,7 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         box_norm,
         frame_id,
         setup,
+        stored_setup,
         tag,
         task,
         requires,
@@ -108,6 +121,7 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         planner_source: resolved.source,
         approach,
         measurement_ref,
+        view: crate::camera_orientation::CamView::sensor(),
     })
 }
 
@@ -361,7 +375,7 @@ fn binding_ctx_from_env(
     epoch: u64,
     explicit_lease_gen: Option<u64>,
 ) -> super::multiview::BindingContext {
-    let cam = CamModel::assumed(&pending.input.arm, &pending.request.setup, &pending.input.cam);
+    let cam = CamModel::resolved(&pending.input.arm, &pending.request.setup, &pending.input.cam, &pending.request.view);
     let pose_end = pending.input.arm.fk(&pending.input.q0);
     let lease_generation = explicit_lease_gen.or_else(|| {
         (owner.authority.lease_generation != 0).then_some(owner.authority.lease_generation)
@@ -484,7 +498,8 @@ fn prepare_from_env_parts(
         };
         policy.open_rad
     };
-    let request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
+    let mut request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
+    request.view = crate::camera_orientation::bind_checked(body, env.calibration.as_ref(), Some(&request.stored_setup))?; // stored setup incl. the task's overrides (fix8 1); request overrides ride on the box generation (fix9 5)
     let adaptive = request.planner == Planner::Adaptive;
     let source = request.planner_source;
     check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
@@ -686,7 +701,7 @@ fn plan_suction_top_down(
     };
     let s = &request.setup;
     let spec = s.suction_spec();
-    let cam = CamModel::assumed(&input.arm, s, &input.cam);
+    let cam = CamModel::resolved(&input.arm, s, &input.cam, &request.view);
     let base_env = super::envelope_with_contact(input.ws.as_ref(), &input.cam, &cam.rec, physical_contact_end_m);
     let full_env = suction_full_envelope(&base_env, &input.tcp_offset, &spec);
     let rigid_env = suction_rigid_envelope(&base_env, &input.tcp_offset, &spec);
@@ -1136,6 +1151,7 @@ pub async fn dry_run_task_with_context(
     body: &Value,
     log_ctx: crate::grasp_select::SelectionLogContext,
 ) -> DryRun {
+    let epoch0 = crate::camera_orientation::epoch();
     let DryRunPlanResult {
         mut reachable,
         mut code,
@@ -1214,6 +1230,11 @@ pub async fn dry_run_task_with_context(
             }
         }
     }
+    // the reply is valid only for the camera generation it was planned with
+    if reachable && crate::camera_orientation::epoch() != epoch0 {
+        let e = crate::camera_orientation::generation_changed();
+        (reachable, code, message) = (false, Some(crate::camera_orientation::CODE_GENERATION_CHANGED.into()), Some(e.to_string()));
+    }
     DryRun {
         reachable,
         code,
@@ -1285,24 +1306,23 @@ async fn dry_run_plan(
         (false, api.code.or(Some(api.error)), Some(api.message))
     };
     // Preserve 1.6.3 validation order: validate `strategy` before body/snapshot checks.
-    if body.is_object() {
-        if let Err(e) = parse_explicit_strategy(body) {
-            let (reachable, code, message) = rejected(e.into());
-            return DryRunPlanResult {
-                reachable,
-                code,
-                message,
-                planner: None,
-                selected_chord: false,
-                task_refusal: None,
-                preflight_spec: None,
-                adaptive: None,
-                admission: None,
-                evidence_from: None,
-                multiview_fallback_reason: None,
-                fresh_target_gate: None,
-            };
-        }
+    if let Some(Err(e)) = body.is_object().then(|| parse_explicit_strategy(body)) {
+        let e: ArmError = e.into();
+        let (reachable, code, message) = rejected(e);
+        return DryRunPlanResult {
+            reachable,
+            code,
+            message,
+            planner: None,
+            selected_chord: false,
+            task_refusal: None,
+            preflight_spec: None,
+            adaptive: None,
+            admission: None,
+            evidence_from: None,
+            multiview_fallback_reason: None,
+            fresh_target_gate: None,
+        };
     }
     // Adaptive requests carry `legacy` directly from `select_adaptive_route`'s single shared
     // `plan_legacy_top_down` call; top_down requests run `plan(pending)` once.

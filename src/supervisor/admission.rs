@@ -972,6 +972,7 @@ impl SupervisorInner {
     /// Observation schema: profile capabilities plus the parts that depend on the driver.
     pub fn schema(&self) -> ObservationSchema {
         let mut schema = ObservationSchema::from_config(&self.config);
+        schema.calibration_revision = self.calibration_revision;
         schema.capabilities.gravity_comp = self.gravity_comp_support().is_ok();
         let torque_feedback = self.driver.is_some() && self.driver_has_torque_feedback;
         schema.capabilities.collision_guard &= torque_feedback;

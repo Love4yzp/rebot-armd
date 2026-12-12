@@ -454,6 +454,9 @@ static REST_ROUTES: &[RestRouteEntry] = &[
     rr!(POST   "/api/v1/vision/mode",               proxy::post_vision_mode,            OwnerAgnostic,   Required,  None,              Fenced, Fenced),
     rr!(POST   crate::vision_detector::PATH,        rest::post_vision_detector,         ExecutorRequest, Required,  None,              Fenced, Fenced),
     rr!(POST   crate::vision_detector::MODELS_PATH, rest::post_vision_models,           ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(GET    crate::camera_orientation::api::PATH, crate::camera_orientation::api::get_orientation, OwnerAgnostic, None, None,   Allowed, Allowed),
+    rr!(POST   crate::camera_orientation::api::PATH, crate::camera_orientation::api::post_orientation, ExecutorRequest, InHandler, None, Fenced, Fenced),
+    rr!(POST   crate::camera_orientation::api::RESTART_PATH, crate::camera_orientation::api::post_restart, ExecutorRequest, InHandler, None, Fenced, Fenced),
     rr!(POST   "/api/v1/vision/subscribe",          proxy::post_vision_subscribe,       OwnerAgnostic,   Required,  None,              Fenced, Fenced),
     rr!(DELETE "/api/v1/vision/subscribe/{id}",     proxy::delete_vision_subscribe,     OwnerAgnostic,   Required,  None,              Fenced, Fenced),
     rr!(POST   "/api/v1/vision/subscribe/{id}/keepalive", proxy::post_vision_keepalive, OwnerAgnostic,   Required,  None,              Fenced, Fenced),
@@ -633,7 +636,9 @@ fn matches_template(template: &str, path: &str) -> bool {
 pub(super) fn build_rest_router() -> Router<Arc<ArmSupervisor>> {
     prewarm_registry();
     let mut by_template: BTreeMap<&'static str, MethodRouter<Arc<ArmSupervisor>>> = BTreeMap::new();
-    for entry in REST_ROUTES {
+    // the camera orientation routes exist only with the service (ARMD_CAMERA_ORIENTATION=on)
+    let camera = crate::camera_orientation::enabled();
+    for entry in REST_ROUTES.iter().filter(|e| camera || !e.template.starts_with(crate::camera_orientation::api::PATH)) {
         let mr = (entry.build_method)();
         match by_template.entry(entry.template) {
             std::collections::btree_map::Entry::Vacant(v) => {

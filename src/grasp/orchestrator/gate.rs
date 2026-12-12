@@ -687,6 +687,7 @@ mod sealed_token_tests {
             cx: 320.0,
             cy: 180.0,
             size: [640.0, 360.0],
+            view: crate::camera_orientation::CamView::sensor(),
         };
         let pose = Pose::new(kinematics::axis_r(&[1.0, 0.0, 0.0], std::f64::consts::PI), [0.0, 0.0, 0.3]);
         let det = crate::grasp::parse_detections(
@@ -720,6 +721,7 @@ mod sealed_token_tests {
             cx: 320.0,
             cy: 180.0,
             size: [640.0, 360.0],
+            view: crate::camera_orientation::CamView::sensor(),
         };
         (cam, Pose::new(kinematics::axis_r(&[1.0, 0.0, 0.0], std::f64::consts::PI), [0.0, 0.0, pose_z]))
     }

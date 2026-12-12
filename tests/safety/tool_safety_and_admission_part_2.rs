@@ -791,7 +791,7 @@ async fn r6_m4_startup_tool_swap_syncs_shared_camera_calibration_into_new_tool_g
 
     let mount_b = sup_b.inner().read().await.config.camera_mount.clone();
     let arm_b = sup_b.inner().read().await.config.arm_model.clone();
-    let cam_b = grasp::CamModel::assumed(&arm_b, &live_b, &mount_b);
+    let cam_b = grasp::CamModel::resolved(&arm_b, &live_b, &mount_b, &armd::camera_orientation::CamView::sensor());
     let expected_gp = calibration::grip_pixel_norm_for_tcp(&cam_b, &live_b, &tool_b.tcp_offset).unwrap();
     assert!(
         (live_b.grip_pixel_norm[0] - expected_gp[0]).abs() < 1e-6
@@ -960,7 +960,7 @@ async fn r7_m6_and_m7_startup_sync_atomicity_and_stock_legacy_hover_fingerprint(
         let inner = sup_bad.inner().read().await;
         assert_ne!(inner.config.camera_mount, orig_mount, "M6: the calibrated mount is installed");
         assert_eq!(inner.joint_zero_offsets.len(), orig_dof);
-        assert!(!inner.grasp_setup_needs_camera_sync);
+        assert!(!inner.grasp_setup_needs_camera_sync.wanted());
         assert!(inner.calibration.is_some());
         let g = inner.grasp_setup().unwrap();
         assert!(g.validate().is_ok() && g.fx_px > 10.0, "fx 0 is not synced: {}", g.fx_px);
@@ -1033,6 +1033,7 @@ async fn r7_m6_and_m7_startup_sync_atomicity_and_stock_legacy_hover_fingerprint(
             rms: None,
             solved_at: None,
             dry_run: true,
+            view: armd::camera_orientation::CamView::sensor(),
             kinematics: None,
             table_z_source: "camera".to_string(),
             tool: None,

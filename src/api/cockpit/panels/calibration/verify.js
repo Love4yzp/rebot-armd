@@ -58,13 +58,14 @@ async function cwvSnapshot() {
   const r = await fetch('/api/v1/camera/snapshot', { cache: 'no-store' });
   if (!r.ok) throw Object.assign(new Error('snapshot ' + r.status), { code: 'SNAPSHOT' });
   const buf = await r.arrayBuffer();
+  const gen = typeof camoFrameGen === 'function' && camoAvail() ? camoFrameGen(null, r.headers) : null; // producer provenance of this JPEG
   const bmp = await createImageBitmap(new Blob([buf], { type: 'image/jpeg' }));
   const c = (CWV.canvas ||= document.createElement('canvas'));
   c.width = bmp.width; c.height = bmp.height;
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(bmp, 0, 0);
   const img = ctx.getImageData(0, 0, c.width, c.height);
-  return { key: cwvKey(buf), gray: CWZ.CW.grayContent(img.data, c.width, c.height), w: c.width, h: c.height };
+  return { key: cwvKey(buf), gray: CWZ.CW.grayContent(img.data, c.width, c.height), w: c.width, h: c.height, gen };
 }
 // ROI crop of the last frame (sticker-not-found guidance): data URL with the blobs found
 function cwvRoiImage(gray, det) {
@@ -86,7 +87,7 @@ async function cwvTipMeasure() {
     const g0 = cwvGrip();
     if (g0 != null && g0 > CWV_GRIP_CLOSED) { cwSetStatus(t('cw.tip.open', { f: g0.toFixed(2) }), 'warn'); cwRender(); return; }
   }
-  CWV.tipBusy = true; CWV.tip = null; CWV.roi = null; CWV.frames = 0; cwSetStatus(t('cw.tip.busy'));
+  CWV.tipBusy = true; CWV.tip = null; CWV.roi = null; CWV.frames = 0; CWV.tipGens = null; cwSetStatus(t('cw.tip.busy'));
   const want = 16, frames = [];
   let last = null, lastDet = null, tries = 0;
   let capToolId = null, capToolDigest = null;
@@ -119,7 +120,7 @@ async function cwvTipMeasure() {
       const tipCam = CW.posOf(CW.mul(CW.inv(X), CW.make([[1, 0, 0], [0, 1, 0], [0, 0, 1]], tcpEnd)));
       S.physicalContactEnd = tcpEnd.slice();
       const base = { ...CWZ.solve.apply, dry_run: true };
-      const d1 = await commandRPC('/api/v1/calibration/apply', base, true, 15000);
+      const d1 = await commandRPC('/api/v1/calibration/apply', cwCaptureBody(base), true, 15000);
       CWV.xfp = d1.after && d1.after.x_fingerprint;
       const tool = {
         tool_id: capToolId,
@@ -128,7 +129,7 @@ async function cwvTipMeasure() {
         gripper_opening: null,
         x_fingerprint: CWV.xfp,
       };
-      const d2 = await commandRPC('/api/v1/calibration/apply', { ...base, tool }, true, 15000);
+      const d2 = await commandRPC('/api/v1/calibration/apply', cwCaptureBody({ ...base, tool }), true, 15000);
       CWV.fp = d2.after && d2.after.fingerprint;
       CWV.edge = (d2.after && d2.after.tool && Number.isFinite(d2.after.tool.edge_to_low_m))
         ? d2.after.tool.edge_to_low_m
@@ -152,7 +153,7 @@ async function cwvTipMeasure() {
       const d = CW.detectStickerDots(f.gray);
       lastDet = d;
       if (!d.ok) break;
-      frames.push({ key: f.key, points: d.points });
+      frames.push({ key: f.key, points: d.points, gen: f.gen });
       CWV.frames = frames.length; cwRender();
     }
     if (frames.length < 8) {
@@ -161,6 +162,9 @@ async function cwvTipMeasure() {
       cwSetStatus(t(CWV.tip.why === 'dots' ? 'cw.tip.notfound' : 'cw.tip.few', { n: frames.length, b: CWV.tip.blobs }), 'warn');
       return;
     }
+    // every contributing frame from one camera generation at the current orientation (CO-D4 R6), else no measurement
+    if (typeof camoTipFramesOk === 'function' && !camoTipFramesOk(frames.map((f) => f.gen))) { CWV.tip = { ok: false, why: 'gen' }; cwSetStatus(t('camo.cw.tipgen'), 'warn'); return; }
+    CWV.tipGens = frames.map((f) => f.gen);
     const { K } = cwvCand();
     const res = CW.measureTip(frames.map((f) => f.points), K, { gates: { ...CW.STICKER_GATES, minFrames: 8 } });
     res.opening = o.gripper && Number.isFinite(o.gripper.fraction) ? +o.gripper.fraction.toFixed(3) : null;
@@ -168,13 +172,13 @@ async function cwvTipMeasure() {
     if (!res.ok) { CWV.roi = cwvRoiImage(last.gray, lastDet); cwSetStatus(t('cw.tip.gates'), 'warn'); return; }
     // the candidate's fingerprints from armd (dry runs): x_fingerprint binds the tip, fingerprint the hovers
     const base = { ...CWZ.solve.apply, dry_run: true };
-    const d1 = await commandRPC('/api/v1/calibration/apply', base, true, 15000);
+    const d1 = await commandRPC('/api/v1/calibration/apply', cwCaptureBody(base), true, 15000);
     CWV.xfp = d1.after && d1.after.x_fingerprint;
     const toolId = capToolId;
     const toolDigest = capToolDigest;
     const tool = { tool_id: toolId, ...(toolDigest ? { tool_config_digest: toolDigest } : {}), tip_cam_m: res.tip_cam_m.map((v) => +v.toFixed(6)), gripper_opening: res.opening, x_fingerprint: CWV.xfp,
       fit: { frames: res.frames, reproj_px: +res.reprojPx.toFixed(3), gap_px: +res.gapPx.toFixed(3), std_mm: +res.stdMm.toFixed(3) } };
-    const d2 = await commandRPC('/api/v1/calibration/apply', { ...base, tool }, true, 15000);
+    const d2 = await commandRPC('/api/v1/calibration/apply', cwCaptureBody({ ...base, tool }), true, 15000);
     CWV.fp = d2.after && d2.after.fingerprint;
     CWV.edge = d2.after && d2.after.tool ? d2.after.tool.edge_to_low_m : null;
     CWV.tool = tool; CWV.toolId = toolId;
@@ -189,7 +193,7 @@ async function cwvBoardNow() {
   const { K, X, kCand, ch } = cwvCand();
   const fit = CW.fitBoardPose(v.markers, cwBoard(), K);
   if (!fit || v.markers.length < 4) throw Object.assign(new Error(t('cw.hov.board', { n: v.markers.length })), { code: 'BOARD' });
-  return { Tbb: CW.mul(CW.mul(CW.kinPose(ch, cwModelQ(v.joints), kCand), X), fit.T), markers: v.markers.length, q: cwModelQ(v.joints) };
+  return { Tbb: CW.mul(CW.mul(CW.kinPose(ch, cwModelQ(v.joints), kCand), X), fit.T), markers: v.markers.length, q: cwModelQ(v.joints), generation: v.generation || null };
 }
 async function cwvPlan() {
   if (CWZ.busy) return;
@@ -207,8 +211,9 @@ async function cwvPlan() {
   } catch (e) { cwSetStatus(t('cw.err', { m: e.message }), 'warn'); }
   finally { CWZ.busy = false; cwRender(); }
 }
-function cwvBody(points) {
-  return { candidate_fingerprint: CWV.fp, rpy_rad: points[0].rpy_rad, approach_speed_mps: 0.04, descent_speed_mps: 0.01, settle_s: 2.5, frames: 3, discard: 2,
+// the hover body carries the camera generation of the board capture its plan came from (fix 7: 8)
+function cwvBody(points, gen = CWV.base && CWV.base.generation) {
+  return { ...(typeof camoGenBody === 'function' ? camoGenBody(gen) : {}), candidate_fingerprint: CWV.fp, rpy_rad: points[0].rpy_rad, approach_speed_mps: 0.04, descent_speed_mps: 0.01, settle_s: 2.5, frames: 3, discard: 2,
     points: points.map((p) => ({ id: p.id, approach_m: p.approach_m.map((v) => +v.toFixed(5)), hover_m: p.hover_m.map((v) => +v.toFixed(5)), rpy_rad: p.rpy_rad })) };
 }
 async function cwvStart(confirm = false, resume = null) {
@@ -225,7 +230,7 @@ async function cwvStart(confirm = false, resume = null) {
       if (CWV.job && CWV.job.candidate_fingerprint && CWV.job.candidate_fingerprint !== CWV.fp) {
         throw Object.assign(new Error(t('cw.hov.fpchanged')), { code: 'FINGERPRINT' });
       }
-      const dr = await commandRPC('/api/v1/calibration/apply', { ...CWZ.solve.apply, tool: CWV.tool, dry_run: true }, true, 15000, { controlSnap: snap });
+      const dr = await commandRPC('/api/v1/calibration/apply', cwCaptureBody({ ...CWZ.solve.apply, tool: CWV.tool, dry_run: true }), true, 15000, { controlSnap: snap });
       if (!isControlSnapValid(snap)) throw cancelledError();
       if (!dr.after || dr.after.fingerprint !== CWV.fp) throw Object.assign(new Error(t('cw.hov.fpchanged')), { code: 'FINGERPRINT' });
       if (!(S.obs && S.obs.is_torqued)) {
@@ -245,7 +250,7 @@ async function cwvStart(confirm = false, resume = null) {
       if (!isControlSnapValid(snap)) throw cancelledError();
       const d = Math.hypot(...[0, 1, 2].map((k) => b.Tbb[k][3] - CWV.plan.Tbb[k][3]));
       if (d > 0.003) throw Object.assign(new Error(t('cw.hov.moved', { mm: (d * 1000).toFixed(1) })), { code: 'BOARD_MOVED' });
-      body = { resume, candidate_fingerprint: CWV.fp };
+      body = { resume, candidate_fingerprint: CWV.fp, ...(typeof camoGenBody === 'function' ? camoGenBody(b.generation) : {}) };
     } else if (confirm) {
       if (!Array.isArray(S.physicalContactEnd) || S.physicalContactEnd.length !== 3) {
         throw Object.assign(new Error(t('cw.hov.noedge')), { code: 'CONTACT_UNKNOWN' });
@@ -254,7 +259,7 @@ async function cwvStart(confirm = false, resume = null) {
       const cp = CWZ.CW.planHover({ Tbb: CWV.plan.Tbb, X, tipCam: CWV.tool.tip_cam_m, edgeToLow: CWV.edge, ch, kCand, kLive, q0: CWV.base.q, K, board: cwBoard(), lo, hi, tableZ: CWV.eval.table_z_m, physicalContactEnd: S.physicalContactEnd, thickness: CWZ.thickMm / 1000, plan: { ...CWZ.CW.HOVER_PLAN, count: 2, minCount: 1 } });
       if (!cp.points.length) throw Object.assign(new Error(t('cw.hov.why.reach')), { code: 'PLAN' });
       CWV.confirmPlan = cp;
-      body = cwvBody(cp.points);
+      body = cwvBody(cp.points); // the plan's board capture (CWV.base) (fix 8: 9)
     } else body = cwvBody(CWV.plan.points);
     if (!isControlSnapValid(snap)) throw cancelledError();
     cwvGripCheck();
@@ -716,6 +721,7 @@ function cwRender() {
     body.appendChild(md);
     p(t(cwFine() ? 'cw.mode.fine.hint' : 'cw.mode.camera.hint'), 'cwiz-mode-hint');
     p(t('cw.board.hint'));
+    if (typeof camoWizardCue === 'function') camoWizardCue(body);
     const box = cwEl('div', 'cwiz-board'); box.innerHTML = CW.boardSvg(cwBoard()); body.appendChild(box);
     const field = (label, id, val, step) => {
       const d = cwEl('label', 'cwiz-field'); d.appendChild(cwEl('span', '', label));
@@ -748,6 +754,7 @@ function cwRender() {
   } else if (CWZ.step === 'place' || CWZ.step === 'move') {
     if (CWZ.step === 'move') p(t('cw.f.move.hint', { n: cwFinePoses(0), v: cwFineAccepted(0) }), 'cwiz-lead');
     p(t(CWZ.step === 'move' ? 'cw.f.move.do' : cwFine() ? 'cw.f.place.hint' : 'cw.place.hint'));
+    if (CWZ.step === 'place' && typeof camoWizardCue === 'function') camoWizardCue(body);
     const n = cwLiveCount(), why = cwBootWhy(n), se = CWZ.search, searching = !!(se && se.running), gc = cwGcBusy();
     body.appendChild(cwEl('div', 'calib-live mono' + (n >= CW.GATES.minMarkers ? ' ok' : ''), t('cw.place.live', { n })));
     // three ways to bring the camera onto the board
@@ -1250,6 +1257,7 @@ async function loadSchema() {
       // calibrated mount (camera calibration wizard): q_end_cam replaces camFlip / camRotDeg
       const qEnd = sc.camera_mount && Array.isArray(sc.camera_mount.q_end_cam) ? sc.camera_mount.q_end_cam : null;
       if (JSON.stringify(qEnd) !== JSON.stringify(CFG.view.qEndCam || null)) { CFG.view.qEndCam = qEnd; camMountNow(); V3.key = ''; }
+      if (typeof camoMountLoaded === 'function') camoMountLoaded(seq, sc.calibration_revision); // the mount of a calibration change is installed
       // kinematic correction (fine calibration): CALM.fk / VIK.frames use the same model as armd
       if (CALM.setCorrection(sc.kinematics_correction || null)) { camMountNow(); V3.key = ''; PCARD.key = ''; }
       const homeKey = JSON.stringify(S.home);
