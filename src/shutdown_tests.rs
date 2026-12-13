@@ -206,6 +206,26 @@ async fn finalize_shutdown_propagates_refusal_non_zero_and_keeps_torque_off_guar
     assert_eq!(*state_leg.lock().unwrap(), EnableState::Disabled);
 }
 
+#[tokio::test]
+async fn finalize_shutdown_legacy_without_control_stop_aborts_server_and_exits_ok() {
+    let drv = ConfirmedDriver(EnableState::Disabled);
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
+    assert!(matches!(
+        sup.active_writer_endpoint(),
+        armd::supervisor::WriterEndpoint::Legacy {
+            control_stop: None,
+            ..
+        }
+    ));
+    let mut server_handle = tokio::spawn(async {
+        std::future::pending::<std::io::Result<()>>().await
+    });
+    finalize_shutdown(&sup, &mut server_handle, || async {})
+        .await
+        .expect("legacy shutdown without control_stop must complete cleanly");
+    assert!(server_handle.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_final_shutdown_commit_blocks_concurrent_clear_fault_and_reenable() {
     // Reproduce the legacy post-check race: arm is E-stopped AND disabled when the final

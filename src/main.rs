@@ -130,8 +130,8 @@ where
         armd::supervisor::WriterEndpoint::Legacy {
             control_stop,
             ..
-        } => {
-            if let Some(control_stop) = control_stop {
+        } => match control_stop {
+            Some(control_stop) => {
                 let lock_rem = commit_deadline.saturating_duration_since(std::time::Instant::now());
                 let confirmed = match tokio::time::timeout(lock_rem, supervisor.inner().write()).await
                 {
@@ -168,7 +168,12 @@ where
                 info!("armd stopped after shutdown readiness confirmation");
                 return Ok(());
             }
-        }
+            None => {
+                warn!(
+                    "Final legacy shutdown: no control_stop signal registered; skipping legacy control-loop stop"
+                );
+            }
+        },
     }
 
     server_handle.abort();
