@@ -2043,7 +2043,7 @@ impl ActionReplyRouter {
                     && self
                         .slots
                         .iter()
-                        .all(|slot| slot.as_ref().map_or(true, |s| s.pending.is_empty())),
+                        .all(|slot| slot.as_ref().is_none_or(|s| s.pending.is_empty())),
                 "routed replies queued without global_reserved credit"
             );
             return None;
