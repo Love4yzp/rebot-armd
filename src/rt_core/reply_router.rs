@@ -964,14 +964,10 @@ impl ActionReplyRouter {
     pub(crate) fn new(global_cap: usize) -> Self {
         let cap = global_cap.max(1);
         let default_per_conn_cap = DEFAULT_PER_CONN_REPLY_CAP.min(cap).max(1);
-        let mut slots = Vec::with_capacity(MAX_LIVE_CONNECTIONS);
-        for _ in 0..MAX_LIVE_CONNECTIONS {
-            slots.push(None);
-        }
         Self {
             internal_waiters: HashMap::new(),
             external_routes: HashMap::with_capacity(cap),
-            slots,
+            slots: (0..MAX_LIVE_CONNECTIONS).map(|_| None).collect(),
             client_to_slot: HashMap::with_capacity(MAX_LIVE_CONNECTIONS),
             next_slot_gen: 0,
             next_session_req: 0,
@@ -1384,13 +1380,23 @@ impl ActionReplyRouter {
         require_ack_commit: bool,
         wire_tracker: Option<Arc<WsWireAckTracker>>,
     ) {
+        let state = ExternalRouteState::AwaitingAck {
+            ack_tx: Some(ack_tx),
+            require_ack_commit,
+            wire_tracker,
+        };
+        self.reserve_route(request, client, target, state);
+    }
+
+    fn reserve_route(
+        &mut self,
+        request: RequestId,
+        client: ClientId,
+        target: ReplyTarget,
+        state: ExternalRouteState,
+    ) -> u64 {
         self.global_reserved += 1;
-        if let ReplyTarget::Connection {
-            slot_idx,
-            slot_gen,
-            ..
-        } = target
-        {
+        if let ReplyTarget::Connection { slot_idx, slot_gen, .. } = target {
             if let Some(slot) = self.slots[slot_idx].as_mut() {
                 debug_assert_eq!(slot.slot_gen, slot_gen);
                 slot.reserved += 1;
@@ -1400,18 +1406,9 @@ impl ActionReplyRouter {
         let route_gen = self.next_route_gen;
         self.external_routes.insert(
             request,
-            ExternalActionRoute {
-                client,
-                target,
-                route_gen,
-                reserved_held: true,
-                state: ExternalRouteState::AwaitingAck {
-                    ack_tx: Some(ack_tx),
-                    require_ack_commit,
-                    wire_tracker,
-                },
-            },
+            ExternalActionRoute { client, target, route_gen, reserved_held: true, state },
         );
+        route_gen
     }
 
     fn alloc_session_request_id(&mut self) -> RequestId {
@@ -1431,30 +1428,8 @@ impl ActionReplyRouter {
     ) -> Result<SessionTerminalTicket, ExternalSubmitError> {
         let target = self.check_external_admission(client, policy)?;
         let request = self.alloc_session_request_id();
-        self.next_route_gen = self.next_route_gen.wrapping_add(1).max(1);
-        let route_gen = self.next_route_gen;
-        self.global_reserved += 1;
-        if let ReplyTarget::Connection {
-            slot_idx,
-            slot_gen,
-            ..
-        } = target
-        {
-            if let Some(slot) = self.slots[slot_idx].as_mut() {
-                debug_assert_eq!(slot.slot_gen, slot_gen);
-                slot.reserved += 1;
-            }
-        }
-        self.external_routes.insert(
-            request,
-            ExternalActionRoute {
-                client,
-                target,
-                route_gen,
-                reserved_held: true,
-                state: ExternalRouteState::AckCommitted { action_id },
-            },
-        );
+        let state = ExternalRouteState::AckCommitted { action_id };
+        let route_gen = self.reserve_route(request, client, target, state);
         Ok(SessionTerminalTicket {
             request,
             client,
@@ -2061,6 +2036,10 @@ impl ActionReplyRouter {
         backpressured_slots: &mut [bool; MAX_LIVE_CONNECTIONS],
         global_backpressured: bool,
     ) -> Option<InFlightDelivery> {
+        // Every queued routed reply holds a credit. Only raw broker replies bypass reservations.
+        if self.global_reserved == 0 && self.unrouted_external.is_empty() {
+            return None;
+        }
         // 1. Per-connection slots (round-robin so one slow socket cannot starve others).
         let n = self.slots.len();
         for offset in 0..n {
@@ -2158,49 +2137,16 @@ impl ActionReplyRouter {
         decision: DeliveryDecision,
     ) {
         match item.target {
-            ReplyTarget::Connection {
-                client,
-                slot_idx,
-                slot_gen,
-            } => {
-                let matching_open_slot = self.slots[slot_idx].as_mut().filter(|s| {
-                    s.slot_gen == slot_gen
-                        && s.client == client
-                        && !s.closed.load(Ordering::Acquire)
-                });
-                match (decision, matching_open_slot) {
-                    (DeliveryDecision::Backpressured, Some(slot)) => {
+            ReplyTarget::Connection { client, slot_idx, slot_gen } => {
+                if let Some(slot) = self.slots[slot_idx].as_mut().filter(|s| {
+                    s.slot_gen == slot_gen && s.client == client && !s.closed.load(Ordering::Acquire)
+                }) {
+                    if decision == DeliveryDecision::Backpressured {
                         slot.pending.push_front(item.reply);
+                        return;
                     }
-                    (DeliveryDecision::Backpressured, None) => {
-                        if item.owns_reservation {
-                            self.global_reserved = self.global_reserved.saturating_sub(1);
-                        }
-                        self.terminals_abandoned += 1;
-                    }
-                    (DeliveryDecision::Delivered, Some(slot)) => {
-                        if item.owns_reservation {
-                            slot.reserved = slot.reserved.saturating_sub(1);
-                            self.global_reserved = self.global_reserved.saturating_sub(1);
-                        }
-                        self.terminals_delivered += 1;
-                    }
-                    (DeliveryDecision::Abandoned, Some(slot)) => {
-                        if item.owns_reservation {
-                            slot.reserved = slot.reserved.saturating_sub(1);
-                            self.global_reserved = self.global_reserved.saturating_sub(1);
-                        }
-                        self.terminals_abandoned += 1;
-                    }
-                    (DeliveryDecision::Delivered | DeliveryDecision::Abandoned, None) => {
-                        if item.owns_reservation {
-                            self.global_reserved = self.global_reserved.saturating_sub(1);
-                        }
-                        if decision == DeliveryDecision::Delivered {
-                            self.terminals_delivered += 1;
-                        } else {
-                            self.terminals_abandoned += 1;
-                        }
+                    if item.owns_reservation {
+                        slot.reserved = slot.reserved.saturating_sub(1);
                     }
                 }
             }
@@ -2208,38 +2154,24 @@ impl ActionReplyRouter {
                 if !item.owns_reservation {
                     self.in_flight_unrouted = self.in_flight_unrouted.saturating_sub(1);
                 }
-                let live_global = self.global_sink.is_some()
-                    && self.global_sink_gen == sink_gen
-                    && !self.closed_clients.contains(client);
-                match (decision, live_global) {
-                    (DeliveryDecision::Backpressured, true) => {
-                        if item.owns_reservation {
-                            self.global_pending
-                                .push_front((0, client, sink_gen, item.reply));
-                        } else {
-                            self.unrouted_external.push_front((0, client, item.reply));
-                        }
+                if decision == DeliveryDecision::Backpressured && self.is_target_live(item.target) {
+                    if item.owns_reservation {
+                        self.global_pending.push_front((0, client, sink_gen, item.reply));
+                    } else {
+                        self.unrouted_external.push_front((0, client, item.reply));
                     }
-                    (DeliveryDecision::Backpressured, false) => {
-                        if item.owns_reservation {
-                            self.global_reserved = self.global_reserved.saturating_sub(1);
-                        }
-                        self.terminals_abandoned += 1;
-                    }
-                    (DeliveryDecision::Delivered, _) => {
-                        if item.owns_reservation {
-                            self.global_reserved = self.global_reserved.saturating_sub(1);
-                        }
-                        self.terminals_delivered += 1;
-                    }
-                    (DeliveryDecision::Abandoned, _) => {
-                        if item.owns_reservation {
-                            self.global_reserved = self.global_reserved.saturating_sub(1);
-                        }
-                        self.terminals_abandoned += 1;
-                    }
+                    return;
                 }
             }
+        }
+        // A stale target cannot accept a retry, but a completed delivery still counts.
+        if item.owns_reservation {
+            self.global_reserved = self.global_reserved.saturating_sub(1);
+        }
+        if decision == DeliveryDecision::Delivered {
+            self.terminals_delivered += 1;
+        } else {
+            self.terminals_abandoned += 1;
         }
     }
 
@@ -2349,6 +2281,9 @@ impl ActionReplyRouter {
         }
     }
 }
+
+#[cfg(test)]
+mod delivery_tests;
 
 #[cfg(test)]
 mod tests {
