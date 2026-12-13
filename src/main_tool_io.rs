@@ -285,7 +285,8 @@ mod tool_io_cli_tests {
                 .unwrap()
             );
             let mut server = tokio::spawn(async { Ok(()) });
-            let shutdown_res = finalize_shutdown(&sup, &mut server, Some(handle), None).await;
+            let shutdown_res = finalize_shutdown(&sup, &mut server, || async {}).await;
+            drop(handle);
             assert!(shutdown_res.is_ok(), "disarmed off-rest shutdown still commits: {shutdown_res:?}");
             assert!(!sup.try_is_at_rest_position(), "off-rest arm must not pass rest check");
 
@@ -322,7 +323,8 @@ mod tool_io_cli_tests {
                 .unwrap()
             );
             let mut server = tokio::spawn(async { Ok(()) });
-            let shutdown_res = finalize_shutdown(&sup, &mut server, Some(handle), None).await;
+            let shutdown_res = finalize_shutdown(&sup, &mut server, || async {}).await;
+            drop(handle);
             assert!(shutdown_res.is_ok());
             tokio::time::sleep(Duration::from_millis(120)).await;
             assert!(!sup.try_is_at_rest_position(), "stale feedback must not prove rest");
@@ -360,7 +362,8 @@ mod tool_io_cli_tests {
                 .unwrap()
             );
             let mut server = tokio::spawn(async { Ok(()) });
-            let shutdown_res = finalize_shutdown(&sup, &mut server, Some(handle), None).await;
+            let shutdown_res = finalize_shutdown(&sup, &mut server, || async {}).await;
+            drop(handle);
             assert!(shutdown_res.is_ok());
 
             let mock = ShutdownMockSuction::holding();

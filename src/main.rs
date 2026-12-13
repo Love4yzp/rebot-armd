@@ -17,39 +17,10 @@ mod main_rsfs;
 include!("main_cli.rs");
 include!("main_tool_io.rs");
 
-/// Finalizes daemon shutdown after `supervisor.request_shutdown_until(deadline)` confirmed readiness.
-///
-/// The API server stays live until the active owner's final shutdown commit succeeds within ONE
-/// shared `deadline`. Resolves the authoritative active writer dynamically from `supervisor`
-/// (Executor, Legacy, or DetachedSafeHold) so post-handback Legacy and detached startup-loser
-/// SAFE-HOLD writers are always reached on deliberate process exit (B3 / B4).
 #[cfg(test)]
-async fn finalize_shutdown(
+async fn finalize_shutdown<F, Fut>(
     supervisor: &Arc<ArmSupervisor>,
     server_handle: &mut tokio::task::JoinHandle<std::io::Result<()>>,
-    executor_handle: Option<armd::rt_core::executor::RtExecutorHandle>,
-    legacy_control_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
-) -> Result<(), String> {
-    let deadline = std::time::Instant::now()
-        + armd::supervisor::PANIC_DISABLE_TIMEOUT
-        + Duration::from_millis(100);
-    finalize_shutdown_with_hook_until(
-        supervisor,
-        server_handle,
-        executor_handle,
-        legacy_control_stop,
-        deadline,
-        || async {},
-    )
-    .await
-}
-
-#[cfg(test)]
-async fn finalize_shutdown_with_hook<F, Fut>(
-    supervisor: &Arc<ArmSupervisor>,
-    server_handle: &mut tokio::task::JoinHandle<std::io::Result<()>>,
-    executor_handle: Option<armd::rt_core::executor::RtExecutorHandle>,
-    legacy_control_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     after_legacy_commit_before_abort: F,
 ) -> Result<(), String>
 where
@@ -62,19 +33,22 @@ where
     finalize_shutdown_with_hook_until(
         supervisor,
         server_handle,
-        executor_handle,
-        legacy_control_stop,
         deadline,
         after_legacy_commit_before_abort,
     )
     .await
 }
 
+/// Finalizes daemon shutdown after `supervisor.request_shutdown_until(deadline)` confirmed readiness.
+///
+/// The API server stays live during the commit attempt and is aborted on success or before
+/// protective exit. Commit and protective disable share one deadline. The active writer is
+/// resolved dynamically from `supervisor`
+/// (Executor, Legacy, or DetachedSafeHold) so post-handback Legacy and detached startup-loser
+/// SAFE-HOLD writers are always reached on deliberate process exit (B3 / B4).
 async fn finalize_shutdown_with_hook_until<F, Fut>(
     supervisor: &Arc<ArmSupervisor>,
     server_handle: &mut tokio::task::JoinHandle<std::io::Result<()>>,
-    _executor_handle: Option<armd::rt_core::executor::RtExecutorHandle>,
-    legacy_control_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     deadline: std::time::Instant,
     after_legacy_commit_before_abort: F,
 ) -> Result<(), String>
@@ -154,10 +128,10 @@ where
             }
         }
         armd::supervisor::WriterEndpoint::Legacy {
-            control_stop: ep_stop,
+            control_stop,
             ..
         } => {
-            if let Some(control_stop) = ep_stop.or(legacy_control_stop) {
+            if let Some(control_stop) = control_stop {
                 let lock_rem = commit_deadline.saturating_duration_since(std::time::Instant::now());
                 let confirmed = match tokio::time::timeout(lock_rem, supervisor.inner().write()).await
                 {
@@ -1024,12 +998,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown_res = finalize_shutdown_with_hook_until(
         &supervisor,
         &mut server_handle,
-        executor_handle,
-        None,
         shutdown_deadline,
         || async {},
     )
     .await;
+    drop(executor_handle);
     shutdown_tool_io_after_finalize(&supervisor, &mut tool_io, shutdown_res.is_ok(), "safe shutdown park").await;
     shutdown_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     Ok(())

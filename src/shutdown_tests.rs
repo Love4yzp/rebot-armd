@@ -119,9 +119,8 @@ async fn finalize_shutdown_propagates_refusal_non_zero_and_keeps_torque_off_guar
     });
 
     let sup_f = sup.clone();
-    let handle_f = handle.clone();
     let fin_task = tokio::spawn(async move {
-        let res = finalize_shutdown(&sup_f, &mut server_handle, Some(handle_f), None).await;
+        let res = finalize_shutdown(&sup_f, &mut server_handle, || async {}).await;
         let _ = server_handle.await;
         res
     });
@@ -176,7 +175,7 @@ async fn finalize_shutdown_propagates_refusal_non_zero_and_keeps_torque_off_guar
     let mut server_ok = tokio::spawn(async {
         std::future::pending::<std::io::Result<()>>().await
     });
-    finalize_shutdown(&sup_ok, &mut server_ok, Some(handle_ok.clone()), None)
+    finalize_shutdown(&sup_ok, &mut server_ok, || async {})
         .await
         .expect("confirmed shutdown must exit cleanly");
     assert!(handle_ok.is_exited());
@@ -194,10 +193,11 @@ async fn finalize_shutdown_propagates_refusal_non_zero_and_keeps_torque_off_guar
     sup_leg.set_lease_enabled(false).await;
     sup_leg.enable_torque(sup_leg.capture_admission_stamp()).await.unwrap();
     let legacy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    sup_leg.register_legacy_control_stop(legacy_stop.clone());
     let mut server_leg = tokio::spawn(async {
         std::future::pending::<std::io::Result<()>>().await
     });
-    let err_leg = finalize_shutdown(&sup_leg, &mut server_leg, None, Some(legacy_stop.clone()))
+    let err_leg = finalize_shutdown(&sup_leg, &mut server_leg, || async {})
         .await
         .expect_err("refused legacy final shutdown must return Err");
     assert!(err_leg.contains("refused"), "{err_leg}");
@@ -227,6 +227,7 @@ async fn legacy_final_shutdown_commit_blocks_concurrent_clear_fault_and_reenable
     assert!(sup.request_shutdown().await.unwrap());
 
     let legacy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    sup.register_legacy_control_stop(legacy_stop.clone());
     let mut server_handle = tokio::spawn(async {
         std::future::pending::<std::io::Result<()>>().await
     });
@@ -234,9 +235,8 @@ async fn legacy_final_shutdown_commit_blocks_concurrent_clear_fault_and_reenable
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let sup_fin = sup.clone();
-    let stop_fin = legacy_stop.clone();
     let fin_task = tokio::spawn(async move {
-        finalize_shutdown_with_hook(&sup_fin, &mut server_handle, None, Some(stop_fin), || async move {
+        finalize_shutdown(&sup_fin, &mut server_handle, || async move {
             let _ = committed_tx.send(());
             let _ = release_rx.await;
         })
