@@ -212,7 +212,7 @@ pub(crate) fn transfer(
         Arc::clone(&hub),
     ));
     let sinks = Arc::new(OffThreadSinks {
-        diag_rx: Mutex::new((diag_rx, diag_amend_rx)),
+        diag_rx: Mutex::new(sinks::DiagReceiver::new(diag_rx, diag_amend_rx)),
         estop_reg: estop_reg.clone(),
         reclaim_state_rx: Mutex::new(reclaim_state_rx),
         reclaim_stop_rx: Mutex::new(reclaim_stop_rx),

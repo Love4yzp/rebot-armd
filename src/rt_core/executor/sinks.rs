@@ -43,7 +43,7 @@ pub(crate) struct DiagAmend {
 pub(crate) struct OffThreadSinks {
     /// Pair of preallocated SPSC diagnostic consumers (`diag_rx`, `diag_amend_rx`) under one
     /// mutex so `drain_diag` is the sole off-thread writer to `LockFreeTickStats`.
-    pub(super) diag_rx: Mutex<(Consumer<TickSample>, Consumer<DiagAmend>)>,
+    pub(super) diag_rx: Mutex<DiagReceiver>,
     pub(super) estop_reg: Arc<Mutex<EstopRegistry>>,
     pub(super) reclaim_state_rx: Mutex<Consumer<Arc<SafetyState>>>,
     pub(super) reclaim_stop_rx: Mutex<Consumer<RetiredStopPayloads>>,
@@ -83,58 +83,8 @@ impl OffThreadSinks {
     }
 
     pub(crate) fn drain_diag(&self, tick_stats: &crate::diagnostics::tick::LockFreeTickStats) {
-        let mut g = self.diag_rx.lock().unwrap_or_else(|e| e.into_inner());
-        let (diag_rx, amend_rx) = &mut *g;
-        let mut samples = Vec::new();
-        let mut max_popped_seq: u64 = 0;
-        while let Ok(sample) = diag_rx.pop() {
-            max_popped_seq = max_popped_seq.max(sample.release_seq);
-            samples.push(sample);
-        }
-        let mut amends = Vec::new();
-        let mut max_amend_seq: u64 = 0;
-        while let Ok(amend) = amend_rx.pop() {
-            max_amend_seq = max_amend_seq.max(amend.release_seq);
-            amends.push(amend);
-        }
-        // Control thread pushes `sample(seq)` to `diag_tx` strictly before pushing `DiagAmend`
-        // to `diag_amend_tx` (and skips `diag_amend_tx` whenever `diag_tx` was full). Catch up
-        // `diag_rx` if a release pushed both between the two pops so its amendment merges in place.
-        while max_popped_seq < max_amend_seq {
-            match diag_rx.pop() {
-                Ok(sample) => {
-                    max_popped_seq = max_popped_seq.max(sample.release_seq);
-                    samples.push(sample);
-                }
-                Err(_) => break,
-            }
-        }
-        let mut unmatched_amends = Vec::new();
-        for amend in amends {
-            if let Some(sample) = samples.iter_mut().find(|s| s.release_seq == amend.release_seq) {
-                if sample.release_us < amend.release_us {
-                    sample.release_us = amend.release_us;
-                }
-                if let Some((phases, cpu_us)) = amend.post_overrun {
-                    sample.post_phases_us = Some(phases);
-                    sample.post_cpu_us = Some(cpu_us);
-                }
-            } else {
-                unmatched_amends.push(amend);
-            }
-        }
-        for sample in &samples {
-            let _ = tick_stats.record(sample);
-        }
-        for amend in unmatched_amends {
-            if !tick_stats.amend_by_release_seq(
-                amend.release_seq,
-                amend.release_us,
-                amend.post_overrun,
-            ) {
-                self.stats.amend_missed.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        self.diag_rx.lock().unwrap_or_else(|e| e.into_inner())
+            .drain(tick_stats, &self.stats.amend_missed);
     }
 
     /// Stage 1 of off-RT sink draining: diagnostics, reclaims, safety logs, maintenance, and
@@ -312,3 +262,72 @@ impl OffThreadSinks {
         }
     }
 }
+
+/// Scratch belongs to the two consumers and is only accessed under their shared mutex.
+pub(super) struct DiagReceiver {
+    diag_rx: Consumer<TickSample>,
+    amend_rx: Consumer<DiagAmend>,
+    samples: Vec<TickSample>,
+    amends: Vec<DiagAmend>,
+}
+
+impl DiagReceiver {
+    pub(super) fn new(diag_rx: Consumer<TickSample>, amend_rx: Consumer<DiagAmend>) -> Self {
+        Self { diag_rx, amend_rx, samples: Vec::new(), amends: Vec::new() }
+    }
+
+    fn drain(&mut self, tick_stats: &crate::diagnostics::tick::LockFreeTickStats, missed: &AtomicU64) {
+        let Self { diag_rx, amend_rx, samples, amends } = self;
+        samples.clear();
+        amends.clear();
+        let mut max_popped_seq: u64 = 0;
+        while let Ok(sample) = diag_rx.pop() {
+            max_popped_seq = max_popped_seq.max(sample.release_seq);
+            samples.push(sample);
+        }
+        let mut max_amend_seq: u64 = 0;
+        while let Ok(amend) = amend_rx.pop() {
+            max_amend_seq = max_amend_seq.max(amend.release_seq);
+            amends.push(amend);
+        }
+        // Control thread pushes `sample(seq)` to `diag_tx` strictly before pushing `DiagAmend`
+        // to `diag_amend_tx` (and skips `diag_amend_tx` whenever `diag_tx` was full). Catch up
+        // `diag_rx` if a release pushed both between the two pops so its amendment merges in place.
+        while max_popped_seq < max_amend_seq {
+            match diag_rx.pop() {
+                Ok(sample) => {
+                    max_popped_seq = max_popped_seq.max(sample.release_seq);
+                    samples.push(sample);
+                }
+                Err(_) => break,
+            }
+        }
+        // Keep only late amendments for the second pass, in their original order.
+        amends.retain(|amend| {
+            let Some(sample) = samples.iter_mut().find(|s| s.release_seq == amend.release_seq) else {
+                return true;
+            };
+            sample.release_us = sample.release_us.max(amend.release_us);
+            if let Some((phases, cpu_us)) = amend.post_overrun {
+                sample.post_phases_us = Some(phases);
+                sample.post_cpu_us = Some(cpu_us);
+            }
+            false
+        });
+        for sample in samples.iter() {
+            let _ = tick_stats.record(sample);
+        }
+        for amend in amends.iter() {
+            if !tick_stats.amend_by_release_seq(amend.release_seq, amend.release_us, amend.post_overrun) {
+                missed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // Concurrent pushes can grow a batch beyond the ring. Never truncate it,
+        // but do not retain that excess capacity between drains.
+        if samples.capacity() > DIAG_RING_CAPACITY { *samples = Vec::new(); }
+        if amends.capacity() > DIAG_RING_CAPACITY { *amends = Vec::new(); }
+    }
+}
+
+#[cfg(test)]
+mod tests;
