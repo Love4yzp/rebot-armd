@@ -142,7 +142,7 @@ python3 scripts/rt_qual/analyze.py --load /tmp/mock_load.jsonl
 
 ### Automated §6 Executor Qualification Sequence (`executor_qual.sh`)
 
-On `rebot-dm`, the packaging default `arm.armd_owner = "auto"` already resolves to `executor` (`K92rebot-teleop` omits `--owner` unless configured). If executor initialization fails while a detached writer holds the driver in SAFE-HOLD, the daemon stays alive and that writer retains control. To require the executor explicitly at admission, set `"arm": {"armd_owner": "executor"}` (or top-level `"armd_owner": "executor"`) in `/userdata/local/apps/rebot-teleop.config.json`, then run:
+On `rebot-dm`, the packaging default `arm.armd_owner = "auto"` already resolves to `executor` (`K92rebot-teleop` omits `--owner` unless configured). Both `"auto"` and `"executor"` refuse ineligible followers or unsupported profiles (such as DOF exceeding `MAX_DOF` or invalid transport settings; MIT profiles are supported) before opening hardware. If executor initialization fails after admission while a detached writer holds the driver in SAFE-HOLD, the daemon stays alive and that writer retains control. To configure the executor explicitly, set `"arm": {"armd_owner": "executor"}` (or top-level `"armd_owner": "executor"`) in `/userdata/local/apps/rebot-teleop.config.json`, then run:
 
 ```sh
 # On device (smoke 45 s motion; pass --full for 180 s):
