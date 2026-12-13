@@ -54,15 +54,8 @@ pub(super) fn run(
         }
     };
 
-    struct LoopActiveGuard<'a>(&'a ExecutorStats);
-    impl Drop for LoopActiveGuard<'_> {
-        fn drop(&mut self) {
-            self.0.finalize_loop_exit(0);
-        }
-    }
     progress.enter(Phase::Release);
-    stats.mark_loop_active();
-    let _loop_active = LoopActiveGuard(&stats);
+    let _loop_active = stats.enter_loop();
 
     let mut releases = Releases::start_at(now_ns_fn(), cfg.period);
     let first_release_ns = releases.next_ns();

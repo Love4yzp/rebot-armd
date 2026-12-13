@@ -176,6 +176,14 @@ pub struct ExecutorStats {
     pub(super) legacy_tick_ring: std::sync::OnceLock<Arc<crate::diagnostics::tick::LockFreeTickStats>>,
 }
 
+pub(super) struct LoopActiveGuard<'a>(&'a ExecutorStats);
+
+impl Drop for LoopActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finalize_loop_exit(0);
+    }
+}
+
 impl ExecutorStats {
     /// Records the monotonic shutdown request timestamp, sets `stop` and `stop_word`,
     /// and wakes any thread parked in Linux `FUTEX_WAIT_BITSET`.
@@ -229,6 +237,11 @@ impl ExecutorStats {
         std::sync::atomic::fence(Ordering::Release);
         self.loop_active.store(true, Ordering::Relaxed);
         self.stats_seq.store(s0.wrapping_add(2), Ordering::Release);
+    }
+
+    pub(super) fn enter_loop(&self) -> LoopActiveGuard<'_> {
+        self.mark_loop_active();
+        LoopActiveGuard(self)
     }
 
     /// Atomically publishes loop shutdown inside the `stats_seq` seqlock: adds any final

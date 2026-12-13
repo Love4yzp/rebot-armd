@@ -107,23 +107,30 @@ pub fn init_process_identity() -> &'static ProcessIdentity {
 }
 
 
+impl TransferGuard<'_> {
+    fn restore_legacy(&mut self) {
+        {
+            let mut slot = self.sup.owner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut w = self.sup.update_safe_hold_routing();
+            if matches!(*slot, OwnerSlot::Transferring) {
+                *slot = OwnerSlot::Legacy;
+                self.sup.owner_mode.store(OWNER_LEGACY, Ordering::Release);
+            }
+            if matches!(*w, WriterEndpoint::Transferring) {
+                *w = WriterEndpoint::Legacy {
+                    control_stop: self.saved_legacy_stop.take(),
+                    safe_hold: Arc::clone(&self.sup.legacy_safe_hold),
+                };
+            }
+        }
+        self.armed = false;
+    }
+}
+
 impl Drop for TransferGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            {
-                let mut slot = self.sup.owner.lock().unwrap_or_else(|e| e.into_inner());
-                let mut w = self.sup.update_safe_hold_routing();
-                if matches!(*slot, OwnerSlot::Transferring) {
-                    *slot = OwnerSlot::Legacy;
-                    self.sup.owner_mode.store(OWNER_LEGACY, Ordering::Release);
-                }
-                if matches!(*w, WriterEndpoint::Transferring) {
-                    *w = WriterEndpoint::Legacy {
-                        control_stop: self.saved_legacy_stop.take(),
-                        safe_hold: Arc::clone(&self.sup.legacy_safe_hold),
-                    };
-                }
-            }
+            self.restore_legacy();
             self.sup.try_drain_pending_disconnects_legacy();
         }
     }
@@ -858,24 +865,6 @@ impl ArmSupervisor {
         // The single `.await` point in handoff: if cancelled here, `TransferGuard` rolls back to `Legacy`.
         let mut guard = self.inner.write().await;
 
-        let restore_legacy = |rollback: &mut TransferGuard<'_>| {
-            {
-                let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                let mut w = self.update_safe_hold_routing();
-                if matches!(*slot, OwnerSlot::Transferring) {
-                    *slot = OwnerSlot::Legacy;
-                    self.owner_mode.store(OWNER_LEGACY, Ordering::Release);
-                }
-                if matches!(*w, WriterEndpoint::Transferring) {
-                    *w = WriterEndpoint::Legacy {
-                        control_stop: rollback.saved_legacy_stop.take(),
-                        safe_hold: Arc::clone(&self.legacy_safe_hold),
-                    };
-                }
-            }
-            rollback.armed = false;
-        };
-
         // Zero `.await` points below this line: drain all socket-close disconnects queued while
         // the write lock was held or during `OWNER_TRANSFERRING` BEFORE checking transfer state,
         // seeding `ConnLifecycleClient`, or transferring to RT, so RT never inherits a stale connection
@@ -894,7 +883,7 @@ impl ArmSupervisor {
             || guard.mit.revoke_pending
             || guard.mode_switch.active_session.is_some()
         {
-            restore_legacy(&mut rollback);
+            rollback.restore_legacy();
             return Err(ArmError::Rejected {
                 status: 409,
                 code: "TRANSFER_BLOCKED".into(),
@@ -903,7 +892,7 @@ impl ArmSupervisor {
         }
         #[cfg(feature = "policy-runtime")]
         if guard.policy_loading || guard.policy_run.is_some() {
-            restore_legacy(&mut rollback);
+            rollback.restore_legacy();
             return Err(ArmError::Rejected {
                 status: 409,
                 code: "TRANSFER_BLOCKED".into(),
@@ -911,7 +900,7 @@ impl ArmSupervisor {
             });
         }
         if guard.config.dof > crate::rt_core::mailbox::MAX_DOF {
-            restore_legacy(&mut rollback);
+            rollback.restore_legacy();
             return Err(ArmError::Rejected {
                 status: 503,
                 code: "UNSUPPORTED_RT_CONFIG".into(),
@@ -1018,7 +1007,7 @@ impl ArmSupervisor {
                     real.driver = Some(legacy_slot);
                     *guard = real;
                     guard.torque_transition = saved_legacy_transition;
-                    restore_legacy(&mut rollback);
+                    rollback.restore_legacy();
                     return Err(ArmError::Rejected {
                         status: 503,
                         code: "UNSUPPORTED_RT_DRIVER".into(),
@@ -1196,7 +1185,7 @@ impl ArmSupervisor {
                     .set_owner(crate::torque::shadow::ShadowOwner::Legacy);
                 let _ = self.drain_pending_disconnects_under_guard(&mut guard, None);
                 guard.purge_closed_live_connections();
-                restore_legacy(&mut rollback);
+                rollback.restore_legacy();
                 drop(guard);
                 self.try_drain_pending_disconnects_legacy();
                 Err(ArmError::Internal(msg))

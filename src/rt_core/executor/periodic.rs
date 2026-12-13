@@ -306,14 +306,7 @@ pub fn run_periodic_with_deadline_and_clock(
     clock: Option<&dyn ExecutorClock>,
     mut step: impl FnMut(f64, Instant),
 ) {
-    struct LoopActiveGuard<'a>(&'a ExecutorStats);
-    impl Drop for LoopActiveGuard<'_> {
-        fn drop(&mut self) {
-            self.0.finalize_loop_exit(0);
-        }
-    }
-    stats.mark_loop_active();
-    let _loop_active = LoopActiveGuard(stats);
+    let _loop_active = stats.enter_loop();
 
     let now_inst = || clock.map_or_else(Instant::now, ExecutorClock::now);
     let now_ns = || clock.map_or_else(mono_now_ns, ExecutorClock::now_ns);
