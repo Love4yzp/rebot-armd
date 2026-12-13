@@ -923,13 +923,6 @@ impl SupervisorInner {
         None
     }
 
-    /// True when every measured joint position is finite and within configured limits plus
-    /// [`JOINT_LIMIT_CLEAR_MARGIN_RAD`].
-    #[allow(dead_code)]
-    pub(crate) fn joints_within_clear_limits(&self) -> bool {
-        self.joint_limit_clear_violation().is_none()
-    }
-
     /// Thermal protection is active whenever motors are torqued, a torque disable is
     /// unconfirmed, or an enable transition is in flight (`Enabling`).
     #[inline]

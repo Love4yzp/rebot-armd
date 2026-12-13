@@ -1027,13 +1027,6 @@ impl SupervisorInner {
         None
     }
 
-    /// Conditions for parking automatically when the lease watchdog expires.
-    /// Returns the reason the park is not allowed, or `None` when it is.
-    #[allow(dead_code)]
-    pub(super) fn watchdog_park_blocker(&self) -> Option<String> {
-        self.watchdog_park_blocker_bounded().map(|b| b.to_string())
-    }
-
     /// Previous watchdog behaviour: rigid hold at the measured (or commanded) position
     /// and latch Fault(WatchdogTimeout). Torque stays on. Performs zero heap allocations.
     pub(crate) fn latch_watchdog_fault(&mut self) {

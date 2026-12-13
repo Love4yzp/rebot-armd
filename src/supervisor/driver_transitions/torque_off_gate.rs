@@ -466,18 +466,6 @@ impl SupervisorInner {
         )
     }
 
-    #[allow(dead_code)]
-    pub(in crate::supervisor) fn driver_any_enabled(&self) -> bool {
-        self.driver.as_ref().is_some_and(|d| {
-            d.with_ref(|drv| {
-                drv.enable_state() != EnableState::Disabled
-                    || drv.has_any_joint_enabled()
-                    || drv.has_known_partial_enable()
-            })
-            .unwrap_or(false)
-        })
-    }
-
     pub(crate) fn begin_enable_torque_transition_with_seq(
         admitted: Admitted<'_>,
         client_seq: u64,

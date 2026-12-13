@@ -7,7 +7,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use crate::supervisor::{ArmError, ArmSupervisor, SupervisorInner};
-use crate::motion::PlanInput;
 use crate::safety::SafetyError;
 use crate::api::rest::ApiError;
 use axum::http::StatusCode;

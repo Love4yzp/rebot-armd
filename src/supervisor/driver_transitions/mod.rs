@@ -246,17 +246,11 @@ fn format_joint_list(joints: &[usize]) -> String {
 }
 
 /// Attempts bounded hardware torque disable directly through the bus owner's driver using
-/// budgeted non-blocking driver operations. Within `timeout`, retries disable for every motor
-/// not yet confirmed; a transient send error on one motor never stops attempts on the others
-/// and never exits before the budget is spent. Logs which motors remain unconfirmed when the
-/// budget expires. Callers on panic paths wrap this with [`run_with_panic_deadline_observer`]
+/// budgeted non-blocking driver operations. Retries disable for every motor not yet confirmed
+/// until the cooperative budget or hard deadline is reached; a transient send error on one motor
+/// never stops attempts on the others. Logs which motors remain unconfirmed when the budget
+/// expires. Callers on panic paths wrap this with [`run_with_panic_deadline_observer_until`]
 /// to bound drivers whose fallback `begin_torque` or transport I/O may block inside a call.
-#[allow(dead_code)]
-pub fn bounded_panic_disable_driver(drv: &mut dyn ArmDriver, timeout: Duration) -> PanicDisableOutcome {
-    let deadline = Instant::now() + timeout;
-    bounded_panic_disable_driver_until(drv, deadline, deadline, timeout)
-}
-
 pub(crate) fn bounded_panic_disable_driver_until(
     drv: &mut dyn ArmDriver,
     coop_deadline: Instant,

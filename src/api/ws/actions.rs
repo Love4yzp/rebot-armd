@@ -5,8 +5,6 @@
 
 #[allow(unused_imports)]
 use super::*;
-#[allow(dead_code)]
-type _PlanInputImportKeep = PlanInput;
 use super::dispatch::{
     AdmissionClass, AuthRequirement, DispatchEntry, DispatchHandler, DispatchKey, ExecutorWsRoute,
     LeaseFreeCtx, LeaseRequirement, ReplyPolicy,
