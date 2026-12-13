@@ -541,11 +541,7 @@ impl TerminalBroadcaster {
                         blocked.on_seq = true;
                         break;
                     }
-                    None => base.get_or_insert_with(|| {
-                        #[cfg(test)]
-                        tests::BASE_CLONES.set(tests::BASE_CLONES.get() + 1);
-                        base_obs.clone()
-                    }),
+                    None => base.get_or_insert_with(|| base_obs.clone()),
                 };
                 obs.action = Some(entry.action.clone());
                 obs.previous_action = None;

@@ -95,10 +95,6 @@ async fn terminal_barrier_defers_copy_until_drain_without_another_publication() 
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 }
 
-thread_local! {
-    pub(super) static BASE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn done(id: u64) -> ActionStatus {
     let mut action = ActionStatus::blank();
     action.id = id;
@@ -108,11 +104,24 @@ fn done(id: u64) -> ActionStatus {
 
 #[test]
 fn base_copy_count_scales_with_drains_not_subscribers_or_terminals() {
-    let base = SupervisorInner::new(ArmConfig::rebot_dm()).current_observation();
+    let mut base = SupervisorInner::new(ArmConfig::rebot_dm()).current_observation();
+    base.positions = vec![0.0];
     for sinks in [0, 1, 4] {
+        let clones = Arc::new(AtomicUsize::new(0));
+        let last_ptr = Arc::new(AtomicUsize::new(0));
         let tb = TerminalBroadcaster::default();
         for _ in 0..sinks {
-            tb.subscribe(Box::new(|_| true));
+            let clones = Arc::clone(&clones);
+            let last_ptr = Arc::clone(&last_ptr);
+            tb.subscribe(Box::new(move |obs| {
+                if obs.positions.first() == Some(&0.0) {
+                    let ptr = obs.positions.as_ptr() as usize;
+                    if last_ptr.swap(ptr, Ordering::Relaxed) != ptr {
+                        clones.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                true
+            }));
         }
         for id in 1..=3 {
             assert_eq!(
@@ -129,10 +138,11 @@ fn base_copy_count_scales_with_drains_not_subscribers_or_terminals() {
         assert!(tb.drain_before_action_id(&base, 4, 1));
         assert_eq!(tb.drain_all(&base, 4), sinks > 0);
         assert_eq!(tb.pending_total(), 3 * sinks);
-        assert_eq!(BASE_CLONES.get(), 0);
+        assert_eq!(clones.load(Ordering::Relaxed), 0);
+        last_ptr.store(0, Ordering::Relaxed);
         assert!(!tb.drain_all(&base, 5));
         assert_eq!(tb.pending_total(), 0);
-        let copies = BASE_CLONES.replace(0);
+        let copies = clones.swap(0, Ordering::Relaxed);
         eprintln!("sinks={sinks} actions=3 base_clones={copies}");
         assert_eq!(copies, usize::from(sinks > 0));
     }
@@ -141,17 +151,29 @@ fn base_copy_count_scales_with_drains_not_subscribers_or_terminals() {
 #[test]
 fn mixed_terminals_retry_per_sink_and_respect_owner_and_snapshot_barriers() {
     let mut base = SupervisorInner::new(ArmConfig::rebot_dm()).current_observation();
+    base.positions = vec![0.0];
     base.timestamp = 10.0;
     base.previous_action = Some(done(99));
     let mut captured = base.clone();
+    captured.positions = vec![1.0];
     captured.timestamp = 20.0;
     let tb = TerminalBroadcaster::default();
     let slow = Arc::new(AtomicBool::new(true));
+    let clones = Arc::new(AtomicUsize::new(0));
+    let last_ptr = Arc::new(AtomicUsize::new(0));
     let logs = [0, 1].map(|i| {
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let out = Arc::clone(&log);
         let slow = Arc::clone(&slow);
+        let clones = Arc::clone(&clones);
+        let last_ptr = Arc::clone(&last_ptr);
         tb.subscribe(Box::new(move |obs| {
+            if obs.positions.first() == Some(&0.0) {
+                let ptr = obs.positions.as_ptr() as usize;
+                if last_ptr.swap(ptr, Ordering::Relaxed) != ptr {
+                    clones.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             let id = obs.action.as_ref().unwrap().id;
             assert!(obs.previous_action.is_none());
             if i == 0 && id == 2 && slow.load(Ordering::Relaxed) {
@@ -177,16 +199,20 @@ fn mixed_terminals_retry_per_sink_and_respect_owner_and_snapshot_barriers() {
     assert_eq!(tb.max_fifo_len.load(Ordering::Acquire), 2);
     assert_eq!(*logs[0].lock().unwrap(), [(1, 10.0)]);
     assert_eq!(*logs[1].lock().unwrap(), [(1, 10.0), (2, 20.0)]);
-    assert_eq!(BASE_CLONES.replace(0), 1);
+    assert_eq!(clones.swap(0, Ordering::Relaxed), 1);
+    last_ptr.store(0, Ordering::Relaxed);
     assert!(tb.drain_all(&base, 5));
     assert_eq!(tb.pending_total(), 3);
+    last_ptr.store(0, Ordering::Relaxed);
     assert!(!tb.drain_all(&base, 6));
     assert_eq!(tb.pending_total(), 2);
-    assert_eq!(BASE_CLONES.replace(0), 1);
+    assert_eq!(clones.swap(0, Ordering::Relaxed), 1);
+    last_ptr.store(0, Ordering::Relaxed);
     slow.store(false, Ordering::Relaxed);
     assert!(tb.drain_before_action_id(&base, 5, u64::MAX));
-    assert_eq!(BASE_CLONES.get(), 0);
+    assert_eq!(clones.load(Ordering::Relaxed), 0);
     assert_eq!(tb.pending_total(), 1);
+    last_ptr.store(0, Ordering::Relaxed);
     assert!(!tb.drain_all(&base, 6));
     assert_eq!(tb.pending_total(), 0);
     assert_eq!(tb.max_fifo_len.load(Ordering::Acquire), 0);
@@ -196,6 +222,6 @@ fn mixed_terminals_retry_per_sink_and_respect_owner_and_snapshot_barriers() {
             [(1, 10.0), (2, 20.0), (u64::MAX, 10.0)]
         );
     }
-    assert_eq!(BASE_CLONES.replace(0), 1);
+    assert_eq!(clones.swap(0, Ordering::Relaxed), 1);
     assert_eq!(base.previous_action.unwrap().id, 99);
 }
