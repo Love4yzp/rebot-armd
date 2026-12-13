@@ -164,3 +164,20 @@ fn closing_during_delivery_does_not_release_a_reused_slots_new_credit() {
         assert_eq!(router.global_reserved(), 0);
     }
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "routed replies queued without global_reserved credit")]
+fn pop_next_delivery_early_return_asserts_pending_queues_empty_when_reserved_is_zero() {
+    let mut router = ActionReplyRouter::new(2);
+    let mut blocked = [false; MAX_LIVE_CONNECTIONS];
+    let client = ClientId(9);
+    router
+        .register_connection(client, Arc::new(|_, _| DeliveryDecision::Delivered), None)
+        .unwrap();
+    terminal(&mut router, client, 42);
+    // Simulate a credit accounting bug where global_reserved drops to 0 while a routed
+    // reply is still queued in a connection slot.
+    router.global_reserved = 0;
+    let _ = router.pop_next_delivery(&mut blocked, false);
+}

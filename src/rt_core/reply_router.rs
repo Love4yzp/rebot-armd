@@ -2038,6 +2038,14 @@ impl ActionReplyRouter {
     ) -> Option<InFlightDelivery> {
         // Every queued routed reply holds a credit. Only raw broker replies bypass reservations.
         if self.global_reserved == 0 && self.unrouted_external.is_empty() {
+            debug_assert!(
+                self.global_pending.is_empty()
+                    && self
+                        .slots
+                        .iter()
+                        .all(|slot| slot.as_ref().map_or(true, |s| s.pending.is_empty())),
+                "routed replies queued without global_reserved credit"
+            );
             return None;
         }
         // 1. Per-connection slots (round-robin so one slow socket cannot starve others).
