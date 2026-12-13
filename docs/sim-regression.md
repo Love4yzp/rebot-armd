@@ -45,3 +45,22 @@ only when requested. The manifest records `test_threads` as the requested count
 or `null` for default concurrency. Older baselines without this field remain
 comparable. Keep and report any default-concurrency failures even if a limited
 run passes.
+
+## Focused tests during development
+
+This example checks ownership rollback and loop exit accounting.
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo nextest run \
+  --offline --locked -p armd --features testing \
+  --test test_rt_executor_ownership --test test_rt_timing_diagnostics \
+  --test-threads 2 --retries 0 --no-tests fail \
+  -E 'test(=queued_legacy_callers_cancel_rollback_and_init_failures) | test(=shutdown_overrun_skips_clean_exit_and_panic_accounting_both_owners)'
+```
+
+Check that both named tests pass. `--no-tests fail` rejects only an empty
+selection. Use `--lib` or `--test NAME` to limit compilation to relevant targets.
+Reuse the same build profile within a checkout. Give each checkout or archived
+source copy its own target directory. Sharing `CARGO_TARGET_DIR` across copies
+can cause Cargo to reuse artifacts from a different source tree. Run the full
+regression with `--full` before merging.
