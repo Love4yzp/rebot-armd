@@ -322,7 +322,8 @@ fn init_ap_guard_warns_but_keeps_a_pinned_channel() {
 /// ARMD_OPERATOR_PIN even when a PIN is configured, and one warning on stdout and in syslog.
 /// Missing or any other value keeps auth enforced and the PIN in the environment.
 /// A caller's exported OPERATOR_PIN / ARMD_OPERATOR_PIN never reaches armd: only the configured PIN,
-/// as ARMD_OPERATOR_PIN, and only with auth on.
+/// as ARMD_OPERATOR_PIN, and only with auth on. The defaults block drops both before any child
+/// (vision, the user program runner, armd) starts, and an exported `pin` never carries the PIN.
 #[cfg(unix)]
 #[test]
 fn init_operator_auth_off_starts_armd_without_operator_auth() {
@@ -330,13 +331,19 @@ fn init_operator_auth_off_starts_armd_without_operator_auth() {
     let parse = init_section(source, "config_shell_vars() {", "\n# 读取 supervisor");
     let launch = init_section(source, "launch_armd() {", "\nstart() {");
     let argv = init_section(source, "    set -- --follower", "\n    if [ $? -ne 0 ]; then");
-    assert!(source.contains("\nunset OPERATOR_PIN OPERATOR_PIN_INVALID OPERATOR_AUTH_OFF\nOPERATOR_PIN=\"\"\n"), "K92 drops inherited PIN variables at the top");
+    // the defaults block: a child started from the init shell sees no inherited PIN variable
+    let defaults = init_section(source, "\nunset ARMD_OPERATOR_PIN OPERATOR_PIN", "\nTOOL_PATH=");
+    let out = Command::new("sh")
+        .args(["-c", &format!("{defaults}\nsh -c 'echo \"${{ARMD_OPERATOR_PIN-unset}} ${{OPERATOR_PIN-unset}} ${{OPERATOR_AUTH_OFF-unset}}\"'")])
+        .env("ARMD_OPERATOR_PIN", "888888").env("OPERATOR_PIN", "777777").env("OPERATOR_AUTH_OFF", "1")
+        .output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset unset unset", "{defaults}");
     let temp = tempfile::tempdir().unwrap();
     let bin = temp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let (env_log, args_log, sys_log) = (temp.path().join("env"), temp.path().join("args"), temp.path().join("syslog"));
     for (name, body) in [
-        ("start-stop-daemon", format!("#!/bin/sh\necho \"ARMD_OPERATOR_PIN=${{ARMD_OPERATOR_PIN-unset}} OPERATOR_PIN=${{OPERATOR_PIN-unset}}\" > '{}'\nprintf '%s\\n' \"$@\" > '{}'\n", env_log.display(), args_log.display())),
+        ("start-stop-daemon", format!("#!/bin/sh\necho \"ARMD_OPERATOR_PIN=${{ARMD_OPERATOR_PIN-unset}} OPERATOR_PIN=${{OPERATOR_PIN-unset}} pin=${{pin-unset}}\" > '{}'\nprintf '%s\\n' \"$@\" > '{}'\n", env_log.display(), args_log.display())),
         ("logger", format!("#!/bin/sh\necho \"$*\" >> '{}'\n", sys_log.display())),
     ] {
         let stub = bin.join(name);
@@ -368,7 +375,7 @@ fn init_operator_auth_off_starts_armd_without_operator_auth() {
             for log in [&env_log, &args_log, &sys_log] {
                 let _ = std::fs::remove_file(log);
             }
-            let out = Command::new("sh").args(["-c", &script, "k92-test"]).arg(&cfg).env("ARMD_OPERATOR_PIN", "888888").env("OPERATOR_PIN", "777777").output().unwrap();
+            let out = Command::new("sh").args(["-c", &script, "k92-test"]).arg(&cfg).env("ARMD_OPERATOR_PIN", "888888").env("OPERATOR_PIN", "777777").env("pin", "555555").output().unwrap();
             let case = format!("{value:?} pin {pin}");
             assert!(out.status.success(), "{case}: {}", String::from_utf8_lossy(&out.stderr));
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -378,7 +385,7 @@ fn init_operator_auth_off_starts_armd_without_operator_auth() {
             assert!(!args.contains("246810") && !args.contains("777777") && !args.contains("888888"), "{case}: PIN on the command line: {args}");
             let env = std::fs::read_to_string(&env_log).unwrap();
             let expect_pin = if is_off || pin != "246810" { "unset" } else { "246810" };
-            assert_eq!(env.trim(), format!("ARMD_OPERATOR_PIN={expect_pin} OPERATOR_PIN=unset"), "{case}");
+            assert_eq!(env.trim(), format!("ARMD_OPERATOR_PIN={expect_pin} OPERATOR_PIN=unset pin=555555"), "{case}");
             assert_eq!(stdout.contains(notice), is_off, "{case}: {stdout}");
             assert_eq!(stdout.contains("Operator PIN setting ignored"), !is_off && pin == "12ab", "{case}: {stdout}");
             let syslog = std::fs::read_to_string(&sys_log).unwrap_or_default();
