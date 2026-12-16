@@ -974,6 +974,17 @@ async fn silent_wait_refuses_rest_enable_latches_estop_and_revokes_cleanly() {
     assert_eq!(body["start_state"], "silent");
     assert_eq!(body["effective_owner"], "transferring");
 
+    // The cockpit reads whether a PIN is required while the arm is unpowered.
+    let auth = app
+        .clone()
+        .oneshot(Request::get("/api/v1/auth/status").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(auth.status(), StatusCode::OK);
+    let body = to_bytes(auth.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["auth_enforced"], false);
+
     let refused = app
         .clone()
         .oneshot(
