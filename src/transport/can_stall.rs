@@ -96,10 +96,22 @@ impl CanStallMonitor {
     }
 }
 
+/// `ip -details link show dev <iface>` without the operator credentials armd keeps in its own
+/// environment (K92 passes the configured PIN as ARMD_OPERATOR_PIN).
+#[cfg(target_os = "linux")]
+fn ip_link_command(iface: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("ip");
+    cmd.args(["-details", "link", "show", "dev", iface]);
+    for key in crate::auth::OPERATOR_SECRET_ENV {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
 #[cfg(target_os = "linux")]
 fn read_link(iface: &str) -> Option<String> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("ip").args(["-details", "link", "show", "dev", iface])
+    use std::process::Stdio;
+    let mut child = ip_link_command(iface)
         .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let deadline = Instant::now() + Duration::from_millis(200);
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
@@ -178,5 +190,17 @@ fn can_stall_expires_samples_and_restarts_windows_after_a_gap() {
         assert_eq!(monitor.observation_at(now), Some(CanObservation {
             suspected_tx_stall: matches!(second, 2 | 6), ..link
         }));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ip_env_tests {
+    #[test]
+    fn ip_link_command_drops_operator_credentials() {
+        let cmd = super::ip_link_command("can0");
+        let removed: Vec<_> = cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_owned()).collect();
+        for key in crate::auth::OPERATOR_SECRET_ENV {
+            assert!(removed.iter().any(|k| k == key), "{key} must be removed from the ip child environment");
+        }
     }
 }
