@@ -916,7 +916,7 @@ impl Orchestrator {
         if let Some((fraction, target_w)) = pre_open_target {
             gate_pass = gate_pass.recheck_opening(f64::from(target_w))?;
             self.phase("preopen", if !camera_down && tilt_deg > 0.0 { 0.72 } else { 0.6 }).await?;
-            let pre_done = self.gripper_move("preopen", fraction).await?;
+            let pre_done = self.gripper_move_with_torque("preopen", fraction, planned.request.close_torque_nm).await?;
             let (effective_w, pre_uncalibrated) = if self.lens_known {
                 Self::effective_opening_m(policy.as_ref(), f64::from(target_w), pre_done)?
             } else {

@@ -2206,7 +2206,7 @@ impl CheckedCloseTorque {
         requested: Option<f32>,
     ) -> Result<Option<Self>, &'static str> {
         let Some(cap) = requested else { return Ok(None); };
-        if command != GripperCommand::Close || !grasp {
+        if !matches!(command, GripperCommand::Close | GripperCommand::Move) || !grasp {
             return Err("close_torque_nm requires a grasp close");
         }
         let policy = policy.ok_or("close_torque_nm requires a gripper policy")?;
@@ -2480,6 +2480,12 @@ impl GripperMotion {
 
     pub(crate) fn apply_checked_close_torque(&mut self, checked: Option<CheckedCloseTorque>) {
         let Some(CheckedCloseTorque(cap)) = checked else { return; };
+        // Only lower the close torque cap on closing moves: a grasp-owned Move (e.g. IBVS
+        // preopen) can open when the target width exceeds the current jaw opening, and
+        // lowering the cap on an opening Move would shrink opening/unloaded thresholds.
+        if self.request.command == GripperCommand::Move && !self.is_closing() {
+            return;
+        }
         self.policy.max_close_torque_nm = Some(cap);
         if let Some(contact) = self.policy.contact_torque_nm.as_mut() {
             let threshold = (cap * 0.75).max(self.policy.holding_torque_nm).min(cap * 0.95);
