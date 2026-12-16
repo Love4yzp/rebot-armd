@@ -87,7 +87,9 @@ AP_CHANNEL=""    # empty: 44 on 5g, 6 on 2g4
 STA_SSID=""
 STA_PASS=""
 # Operator PIN (console setting security.operator_pin, 4-12 digits). Empty: armd writes a random
-# PIN to /userdata/rebot-teleop/operator.pin (root only) at every start.
+# PIN to /userdata/rebot-teleop/operator.pin (root only) at every start. unset first: an OPERATOR_PIN
+# exported by the caller would otherwise stay exported and reach armd, vision and the user program.
+unset OPERATOR_PIN OPERATOR_PIN_INVALID OPERATOR_AUTH_OFF
 OPERATOR_PIN=""
 # 1 when security.operator_auth is off (local debugging only): armd starts with --no-operator-auth.
 OPERATOR_AUTH_OFF=""
@@ -1025,11 +1027,11 @@ restart_vision() {
 # config-derived values are never re-parsed by a shell.
 launch_armd() {
     (
-        if [ -n "$OPERATOR_PIN" ] && [ "$OPERATOR_AUTH_OFF" != 1 ]; then
-            ARMD_OPERATOR_PIN=$OPERATOR_PIN
+        pin=$OPERATOR_PIN
+        unset OPERATOR_PIN ARMD_OPERATOR_PIN
+        if [ -n "$pin" ] && [ "$OPERATOR_AUTH_OFF" != 1 ]; then
+            ARMD_OPERATOR_PIN=$pin
             export ARMD_OPERATOR_PIN
-        else
-            unset ARMD_OPERATOR_PIN
         fi
         ARMD_CAMERA_ORIENTATION=on ARMD_APP_CONFIG="$CONFIG_JSON" start-stop-daemon -S -b -m -p "$PIDFILE" -a /bin/sh -- -c 'log=$1; shift; exec "$@" >>"$log" 2>&1' sh "$LOGFILE" "$DAEMON" "$@"
     )
