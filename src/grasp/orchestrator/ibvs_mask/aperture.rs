@@ -76,7 +76,7 @@ pub(super) async fn verify_preopen(
         )
         .await?;
     let width = preopen_target(&pass, s.pre_open_margin_m)?;
-    let done = gripper_move_phase(orch, policy, width, "preopen", 0.65).await?;
+    let done = gripper_move_phase(orch, policy, width, "preopen", 0.65, planned.request.close_torque_nm).await?;
     let j7 = evidence::preopened_jaw(orch, planned, &alignment, done).await?;
     let measured = f64::from(policy.opening_m(j7));
     if !measured.is_finite() {

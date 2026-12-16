@@ -205,10 +205,13 @@ impl SupervisorInner {
                 _ => None,
             });
             let motion_cap = active_gripper_motion.and_then(|gm| gm.policy.max_close_torque_nm);
-            let force_cap = match (profile_cap, motion_cap) {
+            let close_cap = match (profile_cap, motion_cap) {
                 (Some(profile), Some(motion)) => Some(profile.min(motion)),
                 _ => profile_cap.or(motion_cap),
             };
+            // A per-grasp close_torque_nm override caps closing only; opening keeps the profile
+            // cap so an opening step (or small command unwind) cannot trip spuriously.
+            let force_cap = if opening { profile_cap } else { close_cap };
             // closing: |τ| over the cap; opening: the torque pushing open over the cap (signed, so
             // releasing a squeezed object, whose torque still pushes closed, does not trip it)
             let over_cap = is_bus_fresh && has_torque_feedback && force_cap.is_some_and(|cap|
@@ -511,5 +514,63 @@ mod tests {
         assert!(inner.gripper_stalled && inner.gripper_force_capped);
         assert_eq!(inner.commanded_positions[g], inner.measured_positions[g]);
         assert_eq!(inner.gripper_cap_ramp.unwrap().trips, 1);
+    }
+
+    #[test]
+    fn tick_gripper_stall_caps_closing_move_and_keeps_opening_at_profile_cap() {
+        let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
+        let g = inner.config.gripper_index().unwrap();
+        let policy = inner.config.gripper_policy.clone().unwrap();
+        assert_eq!(policy.max_close_torque_nm, Some(1.0));
+        // Closing Move with grasp=true lowers motion cap to 0.2 N·m and latches at 0.25 N·m.
+        let req = GripperRequest {
+            command: GripperCommand::Move, fraction: Some(0.5), grasp: true, speed: 0.3, timeout_s: None, tag: None,
+        };
+        let mut motion = GripperMotion::new(req, policy.clone(), inner.config.limits[g].clone(), policy.open_rad, g);
+        motion.apply_close_torque_override(Some(0.2)).unwrap();
+        assert_eq!(motion.policy.max_close_torque_nm, Some(0.2));
+        inner.target_positions[g] = motion.target;
+        inner.active_trajectory = Some(ActiveTrajectory::new(Some(1), Reference::Gripper(Box::new(motion))));
+        inner.is_torqued = true;
+        inner.measured_positions[g] = -4.0;
+        inner.commanded_positions[g] = -3.95;
+        inner.torques[g] = 0.19;
+        inner.tick_gripper_stall(0.02);
+        assert!(!inner.gripper_stalled);
+        inner.torques[g] = 0.25;
+        inner.tick_gripper_stall(0.02);
+        assert!(inner.gripper_stalled && inner.gripper_force_capped);
+        assert_eq!(inner.gripper_force_trips, 1);
+
+        // Opening (Open or opening Move) keeps the profile cap (1.0 N·m): 0.40 N·m pushing open
+        // does not trip even if the grasp requested 0.2 N·m, while 1.05 N·m still trips.
+        for (cmd, grasp, override_cap) in [
+            (GripperCommand::Open, false, None),
+            (GripperCommand::Move, true, Some(0.2)),
+        ] {
+            let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
+            let req = GripperRequest {
+                command: cmd,
+                fraction: (cmd == GripperCommand::Move).then_some(0.8),
+                grasp,
+                speed: 1.0,
+                timeout_s: Some(8.0),
+                tag: None,
+            };
+            let mut motion = GripperMotion::new(req, policy.clone(), inner.config.limits[g].clone(), policy.closed_rad, g);
+            motion.apply_close_torque_override(override_cap).unwrap();
+            assert_eq!(motion.policy.max_close_torque_nm, Some(1.0));
+            inner.target_positions[g] = motion.target;
+            inner.active_trajectory = Some(ActiveTrajectory::new(Some(2), Reference::Gripper(Box::new(motion))));
+            inner.is_torqued = true;
+            inner.measured_positions[g] = -1.0;
+            inner.commanded_positions[g] = -1.05;
+            inner.torques[g] = -0.40;
+            inner.tick_gripper_stall(0.02);
+            assert!(!inner.gripper_stalled, "{cmd:?}: opening at 0.40 N·m must not trip");
+            inner.torques[g] = -1.05;
+            inner.tick_gripper_stall(0.02);
+            assert!(inner.gripper_stalled && inner.gripper_force_capped, "{cmd:?}: opening above profile cap must trip");
+        }
     }
 }

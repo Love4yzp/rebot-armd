@@ -910,6 +910,7 @@ async fn gripper_move_phase(
     width: f64,
     phase: &str,
     progress: f32,
+    close_torque_nm: Option<f32>,
 ) -> Result<crate::macro_action::SubDone, Stop> {
     let j7 = policy.j7_for(width as f32);
     let fraction = (j7 - policy.closed_rad) / (policy.open_rad - policy.closed_rad);
@@ -917,7 +918,7 @@ async fn gripper_move_phase(
         return Err(fail("UNSUPPORTED", "Invalid calibrated gripper range"));
     }
     orch.phase(phase, progress).await?;
-    orch.gripper_move(phase, f64::from(fraction.clamp(0.0, 1.0)))
+    orch.gripper_move_with_torque(phase, f64::from(fraction.clamp(0.0, 1.0)), close_torque_nm)
         .await
 }
 
@@ -950,7 +951,7 @@ pub(super) async fn execute(
         .await
         .is_some_and(|w| (min_w..=max_w + 0.004).contains(&f64::from(w)))
     {
-        gripper_move_phase(orch, &policy, 0.050_f64.min(max_w), "open", 0.02).await?;
+        gripper_move_phase(orch, &policy, 0.050_f64.min(max_w), "open", 0.02, None).await?;
     }
     let req = &planned.request;
     let mut focus = MaskFocus {

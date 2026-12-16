@@ -2058,7 +2058,13 @@ impl MacroCtx {
     /// Run a gripper move sub-motion with a fraction in [0, 1] and wait for it: at the unified
     /// closing speed with the derived deadline when closing, else 1 rad/s within 8 s.
     pub async fn gripper_move(&self, phase: &str, fraction: f64) -> Result<SubDone, Stop> {
-        self.run_gripper_planned_with_torque(phase, GripperCommand::Move, Some(fraction), false, None).await
+        self.gripper_move_with_torque(phase, fraction, None).await
+    }
+
+    /// Grasp-owned [`Self::gripper_move`] that applies a validated per-grasp `close_torque_nm`
+    /// cap when closing (opening moves keep the profile cap).
+    pub async fn gripper_move_with_torque(&self, phase: &str, fraction: f64, close_torque_nm: Option<f32>) -> Result<SubDone, Stop> {
+        self.run_gripper_planned_with_torque(phase, GripperCommand::Move, Some(fraction), close_torque_nm.is_some(), close_torque_nm).await
     }
 
     /// [`phase`](Self::phase) followed by [`gripper`](Self::gripper).
