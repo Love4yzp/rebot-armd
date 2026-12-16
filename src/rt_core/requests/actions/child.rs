@@ -193,6 +193,9 @@ mod tests {
             (GripperCommand::Close, true, f32::NAN, None, false),
             (GripperCommand::Open, true, 0.4, None, false),
             (GripperCommand::Close, false, 0.4, None, false),
+            (GripperCommand::Move, false, 0.2, None, false),
+            (GripperCommand::Move, true, 0.01, None, false),
+            (GripperCommand::Move, true, 1.1, None, false),
             (GripperCommand::Close, true, 0.3, Some(0.0), false),
             (GripperCommand::Close, true, 0.3, None, true),
         ] {
@@ -200,7 +203,12 @@ mod tests {
                 stale, freeze_pos: None,
             });
             let request = GripperRequest {
-                command, fraction: None, grasp, speed: 0.3, timeout_s: None, tag: None,
+                command,
+                fraction: (command == GripperCommand::Move).then_some(0.5),
+                grasp,
+                speed: 0.3,
+                timeout_s: None,
+                tag: None,
             };
             let handle = writer.stage(|slot| {
                 *slot = prepare_child_gripper_slot_with_torque(
@@ -228,6 +236,73 @@ mod tests {
                 inner.preflight_admission(stamp.admission).unwrap();
             }
             assert!(reader.retire(handle));
+        }
+    }
+
+    #[test]
+    fn grasp_move_close_torque_caps_closing_only_in_both_owners() {
+        let policy = crate::model::GripperPolicy::rebot_dm();
+        assert_eq!(policy.max_close_torque_nm, Some(1.0));
+        for is_slot in [false, true] {
+            for (start_j7, expect_closing, expect_cap) in [
+                (policy.open_rad, true, Some(0.2)),
+                (policy.closed_rad, false, Some(1.0)),
+            ] {
+                let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
+                inner.lease_enabled = false;
+                let g = inner.config.gripper_index().unwrap();
+                inner.commanded_positions[g] = start_j7;
+                inner.measured_positions[g] = start_j7;
+                inner.target_positions[g] = start_j7;
+                let enable = inner.current_admission_stamp();
+                SupervisorInner::enable_torque(inner.check_admission(enable).unwrap()).unwrap();
+                inner.tick(0.02);
+                let id = inner.begin_action("grasp", None);
+                inner.macro_run = Some(MacroRun::new(id, inner.safety.epoch_id(), inner.current_admission_stamp()));
+                let spec = ChildSpec {
+                    ticket: ChildTicket { parent: ActionId(id), child_seq: 1 },
+                    timeout_s: 8.0,
+                    timeout_code: "TIMEOUT",
+                    contact: None,
+                };
+                let start = inner.commanded_positions.clone();
+                let stamp = ActionSnapshot::from_inner(
+                    &inner, inner.current_admission_stamp(), Instant::now() + Duration::from_secs(10),
+                ).stamp;
+                let ctx = OwnerCheckCtx::for_legacy(&inner);
+                let request = GripperRequest {
+                    command: GripperCommand::Move,
+                    fraction: Some(0.5),
+                    grasp: true,
+                    speed: 0.3,
+                    timeout_s: None,
+                    tag: None,
+                };
+                let (mut writer, mut reader) = crate::rt_core::broker::plan_slots(1, PlanSlot::default);
+                let handle = writer.stage(|slot| {
+                    *slot = prepare_child_gripper_slot_with_torque(
+                        &start, &request, Some(0.2), None, false, spec, StagedLearn::Opening,
+                    ).unwrap();
+                }).unwrap();
+                let payload = if is_slot {
+                    MacroChildPayload::Slot(reader.pin(handle).unwrap())
+                } else {
+                    MacroChildPayload::LegacyGripper {
+                        spec, start: start.clone(), request, close_torque_nm: Some(0.2),
+                        learn: LearnMode::Opening, max_budget_s: None, extend_pos_force_close_timeout: false,
+                    }
+                };
+                install_macro_child(&mut inner, &stamp, &ctx, false, payload)
+                    .expect("grasp Move with valid close_torque_nm must install");
+                let crate::motion::Reference::Gripper(gm) = &inner.active_trajectory.as_ref().unwrap().reference else {
+                    panic!("expected Gripper reference");
+                };
+                assert_eq!(gm.request.command, GripperCommand::Move);
+                assert!(gm.request.grasp);
+                assert_eq!(gm.is_closing(), expect_closing);
+                assert_eq!(gm.policy.max_close_torque_nm, expect_cap);
+                assert!(reader.retire(handle));
+            }
         }
     }
 }
