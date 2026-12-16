@@ -327,7 +327,9 @@ macro_rules! rr {
 /// Complete declarative table of every REST route served by `armd`.
 static REST_ROUTES: &[RestRouteEntry] = &[
     // Auth
-    rr!(GET    "/api/v1/auth/status", rest::auth_status, OwnerAgnostic, None, None, Allowed, Allowed),
+    // Answers from OperatorAuth only (no arm state), so the cockpit learns whether a PIN is
+    // required while the arm is unpowered (ARM_SILENT) or ownership is transitioning.
+    rr!(GET_ALWAYS "/api/v1/auth/status", rest::auth_status, OwnerAgnostic, None, None, Allowed, Allowed),
     rr!(POST   "/api/v1/auth/unlock", rest::auth_unlock, OwnerAgnostic, None, None, Allowed, Allowed),
     rr!(POST   "/api/v1/auth/lock",   rest::auth_lock,   OwnerAgnostic, None, None, Allowed, Allowed),
     // Calibration
@@ -1011,6 +1013,15 @@ mod tests {
         assert_eq!(
             lookup(RouteKey::rest(RestMethod::Get, "/")).unwrap().owner_unavailable,
             OwnerUnavailableAvailability::Allowed
+        );
+        assert_eq!(
+            lookup(RouteKey::rest(RestMethod::Get, "/api/v1/auth/status")).unwrap().owner_unavailable,
+            OwnerUnavailableAvailability::Allowed
+        );
+        // unlock/lock stay fenced: only the read-only status is exempt
+        assert_eq!(
+            lookup(RouteKey::rest(RestMethod::Post, "/api/v1/auth/unlock")).unwrap().owner_unavailable,
+            OwnerUnavailableAvailability::Fenced
         );
         // Every registered REST and WS route is migrated onto OwnerAgnostic or ExecutorRequest.
         assert_eq!(

@@ -21,6 +21,9 @@ use crate::persist;
 
 pub const DEFAULT_TTL_S: u64 = 1800;
 pub const DEFAULT_OPERATOR_PIN_FILE: &str = "/userdata/rebot-teleop/operator.pin";
+/// Environment variables that can carry operator credentials into armd (K92 sets
+/// ARMD_OPERATOR_PIN); child processes armd starts must not inherit them.
+pub const OPERATOR_SECRET_ENV: [&str; 4] = ["ARMD_OPERATOR_PIN", "ARMD_OPERATOR_TOKEN", "REBOT_OPERATOR_PIN", "REBOT_OPERATOR_TOKEN"];
 pub const SESSION_COOKIE_NAME: &str = "rebot_op";
 
 /// Maximum concurrent live operator sessions per [`OperatorAuth`] instance (fail-closed when full).

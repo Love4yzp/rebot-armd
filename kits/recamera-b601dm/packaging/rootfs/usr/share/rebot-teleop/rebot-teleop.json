@@ -107,6 +107,14 @@
         "title_zh": "操作员权限",
         "items": [
           {
+            "key": "operator_auth",
+            "type": "select",
+            "options": ["on", "off"],
+            "title": "Require operator PIN (off = no PIN for gravity mode, calibration, detection, saving poses or resetting an E-stop; use only for local debugging and turn it on before deployment; takes effect after restart)",
+            "title_zh": "需要操作员 PIN（off = 重力补偿、标定、识别、保存点位和复位急停都不需要 PIN；仅用于本地调试，部署前打开；重启服务后生效）",
+            "default": "on"
+          },
+          {
             "key": "operator_pin",
             "type": "password",
             "title": "Operator PIN (4-12 digits). The cockpit asks for it for gravity mode, calibration, detection, saving poses and resetting an E-stop. Empty: armd writes a new random PIN to /userdata/rebot-teleop/operator.pin (root only) at every start",

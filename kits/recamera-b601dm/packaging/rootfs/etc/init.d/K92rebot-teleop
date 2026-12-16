@@ -87,8 +87,12 @@ AP_CHANNEL=""    # empty: 44 on 5g, 6 on 2g4
 STA_SSID=""
 STA_PASS=""
 # Operator PIN (console setting security.operator_pin, 4-12 digits). Empty: armd writes a random
-# PIN to /userdata/rebot-teleop/operator.pin (root only) at every start.
+# PIN to /userdata/rebot-teleop/operator.pin (root only) at every start. unset first: a PIN exported by
+# the caller would otherwise stay exported and reach armd, vision and the user program.
+unset ARMD_OPERATOR_PIN OPERATOR_PIN OPERATOR_PIN_INVALID OPERATOR_AUTH_OFF
 OPERATOR_PIN=""
+# 1 when security.operator_auth is off (local debugging only): armd starts with --no-operator-auth.
+OPERATOR_AUTH_OFF=""
 TOOL_PATH=""
 TOOL_URL=""
 CONFIG_JSON="/userdata/local/apps/$NAME.config.json"
@@ -143,6 +147,7 @@ try:
     pin = str(sec.get('operator_pin', '') or '').strip()
     if re.fullmatch(r'[0-9]{4,12}', pin): put('OPERATOR_PIN', pin)
     elif pin: put('OPERATOR_PIN_INVALID', '1')
+    if sec.get('operator_auth') in (False, 'false', 'False', 0, '0', 'off'): put('OPERATOR_AUTH_OFF', '1')
     cam = cfg.get('camera', {}) if isinstance(cfg.get('camera'), dict) else {}
     rot = str(cam.get('rotation', '') if cam.get('rotation') is not None else '').strip()
     if rot in ('0', '180'): put('CAMERA_ROTATION', rot)
@@ -1016,17 +1021,19 @@ restart_vision() {
 
 # Start armd in the background. A configured operator PIN reaches armd only as ARMD_OPERATOR_PIN in
 # its environment (the subshell keeps it away from vision and the user program), never on the
-# command line, which every process can read in /proc/<pid>/cmdline.
+# command line, which every process can read in /proc/<pid>/cmdline. With security.operator_auth
+# off (OPERATOR_AUTH_OFF=1) armd gets --no-operator-auth and no PIN at all.
 # Positional parameters ("$@") are passed verbatim as armd argv through a fixed exec wrapper so
 # config-derived values are never re-parsed by a shell.
 launch_armd() {
     (
-        if [ -n "$OPERATOR_PIN" ]; then
+        # no helper variable: a name the caller exported would carry the PIN into armd's environment
+        unset ARMD_OPERATOR_PIN
+        if [ -n "$OPERATOR_PIN" ] && [ "$OPERATOR_AUTH_OFF" != 1 ]; then
             ARMD_OPERATOR_PIN=$OPERATOR_PIN
             export ARMD_OPERATOR_PIN
-        else
-            unset ARMD_OPERATOR_PIN
         fi
+        unset OPERATOR_PIN
         ARMD_CAMERA_ORIENTATION=on ARMD_APP_CONFIG="$CONFIG_JSON" start-stop-daemon -S -b -m -p "$PIDFILE" -a /bin/sh -- -c 'log=$1; shift; exec "$@" >>"$log" 2>&1' sh "$LOGFILE" "$DAEMON" "$@"
     )
 }
@@ -1179,7 +1186,12 @@ start() {
         fi
     fi
 
-    if [ "$OPERATOR_PIN_INVALID" = 1 ]; then
+    if [ "$OPERATOR_AUTH_OFF" = 1 ]; then
+        set -- "$@" --no-operator-auth
+        AUTH_OFF_MSG="Operator PIN is off (security.operator_auth); anyone on the network can calibrate, save poses and reset an E-stop. Turn it on before deployment."
+        echo "[rebot-teleop] $AUTH_OFF_MSG"
+        logger -t "$NAME" "$AUTH_OFF_MSG" 2>/dev/null || true
+    elif [ "$OPERATOR_PIN_INVALID" = 1 ]; then
         echo "[rebot-teleop] Operator PIN setting ignored (use 4-12 digits); armd writes a random PIN to /userdata/rebot-teleop/operator.pin"
     fi
     launch_armd "$@"
