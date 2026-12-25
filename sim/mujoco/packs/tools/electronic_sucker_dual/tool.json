@@ -1,0 +1,46 @@
+{
+  "id": "electronic_sucker_dual",
+  "name": "Electronic-Sucker Dual Fixed Suction (STEP 77 mm / 36.4 mm / Ø14 mm)",
+  "kind": "suction",
+  "version": "1.1.0",
+  "description": "Printed 77 mm dual-clamp suction bracket (suction_finger_print_ready(1).step) mounted on closed B601-DM linear carriages (36.4 mm spacing, Ø14 mm 2-stage silicone bellows cups, nominal 35 mm buffer+cup protrusion, +6.5 mm Z offset toward camera -> tcp_offset=[0.0472, 0, 0.0065]).",
+  "tool_xml": "tool.xml",
+  "robots": ["b601dm"],
+  "attach_body": "end_link",
+  "replace_bodies": ["finger_left", "finger_right"],
+  "replace_geoms": ["palm", "motor_housing"],
+  "replace_equalities": ["jaw_coupling"],
+  "replace_actuators": ["m7"],
+  "driven_joint": "suction_valve",
+  "actuator": "m7_suction",
+  "motor_to_joint_scale": 0.007456140350877194,
+  "finger_geoms": ["suction_cup_1_lip", "suction_cup_2_lip"],
+  "tcp_site": "tcp",
+  "tcp_offset": [0.0472, 0.0, 0.0065],
+  "suction_range_m": 0.008,
+  "io": [
+    {
+      "name": "vacuum",
+      "kind": "bool",
+      "direction": "output",
+      "default": false,
+      "description": "Dual-cup vacuum actuation output"
+    },
+    {
+      "name": "vacuum_engaged",
+      "kind": "bool",
+      "direction": "input",
+      "default": false,
+      "description": "Physical dual-cup vacuum weld engagement state"
+    }
+  ],
+  "armd": {
+    "extra_check_points_end_m": [
+      [0.0472, -0.0182, 0.0065],
+      [0.0472, 0.0182, 0.0065],
+      [0.0122, -0.0182, 0.0065],
+      [0.0122, 0.0182, 0.0065]
+    ],
+    "physical_contact_end_m": [0.0472, 0.0, 0.0065]
+  }
+}

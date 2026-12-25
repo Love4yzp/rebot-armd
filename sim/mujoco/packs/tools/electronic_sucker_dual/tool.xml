@@ -1,0 +1,89 @@
+<mujoco model="electronic_sucker_dual">
+  <!--
+    Fixed-spacing dual vacuum suction head modeled directly from the printed 77 mm STEP bracket
+    (c4136b20-suction_finger_print_ready(1).step) mounted onto stock B601-DM J7 slider carriages:
+      - Carriages physically closed against hard stop: y = +-18.2 mm (36.4 mm cup-to-cup spacing;
+        eliminates unpowered slider drift).
+      - Mounting flange (6 x 26 x 38.4 mm): x = -0.0648 .. -0.0588 m in end_link frame.
+      - Spine (71 x 18 x 4 mm) + dual inline clamps (Ø5 rear hose / Ø9.7 front buffer barrel):
+        front face at x = +0.0122 m, clamp axis at z = +0.0065 m (spine toward wrist camera:
+        +2.5 deg extra joint-limit margin, -0.4 N·m J2 torque, zero 640x360 camera occlusion).
+      - Nominal M10 spring buffer + Ø14 mm 2-stage silicone bellows cup protrusion L_protrude = 35 mm
+        -> tcp_offset = [0.0472, 0.0, 0.0065] m.
+  -->
+  <default>
+    <geom contype="2" conaffinity="1" condim="4" friction="1.0 0.02 0.002" solref="0.004 1" solimp="0.95 0.99 0.001"/>
+  </default>
+  <worldbody>
+    <!-- Stock J7 Damiao motor housing (kept physically; J7 held locked in suction mode) -->
+    <geom name="suction_motor_housing" type="box" pos="-0.130 0 0" size="0.0233 0.030 0.030"
+          rgba="0.18 0.20 0.22 1"/>
+
+    <!-- Black wrist hose-routing clip around Ø57 motor (dual_cylinder_clip_v11) -->
+    <geom name="wrist_hose_clip_body" type="box" pos="-0.118 0 -0.038" size="0.006 0.038 0.012"
+          rgba="0.10 0.11 0.12 1" contype="0" conaffinity="0"/>
+
+    <!-- Stock B601-DM lime-green rail frame + steel linear guide bar -->
+    <geom name="suction_rail_frame" type="box" pos="-0.092 0 0" size="0.014 0.092 0.016"
+          rgba="0.54 0.72 0.16 1"/>
+    <geom name="suction_rail_steel" type="box" pos="-0.077 0 0" size="0.004 0.078 0.010"
+          rgba="0.60 0.63 0.66 1"/>
+
+    <!-- Stock silver slider carriages closed at mechanical stop: y = +-0.0182 m (36.4 mm spacing) -->
+    <geom name="carriage_right" type="box" pos="-0.0737 -0.0182 0" size="0.0089 0.0131 0.0192"
+          rgba="0.76 0.78 0.80 1"/>
+    <geom name="carriage_left" type="box" pos="-0.0737 0.0182 0" size="0.0089 0.0131 0.0192"
+          rgba="0.76 0.78 0.80 1"/>
+
+    <!-- Printed 77 mm STEP dual-clamp brackets (flange x=-0.0648..-0.0588, spine to +0.0122, z=+0.0065) -->
+    <geom name="bracket_flange_right" type="box" pos="-0.0618 -0.0182 0" size="0.003 0.013 0.0192"
+          rgba="0.12 0.13 0.14 1"/>
+    <geom name="bracket_flange_left" type="box" pos="-0.0618 0.0182 0" size="0.003 0.013 0.0192"
+          rgba="0.12 0.13 0.14 1"/>
+    <geom name="bracket_spine_right" type="box" pos="-0.0233 -0.0182 0.0135" size="0.0355 0.009 0.002"
+          rgba="0.12 0.13 0.14 1"/>
+    <geom name="bracket_spine_left" type="box" pos="-0.0233 0.0182 0.0135" size="0.0355 0.009 0.002"
+          rgba="0.12 0.13 0.14 1"/>
+    <geom name="bracket_rear_clamp_right" type="cylinder" pos="-0.0268 -0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.0055 0.004" rgba="0.14 0.15 0.17 1"/>
+    <geom name="bracket_rear_clamp_left" type="cylinder" pos="-0.0268 0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.0055 0.004" rgba="0.14 0.15 0.17 1"/>
+    <geom name="bracket_front_clamp_right" type="cylinder" pos="0.0072 -0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.00785 0.005" rgba="0.16 0.17 0.19 1"/>
+    <geom name="bracket_front_clamp_left" type="cylinder" pos="0.0072 0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.00785 0.005" rgba="0.16 0.17 0.19 1"/>
+
+    <!-- Spring-loaded stainless vacuum buffers (20 mm exposed past front clamp: x = +0.0122 to +0.0322) -->
+    <geom name="buffer_spring_right" type="cylinder" pos="0.0222 -0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.0055 0.010" rgba="0.62 0.65 0.68 1"/>
+    <geom name="buffer_spring_left" type="cylinder" pos="0.0222 0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.0055 0.010" rgba="0.62 0.65 0.68 1"/>
+
+    <!-- Translucent 2-stage silicone bellows suction cups: OD 14 mm (radius 0.007 m), x = +0.0322 to +0.0472 -->
+    <geom name="suction_cup_1_upper" type="cylinder" pos="0.0362 -0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.004" rgba="0.84 0.89 0.94 0.85"/>
+    <geom name="suction_cup_1_lip" type="cylinder" pos="0.0437 -0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.0035" rgba="0.78 0.86 0.94 0.92" friction="1.6 0.02 0.002"/>
+
+    <geom name="suction_cup_2_upper" type="cylinder" pos="0.0362 0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.004" rgba="0.84 0.89 0.94 0.85"/>
+    <geom name="suction_cup_2_lip" type="cylinder" pos="0.0437 0.0182 0.0065" quat="0.7071068 0 0.7071068 0"
+          size="0.007 0.0035" rgba="0.78 0.86 0.94 0.92" friction="1.6 0.02 0.002"/>
+
+    <!-- Sites: dual-cup midpoint TCP and individual 14 mm cup tip centers -->
+    <site name="tcp" pos="0.0472 0 0.0065" size="0.004" rgba="1 0.34 0.16 0.8"/>
+    <site name="suction_cup_1" pos="0.0472 -0.0182 0.0065" size="0.003" rgba="0.15 0.75 0.95 0.9"/>
+    <site name="suction_cup_2" pos="0.0472 0.0182 0.0065" size="0.003" rgba="0.15 0.75 0.95 0.9"/>
+
+    <!-- Virtual 7th axis placeholder so rebot-sim preserves 7-DOF UDP wire parity with armd -->
+    <body name="suction_valve_body" pos="-0.110 0 0">
+      <joint name="suction_valve" type="slide" axis="0 1 0" range="-0.06 0.06" damping="2"/>
+      <inertial pos="0 0 0" mass="0.01" diaginertia="1e-6 1e-6 1e-6"/>
+      <geom name="suction_valve_dummy" type="sphere" size="0.003" rgba="0.2 0.8 0.9 1"
+            contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="m7_suction" joint="suction_valve" gear="1" kp="20" dampratio="1" forcerange="-5 5"/>
+  </actuator>
+</mujoco>

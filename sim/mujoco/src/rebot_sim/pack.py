@@ -1097,6 +1097,9 @@ def _search_pack_roots() -> list[Path]:
     if env_dir:
         roots.append(Path(env_dir).expanduser())
     here = Path(__file__).resolve()
+    local_packs = here.parents[2] / "packs"
+    if local_packs.is_dir():
+        roots.append(local_packs)
     # Sibling rebot-companion checkout during local development
     for parent in here.parents:
         candidate = (
@@ -1914,6 +1917,16 @@ class PackScene:
                 body2_id = int(model.eq_obj2id[eq_id])
                 self._suction_welds[model.body(body2_id).name] = eq_id
 
+        # Optional per-cup sites for dual-cup ray-verified suction sealing
+        self._dual_cup_site_ids: list[int] = []
+        for sname in ("suction_cup_1", "suction_cup_2"):
+            sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, sname)
+            if sid >= 0:
+                self._dual_cup_site_ids.append(int(sid))
+        self._body_id_to_obj: dict[int, PackSceneObject] = {
+            bid: obj for obj, bid in zip(self.objects, self.body_ids)
+        }
+
         # Virtual IO defaults
         self._io_defaults: dict[str, Any] = {}
         for src in (scene_pack.io if scene_pack else []) + self.tool_pack.io:
@@ -1934,6 +1947,69 @@ class PackScene:
         if "vacuum_engaged" in self._io or self.tool_pack.kind == "suction":
             self._io["vacuum_engaged"] = False
 
+    def _find_dual_cup_suction_target(
+        self, data: mujoco.MjData, attach_bid: int
+    ) -> PackSceneObject | None:
+        """Require both Ø14 mm cup footprints to ray-hit flat, unobstructed faces of the same workpiece."""
+        max_range = float(self.tool_pack.suction_range_m)
+        back_m = 0.006  # allow up to 6 mm compliant bellows compression
+        lip_r = 0.006  # check center + 4 perimeter points inside the Ø14 mm cup lip
+        offsets_yz = ((0.0, 0.0), (lip_r, 0.0), (-lip_r, 0.0), (0.0, lip_r), (0.0, -lip_r))
+        hit_obj: PackSceneObject | None = None
+        hit_dists: list[float] = []
+        geom_out = np.zeros(1, dtype=np.int32)
+        ray_groups = np.array([1, 1, 0, 1, 0, 0], dtype=np.uint8)
+        for sid in self._dual_cup_site_ids:
+            p_cup = np.asarray(data.site_xpos[sid], dtype=np.float64)
+            rmat = data.site_xmat[sid].reshape(3, 3)
+            dir_cup = np.asarray(rmat[:, 0], dtype=np.float64)
+            axis_y = np.asarray(rmat[:, 1], dtype=np.float64)
+            axis_z = np.asarray(rmat[:, 2], dtype=np.float64)
+            norm = float(np.linalg.norm(dir_cup))
+            if norm < 1e-9:
+                return None
+            dir_cup = dir_cup / norm
+            for oy, oz in offsets_yz:
+                p_start = p_cup + oy * axis_y + oz * axis_z - back_m * dir_cup
+                dist_raw = float(
+                    mujoco.mj_ray(
+                        self.model,
+                        data,
+                        p_start,
+                        dir_cup,
+                        ray_groups,
+                        1,
+                        attach_bid,
+                        geom_out,
+                    )
+                )
+                gid = int(geom_out[0])
+                if dist_raw < 0.0 or gid < 0:
+                    return None
+                dist_from_tip = dist_raw - back_m
+                if dist_from_tip > max_range:
+                    return None
+                gname = (self.model.geom(gid).name or "").lower()
+                if "obstacle" in gname or "pin" in gname:
+                    return None
+                bid = int(self.model.geom_bodyid[gid])
+                obj = self._body_id_to_obj.get(bid)
+                if obj is None or obj.body not in self._suction_welds:
+                    return None
+                if hit_obj is None:
+                    hit_obj = obj
+                elif hit_obj.body != obj.body:
+                    return None
+                obj_z = data.xmat[bid].reshape(3, 3)[:, 2]
+                if float(np.dot(dir_cup, -obj_z)) < 0.94:
+                    return None
+                hit_dists.append(dist_from_tip)
+        if hit_obj is None or not hit_dists:
+            return None
+        if max(hit_dists) - min(hit_dists) > 0.0025:
+            return None
+        return hit_obj
+
     def _try_engage_suction(self, data: mujoco.MjData) -> None:
         if self._attached_object is not None or not self._suction_welds:
             return
@@ -1943,22 +2019,27 @@ class PackScene:
         except KeyError:
             return
 
-        best_obj: PackSceneObject | None = None
-        best_dist = float("inf")
-        for obj, bid in zip(self.objects, self.body_ids):
-            if obj.body not in self._suction_welds:
-                continue
-            for gid in self.body_geom_ids.get(bid, []):
-                dist = float(
-                    np.linalg.norm(tcp_pos - data.geom_xpos[gid])
-                    - self.model.geom_rbound[gid]
-                )
-                if dist < best_dist:
-                    best_dist = dist
-                    best_obj = obj
+        if len(self._dual_cup_site_ids) >= 2:
+            best_obj = self._find_dual_cup_suction_target(data, attach_bid)
+            if best_obj is None:
+                return
+        else:
+            best_obj = None
+            best_dist = float("inf")
+            for obj, bid in zip(self.objects, self.body_ids):
+                if obj.body not in self._suction_welds:
+                    continue
+                for gid in self.body_geom_ids.get(bid, []):
+                    dist = float(
+                        np.linalg.norm(tcp_pos - data.geom_xpos[gid])
+                        - self.model.geom_rbound[gid]
+                    )
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_obj = obj
 
-        if best_obj is None or best_dist > self.tool_pack.suction_range_m:
-            return
+            if best_obj is None or best_dist > self.tool_pack.suction_range_m:
+                return
 
         eq_id = self._suction_welds[best_obj.body]
         bid2 = self.model.body(best_obj.body).id

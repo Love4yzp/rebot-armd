@@ -1,0 +1,48 @@
+{
+  "id": "sensecap_one_pcb",
+  "name": "SenseCAP ONE PCB Dual-Suction Transfer Cell",
+  "version": "1.0.0",
+  "description": "SenseCAP ONE Communication Board V2.0 (~Ø92 mm circular PCB with central locating hole) seated in a 12.5 x 12.5 x 1.1 cm black keyed fixture with central pin. Validates vertical pin extraction, 40 mm dual-cup (Ø14 mm) 10:00<->2:00 sealing, transit, and vertical re-insertion into Tray B.",
+  "world_xml": "world.xml",
+  "robots": ["b601dm"],
+  "default_tool": "electronic_sucker_dual",
+  "objects": [
+    {
+      "name": "sensecap_pcb",
+      "body": "sensecap_pcb",
+      "geom": "pcb_ring_0",
+      "class_name": "pcb",
+      "default_pos": [0.260, -0.105, 0.0038],
+      "jitter_xy": 0.0
+    }
+  ],
+  "zones": {
+    "tray_a": {
+      "center": [0.260, -0.105, 0.006],
+      "half_extents": [0.012, 0.012, 0.010]
+    },
+    "tray_b": {
+      "center": [0.260, 0.105, 0.006],
+      "half_extents": [0.012, 0.012, 0.010]
+    }
+  },
+  "task_stages": [
+    {
+      "id": "pcb_extracted_from_tray_a",
+      "type": "object_grasped",
+      "object": "sensecap_pcb",
+      "min_z": 0.045,
+      "latch": true
+    },
+    {
+      "id": "pcb_inserted_into_tray_b",
+      "type": "object_in_zone",
+      "object": "sensecap_pcb",
+      "zone": "tray_b",
+      "requires": ["pcb_extracted_from_tray_a"],
+      "indicator_geom": "tray_b_pass_led",
+      "indicator_rgba": [0.15, 0.90, 0.35, 1.0],
+      "latch": true
+    }
+  ]
+}
