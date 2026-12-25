@@ -1,4 +1,9 @@
-/// External end-effector I/O runtime spawn (disabled in this release pending safety review).
+/// External end-effector I/O runtime spawn.
+///
+/// Default release builds keep external tool I/O disabled (`disabled_in_release`) until physical
+/// B601-DM + Electronic-Sucker hardware verification completes. Opt-in bring-up builds enable it
+/// via `--features tool-io-experimental` (e.g. `ARMD_EXTRA_FEATURES=tool-io-experimental`).
+#[cfg(not(feature = "tool-io-experimental"))]
 fn spawn_tool_io_runtime(
     _supervisor: &Arc<ArmSupervisor>,
     backend: Option<ToolIoBackendConfig>,
@@ -9,6 +14,45 @@ fn spawn_tool_io_runtime(
         warn!("tool I/O is disabled in this release (pending safety review); electronic-sucker not started");
     }
     None
+}
+
+/// Opt-in experimental external end-effector I/O runtime spawn (`--features tool-io-experimental`).
+#[cfg(feature = "tool-io-experimental")]
+fn spawn_tool_io_runtime(
+    supervisor: &Arc<ArmSupervisor>,
+    backend: Option<ToolIoBackendConfig>,
+    active_tool_is_suction: bool,
+    active_tool_id: &str,
+) -> Option<Arc<armd::tool_io::ToolIoRuntime>> {
+    let rt = backend.map(|cfg| {
+        let ee: armd::tool_io::EndEffectorHandle = match cfg {
+            ToolIoBackendConfig::ElectronicSucker(es) => {
+                info!(
+                    "Starting Electronic-Sucker WS adapter + BoundedRetention safety interlock (tool-io-experimental, off-RT) -> {}",
+                    es.control_ws_url(false)
+                );
+                Arc::new(armd::tool_io::ElectronicSuckerWsAdapter::spawn(es))
+            }
+            ToolIoBackendConfig::SimIo(sim) => {
+                info!(
+                    "Starting MuJoCo SimIoAdapter + BoundedRetention safety interlock (tool-io-experimental, off-RT) -> {}",
+                    sim.io_url
+                );
+                Arc::new(armd::tool_io::SimIoAdapter::spawn(sim))
+            }
+        };
+        let rt = armd::tool_io::ToolIoRuntime::new(ee, armd::tool_io::ToolIoSafetyConfig::default());
+        supervisor.set_tool_io(rt.clone());
+        rt.spawn_interlock(supervisor.clone());
+        rt
+    });
+    if rt.is_none() && active_tool_is_suction {
+        warn!(
+            "Active tool '{}' has kind='suction' without --tool-url / ARMD_TOOL_URL; external suction controller is not attached",
+            active_tool_id
+        );
+    }
+    rt
 }
 
 /// Authorize and execute tool I/O teardown after daemon shutdown finalization.
@@ -42,7 +86,7 @@ async fn shutdown_tool_io_runtime(
     if ee.state().is_holding_output() {
         if arm_parked_safely {
             info!("Releasing suction end-effector (vent pulse) after {reason}");
-            if let Err(e) = rt.release_all_and_wait_vent(rt.config().vent_ms).await {
+            if let Err(e) = rt.release_all_and_wait_vent_for_teardown(rt.config().vent_ms).await {
                 warn!("Suction release after {reason} failed ({e}); issuing emergency_cut fallback");
                 let _ = ee.emergency_cut().await;
             }
@@ -393,11 +437,14 @@ mod tool_io_cli_tests {
         }
     }
 
+    #[cfg(not(feature = "tool-io-experimental"))]
     #[derive(Clone, Default)]
     struct TestLogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
 
+    #[cfg(not(feature = "tool-io-experimental"))]
     struct TestLogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
 
+    #[cfg(not(feature = "tool-io-experimental"))]
     impl std::io::Write for TestLogWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(buf);
@@ -408,6 +455,7 @@ mod tool_io_cli_tests {
         }
     }
 
+    #[cfg(not(feature = "tool-io-experimental"))]
     impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogCapture {
         type Writer = TestLogWriter;
         fn make_writer(&'a self) -> Self::Writer {
@@ -415,6 +463,7 @@ mod tool_io_cli_tests {
         }
     }
 
+    #[cfg(not(feature = "tool-io-experimental"))]
     #[test]
     fn spawn_tool_io_runtime_is_disabled_for_suction_and_silent_for_stock() {
         const DISABLED_WARN: &str =
@@ -479,5 +528,26 @@ mod tool_io_cli_tests {
             3,
             "expected one disabled warning per suction/backend call, got logs:\n{logs}"
         );
+    }
+
+    #[cfg(feature = "tool-io-experimental")]
+    #[tokio::test]
+    async fn spawn_tool_io_runtime_attaches_adapter_when_experimental_feature_enabled() {
+        let stock_sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+        assert!(spawn_tool_io_runtime(&stock_sup, None, false, "default").is_none());
+        assert!(stock_sup.tool_io().is_none());
+
+        let suction_cfg = applied_electronic_sucker_config();
+        let suction_sup = Arc::new(ArmSupervisor::new(suction_cfg.clone()));
+        let sim_backend = resolve_tool_io_config_with_env(
+            &suction_cfg,
+            Some("sim://127.0.0.1:8090"),
+            None,
+        )
+        .unwrap();
+        let rt = spawn_tool_io_runtime(&suction_sup, sim_backend, true, "electronic_sucker")
+            .expect("tool-io-experimental must spawn configured SimIoAdapter");
+        assert!(suction_sup.tool_io().is_some());
+        rt.shutdown().await;
     }
 }

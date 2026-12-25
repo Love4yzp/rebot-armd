@@ -18,6 +18,9 @@ testing = []
 ibvs-mask = ["testing", "policy-runtime"]
 # Measurement-only RT probe for stop-class release slack (PR4a-2 step 1).
 rt-probe = []
+# Opt-in external tool I/O runtime (Electronic-Sucker WS & MuJoCo SimIoAdapter) for hardware
+# bring-up and simulation testing; default release builds keep tool I/O disabled_in_release.
+tool-io-experimental = []
 # The device build carries the policy runtime with both backends (RMLP and tract ONNX);
 # the package manifest picks the backend. `--no-default-features` builds armd without it.
 default = ["policy-tract"]

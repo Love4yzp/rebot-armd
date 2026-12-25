@@ -19,6 +19,7 @@ use crate::model::ToolIoObservation;
 use crate::safety::SafetyState;
 use crate::supervisor::ArmSupervisor;
 
+use super::authority::{verify_dispatch_authority, ToolIoAuthority, ToolIoCommandError, ToolIoDispatchKind};
 use super::{
     release_and_wait_vent, EndEffectorError, EndEffectorHandle, EndEffectorLinkState,
     EndEffectorZone, DEFAULT_VENT_MS,
@@ -32,18 +33,25 @@ pub const DEFAULT_PARK_RETENTION_MAX: Duration = Duration::from_secs(60);
 /// Level-triggered safety interlock poll period (20 Hz, off-RT).
 const INTERLOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Coherent off-RT view of the arm safety & lease state read from `StateHub` + `estop_state`.
+/// Coherent off-RT view of the arm safety, stop, macro, and lease state read from `StateHub` +
+/// lock-free supervisor atomics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArmSafetyView {
     pub e_stop_latched: bool,
     pub is_fault: bool,
     /// Arm is held by the 1.6.3 SAFE-HOLD route (e.g. `StartupEnergized` or detached SAFE-HOLD).
     pub in_safe_hold: bool,
+    /// Whether motion lease enforcement is enabled on the supervisor.
+    pub lease_enabled: bool,
     pub lease_active: bool,
-    /// Active lease generation (`0` when no lease is held or lease has expired).
+    /// Active lease generation (`0` when no lease is held, fenced, or expired).
     pub lease_generation: u64,
     /// Monotonic safety/E-stop epoch observed at sampling time.
     pub epoch: u64,
+    /// Monotonic stop generation observed at sampling time.
+    pub stop_generation: u64,
+    /// Currently running macro action ID, if any (`None` when idle or cancelled).
+    pub active_macro_id: Option<u64>,
     pub is_torqued: bool,
     /// Arm joints are within the resting-pose position tolerances (position only).
     pub at_rest: bool,
@@ -57,7 +65,9 @@ impl ArmSafetyView {
             .load(std::sync::atomic::Ordering::Acquire);
         let route_safe_hold = supervisor.safety_route().is_some();
         let mirror_gen = supervisor.lease_generation();
+        let fenced_gen = supervisor.atomic_fenced_lease_gen();
         let atomic_epoch = supervisor.estop_epoch();
+        let atomic_stop_gen = supervisor.stop_generation();
         if let Some(snap) = supervisor.hub().latest() {
             let now = Instant::now();
             let is_fault = matches!(snap.obs.safety_state, SafetyState::Fault(_));
@@ -66,10 +76,10 @@ impl ArmSafetyView {
                 .safe_hold
                 .as_ref()
                 .is_some_and(|sh| sh.reason != crate::model::SafeHoldReason::None);
-            // Use `is_lease_active_at(now)` so expired leases drop immediately, while also
-            // noticing a freshly-acquired lease (`mirror_gen > snap.owner.lease_generation`)
-            // or freshly-released lease (`mirror_gen == 0`) before the next tick publishes.
-            let lease_active = if mirror_gen == 0 {
+            // Use `is_lease_active_at(now)` so expired leases drop immediately, honour lock-free
+            // disconnect fences (`fenced_gen >= mirror_gen`), and notice freshly-acquired or
+            // released leases before the next tick publishes.
+            let lease_active = if mirror_gen == 0 || fenced_gen >= mirror_gen {
                 false
             } else if mirror_gen > snap.owner.lease_generation {
                 true
@@ -78,41 +88,56 @@ impl ArmSafetyView {
             };
             let lease_generation = if lease_active { mirror_gen } else { 0 };
             let epoch = atomic_epoch.max(snap.owner.epoch);
+            let stop_generation = atomic_stop_gen.max(snap.rt.stop_generation);
+            let active_macro_id = if snap.rt.owner.macro_state.alive {
+                Some(snap.rt.owner.macro_state.active_id)
+            } else {
+                None
+            };
             Self {
                 e_stop_latched: e_stop_latched || snap.owner.e_stop_latched,
                 is_fault,
                 in_safe_hold: route_safe_hold || obs_safe_hold,
+                lease_enabled: snap.owner.lease_enabled,
                 lease_active,
                 lease_generation,
                 epoch,
+                stop_generation,
+                active_macro_id,
                 is_torqued: snap.owner.is_torqued,
                 at_rest: supervisor.is_at_rest_position_from(&snap),
             }
         } else {
-            let (legacy_fault, legacy_epoch, legacy_torqued) =
+            let (legacy_fault, legacy_epoch, legacy_torqued, legacy_lease_enabled, legacy_macro_id) =
                 if supervisor.owner_mode() == crate::supervisor::OWNER_LEGACY {
                     supervisor
                         .inner()
                         .try_read()
                         .ok()
                         .filter(|inner| !inner.detached)
-                        .map_or((false, atomic_epoch, false), |inner| {
+                        .map_or((false, atomic_epoch, false, true, None), |inner| {
                             (
                                 matches!(inner.safety.state(), SafetyState::Fault(_)),
                                 atomic_epoch.max(inner.safety.epoch_id()),
                                 inner.is_torqued,
+                                inner.lease_enabled,
+                                inner.macro_run.as_ref().map(|m| m.id),
                             )
                         })
                 } else {
-                    (false, atomic_epoch, false)
+                    (false, atomic_epoch, false, true, None)
                 };
+            let lease_active = mirror_gen != 0 && fenced_gen < mirror_gen;
             Self {
                 e_stop_latched,
                 is_fault: legacy_fault,
                 in_safe_hold: route_safe_hold,
-                lease_active: mirror_gen != 0,
-                lease_generation: mirror_gen,
+                lease_enabled: legacy_lease_enabled,
+                lease_active,
+                lease_generation: if lease_active { mirror_gen } else { 0 },
                 epoch: legacy_epoch,
+                stop_generation: atomic_stop_gen,
+                active_macro_id: legacy_macro_id,
                 is_torqued: legacy_torqued,
                 at_rest: false,
             }
@@ -123,24 +148,6 @@ impl ArmSafetyView {
     pub fn is_estop_or_fault(self) -> bool {
         self.e_stop_latched || self.is_fault || self.in_safe_hold
     }
-}
-
-/// Admission-time safety epoch and lease generation captured before awaiting `ToolIoRuntime::commands`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ToolIoAdmission {
-    pub epoch: u64,
-    pub lease_generation: u64,
-}
-
-/// Typed refusal returned by admission-guarded [`ToolIoRuntime`] commands after acquiring `commands`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolIoCommandError {
-    EStopOrFault { epoch: u64, message: &'static str },
-    LeaseLost { epoch: u64 },
-    EpochMismatch { epoch: u64 },
-    LeaseRequired { epoch: u64, message: &'static str },
-    OperatorRequired { epoch: u64, operation: &'static str },
-    EndEffector(EndEffectorError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,28 +346,8 @@ impl ToolIoRuntime {
         }
     }
 
-    fn verify_leased_admission(
-        live: ArmSafetyView,
-        admission: ToolIoAdmission,
-        forbid_estop_or_fault: bool,
-    ) -> Result<(), ToolIoCommandError> {
-        if forbid_estop_or_fault && live.is_estop_or_fault() {
-            return Err(ToolIoCommandError::EStopOrFault {
-                epoch: live.epoch,
-                message: "cannot engage suction while arm is in E-Stop or Fault",
-            });
-        }
-        if live.epoch != admission.epoch {
-            return Err(ToolIoCommandError::EpochMismatch { epoch: live.epoch });
-        }
-        if !live.lease_active || live.lease_generation != admission.lease_generation {
-            return Err(ToolIoCommandError::LeaseLost { epoch: live.epoch });
-        }
-        Ok(())
-    }
-
-    /// Engage suction (normal lease-gated operation). Resets any previous `Released` latch and
-    /// enables watchdog keepalive.
+    /// Test-only unguarded engage (production callers MUST use [`Self::engage_authorized`]).
+    #[cfg(any(test, feature = "testing"))]
     pub async fn engage(
         &self,
         zone: EndEffectorZone,
@@ -370,18 +357,25 @@ impl ToolIoRuntime {
         self.engage_locked(zone, hold_ms).await
     }
 
-    /// Admission-guarded engage: rechecks safety state, epoch, and lease generation AFTER
-    /// acquiring `commands` and immediately before sending to the effector.
-    pub async fn engage_guarded(
+    /// Authoritative engage: verifies `authority` against live safety, stop generation, epoch,
+    /// disconnect fences, lease generation, and macro liveness AFTER acquiring `commands`.
+    pub async fn engage_authorized(
         &self,
         zone: EndEffectorZone,
         hold_ms: Option<u32>,
-        admission: ToolIoAdmission,
+        authority: ToolIoAuthority,
         supervisor: &ArmSupervisor,
     ) -> Result<(), ToolIoCommandError> {
         let _command = self.commands.lock().await;
         let live = ArmSafetyView::sample_from(supervisor);
-        Self::verify_leased_admission(live, admission, true)?;
+        verify_dispatch_authority(
+            self,
+            supervisor,
+            live,
+            authority,
+            ToolIoDispatchKind::Engage,
+            || Ok(()),
+        )?;
         self.engage_locked(zone, hold_ms)
             .await
             .map_err(ToolIoCommandError::EndEffector)
@@ -408,7 +402,8 @@ impl ToolIoRuntime {
         res
     }
 
-    /// Standard release (vent pulse). Does NOT follow with `emergency_cut`.
+    /// Test-only unguarded release (production callers MUST use [`Self::release_authorized`]).
+    #[cfg(any(test, feature = "testing"))]
     pub async fn release(
         &self,
         zone: EndEffectorZone,
@@ -418,17 +413,24 @@ impl ToolIoRuntime {
         self.release_locked(zone, vent_ms).await
     }
 
-    /// Admission-guarded standard release: rechecks epoch and lease generation after locking.
-    pub async fn release_guarded(
+    /// Authoritative standard release (vent pulse without waiting for full vent completion).
+    pub async fn release_authorized(
         &self,
         zone: EndEffectorZone,
         vent_ms: Option<u32>,
-        admission: ToolIoAdmission,
+        authority: ToolIoAuthority,
         supervisor: &ArmSupervisor,
     ) -> Result<(), ToolIoCommandError> {
         let _command = self.commands.lock().await;
         let live = ArmSafetyView::sample_from(supervisor);
-        Self::verify_leased_admission(live, admission, false)?;
+        verify_dispatch_authority(
+            self,
+            supervisor,
+            live,
+            authority,
+            ToolIoDispatchKind::Release,
+            || Ok(()),
+        )?;
         self.release_locked(zone, vent_ms)
             .await
             .map_err(ToolIoCommandError::EndEffector)
@@ -448,9 +450,9 @@ impl ToolIoRuntime {
         res
     }
 
-    /// Explicit operator vacuum-break override (allowed during `EStop`, `Fault`, `BoundedRetention`,
-    /// or without a motion lease). Clears any active retention window, disables keepalive, and
-    /// sends `drop` (falling back to `emergency_cut` ONLY if `release` itself fails).
+    /// Test-only unguarded explicit release (production callers MUST use
+    /// [`Self::explicit_release_authorized`]).
+    #[cfg(any(test, feature = "testing"))]
     pub async fn explicit_release(
         &self,
         zone: EndEffectorZone,
@@ -460,14 +462,13 @@ impl ToolIoRuntime {
         self.explicit_release_locked(zone, vent_ms).await
     }
 
-    /// Admission-guarded explicit release escape hatch: after acquiring `commands`, rechecks
-    /// operator authorization, `allow_lease_free_release`, safety epoch, and absence of a newly
-    /// acquired lease before sending.
-    pub async fn explicit_release_guarded<F>(
+    /// Authoritative operator escape hatch: after acquiring `commands`, rechecks operator auth,
+    /// closed connection fence, `allow_lease_free_release`, safety epoch, and lease ownership.
+    pub async fn explicit_release_authorized<F>(
         &self,
         zone: EndEffectorZone,
         vent_ms: Option<u32>,
-        admission: ToolIoAdmission,
+        authority: ToolIoAuthority,
         supervisor: &ArmSupervisor,
         recheck_auth: F,
     ) -> Result<(), ToolIoCommandError>
@@ -476,27 +477,14 @@ impl ToolIoRuntime {
     {
         let _command = self.commands.lock().await;
         let live = ArmSafetyView::sample_from(supervisor);
-        if let Err(operation) = recheck_auth() {
-            return Err(ToolIoCommandError::OperatorRequired {
-                epoch: live.epoch,
-                operation,
-            });
-        }
-        if !self.allow_lease_free_release(live) {
-            return Err(ToolIoCommandError::LeaseRequired {
-                epoch: live.epoch,
-                message: "lease-free vacuum release is only permitted during E-Stop/Fault, bounded retention, or when no lease is held and the arm is disarmed; use leased /api/v1/tool/io",
-            });
-        }
-        if live.epoch != admission.epoch {
-            return Err(ToolIoCommandError::EpochMismatch { epoch: live.epoch });
-        }
-        if live.lease_generation != 0 && live.lease_generation != admission.lease_generation {
-            return Err(ToolIoCommandError::LeaseRequired {
-                epoch: live.epoch,
-                message: "lease ownership changed while awaiting release; retry with current state",
-            });
-        }
+        verify_dispatch_authority(
+            self,
+            supervisor,
+            live,
+            authority,
+            ToolIoDispatchKind::Release,
+            recheck_auth,
+        )?;
         self.explicit_release_locked(zone, vent_ms)
             .await
             .map_err(ToolIoCommandError::EndEffector)
@@ -549,45 +537,70 @@ impl ToolIoRuntime {
         Ok(())
     }
 
-    /// Failure cleanup samples current safety state synchronously: the 20 Hz task may
-    /// not yet have entered retention when a grasp aborts on Fault or SAFE-HOLD.
+    /// Failure cleanup samples current safety & lease state synchronously under `commands`:
+    /// the 20 Hz interlock may not yet have entered retention when a macro aborts on E-Stop,
+    /// Fault, SAFE-HOLD, lease loss (`watchdog_park`), or off-rest protective disarm.
     pub async fn cleanup_after_failure(&self, supervisor: &ArmSupervisor, vent_ms: u32) {
         let _command = self.commands.lock().await;
         let view = ArmSafetyView::sample_from(supervisor);
-        if view.is_estop_or_fault() {
+        let lease_lost = view.lease_enabled && !view.lease_active;
+        if view.is_estop_or_fault() || lease_lost || !view.is_torqued {
+            if !view.is_torqued && !view.at_rest && self.ee.state().is_holding_output() {
+                let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
+                guard.was_torqued = true;
+            }
             self.apply_interlock(view, Instant::now()).await;
+            if self.is_retention_active() || !self.ee.state().is_holding_output() {
+                return;
+            }
+        }
+        if self.is_retention_active() || !self.ee.state().is_holding_output() {
             return;
         }
-        if self.is_retention_active() { return; }
         if let Err(e) = self.release_all_and_wait_vent_locked(vent_ms).await {
             warn!("Suction failure cleanup release failed: {e}");
         }
     }
 
-    /// Complete a whole-tool vent before retreat/shutdown, serialized with safety decisions.
-    pub async fn release_all_and_wait_vent(&self, vent_ms: u32) -> Result<(), EndEffectorError> {
+    /// Complete a whole-tool vent during verified-rest daemon shutdown or SAFE-HOLD teardown.
+    pub async fn release_all_and_wait_vent_for_teardown(
+        &self,
+        vent_ms: u32,
+    ) -> Result<(), EndEffectorError> {
         let _command = self.commands.lock().await;
         self.release_all_and_wait_vent_locked(vent_ms).await
     }
 
-    /// Release `zone` with a physical vent pulse and wait the full `vent_ms`, serialized with
-    /// safety decisions. Whole-tool (`All`) release marks `SafetyMode::Released` and disables
-    /// keepalive; single-zone release preserves keepalive for the remaining zone.
-    pub async fn release_zone_and_wait_vent(
+    /// Authoritative zone release waiting the full physical `vent_ms` before returning.
+    pub async fn release_zone_and_wait_vent_authorized(
         &self,
         zone: EndEffectorZone,
         vent_ms: u32,
-    ) -> Result<(), EndEffectorError> {
+        authority: ToolIoAuthority,
+        supervisor: &ArmSupervisor,
+    ) -> Result<(), ToolIoCommandError> {
         let _command = self.commands.lock().await;
+        let live = ArmSafetyView::sample_from(supervisor);
+        verify_dispatch_authority(
+            self,
+            supervisor,
+            live,
+            authority,
+            ToolIoDispatchKind::Release,
+            || Ok(()),
+        )?;
         if zone == EndEffectorZone::All {
-            return self.release_all_and_wait_vent_locked(vent_ms).await;
+            return self
+                .release_all_and_wait_vent_locked(vent_ms)
+                .await
+                .map_err(ToolIoCommandError::EndEffector);
         }
         let res = release_and_wait_vent(self.ee.as_ref(), zone, vent_ms.max(1)).await;
         if res.is_ok() {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.commanded_mask &= !zone_mask(zone);
         }
-        res
+        res.map_err(ToolIoCommandError::EndEffector)
     }
 
     async fn release_all_and_wait_vent_locked(&self, vent_ms: u32) -> Result<(), EndEffectorError> {
@@ -601,21 +614,29 @@ impl ToolIoRuntime {
         release_and_wait_vent(self.ee.as_ref(), EndEffectorZone::All, vent_ms.max(1)).await
     }
 
-    /// Immediate pump cut (no vent pulse).
+    /// Test-only unguarded pump cut (production callers MUST use [`Self::emergency_cut_authorized`]).
+    #[cfg(any(test, feature = "testing"))]
     pub async fn emergency_cut(&self) -> Result<(), EndEffectorError> {
         let _command = self.commands.lock().await;
         self.emergency_cut_locked().await
     }
 
-    /// Admission-guarded immediate pump cut: rechecks epoch and lease generation after locking.
-    pub async fn emergency_cut_guarded(
+    /// Authoritative immediate pump cut (no vent pulse).
+    pub async fn emergency_cut_authorized(
         &self,
-        admission: ToolIoAdmission,
+        authority: ToolIoAuthority,
         supervisor: &ArmSupervisor,
     ) -> Result<(), ToolIoCommandError> {
         let _command = self.commands.lock().await;
         let live = ArmSafetyView::sample_from(supervisor);
-        Self::verify_leased_admission(live, admission, false)?;
+        verify_dispatch_authority(
+            self,
+            supervisor,
+            live,
+            authority,
+            ToolIoDispatchKind::EmergencyCut,
+            || Ok(()),
+        )?;
         self.emergency_cut_locked()
             .await
             .map_err(ToolIoCommandError::EndEffector)
@@ -632,20 +653,28 @@ impl ToolIoRuntime {
         self.ee.emergency_cut().await
     }
 
-    /// Explicitly reclaim control authority (`&force=1`) after `Preempted` or `ControlBusy`.
+    /// Test-only unguarded takeover (production callers MUST use [`Self::takeover_authorized`]).
+    #[cfg(any(test, feature = "testing"))]
     pub async fn takeover(&self) -> Result<(), EndEffectorError> {
         self.ee.takeover().await
     }
 
-    /// Admission-guarded takeover: rechecks epoch and lease generation after locking.
-    pub async fn takeover_guarded(
+    /// Authoritative control reclaim (`&force=1`) after `Preempted` or `ControlBusy`.
+    pub async fn takeover_authorized(
         &self,
-        admission: ToolIoAdmission,
+        authority: ToolIoAuthority,
         supervisor: &ArmSupervisor,
     ) -> Result<(), ToolIoCommandError> {
         let _command = self.commands.lock().await;
         let live = ArmSafetyView::sample_from(supervisor);
-        Self::verify_leased_admission(live, admission, false)?;
+        verify_dispatch_authority(
+            self,
+            supervisor,
+            live,
+            authority,
+            ToolIoDispatchKind::Takeover,
+            || Ok(()),
+        )?;
         self.ee
             .takeover()
             .await
@@ -880,451 +909,5 @@ impl ToolIoRuntime {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tool_io::{BoxFuture, EndEffectorIo, EndEffectorIoState};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::watch;
-
-    struct MockEndEffector {
-        state_tx: watch::Sender<EndEffectorIoState>,
-        keepalive: AtomicBool,
-        fail_next_release: AtomicBool,
-        calls: Mutex<Vec<String>>,
-    }
-
-    impl MockEndEffector {
-        fn new(holding: bool) -> Arc<Self> {
-            let mut st = EndEffectorIoState::disconnected("suction");
-            st.link = EndEffectorLinkState::Ready;
-            if holding {
-                st.vacuum = true;
-                st.actuating_mask = 0b11;
-            }
-            let (state_tx, _) = watch::channel(st);
-            Arc::new(Self {
-                state_tx,
-                keepalive: AtomicBool::new(true),
-                fail_next_release: AtomicBool::new(false),
-                calls: Mutex::new(Vec::new()),
-            })
-        }
-
-        fn calls(&self) -> Vec<String> {
-            self.calls.lock().unwrap().clone()
-        }
-
-        fn keepalive(&self) -> bool {
-            self.keepalive.load(Ordering::Acquire)
-        }
-    }
-
-    impl EndEffectorIo for MockEndEffector {
-        fn kind(&self) -> &'static str {
-            "suction"
-        }
-
-        fn state_watch(&self) -> watch::Receiver<EndEffectorIoState> {
-            self.state_tx.subscribe()
-        }
-
-        fn engage(
-            &self,
-            zone: EndEffectorZone,
-            hold_ms: Option<u32>,
-        ) -> BoxFuture<'_, Result<(), EndEffectorError>> {
-            Box::pin(async move {
-                self.calls.lock().unwrap().push(format!("engage:{zone:?}:{hold_ms:?}"));
-                let mask = zone_mask(zone);
-                self.state_tx.send_modify(|s| {
-                    s.actuating_mask |= mask;
-                    s.venting_mask &= !mask;
-                    s.vacuum = s.actuating_mask != 0;
-                });
-                Ok(())
-            })
-        }
-
-        fn release(
-            &self,
-            zone: EndEffectorZone,
-            vent_ms: Option<u32>,
-        ) -> BoxFuture<'_, Result<(), EndEffectorError>> {
-            Box::pin(async move {
-                self.calls.lock().unwrap().push(format!("release:{zone:?}:{vent_ms:?}"));
-                if self.fail_next_release.swap(false, Ordering::AcqRel) {
-                    return Err(EndEffectorError::Transport("simulated vent failure".into()));
-                }
-                let mask = zone_mask(zone);
-                self.state_tx.send_modify(|s| {
-                    s.actuating_mask &= !mask;
-                    s.venting_mask |= mask;
-                    s.vacuum = s.actuating_mask != 0;
-                });
-                Ok(())
-            })
-        }
-
-        fn emergency_cut(&self) -> BoxFuture<'_, Result<(), EndEffectorError>> {
-            Box::pin(async move {
-                self.calls.lock().unwrap().push("emergency_cut".into());
-                self.state_tx.send_modify(|s| {
-                    s.vacuum = false;
-                    s.actuating_mask = 0;
-                    s.venting_mask = 0;
-                });
-                Ok(())
-            })
-        }
-
-        fn takeover(&self) -> BoxFuture<'_, Result<(), EndEffectorError>> {
-            Box::pin(async { Ok(()) })
-        }
-
-        fn set_keepalive_enabled(&self, enabled: bool) {
-            self.keepalive.store(enabled, Ordering::Release);
-        }
-
-        fn shutdown(&self) -> BoxFuture<'_, ()> {
-            Box::pin(async {})
-        }
-    }
-
-    #[tokio::test]
-    async fn estop_while_holding_retains_for_30s_then_releases_without_emergency_cut() {
-        let mock = MockEndEffector::new(true);
-        let cfg = ToolIoSafetyConfig {
-            estop_retention: Duration::from_secs(30),
-            park_retention_max: Duration::from_secs(60),
-            vent_ms: 10,
-        };
-        let rt = ToolIoRuntime::new(mock.clone(), cfg);
-        let t0 = Instant::now();
-        let estop_view = ArmSafetyView {
-            e_stop_latched: true,
-            lease_active: true,
-            is_torqued: true,
-            at_rest: true,
-            ..Default::default()
-        };
-
-        // At t0: enters BoundedRetention, keeps pumping & keepalive ON, does NOT drop payload
-        rt.step_interlock(estop_view, t0).await;
-        assert!(mock.keepalive());
-        assert!(mock.calls().is_empty());
-        let obs = rt.observation();
-        assert!(obs.retention_active);
-        assert!(obs.retention_remaining_s.unwrap() > 25.0);
-
-        // At t0 + 15 s: still retaining
-        rt.step_interlock(estop_view, t0 + Duration::from_secs(15)).await;
-        assert!(mock.keepalive());
-        assert!(mock.calls().is_empty());
-
-        // At t0 + 30 s: retention expires -> issues `release` (vent pulse), NEVER followed by emergency_cut
-        rt.step_interlock(estop_view, t0 + Duration::from_secs(30)).await;
-        assert!(!mock.keepalive());
-        assert_eq!(mock.calls(), vec!["release:All:Some(10)"]);
-        assert!(!rt.observation().retention_active);
-    }
-
-    #[tokio::test]
-    async fn explicit_release_overrides_estop_bounded_retention_immediately() {
-        let mock = MockEndEffector::new(true);
-        let cfg = ToolIoSafetyConfig {
-            estop_retention: Duration::from_secs(30),
-            park_retention_max: Duration::from_secs(60),
-            vent_ms: 10,
-        };
-        let rt = ToolIoRuntime::new(mock.clone(), cfg);
-        let t0 = Instant::now();
-        let estop_view = ArmSafetyView {
-            e_stop_latched: true,
-            is_torqued: true,
-            at_rest: true,
-            ..Default::default()
-        };
-
-        rt.step_interlock(estop_view, t0).await;
-        assert!(rt.observation().retention_active);
-
-        rt.explicit_release(EndEffectorZone::All, Some(800)).await.unwrap();
-        assert!(!mock.keepalive());
-        assert_eq!(mock.calls(), vec!["release:All:Some(800)"]);
-        assert!(!rt.observation().retention_active);
-    }
-
-    #[tokio::test]
-    async fn explicit_vent_survives_following_safety_polls() {
-        for view in [
-            ArmSafetyView { e_stop_latched: true, ..Default::default() },
-            ArmSafetyView { is_fault: true, ..Default::default() },
-            ArmSafetyView { in_safe_hold: true, ..Default::default() },
-        ] {
-            let mock = MockEndEffector::new(true);
-            let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
-            let t0 = Instant::now();
-            rt.step_interlock(view, t0).await;
-            rt.explicit_release(EndEffectorZone::All, Some(800)).await.unwrap();
-            for ms in [50, 100, 400, 799] {
-                rt.step_interlock(view, t0 + Duration::from_millis(ms)).await;
-            }
-            mock.state_tx.send_modify(|s| s.venting_mask = 0);
-            rt.step_interlock(view, t0 + Duration::from_millis(850)).await;
-            assert_eq!(mock.calls(), vec!["release:All:Some(800)"], "vent must not be cut by safety polls");
-        }
-    }
-
-    #[tokio::test]
-    async fn estop_while_idle_issues_immediate_emergency_cut_once() {
-        let mock = MockEndEffector::new(false);
-        let rt = ToolIoRuntime::new(mock.clone(), ToolIoSafetyConfig::default());
-        let t0 = Instant::now();
-        let estop_view = ArmSafetyView {
-            e_stop_latched: true,
-            at_rest: true,
-            ..Default::default()
-        };
-
-        rt.step_interlock(estop_view, t0).await;
-        rt.step_interlock(estop_view, t0 + Duration::from_millis(50)).await;
-        assert!(!mock.keepalive());
-        assert_eq!(mock.calls(), vec!["emergency_cut"]);
-    }
-
-    #[tokio::test]
-    async fn lease_timeout_retains_during_watchdog_park_then_releases_after_disarm() {
-        let mock = MockEndEffector::new(true);
-        let cfg = ToolIoSafetyConfig {
-            estop_retention: Duration::from_secs(30),
-            park_retention_max: Duration::from_secs(60),
-            vent_ms: 10,
-        };
-        let rt = ToolIoRuntime::new(mock.clone(), cfg);
-        let t0 = Instant::now();
-
-        // Lease expired, arm still torqued and executing watchdog_park back to rest pose:
-        let parking_view = ArmSafetyView {
-            is_torqued: true,
-            at_rest: true,
-            ..Default::default()
-        };
-        rt.step_interlock(parking_view, t0).await;
-        assert!(mock.keepalive());
-        assert!(mock.calls().is_empty());
-        assert!(rt.observation().retention_active);
-
-        // Arm reaches rest pose and disarms (`is_torqued = false`) -> breaks vacuum via `release`!
-        let disarmed_view = ArmSafetyView {
-            at_rest: true,
-            ..Default::default()
-        };
-        rt.step_interlock(disarmed_view, t0 + Duration::from_secs(3)).await;
-        assert!(!mock.keepalive());
-        assert_eq!(mock.calls(), vec!["release:All:Some(10)"]);
-        assert!(!rt.observation().retention_active);
-    }
-
-    #[tokio::test]
-    async fn unload_disarm_falling_edge_with_active_lease_releases_vacuum_while_disarmed_bench_test_stays_on() {
-        let mock = MockEndEffector::new(true);
-        let cfg = ToolIoSafetyConfig {
-            estop_retention: Duration::from_secs(30),
-            park_retention_max: Duration::from_secs(60),
-            vent_ms: 10,
-        };
-        let rt = ToolIoRuntime::new(mock.clone(), cfg);
-        let t0 = Instant::now();
-
-        // 1. Bench testing while arm was NEVER torqued (prev_torqued=false, is_torqued=false):
-        // suction stays on and keepalive stays active.
-        let disarmed_leased = ArmSafetyView {
-            lease_active: true,
-            at_rest: true,
-            ..Default::default()
-        };
-        rt.step_interlock(disarmed_leased, t0).await;
-        assert!(mock.keepalive());
-        assert!(mock.calls().is_empty());
-
-        // 2. Arm is torqued while holding workpiece with browser tab open (lease_active=true).
-        let torqued_leased = ArmSafetyView {
-            lease_active: true,
-            is_torqued: true,
-            at_rest: true,
-            ..Default::default()
-        };
-        rt.step_interlock(torqued_leased, t0 + Duration::from_millis(50)).await;
-        assert!(mock.keepalive());
-        assert!(mock.calls().is_empty());
-
-        // 3. Operator clicks Unload/Park while keeping browser open -> torque drops (true -> false):
-        // interlock automatically breaks vacuum via release!
-        rt.step_interlock(disarmed_leased, t0 + Duration::from_secs(2)).await;
-        assert!(!mock.keepalive());
-        assert_eq!(mock.calls(), vec!["release:All:Some(10)"]);
-    }
-
-    fn view(lease_active: bool, is_torqued: bool, at_rest: bool) -> ArmSafetyView {
-        ArmSafetyView {
-            e_stop_latched: false,
-            is_fault: false,
-            in_safe_hold: false,
-            lease_active,
-            lease_generation: u64::from(lease_active),
-            epoch: 0,
-            is_torqued,
-            at_rest,
-        }
-    }
-
-    fn test_cfg() -> ToolIoSafetyConfig {
-        ToolIoSafetyConfig {
-            estop_retention: Duration::from_secs(30),
-            park_retention_max: Duration::from_secs(60),
-            vent_ms: 10,
-        }
-    }
-
-    #[tokio::test]
-    async fn protective_torque_off_away_from_rest_retains_then_vents_after_bounded_window() {
-        let mock = MockEndEffector::new(true);
-        let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
-        let t0 = Instant::now();
-
-        rt.step_interlock(view(true, true, false), t0).await;
-        // Protective disable mid-air without a latched Fault: must NOT vent immediately.
-        rt.step_interlock(view(true, false, false), t0 + Duration::from_millis(50)).await;
-        assert!(mock.calls().is_empty());
-        assert!(mock.keepalive());
-        assert!(rt.observation().retention_active);
-
-        // Lease still active: retention must survive later ticks.
-        rt.step_interlock(view(true, false, false), t0 + Duration::from_secs(10)).await;
-        assert!(mock.calls().is_empty());
-        assert!(rt.observation().retention_active);
-
-        rt.step_interlock(view(true, false, false), t0 + Duration::from_secs(31)).await;
-        assert_eq!(mock.calls(), vec!["release:All:Some(10)"]);
-        assert!(!rt.observation().retention_active);
-    }
-
-    #[tokio::test]
-    async fn disarmed_off_rest_hold_vents_once_arm_reaches_rest() {
-        let mock = MockEndEffector::new(true);
-        let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
-        let t0 = Instant::now();
-        rt.step_interlock(view(true, true, false), t0).await;
-        rt.step_interlock(view(true, false, false), t0 + Duration::from_millis(50)).await;
-        assert!(mock.calls().is_empty());
-        rt.step_interlock(view(true, false, true), t0 + Duration::from_secs(2)).await;
-        assert_eq!(mock.calls(), vec!["release:All:Some(10)"]);
-    }
-
-    #[tokio::test]
-    async fn lease_free_release_refused_while_watchdog_park_still_torqued() {
-        let mock = MockEndEffector::new(true);
-        let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
-        let t0 = Instant::now();
-        let parking = view(false, true, false);
-        rt.step_interlock(parking, t0).await;
-        assert!(rt.observation().retention_active, "ParkRetention active");
-        assert!(!rt.allow_lease_free_release(parking));
-        // Leased normal operation also refused.
-        assert!(!rt.allow_lease_free_release(view(true, true, false)));
-        // E-Stop / Fault always allowed.
-        let estop = ArmSafetyView { e_stop_latched: true, ..parking };
-        assert!(rt.allow_lease_free_release(estop));
-        // No lease and disarmed: allowed.
-        assert!(rt.allow_lease_free_release(view(false, false, true)));
-    }
-
-    #[tokio::test]
-    async fn lease_free_release_allowed_during_disarmed_off_rest_retention() {
-        let mock = MockEndEffector::new(true);
-        let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
-        let t0 = Instant::now();
-        rt.step_interlock(view(true, true, false), t0).await;
-        let disarmed = view(true, false, false);
-        rt.step_interlock(disarmed, t0 + Duration::from_millis(50)).await;
-        assert!(rt.allow_lease_free_release(disarmed));
-    }
-
-    #[tokio::test]
-    async fn safe_hold_enters_bounded_retention_and_allows_lease_free_release() {
-        let mock = MockEndEffector::new(true);
-        let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
-        let t0 = Instant::now();
-        let safe_hold = ArmSafetyView {
-            in_safe_hold: true,
-            is_torqued: true,
-            ..Default::default()
-        };
-
-        // Entering SAFE-HOLD while holding a payload retains vacuum instead of dropping it,
-        // while allowing operators to vent via the lease-free escape hatch.
-        rt.step_interlock(safe_hold, t0).await;
-        assert!(mock.keepalive());
-        assert!(mock.calls().is_empty());
-        assert!(rt.observation().retention_active);
-        assert!(rt.allow_lease_free_release(safe_hold));
-
-        // Retention expires cleanly with a vent pulse.
-        rt.step_interlock(safe_hold, t0 + Duration::from_secs(30)).await;
-        assert!(!mock.keepalive());
-        assert_eq!(mock.calls(), vec!["release:All:Some(10)"]);
-    }
-
-    #[tokio::test]
-    async fn single_zone_escape_release_preserves_other_zone_keepalive_and_never_cuts_both_on_failure() {
-        let mock = MockEndEffector::new(true);
-        let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
-        let t0 = Instant::now();
-        let estop = ArmSafetyView {
-            e_stop_latched: true,
-            is_torqued: true,
-            ..Default::default()
-        };
-
-        // Enter E-Stop bounded retention while both zones (1 & 2) are holding.
-        rt.step_interlock(estop, t0).await;
-        assert!(rt.observation().retention_active);
-        assert!(mock.keepalive());
-
-        // 1. Failed single-zone vent of Zone 1 MUST NOT trigger a both-zone emergency_cut,
-        //    and MUST keep keepalive + retention active for Zone 2.
-        mock.fail_next_release.store(true, Ordering::Release);
-        let err = rt.explicit_release(EndEffectorZone::Zone(1), Some(800)).await;
-        assert!(err.is_err(), "failed single-zone release must return error");
-        assert_eq!(
-            mock.calls(),
-            vec!["release:Zone(1):Some(800)"],
-            "failed vent of Zone 1 must NOT trigger emergency_cut"
-        );
-        assert!(mock.keepalive(), "keepalive must stay enabled after failed Zone 1 vent");
-        assert!(rt.observation().retention_active, "retention must stay active after failed Zone 1 vent");
-
-        // 2. Successful single-zone vent of Zone 1 while Zone 2 still holds:
-        //    Zone 2 MUST keep keepalive and remain in retention across subsequent safety polls.
-        rt.explicit_release(EndEffectorZone::Zone(1), Some(800)).await.unwrap();
-        assert!(mock.keepalive(), "Zone 2 must keep keepalive after Zone 1 explicit release");
-        assert!(rt.observation().retention_active, "retention must stay active for Zone 2");
-
-        rt.step_interlock(estop, t0 + Duration::from_secs(5)).await;
-        assert!(mock.keepalive(), "Zone 2 keepalive must survive safety polls");
-        assert!(rt.observation().retention_active);
-
-        // 3. When retention expires at 30 s, only remaining Zone 2 is vented, then keepalive stops.
-        rt.step_interlock(estop, t0 + Duration::from_secs(30)).await;
-        assert!(!mock.keepalive(), "keepalive must stop once last holding zone expires");
-        assert!(!rt.observation().retention_active);
-        assert_eq!(
-            mock.calls(),
-            vec![
-                "release:Zone(1):Some(800)",
-                "release:Zone(1):Some(800)",
-                "release:Zone(2):Some(10)",
-            ]
-        );
-    }
-}
+#[path = "safety_tests.rs"]
+mod tests;

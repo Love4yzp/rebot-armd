@@ -18,7 +18,7 @@ use crate::api::rest::ApiError;
 use crate::api::routes::{FaultAvailability, RouteOwnership};
 use crate::supervisor::ArmSupervisor;
 use crate::tool_io::{
-    ArmSafetyView, EndEffectorError, EndEffectorZone, ToolIoAdmission, ToolIoCommandError,
+    ArmSafetyView, EndEffectorError, EndEffectorZone, ToolIoAuthority, ToolIoCommandError,
 };
 
 use super::dispatch::{
@@ -162,6 +162,12 @@ fn map_command_error_ws(req_id: &Value, fallback_epoch: u64, err: ToolIoCommandE
         ToolIoCommandError::EStopOrFault { epoch, message } => {
             reject_json(req_id, epoch, 409, "ESTOP_OR_FAULT", message)
         }
+        ToolIoCommandError::Stopped { epoch } => {
+            reject_json(req_id, epoch, 409, "STOPPED", "Command superseded by stop")
+        }
+        ToolIoCommandError::ActionCancelled { epoch } => {
+            reject_json(req_id, epoch, 409, "ACTION_CANCELLED", "Action was cancelled")
+        }
         ToolIoCommandError::LeaseLost { epoch } => {
             super::lease::format_command_lease_lost(req_id, epoch)
         }
@@ -190,6 +196,14 @@ fn map_command_error_rest(err: ToolIoCommandError) -> ApiError {
         ToolIoCommandError::EStopOrFault { message, .. } => {
             ApiError(StatusCode::CONFLICT, message.into(), "ESTOP_OR_FAULT".into())
         }
+        ToolIoCommandError::Stopped { .. } => {
+            ApiError(StatusCode::CONFLICT, "Command superseded by stop".into(), "STOPPED".into())
+        }
+        ToolIoCommandError::ActionCancelled { .. } => ApiError(
+            StatusCode::CONFLICT,
+            "Action was cancelled".into(),
+            "ACTION_CANCELLED".into(),
+        ),
         ToolIoCommandError::LeaseLost { .. } => ApiError(
             StatusCode::CONFLICT,
             "This connection does not own an active lease".into(),
@@ -217,13 +231,14 @@ fn map_command_error_rest(err: ToolIoCommandError) -> ApiError {
     }
 }
 
-/// REST `POST /api/v1/tool/io/release` implementation with admission capture + post-mutex recheck.
+/// REST `POST /api/v1/tool/io/release` implementation with ingress stamp + post-mutex recheck.
 pub(crate) async fn handle_post_tool_io_release_rest(
     supervisor: Arc<ArmSupervisor>,
     auth: crate::auth::OperatorAuth,
     headers: axum::http::HeaderMap,
     body: Option<Json<Value>>,
 ) -> Result<Response, ApiError> {
+    let mut stamp = supervisor.capture_admission_stamp();
     let Some(rt) = supervisor.tool_io() else {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -232,6 +247,7 @@ pub(crate) async fn handle_post_tool_io_release_rest(
         ));
     };
     let view = ArmSafetyView::sample_from(&supervisor);
+    stamp.estop_epoch = view.epoch;
     if !rt.allow_lease_free_release(view) {
         return Err(ApiError(
             StatusCode::CONFLICT,
@@ -244,12 +260,12 @@ pub(crate) async fn handle_post_tool_io_release_rest(
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e, "INVALID_COMMAND".into()))?;
     let vent_ms = parse_opt_u32(val.get("vent_ms"), "vent_ms")
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e, "INVALID_COMMAND".into()))?;
-    let admission = ToolIoAdmission {
-        epoch: view.epoch,
+    let authority = ToolIoAuthority::OperatorEscape {
+        stamp,
         lease_generation: view.lease_generation,
     };
     let token = crate::auth::OperatorAuth::extract_token(&headers);
-    rt.explicit_release_guarded(zone, vent_ms, admission, &supervisor, move || {
+    rt.explicit_release_authorized(zone, vent_ms, authority, &supervisor, move || {
         if auth.is_enforced() && !auth.is_operator(token.as_deref()) {
             Err(PATH_TOOL_IO_RELEASE)
         } else {
@@ -302,41 +318,25 @@ fn handle_tool_io_ws<'a>(ctx: CommandAsyncCtx<'a>) -> CommandAsyncFuture<'a> {
             Err(e) => return reject_json(&req_id, epoch_id, 400, "INVALID_COMMAND", e),
         };
 
-        let view = ArmSafetyView::sample_from(ctx.supervisor);
-        let admission_epoch = view.epoch;
-        if let Some(supplied) = ctx.value.get("epoch_id").and_then(Value::as_u64) {
-            if supplied != admission_epoch {
-                return super::lease::format_command_epoch_mismatch(&req_id, admission_epoch);
-            }
-        }
-        if !view.lease_active || view.lease_generation != ctx.local_generation {
-            return super::lease::format_command_lease_lost(&req_id, admission_epoch);
-        }
-        let admission = ToolIoAdmission {
-            epoch: admission_epoch,
+        let supplied_epoch = ctx.value.get("epoch_id").and_then(Value::as_u64);
+        let admission_epoch = ctx.stamp.estop_epoch;
+        let authority = ToolIoAuthority::LeasedWs {
+            stamp: ctx.stamp,
             lease_generation: ctx.local_generation,
+            supplied_epoch,
         };
 
         let res = match action {
             "engage" => {
-                if view.is_estop_or_fault() {
-                    return reject_json(
-                        &req_id,
-                        admission_epoch,
-                        409,
-                        "ESTOP_OR_FAULT",
-                        "cannot engage suction while arm is in E-Stop or Fault",
-                    );
-                }
-                rt.engage_guarded(zone, Some(hold_ms.unwrap_or(0)), admission, ctx.supervisor)
+                rt.engage_authorized(zone, Some(hold_ms.unwrap_or(0)), authority, ctx.supervisor)
                     .await
             }
             "release" => {
-                rt.release_guarded(zone, vent_ms, admission, ctx.supervisor)
+                rt.release_authorized(zone, vent_ms, authority, ctx.supervisor)
                     .await
             }
-            "emergency_cut" => rt.emergency_cut_guarded(admission, ctx.supervisor).await,
-            "takeover" => rt.takeover_guarded(admission, ctx.supervisor).await,
+            "emergency_cut" => rt.emergency_cut_authorized(authority, ctx.supervisor).await,
+            "takeover" => rt.takeover_authorized(authority, ctx.supervisor).await,
             _ => {
                 return reject_json(
                     &req_id,
@@ -431,14 +431,14 @@ fn handle_tool_io_release_ws<'a>(ctx: CommandAsyncCtx<'a>) -> CommandAsyncFuture
             Err(e) => return reject_json(&req_id, admission_epoch, 400, "INVALID_COMMAND", e),
         };
 
-        let admission = ToolIoAdmission {
-            epoch: admission_epoch,
+        let authority = ToolIoAuthority::OperatorEscape {
+            stamp: ctx.stamp,
             lease_generation: view.lease_generation,
         };
         let auth_policy = ctx.auth_policy;
         let operator = ctx.operator;
         match rt
-            .explicit_release_guarded(zone, vent_ms, admission, ctx.supervisor, move || {
+            .explicit_release_authorized(zone, vent_ms, authority, ctx.supervisor, move || {
                 if let crate::rt_core::requests::lease::OwnerAuthPolicy::Operator(label) =
                     auth_policy
                 {

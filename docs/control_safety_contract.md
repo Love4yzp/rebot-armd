@@ -610,8 +610,16 @@ The qualified Feetech startup survey (`qualification_startup_probe` in `src/driv
   (disarm unconfirmed, arm away from rest, or feedback stale/missing), `armd` retains vacuum
   (disables keepalive without venting) so the controller's watchdog governs release instead of
   dropping a suspended payload mid-air.
+- **Unified post-mutex dispatch authority (`ToolIoAuthority`)**: Every non-teardown actuation
+  command (leased WS `/api/v1/tool/io`, operator escape `/api/v1/tool/io/release`, and macro
+  callers in `sequences`, `grasp`, and `place`) must carry an ingress/admission-captured
+  `AdmissionStamp` (plus `action_id` for macros) and verify safety state, `stop_gen`, `estop_epoch`,
+  lock-free disconnect fences (`closed_bitset` / `atomic_fenced_lease_gen`), lease generation,
+  operator authorization, and macro liveness **after** acquiring `ToolIoRuntime::commands`. Macro
+  failure cleanup (`cleanup_after_failure`) evaluates E-Stop, Fault, SAFE-HOLD, lease loss
+  (`watchdog_park`), and off-rest disarm synchronously under `commands` before any vent.
 - **Regression coverage**: `cargo test --features testing --lib tool_io::` and
-  `cargo test --features testing --test test_tool_io_stage2 --test test_suction_grasp_place --test test_suction_rt_alloc`.
+  `cargo test --features testing --test test_tool_io_stage2 --test test_tool_io_dispatch_authority --test test_suction_grasp_place --test test_suction_rt_alloc`.
   Host mock/simulator tests do not replace hardware qualification of retention and vent durations on a physical arm.
 - **Suction sealing-dimension gating**: Dual suction requires measured sealing dimensions (both sides
   at least 66 mm, or length at least 66 mm and width at least 26 mm with reliable long-axis alignment;

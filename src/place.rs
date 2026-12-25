@@ -738,13 +738,26 @@ async fn phases(ctx: &MacroCtx, planned: &PlannedPlace) -> Result<(), Stop> {
                 ));
             }
             // Wait the full physical vent_ms BEFORE retreating; NEVER follow release with emergency_cut!
-            rt.release_all_and_wait_vent(sc.spec.vent_ms)
+            let authority = crate::tool_io::ToolIoAuthority::MacroAction {
+                action_id: ctx.id,
+                stamp: ctx.stamp,
+            };
+            rt.release_zone_and_wait_vent_authorized(
+                crate::tool_io::EndEffectorZone::All,
+                sc.spec.vent_ms,
+                authority,
+                &ctx.sup,
+            )
             .await
             .map_err(|e| {
-                crate::macro_action::fail(
-                    "TOOL_IO_ERROR",
-                    format!("Suction release/vent failed: {e}"),
-                )
+                if e.is_authority_revoked() {
+                    crate::macro_action::Stop::Cancelled
+                } else {
+                    crate::macro_action::fail(
+                        "TOOL_IO_ERROR",
+                        format!("Suction release/vent failed: {e:?}"),
+                    )
+                }
             })?;
             ctx.check().await?;
         } else {

@@ -7,6 +7,7 @@
 //! transport adapter encapsulates vendor wire protocol, framing limits, role handshakes,
 //! watchdog keepalive, and reconnect policy.
 
+pub mod authority;
 pub mod electronic_sucker;
 pub mod safety;
 pub mod sim_io;
@@ -19,10 +20,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
 
+pub use authority::{ToolIoAuthority, ToolIoCommandError};
 pub use electronic_sucker::{ElectronicSuckerConfig, ElectronicSuckerWsAdapter};
 pub use safety::{
-    ArmSafetyView, ToolIoAdmission, ToolIoCommandError, ToolIoRuntime, ToolIoSafetyConfig,
-    DEFAULT_ESTOP_RETENTION, DEFAULT_PARK_RETENTION_MAX,
+    ArmSafetyView, ToolIoRuntime, ToolIoSafetyConfig, DEFAULT_ESTOP_RETENTION,
+    DEFAULT_PARK_RETENTION_MAX,
 };
 pub use sim_io::{SimIoAdapter, SimIoConfig};
 

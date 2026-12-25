@@ -914,10 +914,19 @@ impl Orchestrator {
                 format!("Suction tool I/O lost readiness before pre_pick (link={})", obs.link),
             ));
         }
-        rt.handle()
-            .engage(zone, Some(0))
+        let authority = crate::tool_io::ToolIoAuthority::MacroAction {
+            action_id: self.ctx.id,
+            stamp: self.ctx.stamp,
+        };
+        rt.engage_authorized(zone, Some(0), authority, &self.sup)
             .await
-            .map_err(|e| fail("TOOL_IO_ERROR", format!("Suction engage failed: {e}")))?;
+            .map_err(|e| {
+                if e.is_authority_revoked() {
+                    Stop::Cancelled
+                } else {
+                    fail("TOOL_IO_ERROR", format!("Suction engage failed: {e:?}"))
+                }
+            })?;
         if spec.pre_pick_ms > 0 {
             self.sleep_checked(Duration::from_millis(u64::from(spec.pre_pick_ms)))
                 .await?;

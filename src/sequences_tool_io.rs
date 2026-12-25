@@ -188,7 +188,8 @@ pub(super) fn check_ready_for_run(
     }
 }
 
-/// Execute one `PinnedStep::ToolIo` step off-RT, waiting the full `vent_ms` on `Release`.
+/// Execute one `PinnedStep::ToolIo` step off-RT under [`crate::tool_io::ToolIoAuthority::MacroAction`],
+/// waiting the full `vent_ms` on `Release`.
 pub(super) async fn execute_step(
     ctx: &MacroCtx,
     action: ToolIoAction,
@@ -202,9 +203,21 @@ pub(super) async fn execute_step(
             "External suction controller is not attached",
         )
     })?;
-    let map_err = |e: crate::tool_io::EndEffectorError| {
-        let (_, code, msg) = crate::api::ws::tool_io::map_ee_error(e);
-        fail(code, msg)
+    let authority = crate::tool_io::ToolIoAuthority::MacroAction {
+        action_id: ctx.id,
+        stamp: ctx.stamp,
+    };
+    let map_err = |e: crate::tool_io::ToolIoCommandError| {
+        if e.is_authority_revoked() {
+            return Stop::Cancelled;
+        }
+        match e {
+            crate::tool_io::ToolIoCommandError::EndEffector(ee) => {
+                let (_, code, msg) = crate::api::ws::tool_io::map_ee_error(ee);
+                fail(code, msg)
+            }
+            other => fail("TOOL_IO_ERROR", format!("External tool I/O refused: {other:?}")),
+        }
     };
     match action {
         ToolIoAction::Engage => {
@@ -214,20 +227,22 @@ pub(super) async fn execute_step(
                     "External suction controller is not ready",
                 ));
             }
-            rt.engage(zone.into_ee_zone(), hold_ms)
+            rt.engage_authorized(zone.into_ee_zone(), hold_ms, authority, &ctx.sup)
                 .await
                 .map_err(map_err)?;
             ctx.check().await
         }
         ToolIoAction::Release => {
             let ms = vent_ms.unwrap_or_else(|| rt.config().vent_ms).max(1);
-            rt.release_zone_and_wait_vent(zone.into_ee_zone(), ms)
+            rt.release_zone_and_wait_vent_authorized(zone.into_ee_zone(), ms, authority, &ctx.sup)
                 .await
                 .map_err(map_err)?;
             ctx.check().await
         }
         ToolIoAction::EmergencyCut => {
-            rt.emergency_cut().await.map_err(map_err)?;
+            rt.emergency_cut_authorized(authority, &ctx.sup)
+                .await
+                .map_err(map_err)?;
             ctx.check().await
         }
     }
